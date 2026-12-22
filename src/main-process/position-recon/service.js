@@ -27,6 +27,7 @@ const MODULE_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3
 const TASK_LABELS = Object.freeze({ import: '导入文件', run: '运行', adjust: '读取调整', confirm: '确认结果', export: '导出文件', settings: '保存设置' });
 // 同一个关联ID 被不止一对共用时的提醒（差错中心会把这些行当成同一组）。
 const sharedLinkNote = (stats) => (stats && stats.sharedLinkIds ? `；有 ${stats.sharedLinkIds} 个关联ID 被两行以上共用，请核对` : '');
+const undatedNote = (stats) => (stats && stats.undated ? `；有 ${stats.undated} 行的账单日期无法识别，模糊命中时不能按日期就近取对方行（设了日期差额边界时这些行不会模糊命中）` : '');
 const SETTING_KEYS = Object.freeze({
   selection: 'position_recon_assignment_selection_v1',
   period: 'position_recon_period_v1',
@@ -43,7 +44,10 @@ function stampText(date) {
 function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 function failure(error) {
   if (error && error.code === 'POSITION_RECON_CANCELLED') return { status: 'cancelled', message: '已取消' };
-  if (error && error.code === 'ERR_WORKER_OUT_OF_MEMORY') return { status: 'error', message: '内存不足，请关闭其他程序后重试' };
+  // 后台线程的内存上限是固定的，关掉别的程序没有用：是这一次要处理的数据太多。
+  if (error && error.code === 'ERR_WORKER_OUT_OF_MEMORY') {
+    return { status: 'error', message: '数据量超出了一次能处理的范围（内存不足）。运行时可改选渠道更少的分工分批处理；导入或单个渠道就超出时，请联系维护人员' };
+  }
   return { status: 'error', message: error && error.message ? error.message : String(error) };
 }
 function detailLines(details) {
@@ -357,7 +361,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
         log({ level: 'info', message: `${FEATURE_NAME}：运行完成`, details: { period: snap.period, channels: snap.channels.length, rows: stats.rows,
           participated: stats.participated, precise: stats.precise, fuzzy: stats.fuzzy, missed: stats.missed, elapsedMs: Date.now() - started } });
         return { status: 'success', run: runView(catalog.getRun()),
-          message: `运行完成：所选渠道共 ${stats.rows} 行，待销账 ${stats.participated} 行，精准命中 ${stats.precise} 行，模糊命中 ${stats.fuzzy} 行，未命中 ${stats.missed} 行${sharedLinkNote(stats)}` };
+          message: `运行完成：所选渠道共 ${stats.rows} 行，待销账 ${stats.participated} 行，精准命中 ${stats.precise} 行，模糊命中 ${stats.fuzzy} 行，未命中 ${stats.missed} 行${sharedLinkNote(stats)}${undatedNote(stats)}` };
       });
     });
   }
@@ -379,7 +383,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       try {
         const { staleFile } = catalog.replaceRunFile({ expectedFile: run.fileRelPath, fileRelPath,
           adjustments: outcome.summary.rows ? { ...outcome.summary, fileName: path.basename(filePath) } : null,
-          stats: { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [] } });
+          stats: { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [], undated: run.stats.undated || 0 } });
         removeRels([staleFile]);
       } catch (error) {
         removeQuietly(resolveRel(fileRelPath));

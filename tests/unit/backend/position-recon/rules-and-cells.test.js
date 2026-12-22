@@ -96,6 +96,16 @@ test('导出后再读回，比较用的文本不变（回导调整按业务主�
     cell('date', { rawLexicalValue: '2026-12-01T00:00:00', decodedSemanticValue: '2026-12-01T00:00:00' }),
     cell('date', { rawLexicalValue: '2026-12-01T09:30:00.750+08:00', decodedSemanticValue: '2026-12-01T09:30:00.750+08:00', sourceFormat: 'yyyy-mm-dd hh:mm:ss' }),
     cell('date', { rawLexicalValue: '2026-12-01T23:30:00-0800', decodedSemanticValue: '2026-12-01T23:30:00-0800' }),
+    // 位数超出浮点精度、格式里又带时间段（零值一段）：仍须按文本保住每一位。
+    cell('number', { rawLexicalValue: '123456789012345.68', sourceFormat: '0.00;[Red]0.00;h:mm' }),
+    cell('number', { rawLexicalValue: '12345678901234567', sourceFormat: '0;[Red]0;h:mm' }),
+    // 1904 工作簿：换算后的序号落到带条件格式的另一段，读回来仍须是日期。
+    cell('number', { rawLexicalValue: '44895', sourceFormat: '[<45000]yyyy-mm-dd;0.00', sourceDateSystem: 1904 }),
+    cell('number', { rawLexicalValue: '44895.5', sourceFormat: '[<45000]yyyy-mm-dd;0.00', sourceDateSystem: 1904 }),
+    // 套了日期格式、但不在日期范围内的数（金额、八位数值日期）：不是日期，原数值不动。
+    cell('number', { rawLexicalValue: '5000000', sourceFormat: 'yyyy-mm-dd', sourceDateSystem: 1904 }),
+    cell('number', { rawLexicalValue: '20261201', sourceFormat: 'yyyy-mm-dd', sourceDateSystem: 1904 }),
+    cell('number', { rawLexicalValue: '-3', sourceFormat: 'yyyy-mm-dd' }),
     cell('boolean', { decodedSemanticValue: true }),
     cell('text', { decodedSemanticValue: '123456789012345.0' })
   ];
@@ -110,6 +120,14 @@ test('导出后再读回，比较用的文本不变（回导调整按业务主�
   assert.equal(textOf(encodeCell(samples[7])), '2026-12-01');
   assert.equal(textOf(encodeCell(samples[6])), '2026-12-01');
   assert.equal(outputOf(encodeCell(samples[6])).value, 46357, '1904 工作簿的日历日期换成 1900 的序号');
+  assert.deepEqual(encodeCell(samples[10]), { v: '123456789012345.68', f: '@', t: '123456789012345.68' });
+  assert.equal(encodeCell(samples[11]).v, '12345678901234567', '不经浮点（否则变成 …68，与另一个业务主键撞上）');
+  assert.deepEqual(encodeCell(samples[12]), { v: 46357, f: 'yyyy-mm-dd', t: '2026-12-01' });
+  assert.deepEqual(encodeCell(samples[13]), { v: 46357.5, f: 'yyyy-mm-dd hh:mm:ss', t: '2026-12-01 12:00:00' });
+  // 5,000,000 套了日期格式：按 5000000 配对，写出的也是 5000000（不是加了 1462 的 5001462）。
+  assert.deepEqual(encodeCell(samples[14]), { v: 5000000, f: 'yyyy-mm-dd', t: '5000000' });
+  assert.equal(amountOf(encodeCell(samples[14])), '5000000');
+  assert.deepEqual([encodeCell(samples[15]).v, dayOf(encodeCell(samples[15]))], [20261201, dayOf('2026-12-01')]);
 });
 
 test('1904 工作簿：只有日历日期才换算，金额、时刻与时长保持原数值', () => {
@@ -132,6 +150,11 @@ test('金额与日期取值：无法确认的值返回 null', () => {
   assert.equal(dayOf('2026/12/1') - dayOf('20261130'), 1);
   assert.equal(dayOf('2026-12-01 23:59:59'), dayOf('2026-12-01'));
   for (const value of ['', '2026-02-30', '12/01/2026', '1899-12-31', '2026-13-01']) assert.equal(dayOf(value), null);
+  // 文本里的时间戳（系统导出常见）：取所写的年月日，不做时区换算；时间不成立的不认。
+  for (const value of ['2026-12-01T00:00:00Z', '2026-12-01T23:59:59+08:00', '2026-12-01 09:30:00.123+0800', '2026-12-01T09:30', '2026/12/1 9:05:00 Z']) {
+    assert.equal(dayOf(value), dayOf('2026-12-01'), value);
+  }
+  for (const value of ['2026-12-01 29:72:88', '2026-12-01T24:00:00', '2026-12-01Z', '2026-12-01T09:30:00+8']) assert.equal(dayOf(value), null, value);
 });
 
 test('调整摘要：一对里只有一行实际变了就提醒，整对粘回只改一行也算', () => {
@@ -160,6 +183,18 @@ test('读回已保存的配置：从未保存用默认值；读不出来、缺�
   }
   // 普通对象上给 __proto__ 赋值留不下这一项：这个渠道名不接受。
   assert.throws(() => normalizeConfig(JSON.parse('{"channels":{"__proto__":{}}}')), /__proto__/);
+  // 各层都在、里面的字段缺了（规范化会补成默认值）：同样不接受。带特征值与自定义规则的完整配置原样读回。
+  const rich = normalizeConfig({ general: { backfill: { 渠道账单: { linkIdField: '订单号' } }, precise: { featureValueMatchEnabled: true,
+    featureValues: [{ id: '1', name: '尾号', sourceField: '备注', separator: 'space', length: 6, letterPrefixCount: 2, digitsOnly: true }],
+    featureValueMatchRule: { targetField: '扩展信息', operator: '包含', featureValueId: '1' },
+    customRules: [{ conditions: [{ field: '备注', operator: '包含', otherField: '订单号' }] }] }, fuzzy: { dateTolerance: 2 } } });
+  assert.deepEqual(parseStoredConfig(JSON.stringify(rich)), rich);
+  const without = (mutate) => { const copy = JSON.parse(JSON.stringify(rich)); mutate(copy); return JSON.stringify(copy); };
+  for (const broken of [without((c) => { c.general.backfill = {}; }), without((c) => { delete c.general.backfill['渠道账单'].linkIdField; }),
+    without((c) => { c.general.precise = {}; }), without((c) => { delete c.general.precise.customRules; }),
+    without((c) => { c.general.fuzzy.dateTolerance = '2'; })]) {
+    assert.throws(() => parseStoredConfig(broken), /不完整/, broken);
+  }
 });
 
 test('配置：缺省值与规范化', () => {

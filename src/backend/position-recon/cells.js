@@ -7,7 +7,7 @@
 //   { v, f, t }             其他单元格：v 写出值（数值 / 布尔 / 文本），f 写出时的数字格式（无则 null），t 比较用文本
 // 比较用文本：数值取规范十进制写法（不经浮点）；日历日期（带日期格式的数值、日期类型单元格）取 YYYY-MM-DD（带时间时保留到秒）。
 const { projectOutputCell } = require('../xlsx/model');
-const { classifyNumberFormatFor } = require('../xlsx/number-date');
+const { classifyExcelNumberFormat, classifyNumberFormatFor } = require('../xlsx/number-date');
 const { canonicalizeDecimal } = require('../../main-process/financial-decimal');
 
 const DAY_MS = 86400000;
@@ -38,39 +38,56 @@ function canonicalNumberText(lexical) {
   try { return canonicalizeDecimal(lexical); } catch (_error) { return lexical; }
 }
 
-// 这个数值是不是日历日期（按它实际用到的那一段格式看）。只显示时间的（时刻、时长）、按金额那一段显示的、
-// 条件写得看不出用哪一段的都不是：按原数值存取，1904 工作簿里也不做日期换算（换算会给金额、时长加 1462）。
-function isCalendarDate(cell) {
+// 这个数值显示成日历日期吗（按它实际用到的那一段格式看）。只显示时间的（时刻、时长）、按金额那一段显示的、
+// 条件写得看不出用哪一段的都不是。
+function hasCalendarFormat(lexical, sourceFormat) {
   // 公共分类会把 AM/PM 里的 m 当成月份，先去掉。
-  const format = classifyNumberFormatFor(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''), cell.rawLexicalValue);
+  const format = classifyNumberFormatFor(String(sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''), lexical);
   return Boolean(format) && (format.kind === 'date' || format.kind === 'datetime');
+}
+
+// 数值单元格。只有日历日期（格式是日期、数值也确实落在日期范围内）才按日期存取并做 1904 → 1900 的换算；
+// 其余一律是普通数值：原数值不动（套了日期格式的金额、时刻、时长在 1904 工作簿里也不加 1462），位数超出浮点精度的按文本写出。
+function encodeNumber(cell) {
+  const sourceFormat = cell.sourceFormat || 'General';
+  const lexical = cell.rawLexicalValue;
+  if (hasCalendarFormat(lexical, sourceFormat) && serialToDateText(lexical, cell.sourceDateSystem === 1904) !== null) {
+    const serial = projectOutputCell(cell).value;
+    const text = typeof serial === 'number' ? serialToDateText(String(serial), false) : null;
+    if (text !== null) {
+      // 换算后的序号可能落到格式的另一段（带条件的格式）：那样再读回来就不是日期了，改用等价的日期格式。
+      const format = hasCalendarFormat(String(serial), sourceFormat) ? sourceFormat : (text.length > 10 ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd');
+      return { v: serial, f: format, t: text };
+    }
+  }
+  // 共享的写出口径见到带日期、时间写法的格式就按日期处理（换算、且不查精度）；这里已确定不是日期，按常规格式取写出值。
+  const dateLike = classifyExcelNumberFormat(sourceFormat).isDateLike;
+  const projected = projectOutputCell(dateLike ? { ...cell, sourceFormat: 'General', sourceDateSystem: 1900 } : cell);
+  // 规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2。
+  const text = canonicalNumberText(rawText(cell));
+  // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
+  if (typeof projected.value !== 'number') return { v: text, f: '@', t: text };
+  const format = dateLike ? sourceFormat : (projected.numFmtOverride ?? (sourceFormat === 'General' ? null : sourceFormat));
+  return { v: projected.value, f: format || null, t: text };
 }
 
 // 🔴 比较用文本 t 一律由实际写出的值推出：把导出的文件再读进来，得到的 t 与导入时相同（回导调整靠它按业务主键认行）。
 function encodeCell(cell) {
   if (!cell || cell.cellType === 'blank') return null;
   if (cell.cellType === 'text') return String(cell.decodedSemanticValue ?? '');
-  const calendar = cell.cellType === 'number' && isCalendarDate(cell);
-  // 共享的写出口径按整条格式判断日期并做 1904 换算；不是日历日期的数值按 1900 处理，即不换算。
-  const projected = projectOutputCell(cell.cellType === 'number' && !calendar ? { ...cell, sourceDateSystem: 1900 } : cell);
+  if (cell.cellType === 'number') return encodeNumber(cell);
+  const projected = projectOutputCell(cell);
   let value = projected.value && typeof projected.value === 'object' ? String(projected.value.error) : projected.value;
   let format = projected.numFmtOverride;
   let text = rawText(cell);
-  const sourceFormat = cell.sourceFormat || 'General';
-  // 写出时没有另给格式的数值、日期单元格沿用原格式（日期类型的单元格写出的是序号，没有格式会显示成裸数字）。
-  if (format === null && (cell.cellType === 'number' || cell.cellType === 'date')) format = sourceFormat === 'General' ? null : sourceFormat;
-  if (calendar || cell.cellType === 'date') {
-    // 日期：写出的是 1900 日期系统的序号，文本取它对应的年月日（带时间时到秒）。日期类型不做时区换算。
+  if (cell.cellType === 'date') {
+    // 日期类型：写出的是 1900 日期系统的序号，文本取它对应的年月日（带时间时到秒），不做时区换算；没有另给格式时沿用原格式。
+    const sourceFormat = cell.sourceFormat || 'General';
+    if (format === null) format = sourceFormat === 'General' ? null : sourceFormat;
     const fromSerial = typeof value === 'number' ? serialToDateText(String(value), false) : null;
-    if (fromSerial) text = fromSerial;
-    else if (cell.cellType === 'date') text = text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
+    text = fromSerial || text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
     // 换不成序号、只能按文本写出的，写出的就是比较用的这段文本。
     if (typeof value === 'string') { value = text; format = '@'; }
-  } else if (cell.cellType === 'number') {
-    // 其余数值取规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2。
-    text = canonicalNumberText(text);
-    // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
-    if (typeof value === 'string') value = text;
   } else if (cell.cellType === 'boolean') {
     text = cell.decodedSemanticValue ? 'TRUE' : 'FALSE';
   }
@@ -90,12 +107,15 @@ function amountOf(stored) {
   try { return canonicalizeDecimal(text); } catch (_error) { return null; }
 }
 
-// 日期所在的天序号（自 1970-01-01 起的天数，不含时区换算）；只认年在前的明确写法，含 8 位 YYYYMMDD。无效返回 null。
+// 日期所在的天序号（自 1970-01-01 起的天数）；只认年在前的明确写法，含 8 位 YYYYMMDD。无效返回 null。
+// 后面可以带时间（到分、到秒或带小数秒）与时区后缀（Z、+08:00、+0800）：取所写的年月日，不做时区换算；时间须是有效的时分秒。
+const DAY_PATTERN = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?)?$/i;
 function dayOf(stored) {
   const text = textOf(stored);
   const token = /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}` : text;
-  const match = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/.exec(token);
+  const match = DAY_PATTERN.exec(token);
   if (!match) return null;
+  if (match[5] !== undefined && (Number(match[5]) > 23 || Number(match[6]) > 59 || Number(match[7] ?? 0) > 59)) return null;
   const year = Number(match[1]); const month = Number(match[3]); const day = Number(match[4]);
   const value = new Date(Date.UTC(year, month - 1, day));
   if (year < 1900 || value.getUTCFullYear() !== year || value.getUTCMonth() !== month - 1 || value.getUTCDate() !== day) return null;

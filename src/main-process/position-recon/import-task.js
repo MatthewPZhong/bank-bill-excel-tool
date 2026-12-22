@@ -62,6 +62,13 @@ async function otherSheetsWithContent(workbook, primaryIndex) {
   }
   return names;
 }
+// 工作表里有合并单元格时的说明（scanned：scanSheet 的返回值）；没有则返回 ''。
+// 被合并盖住的格子读出来是空的：分工表里会漏掉渠道，调整页里会被当成“两项留空 = 取消销账”，所以一律不采用，不替用户向下填。
+function mergedCellsProblem(scanned) {
+  if (!scanned || !scanned.mergedRangeCount) return '';
+  const sample = scanned.mergedRanges.slice(0, 5).join('、');
+  return `工作表里有 ${scanned.mergedRangeCount} 处合并单元格${sample ? `（如 ${sample}）` : ''}，被合并的格子读出来是空的。请取消合并、逐行填写后再导入`;
+}
 // 单元格不能直接取值的原因；可以取值时返回 ''。
 function cellProblem(cell) {
   if (!cell) return '';
@@ -135,6 +142,7 @@ function readAssignment(scan, errors) {
       else if (used.has(cell.columnIndex) && cellProblem(cell)) { bad = true; errors.add(row.rowIndex, `「${used.get(cell.columnIndex)}」${cellProblem(cell)}`); }
       // 取值与全量表、对账单的换汇渠道同一口径（数值取规范十进制写法、首尾空白不计），两边才对得上。
       if (cell.columnIndex < ASSIGNMENT_MAX_COLUMNS) values[cell.columnIndex] = textOf(encodeCell(cell));
+      else if (hasContent(cell)) { bad = true; errors.add(row.rowIndex, `分工表最多 ${ASSIGNMENT_MAX_COLUMNS} 列，第 ${cell.columnIndex + 1} 列还有内容`); }
     }
     const channel = values[channelIndex] || '';
     if (bad || !channel) return;
@@ -146,6 +154,8 @@ function readAssignment(scan, errors) {
   }).then(() => {
     if (!header) errors.add(null, '文件是空的，没有表头');
     else if (!errors.count && !rows.length) errors.add(null, '没有换汇渠道不为空的数据行');
+    // 所有分工列都没填：导进来也选不出任何分工。
+    else if (!errors.count && !rows.some((row) => row.values.some(Boolean))) errors.add(null, '各分工列都没有填写内容，无法选择渠道分工');
     return { columns: columns.map((item) => item.name), rows };
   });
 }
@@ -236,10 +246,12 @@ async function runImport({ kind, filePath, stagingDir }, { checkCancel }) {
   let result = null;
   try {
     workbook = await openRichWorkbook(filePath, { ...READER_BUDGETS, cancelToken, sstTempRoot: path.join(stagingDir, `sst-${randomUUID()}`) });
-    const scan = (onRow) => workbook.scanSheet(0, onRow);
+    let scanned = null;
+    const scan = async (onRow) => { scanned = await workbook.scanSheet(0, onRow); return scanned; };
     result = kind === INPUT_KINDS.ASSIGNMENT
       ? await readAssignment(scan, errors)
       : await readTable(scan, { kind, stagingDir, checkCancel }, errors);
+    if (mergedCellsProblem(scanned)) errors.add(null, mergedCellsProblem(scanned));
     if (!errors.count && workbook.sheets.length > 1) {
       const others = await otherSheetsWithContent(workbook, 0);
       if (others.length) {
@@ -261,4 +273,4 @@ async function runImport({ kind, filePath, stagingDir }, { checkCancel }) {
   return { status: 'success', kind, sha256, ...result };
 }
 
-module.exports = { runImport, describeHeaderMismatch, describeReadFailure, cellProblem, hasContent };
+module.exports = { runImport, describeHeaderMismatch, describeReadFailure, cellProblem, hasContent, mergedCellsProblem };

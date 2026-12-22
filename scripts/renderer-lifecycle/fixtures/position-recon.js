@@ -207,6 +207,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.results.getState = [{ status: 'error', message: '读取失败' }];
       pr.click('import-adjustments'); await pr.settle();
       out.adjusted = { title: pr.title(), text: pr.text() };
+      // 确认成功后的状态刷新失败：主面板仍须显示已确认，不能还提示去点【结果确认】。
+      pr.results.getState = [{ status: 'error', message: '读取失败' }];
       pr.click('confirm'); await pr.settle();
       out.confirmed = { modals: pr.root.children.length, status: pr.status(), disabled: pr.disabled(), confirms: pr.count('confirm'), payload: pr.last('confirm') };
       pr.press('LinkedTableManagerBtn'); await pr.settle();

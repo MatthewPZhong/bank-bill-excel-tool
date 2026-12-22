@@ -11,7 +11,7 @@ const { normalizeConfig } = require('../../backend/position-recon/match-rules');
 const { buildRowView, pairRows } = require('../../backend/position-recon/pairing');
 const { parseAdjustments, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
 const { rebuildResultTables } = require('../../backend/position-recon/result-tables');
-const { describeReadFailure, cellProblem, hasContent } = require('./import-task');
+const { describeReadFailure, cellProblem, hasContent, mergedCellsProblem } = require('./import-task');
 const {
   DDL, createFile, openReadonly, openWritable, writeMeta, assertMeta, createResultTables, fsyncFile
 } = require('../../backend/position-recon/files');
@@ -28,6 +28,8 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
   const db = createFile(resultPath);
   let stats;
   const found = new Set();
+  // 待销账的行里账单日期认不出来的行数：模糊命中按日期就近取候选、日期差额边界，对这些行都不起作用，要让人知道。
+  let undated = 0;
   try {
     createResultTables(db);
     db.exec('BEGIN');
@@ -64,8 +66,10 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
         statement.close();
       }
       // 第二遍：所选渠道的行 → 配对。
+      // 所选行先原样写进结果文件（整行内容不留在内存里），配对完只回写命中行的结果列。
+      const insertRow = db.prepare(`INSERT INTO writeoff_rows (seq, channel, biz_key, order_no, participated, hit, rule, pair_no, partner_seq,
+        writeoff_type, link_id, remark, extension, statement_matches, cells) VALUES (?, ?, ?, ?, ?, '', '', NULL, NULL, '', '', ?, ?, ?, ?)`);
       const views = [];
-      const extras = new Map();
       scanned = 0;
       for (const row of source.prepare('SELECT seq, k1, k2, cells FROM rows ORDER BY seq').iterate()) {
         if (++scanned % 4096 === 0) checkCancel();
@@ -73,21 +77,20 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
         const matched = (row.k2 && lookup.get(row.k2)) || null;
         const remark = matched ? matched.remark : '';
         const extension = matched ? matched.extension : '';
-        views.push(buildRowView({ seq: row.seq, cells: JSON.parse(row.cells), remark, extension }));
-        extras.set(row.seq, { cells: row.cells, remark, extension, statementMatches: matched ? matched.count : 0 });
+        const view = buildRowView({ seq: row.seq, cells: JSON.parse(row.cells), remark, extension });
+        views.push(view);
+        found.add(view.channel);
+        if (view.participated && view.day === null) undated += 1;
+        insertRow.run(view.seq, view.channel, view.fields[W.bizKey], view.fields[W.orderNo], view.participated ? 1 : 0,
+          remark, extension, matched ? matched.count : 0, row.cells);
       }
       checkCancel();
       const { outcomes } = pairRows(views, { config });
       checkCancel();
-      const insertRow = db.prepare(`INSERT INTO writeoff_rows (seq, channel, biz_key, order_no, participated, hit, rule, pair_no, partner_seq,
-        writeoff_type, link_id, remark, extension, statement_matches, cells) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const view of views) {
-        const outcome = outcomes.get(view.seq);
-        const extra = extras.get(view.seq);
-        found.add(view.channel);
-        insertRow.run(view.seq, view.channel, view.fields[W.bizKey], view.fields[W.orderNo], view.participated ? 1 : 0,
-          outcome ? outcome.hit : '', outcome ? outcome.rule : '', outcome ? outcome.pairNo : null, outcome ? outcome.partnerSeq : null,
-          outcome ? outcome.writeoffType : '', outcome ? outcome.linkId : '', extra.remark, extra.extension, extra.statementMatches, extra.cells);
+      const setOutcome = db.prepare(`UPDATE writeoff_rows SET hit = ?, rule = ?, pair_no = ?, partner_seq = ?, writeoff_type = ?, link_id = ?
+        WHERE seq = ?`);
+      for (const [seq, outcome] of outcomes) {
+        setOutcome.run(outcome.hit, outcome.rule, outcome.pairNo, outcome.partnerSeq, outcome.writeoffType, outcome.linkId, seq);
       }
     } finally {
       source.close();
@@ -100,7 +103,7 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
     db.close();
   }
   fsyncFile(resultPath);
-  return { ...stats, emptyChannels: channels.filter((channel) => !found.has(channel)) };
+  return { ...stats, emptyChannels: channels.filter((channel) => !found.has(channel)), undated };
 }
 
 // 回导调整：读待确认表的「调整销账订单」sheet，全部合格才生成一份新的运行结果文件（resultPath，staging 内）：
@@ -122,7 +125,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
     const sheetIndex = candidates[0].index;
     const width = WRITEOFF_HEADERS.length;
     let headerSeen = false;
-    await workbook.scanSheet(sheetIndex, (row) => {
+    const scanned = await workbook.scanSheet(sheetIndex, (row) => {
       const cells = new Array(width).fill(undefined);
       for (const cell of row.cells) if (cell.columnIndex < width) cells[cell.columnIndex] = cell;
       if (!headerSeen) {
@@ -139,9 +142,14 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
       if (structural.length || !cells.some(hasContent)) return;
       const formula = cells.findIndex((cell) => cellProblem(cell));
       if (formula >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[formula]}${cellProblem(cells[formula])}` }); return; }
+      // 空字符：SQLite 文本在它那里被截断，两个不同的关联ID 会存成同一个（导入三张表时同样不接受）。
+      const nul = cells.findIndex((cell) => cell && rawText(cell).includes('\u0000'));
+      if (nul >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[nul]}含空字符（U+0000）` }); return; }
       rows.push({ rowNumber: row.rowIndex, cells: cells.map((cell) => encodeCell(cell)) });
     });
     if (!headerSeen) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」是空的，缺少表头` });
+    // 合并单元格：被盖住的销账类型、关联ID 读出来是空的，会被当成取消销账。
+    else if (!structural.length && mergedCellsProblem(scanned)) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」${mergedCellsProblem(scanned)}` });
   } catch (error) {
     if (error && error.code === 'POSITION_RECON_CANCELLED') throw error;
     checkCancel();

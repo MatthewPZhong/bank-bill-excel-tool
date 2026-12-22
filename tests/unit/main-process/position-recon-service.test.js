@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const ExcelJS = require('exceljs');
+const XLSX = require('xlsx');
 const { ensurePositionReconSupport } = require('../../../src/backend/database/migrations');
 const { createPositionReconRepository } = require('../../../src/backend/database/position-recon-repository');
 const { createPositionReconService, STAGES } = require('../../../src/main-process/position-recon/service');
@@ -16,10 +17,12 @@ const {
 // 合成数据：渠道、单号、金额均为虚构。JPM-US 归 Alex，CITI-SG 归 Blake。
 async function writeBook(filePath, sheets) {
   const workbook = new ExcelJS.Workbook();
-  for (const [name, headers, rows] of sheets) {
+  // 第四项（可选）：要合并的区域，如 ['C2:C3']。
+  for (const [name, headers, rows, merges = []] of sheets) {
     const sheet = workbook.addWorksheet(name);
     sheet.addRow(headers);
     for (const row of rows) sheet.addRow(row);
+    for (const range of merges) sheet.mergeCells(range);
   }
   await workbook.xlsx.writeFile(filePath);
   return filePath;
@@ -626,4 +629,78 @@ test('确认须是界面上显示的那一份结果：重跑或调整后，拿�
   const confirmed = await service.confirm({ revision: second });
   assert.equal(confirmed.status, 'success', confirmed.message);
   assert.equal(confirmed.batch.stats.writtenOff, 4, '确认的是重跑后的结果（调整已随重跑作废）');
+});
+
+test('合并单元格一律不采用：分工表会漏掉渠道，调整页会把被盖住的两项当成取消销账', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.run();
+
+  // 分工表：Alex 负责两个渠道，把「现有分工」纵向合并了。照读的话第二个渠道的分工是空的，会被排除在运行之外。
+  const merged = await service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePath: await writeBook(file('merged-assignment.xlsx'),
+    [['Sheet1', ['序号', '换汇渠道', '现有分工'], [[1, 'JPM-US', 'Alex'], [2, 'CITI-SG', null]], ['C2:C3']]]) });
+  assert.equal(merged.status, 'rejected');
+  assert.match(merged.errors[0].message, /有 1 处合并单元格（如 C2:C3）.*请取消合并、逐行填写后再导入/);
+  const mergedSource = await service.importFile({ kind: INPUT_KINDS.SOURCE, filePath: await writeBook(file('merged-source.xlsx'),
+    [['Sheet1', WRITEOFF_HEADERS, [writeoffRow(), reverseRow({ 换汇渠道: null })], ['D2:D3']]]) });
+  assert.equal(mergedSource.status, 'rejected');
+  assert.match(mergedSource.errors.at(-1).message, /合并单元格/);
+
+  // 调整页：KA、KB 都要改成「其他 / REF」，把销账类型、关联ID 各自纵向合并。照读的话 KB 两项为空 = 取消销账。
+  const typeColumn = String.fromCharCode(65 + WRITEOFF_HEADERS.indexOf('销账类型'));
+  const linkColumn = String.fromCharCode(65 + WRITEOFF_HEADERS.indexOf('关联ID'));
+  const adjusted = await service.importAdjustments({ filePath: await writeBook(file('merged-adjust.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'KA', 销账类型: '其他', 关联ID: 'REF' }), reverseRow({ 业务主键: 'KB' })],
+  [`${typeColumn}2:${typeColumn}3`, `${linkColumn}2:${linkColumn}3`]]]) });
+  assert.equal(adjusted.status, 'rejected');
+  assert.match(adjusted.errors[0].message, /「调整销账订单」工作表里有 2 处合并单元格/);
+  const state = service.getState();
+  assert.deepEqual([state.stage, state.run.adjustments, state.run.stats.writtenOff], [STAGES.PENDING, null, 4], '原分工表、原结果都还在');
+});
+
+test('分工表数据行在 200 列之外有内容、各分工列都没填时不导入；调整页含空字符不采用', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.run();
+  const headers = ['序号', '换汇渠道', '现有分工'];
+  const wideRow = [1, 'JPM-US', 'Alex'];
+  wideRow[200] = '备注';
+  const wide = await service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePath: await writeBook(file('wide-row.xlsx'), [['Sheet1', headers, [wideRow]]]) });
+  assert.equal(wide.status, 'rejected');
+  assert.deepEqual([wide.errors[0].row, wide.errors[0].message], [2, '分工表最多 200 列，第 201 列还有内容']);
+  const unassigned = await service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePath: await writeBook(file('unassigned.xlsx'),
+    [['Sheet1', headers, [[1, 'JPM-US', null], [2, 'CITI-SG', null]]]]) });
+  assert.equal(unassigned.status, 'rejected');
+  assert.match(unassigned.errors[0].message, /各分工列都没有填写内容/);
+
+  // 关联ID 里有空字符（另一套写表程序写出，存成 _x0000_）：SQLite 文本在那里被截断，REF␀1 与 REF␀2 会变成同一个 REF。
+  const rows = [writeoffRow({ 业务主键: 'KM', 销账类型: '其他', 关联ID: 'REF\u00001' }), writeoffRow({ 业务主键: 'KM2', 销账类型: '其他', 关联ID: 'REF\u00002' })];
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([[...WRITEOFF_HEADERS], ...rows]), PENDING_SHEETS.ADJUST);
+  XLSX.writeFile(book, file('nul.xlsx'));
+  const withNul = await service.importAdjustments({ filePath: file('nul.xlsx') });
+  assert.equal(withNul.status, 'rejected');
+  assert.match(withNul.errors[0].message, /关联ID含空字符（U\+0000）/);
+});
+
+test('账单日期认不出来的待销账行要说出来；文本时间戳（带时区后缀）按所写的年月日就近取候选', async (t) => {
+  const { make, file } = await setup(t);
+  const service = make();
+  const inputs = await writeInputs(file);
+  inputs[INPUT_KINDS.SOURCE] = await writeBook(file('dates.xlsx'), [['Sheet1', WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'K2', 账单日期: '2026-12-01T00:00:00Z' }),
+    reverseRow({ 业务主键: 'K3', 账单日期: '2026-12-21T00:00:00Z' }),
+    reverseRow({ 业务主键: 'K4', 账单日期: '2026-12-01T08:00:00+08:00' }),
+    writeoffRow({ 业务主键: 'K5', 账单日期: '十二月一日', 卖出金额: 7 }),
+    writeoffRow({ 业务主键: 'K6', 账单日期: '2026-12-01', 处理结果: '已处理', 卖出金额: 8 })]]]);
+  for (const [kind, filePath] of Object.entries(inputs)) assert.equal((await service.importFile({ kind, filePath })).status, 'success');
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const ran = await service.run();
+  assert.deepEqual([ran.run.stats.fuzzy, ran.run.stats.missed, ran.run.stats.undated], [2, 2, 1]);
+  assert.match(ran.message, /有 1 行的账单日期无法识别/);
+  // K2 配的是同一天的 K4，不是行序靠前、相差 20 天的 K3。
+  assert.deepEqual(service.listRows({ source: 'run', section: 'writeoff' }).rows.map((row) => row[0]), ['K2', 'K4']);
 });

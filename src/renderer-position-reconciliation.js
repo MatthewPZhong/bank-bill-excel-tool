@@ -590,7 +590,9 @@
           // 界面立即换成这次的结果，不等随后的状态刷新（刷新失败时确认框不能还显示上一份结果的行数与调整）。
           if (state.view) state.view = { ...state.view, run: result.run, stage: 'pending-confirm' };
           const empty = result.run.stats.emptyChannels || [];
-          return { result, note: { text: `运行完成。${empty.length ? `全量表里没有这些渠道的数据：${empty.join('、')}。` : ''}`, tone: 'success' } };
+          const undated = result.run.stats.undated || 0;
+          return { result, note: { text: `运行完成。${empty.length ? `全量表里没有这些渠道的数据：${empty.join('、')}。` : ''}${undated
+            ? `有 ${undated} 行的账单日期无法识别，模糊命中时不能按日期就近取对方行。` : ''}`, tone: 'success' } };
         }
         if (result && ['missing-inputs', 'need-assignment', 'need-period'].includes(result.status)) return { result, note: { text: result.message, tone: 'warning' } };
         return { result, note: failureNote('运行失败', result, '运行未完成') };
@@ -688,7 +690,11 @@
         const outcome = await runTask('confirm', async (generation) => {
           const result = await track(api.confirm({ revision: shownRevision }));
           if (!live(generation)) return { result };
-          if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
+          if (succeeded(result)) {
+            // 主面板立即换成“已确认”，不等随后的状态刷新（刷新失败时不能还提示去点【结果确认】）。
+            if (state.view) state.view = { ...state.view, stage: 'confirmed', run: null, latestBatch: result.batch };
+            return { result, note: { text: `${result.message}。`, tone: 'success' } };
+          }
           return { result, note: failureNote('确认失败', result, '结果未确认') };
         });
         if (outcome && succeeded(outcome.result) && modal.isCurrent()) modal.close();
