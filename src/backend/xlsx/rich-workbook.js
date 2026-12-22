@@ -71,7 +71,9 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
     sharedStrings = spilled ? openSpilledSharedStrings(spilled, readBudgets)
       : await loadSharedStringsProvider(zip, sharedStringsEntry, {
         sourceFile, tempRoot: options.sstTempRoot ?? path.join(os.tmpdir(), `rich-xlsx-sst-${randomUUID()}`),
-        memoryBudgetBytes: options.memoryBudgetBytes, cancelToken: options.cancelToken, ...readBudgets
+        memoryBudgetBytes: options.memoryBudgetBytes, cancelToken: options.cancelToken, ...readBudgets,
+        // 默认不传：解码行为不变。见 excel-text.js 的 rejectUppercaseEscape。
+        ...(options.rejectUppercaseXstringEscape === true ? { rejectUppercaseXstringEscape: true } : {})
       });
     let scanning = false;
     async function scanSheet(index, onRow, onSheetMeta, onCellLexical) {
@@ -80,7 +82,8 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
       const selected = sheets[index];
       try { return await scanXlsxSheet({ zip, sheetEntry: entries.get(selected.entryPath), sheet: selected, sourceFile,
         sourceRegistry: registry.registry, date1904: workbook.date1904, sharedStrings,
-        themeColors: registry.themeColors, cancelToken: options.cancelToken, maxRowBytes: options.maxRowBytes, onRow, onSheetMeta, onCellLexical }); }
+        themeColors: registry.themeColors, cancelToken: options.cancelToken, maxRowBytes: options.maxRowBytes, onRow, onSheetMeta, onCellLexical,
+        ...(options.rejectUppercaseXstringEscape === true ? { rejectUppercaseXstringEscape: true } : {}) }); }
       finally { scanning = false; }
     }
     return Object.freeze({ sheet, sheets: Object.freeze(sheets), date1904: workbook.date1904, sharedStrings, close,

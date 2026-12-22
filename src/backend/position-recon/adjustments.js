@@ -57,19 +57,23 @@ function applyAdjustments(outcomes, adjustments) {
   return final;
 }
 
-// 调整摘要（给确认框显示）：新增、改值、取消各多少行；有多少对只动了其中一行（另一行仍按原结果销账，提醒核对）。
+// 调整摘要（给确认框显示）：新增、改值、取消各多少行；有多少行所在的一对只动了其中一行（另一行仍按原结果销账，提醒核对）。
+// “动了”按结果算：调整页里原样粘回、销账类型与关联ID 都没变的行不算动过，所以整对粘回只改一行同样会提醒。
 function summarizeAdjustments(outcomes, adjustments) {
-  const touched = new Map(adjustments.map((item) => [item.seq, item]));
+  const effective = new Map();
   let added = 0; let changed = 0; let cancelled = 0; let unchanged = 0; let halfPairs = 0;
   for (const item of adjustments) {
     const auto = outcomes.get(item.seq);
-    if (item.action === 'cancel') { if (auto) cancelled += 1; else unchanged += 1; }
-    else if (!auto) added += 1;
-    else if (auto.writeoffType === item.writeoffType && auto.linkId === item.linkId) unchanged += 1;
-    else changed += 1;
-    if (auto && !touched.has(auto.partnerSeq) && !(item.action === 'set' && auto.writeoffType === item.writeoffType && auto.linkId === item.linkId)) {
-      halfPairs += 1;
-    }
+    let kind = 'unchanged';
+    if (item.action === 'cancel') kind = auto ? 'cancelled' : 'unchanged';
+    else if (!auto) kind = 'added';
+    else if (auto.writeoffType !== item.writeoffType || auto.linkId !== item.linkId) kind = 'changed';
+    if (kind === 'added') added += 1; else if (kind === 'changed') changed += 1; else if (kind === 'cancelled') cancelled += 1; else unchanged += 1;
+    if (kind !== 'unchanged') effective.set(item.seq, kind);
+  }
+  for (const seq of effective.keys()) {
+    const auto = outcomes.get(seq);
+    if (auto && !effective.has(auto.partnerSeq)) halfPairs += 1;
   }
   return { rows: adjustments.length, added, changed, cancelled, unchanged, halfPairs };
 }

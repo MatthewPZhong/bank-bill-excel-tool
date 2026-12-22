@@ -92,6 +92,12 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     if (!raw) return null;
     try { return JSON.parse(raw); } catch (_error) { return null; }
   }
+  // 已保存的销账配置。存过但读不出来（内容损坏）时不能当成“没设置过”而改用默认值：日期边界、按渠道的规则会悄悄失效。
+  function readConfigSetting() {
+    const raw = settings.get(SETTING_KEYS.config);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_error) { throw new Error('已保存的配置内容无法读取，请重新保存一次配置'); }
+  }
 
   // 启动清理：清空 staging；删除目录表没有登记的本模块文件；目录表登记了但文件确实已丢失的行删除并记日志。
   function initialize() {
@@ -183,7 +189,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     const period = typeof storedPeriod === 'string' && PERIOD_RE.test(storedPeriod) ? storedPeriod : null;
     let config;
     let configError = null;
-    try { config = normalizeConfig(readJsonSetting(SETTING_KEYS.config)); } catch (error) {
+    try { config = normalizeConfig(readConfigSetting()); } catch (error) {
       config = defaultConfig();
       configError = error && error.message ? error.message : String(error);
     }
@@ -203,13 +209,11 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
   const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: run.stats, adjustments: run.adjustments, createdAt: run.createdAt } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version,
     channels: batch.channels, stats: batch.stats, confirmedAt: batch.confirmedAt } : null);
-  // 运行结果与当前输入不符（正常不会出现：换输入、改设置时已作废）时不再使用。
+  // 运行结果与当前输入不符（正常不会出现：换输入、改设置时已作废）时不再使用。这里只判断、不删除：
+  // 查询不改数据；留下的那一行在下次运行、换输入或改设置时被替换或作废。
   function currentRun(snap) {
     const run = catalog.getRun();
-    if (!run) return null;
-    if (run.inputFingerprint === snap.fingerprint) return run;
-    removeRels([catalog.discardRun()]);
-    return null;
+    return run && run.inputFingerprint === snap.fingerprint ? run : null;
   }
 
   function getState() {
@@ -362,19 +366,31 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     return exclusive('adjust', () => withStaging(async (stagingDir) => {
       const run = currentRun(snapshot());
       if (!run) return { status: 'error', message: '没有待确认的运行结果，请先运行' };
-      const outcome = await runWorker('adjust', { runPath: resolveRel(run.fileRelPath), filePath, stagingDir });
+      const fileName = `${randomUUID()}.sqlite`;
+      const outcome = await runWorker('adjust', { runPath: resolveRel(run.fileRelPath), filePath, stagingDir,
+        resultPath: path.join(stagingDir, fileName) });
       if (outcome.status === 'rejected') {
         return { status: 'rejected', errorCount: outcome.errorCount, errors: outcome.errors,
           message: `调整内容有 ${outcome.errorCount} 处不合格，未采用；原先读入的调整保持不变` };
       }
-      catalog.setRunAdjustments(outcome.summary.rows ? { ...outcome.summary, fileName: path.basename(filePath) } : null,
-        { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [] });
+      // 新结果文件到位后在一个主库事务里切换；失败时删掉新文件，原结果与原调整不变。
+      const fileRelPath = `runs/${fileName}`;
+      fs.renameSync(path.join(stagingDir, fileName), resolveRel(fileRelPath));
+      try {
+        const { staleFile } = catalog.replaceRunFile({ expectedFile: run.fileRelPath, fileRelPath,
+          adjustments: outcome.summary.rows ? { ...outcome.summary, fileName: path.basename(filePath) } : null,
+          stats: { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [] } });
+        removeRels([staleFile]);
+      } catch (error) {
+        removeQuietly(resolveRel(fileRelPath));
+        throw error;
+      }
       log({ level: 'info', message: `${FEATURE_NAME}：已读取调整`, details: outcome.summary });
       const { rows, added, changed, cancelled, halfPairs } = outcome.summary;
       const replaced = run.adjustments ? `（替换了此前读入的 ${run.adjustments.rows} 行调整）` : '';
       return { status: 'success', summary: outcome.summary, run: runView(catalog.getRun()), message: rows
         ? `已读取 ${rows} 行调整${replaced}：新增销账 ${added} 行，改值 ${changed} 行，取消销账 ${cancelled} 行${halfPairs ? `；其中 ${halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}${sharedLinkNote(outcome.stats)}`
-        : '「调整销账订单」里没有数据，已清空之前读入的调整' };
+        : `「调整销账订单」里没有数据${run.adjustments ? `，已清空此前读入的 ${run.adjustments.rows} 行调整，恢复为自动配对的结果（将销账 ${outcome.stats.writtenOff} 行）` : '，没有调整'}` };
     }));
   }
 

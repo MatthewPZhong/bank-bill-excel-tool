@@ -4,6 +4,8 @@
 //   平盘渠道分工表      读第 1 个工作表：须有「换汇渠道」列与至少一个名称带“分工”的列；结果直接返回（数据很小，存主库）
 //   其余三张（系统导出） 第 1 个工作表的表头须与内置表头逐列一致；逐行校验后写成一个数据文件（staging 内），由服务改名到位
 // 任一行不合格整表不导入。差错中心全量表的「业务主键」不得为空或重复（调整时按它认行，spec I9）。
+// 只读第 1 个工作表：其余工作表里还有内容时整份不导入（避免漏读而不自知）。
+// 文字里大写的 _XHHHH_ 写法（如 AC_X0041_01）读取库会解成另一个字，两个不同的单号会读成同一个，读到即不导入。
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
@@ -15,7 +17,8 @@ const { rawText, encodeCell, textOf } = require('../../backend/position-recon/ce
 const { DDL, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
 
 const MIB = 1024 * 1024;
-const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192 });
+const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192,
+  rejectUppercaseXstringEscape: true });
 const COMMIT_EVERY = 20000;
 const ERROR_LIMIT = 200;
 const ASSIGNMENT_MAX_ROWS = 20000;
@@ -37,6 +40,36 @@ function createErrors() {
   return { add(row, message) { count += 1; if (errors.length < ERROR_LIMIT) errors.push({ row, message: clip(message) }); },
     get count() { return count; }, list: errors };
 }
+// 读取失败的说明：{ row, message }。
+function describeReadFailure(error) {
+  const context = error && error.context;
+  const fragment = context && typeof context.ambiguousEscape === 'string' ? context.ambiguousEscape : '';
+  if (fragment) {
+    return { row: Number.isInteger(context.rowIndex) ? context.rowIndex : null,
+      message: `文字里有「${fragment}」这样的写法，无法确定它就是这几个字符还是代表另一个字（读错会把不同的单号当成同一个），这份文件不导入。请在 Excel 里查找「${fragment}」（勾选区分大小写）改掉后重新导入` };
+  }
+  return { row: null, message: `无法读取 Excel 文件（仅支持 .xlsx）：${error && error.message ? error.message : String(error)}` };
+}
+const hasContent = (cell) => Boolean(cell) && (cell.hasFormula || cell.cellType === 'error' || rawText(cell) !== '');
+// 第 1 个工作表之外还有内容的工作表名称。
+async function otherSheetsWithContent(workbook, primaryIndex) {
+  const names = [];
+  for (let index = 0; index < workbook.sheets.length; index += 1) {
+    if (index === primaryIndex) continue;
+    let found = false;
+    await workbook.scanSheet(index, (row) => { if (!found && row.cells.some(hasContent)) found = true; });
+    if (found) names.push(String(workbook.sheets[index].name || `第 ${index + 1} 个工作表`));
+  }
+  return names;
+}
+// 单元格不能直接取值的原因；可以取值时返回 ''。
+function cellProblem(cell) {
+  if (!cell) return '';
+  if (cell.hasFormula) return '含公式，请粘贴为数值后再导入';
+  if (cell.cellType === 'error') return '含 Excel 错误值';
+  return '';
+}
+
 function rowCells(row, width) {
   const cells = new Array(width).fill(undefined);
   const overflow = [];
@@ -64,26 +97,42 @@ function readAssignment(scan, errors) {
   let header = null;
   let channelIndex = -1;
   let columns = [];
+  let headerBad = false;
   const rows = [];
+  const seenChannels = new Map();
   return scan((row) => {
     if (!header) {
-      if (row.rowIndex !== 1) { errors.add(row.rowIndex, '表头必须位于第一行'); header = []; return; }
+      if (row.rowIndex !== 1) { errors.add(row.rowIndex, '表头必须位于第一行'); header = []; headerBad = true; return; }
       header = [];
-      for (const cell of row.cells) if (cell.columnIndex < ASSIGNMENT_MAX_COLUMNS) header[cell.columnIndex] = rawText(cell);
+      for (const cell of row.cells) {
+        if (cell.columnIndex >= ASSIGNMENT_MAX_COLUMNS) continue;
+        if (cellProblem(cell)) errors.add(1, `表头第 ${cell.columnIndex + 1} 列${cellProblem(cell)}`);
+        header[cell.columnIndex] = rawText(cell);
+      }
       channelIndex = header.indexOf(ASSIGNMENT_CHANNEL_HEADER);
+      if (channelIndex >= 0 && header.indexOf(ASSIGNMENT_CHANNEL_HEADER, channelIndex + 1) >= 0) errors.add(1, `表头有不止一个「${ASSIGNMENT_CHANNEL_HEADER}」列`);
       columns = header.map((name, index) => ({ name: name || '', index })).filter((item) => item.name.includes(ASSIGNMENT_COLUMN_MARK));
       if (channelIndex < 0) errors.add(1, `表头缺少「${ASSIGNMENT_CHANNEL_HEADER}」列`);
       if (!columns.length) errors.add(1, `表头没有名称带“${ASSIGNMENT_COLUMN_MARK}”的列`);
       const names = columns.map((item) => item.name);
       const repeated = names.find((name, index) => names.indexOf(name) !== index);
       if (repeated) errors.add(1, `表头有重复的分工列「${repeated}」`);
+      headerBad = errors.count > 0;
       return;
     }
-    if (errors.count) return;
+    if (headerBad || channelIndex < 0) return;
     const values = [];
-    for (const cell of row.cells) values[cell.columnIndex] = rawText(cell);
+    const used = new Map([[channelIndex, ASSIGNMENT_CHANNEL_HEADER], ...columns.map((item) => [item.index, item.name])]);
+    let bad = false;
+    for (const cell of row.cells) {
+      // 换汇渠道与各分工列决定哪些渠道归谁处理：公式的缓存值可能是旧的，错误值会变成一个可选的“分工”，都不采用。
+      if (used.has(cell.columnIndex) && cellProblem(cell)) { bad = true; errors.add(row.rowIndex, `「${used.get(cell.columnIndex)}」${cellProblem(cell)}`); }
+      values[cell.columnIndex] = rawText(cell);
+    }
     const channel = values[channelIndex] || '';
-    if (!channel) return;
+    if (bad || !channel) return;
+    if (seenChannels.has(channel)) { errors.add(row.rowIndex, `换汇渠道「${channel}」与第 ${seenChannels.get(channel)} 行重复，一个渠道只能有一行`); return; }
+    seenChannels.set(channel, row.rowIndex);
     if (rows.length >= ASSIGNMENT_MAX_ROWS) { errors.add(row.rowIndex, `分工表行数超过 ${ASSIGNMENT_MAX_ROWS} 行`); return; }
     rows.push({ channel, values: columns.map((item) => values[item.index] || '') });
   }).then(() => {
@@ -113,6 +162,8 @@ async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
       if (!headerSeen) {
         headerSeen = true;
         if (row.rowIndex !== 1) { headerBad = true; errors.add(row.rowIndex, '表头必须位于第一行'); return; }
+        const formula = cells.findIndex((cell) => cellProblem(cell));
+        if (formula >= 0) { headerBad = true; errors.add(1, `表头第 ${formula + 1} 列${cellProblem(cells[formula])}`); return; }
         const actual = cells.map((cell) => rawText(cell));
         for (const column of overflow) actual[column - 1] = rawText(row.cells.find((cell) => cell.columnIndex === column - 1));
         if (overflow.length || headers.some((header, index) => actual[index] !== header)) {
@@ -122,7 +173,7 @@ async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
         return;
       }
       if (headerBad) return;
-      if (!overflow.length && cells.every((cell) => rawText(cell) === '')) return;
+      if (!overflow.length && !cells.some(hasContent)) return;
       rowCount += 1;
       if (rowCount % 1024 === 0) checkCancel();
       const problems = [];
@@ -181,10 +232,17 @@ async function runImport({ kind, filePath, stagingDir }, { checkCancel }) {
     result = kind === INPUT_KINDS.ASSIGNMENT
       ? await readAssignment(scan, errors)
       : await readTable(scan, { kind, stagingDir, checkCancel }, errors);
+    if (!errors.count && workbook.sheets.length > 1) {
+      const others = await otherSheetsWithContent(workbook, 0);
+      if (others.length) {
+        errors.add(null, `只读取第一个工作表「${workbook.sheets[0].name}」，但工作表${others.slice(0, 5).map((name) => `「${name}」`).join('、')}${others.length > 5 ? ' 等' : ''}里也有内容（含隐藏的工作表）。为避免漏读，请把要导入的数据放在同一个工作表、删掉其余工作表后重新导入`);
+      }
+    }
   } catch (error) {
     if (error && error.code === 'POSITION_RECON_CANCELLED') throw error;
     checkCancel();
-    errors.add(null, `无法读取 Excel 文件（仅支持 .xlsx）：${error && error.message ? error.message : String(error)}`);
+    const failure = describeReadFailure(error);
+    errors.add(failure.row, failure.message);
   } finally {
     if (workbook) await workbook.close();
   }
@@ -195,4 +253,4 @@ async function runImport({ kind, filePath, stagingDir }, { checkCancel }) {
   return { status: 'success', kind, sha256, ...result };
 }
 
-module.exports = { runImport, describeHeaderMismatch };
+module.exports = { runImport, describeHeaderMismatch, describeReadFailure, cellProblem, hasContent };

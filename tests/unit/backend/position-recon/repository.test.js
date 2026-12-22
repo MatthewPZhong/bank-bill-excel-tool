@@ -31,13 +31,17 @@ test('迁移可重复执行；每类输入表只留当前一份，替换时交�
   assert.deepEqual(catalog.listFiles(), [{ id: 'source', fileRelPath: 'inputs/a2.sqlite', kind: 'input' }]);
 });
 
-test('运行结果只有一份：再次保存交出被覆盖的文件；回导调整只改摘要与统计', (t) => {
+test('运行结果只有一份：再次保存交出被覆盖的文件；回导调整在一个事务里换文件、摘要与统计', (t) => {
   const { catalog } = setup(t);
   assert.deepEqual(catalog.saveRun(runEntry('r1'), 't1'), { staleFile: null });
   assert.deepEqual(catalog.saveRun(runEntry('r2'), 't2'), { staleFile: 'runs/r1.sqlite' });
-  catalog.setRunAdjustments({ rows: 1, added: 1 }, { writtenOff: 3 });
+  // 手里的结果已不是当前这份（期间被重跑过）时不切换。
+  assert.throws(() => catalog.replaceRunFile({ expectedFile: 'runs/r1.sqlite', fileRelPath: 'runs/x.sqlite', adjustments: null, stats: {} }), /运行结果已变化/);
+  assert.equal(catalog.getRun().fileRelPath, 'runs/r2.sqlite');
+  assert.deepEqual(catalog.replaceRunFile({ expectedFile: 'runs/r2.sqlite', fileRelPath: 'runs/r2b.sqlite', adjustments: { rows: 1, added: 1 }, stats: { writtenOff: 3 } }),
+    { staleFile: 'runs/r2.sqlite' });
   const run = catalog.getRun();
-  assert.deepEqual([run.fileRelPath, run.adjustments, run.stats, run.createdAt], ['runs/r2.sqlite', { rows: 1, added: 1 }, { writtenOff: 3 }, 't2']);
+  assert.deepEqual([run.fileRelPath, run.adjustments, run.stats, run.createdAt], ['runs/r2b.sqlite', { rows: 1, added: 1 }, { writtenOff: 3 }, 't2']);
   // 新的运行不沿用上一次的调整。
   catalog.saveRun(runEntry('r3'), 't3');
   assert.equal(catalog.getRun().adjustments, null);

@@ -121,6 +121,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.press('TableManagerBtn'); await pr.settle();
       out.importDialog = { title: pr.title(), states: [...pr.top().querySelectorAll('.position-recon-state')].map((item) => item.textContent),
         actions: [...pr.top().querySelectorAll('[data-kind]')].map((item) => item.textContent) };
+      // 在系统选文件框里点了取消：状态框要从“正在导入”换回当前阶段的提示。
+      pr.results.importFile = [{ status: 'cancelled' }];
+      pr.top().querySelector('[data-kind="statement"]').click(); await pr.settle();
+      out.cancelledImport = pr.status();
       pr.top().querySelector('[data-kind="statement"]').click(); await pr.settle();
       pr.top().querySelector('[data-kind="source"]').click(); await pr.settle();
       out.imported = { kinds: pr.calls.filter((call) => call[0] === 'importFile').map((call) => call[1].kind), status: pr.status(),
@@ -151,7 +155,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual([result.blocked.title, result.blocked.runs], ['无法运行', 0]);
     assert.match(result.blocked.text, /平盘交易对账单/);
     assert.deepEqual(result.importDialog, { title: '导入文件', states: ['已导入', '已导入', '未导入', '未导入'], actions: ['重新导入', '重新导入', '导入', '导入'] });
-    assert.deepEqual(result.imported.kinds, ['statement', 'source']);
+    assert.match(result.cancelledImport, /^请点击【导入文件】导入：平盘交易对账单、差错中心\(平盘交易资金流\)导出全量表。$/);
+    assert.deepEqual(result.imported.kinds, ['statement', 'statement', 'source']);
     assert.deepEqual(result.imported.states, ['已导入', '已导入', '已导入', '已导入']);
     assert.match(result.imported.status, /请点击【开始运行】选择渠道分工/);
     assert.deepEqual(result.assignment, { title: '选择渠道分工', columns: ['现有分工', '202609分工'], values: ['', 'Alex', 'Blake'] });
@@ -191,6 +196,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.click('import-adjustments'); await pr.settle();
       out.rejected = { title: pr.title(), text: pr.text() };
       pr.click('confirm'); await pr.settle();
+      // 调整读入后的状态刷新失败：确认框仍须按调整后的结果显示，不能让人照着调整前的数字确认。
+      pr.results.getState = [{ status: 'error', message: '读取失败' }];
       pr.click('import-adjustments'); await pr.settle();
       out.adjusted = { title: pr.title(), text: pr.text() };
       pr.click('confirm'); await pr.settle();
@@ -222,6 +229,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.rejected.title, '调整未通过校验');
     assert.match(result.rejected.text, /第 3 行：业务主键「K9」不在本次运行的待销账数据中/);
     assert.equal(result.adjusted.title, '结果确认');
+    assert.match(result.adjusted.text, /将销账 4 行/);
     assert.match(result.adjusted.text, /已读入调整「待确认表\.xlsx」共 2 行：新增销账 1 行，改值 0 行，取消销账 1 行；其中 1 行只调整了一对中的一行，请核对另一行。/);
     assert.deepEqual([result.confirmed.modals, result.confirmed.confirms], [0, 1]);
     assert.match(result.confirmed.status, /已确认，批次 2026-12v1.*可点击【导出文件】导出平盘订单销账表，到差错中心导入销账。/);

@@ -311,7 +311,8 @@
         setStatus('正在导入所选文件，请稍候…', 'info');
         const result = await track(api.importFile({ kind }));
         if (!live(generation)) return { result };
-        if (result && result.status === 'cancelled') return { result, note: result.message ? { text: '已取消导入，原有数据不变。', tone: 'info' } : null, silent: !result.message };
+        // 在系统选文件框里点了取消（没有 message）：不另加说明，但要把“正在导入”换回当前阶段的提示。
+        if (result && result.status === 'cancelled') return { result, note: result.message ? { text: '已取消导入，原有数据不变。', tone: 'info' } : null };
         if (result && result.status === 'rejected') {
           showRejected('导入未通过校验', result);
           return { result, note: { text: failureText(result, '导入未通过校验'), tone: 'error' } };
@@ -672,7 +673,11 @@
           showRejected('调整未通过校验', result);
           return { result, note: { text: failureText(result, '调整未通过校验'), tone: 'error' } };
         }
-        if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
+        if (succeeded(result)) {
+          // 确认框立即按返回的结果重画，不等随后的状态刷新（刷新失败时也不能让人照着调整前的数字确认）。
+          if (state.view && result.run) state.view = { ...state.view, run: result.run };
+          return { result, note: { text: `${result.message}。`, tone: 'success' } };
+        }
         return { result, note: failureNote('读取调整失败', result, '调整未读入') };
       }));
       modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', async () => {

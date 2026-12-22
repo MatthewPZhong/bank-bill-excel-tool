@@ -73,10 +73,16 @@ function createPositionReconRepository(db) {
         return { staleFile };
       });
     },
-    // 回导调整后：记下调整摘要与按调整重算的统计。
-    setRunAdjustments(summary, stats) {
-      db.prepare('UPDATE position_recon_runs SET adjustments_json = ?, stats_json = ? WHERE id = 1')
-        .run(summary ? JSON.stringify(summary) : null, JSON.stringify(stats));
+    // 回导调整后：切换到按调整重算过的新结果文件，同时记下调整摘要与统计（同一条语句，三者不会各自为政）。
+    // 须仍是调用方读到的那份结果（expectedFile），否则不切换。返回被替换下来的旧文件。
+    replaceRunFile({ expectedFile, fileRelPath, adjustments, stats }) {
+      return transaction(db, () => {
+        const current = db.prepare('SELECT file_rel_path AS fileRelPath FROM position_recon_runs WHERE id = 1').get();
+        if (!current || current.fileRelPath !== expectedFile) throw new Error('运行结果已变化，请重新导入调整');
+        db.prepare('UPDATE position_recon_runs SET file_rel_path = ?, adjustments_json = ?, stats_json = ? WHERE id = 1')
+          .run(fileRelPath, adjustments ? JSON.stringify(adjustments) : null, JSON.stringify(stats));
+        return { staleFile: expectedFile };
+      });
     },
     discardRun() { return transaction(db, () => takeRun()); },
 

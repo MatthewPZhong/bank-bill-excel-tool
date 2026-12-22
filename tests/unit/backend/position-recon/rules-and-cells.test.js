@@ -34,7 +34,7 @@ test('单元格存取：文本原样，数值保留十进制写法与格式，�
   assert.equal(encodeCell(cell('text', { decodedSemanticValue: ' 00123 ' })), ' 00123 ');
   assert.deepEqual(outputOf(' 00123 '), { value: ' 00123 ', numFmt: '@' });
   const amount = encodeCell(cell('number', { rawLexicalValue: '1234.50', sourceFormat: '#,##0.00' }));
-  assert.deepEqual(amount, { v: 1234.5, f: '#,##0.00', t: '1234.50' });
+  assert.deepEqual(amount, { v: 1234.5, f: '#,##0.00', t: '1234.5' });
   assert.equal(amountOf(amount), '1234.5');
   const plain = encodeCell(cell('number', { rawLexicalValue: '7' }));
   assert.deepEqual(outputOf(plain), { value: 7, numFmt: '0' });
@@ -46,6 +46,33 @@ test('单元格存取：文本原样，数值保留十进制写法与格式，�
   assert.equal(dayOf(dateTime), dayOf('2026-12-01'));
 });
 
+test('数值单元格按规范十进制文本比较：同一个数的不同写法读成同一个值，与写出后再读回的一致', () => {
+  // 单号、业务主键存成数值时，文件里可以写成 123、123.0、1.23E2：都得是同一个标识，否则去重、关联原单号、回导调整会认错行。
+  for (const lexical of ['123', '123.0', '123.000', '1.23E2']) {
+    const stored = encodeCell(cell('number', { rawLexicalValue: lexical }));
+    assert.equal(textOf(stored), '123', lexical);
+    assert.equal(outputOf(stored).value, 123);
+  }
+  const long = encodeCell(cell('number', { rawLexicalValue: '1.2345678901234567E+17' }));
+  assert.equal(textOf(long), '123456789012345670');
+  assert.equal(String(outputOf(long).value), '123456789012345670', '写出的值与比较用的文本一致');
+  // 文本不动：前导零是标识的一部分。
+  assert.equal(textOf(encodeCell(cell('text', { decodedSemanticValue: '0123' }))), '0123');
+  // 八位数值日期写成 20261201.0 也认。
+  assert.equal(dayOf(encodeCell(cell('number', { rawLexicalValue: '20261201.0' }))), dayOf('2026-12-01'));
+});
+
+test('日期类型单元格：取所写的年月日（去掉时区后缀、不换算），写出沿用原日期格式', () => {
+  for (const lexical of ['2026-12-01T09:30:00', '2026-12-01T09:30:00Z', '2026-12-01T09:30:00+08:00', '2026-12-01T23:30:00.250-08:00']) {
+    const stored = encodeCell(cell('date', { rawLexicalValue: lexical, decodedSemanticValue: lexical, sourceFormat: 'yyyy-mm-dd hh:mm:ss' }));
+    assert.equal(dayOf(stored), dayOf('2026-12-01'), lexical);
+    assert.equal(outputOf(stored).numFmt, 'yyyy-mm-dd hh:mm:ss', '有日期格式的不能写成裸序号');
+    assert.equal(typeof outputOf(stored).value, 'number');
+  }
+  const general = encodeCell(cell('date', { rawLexicalValue: '2026-12-01', decodedSemanticValue: '2026-12-01' }));
+  assert.deepEqual([dayOf(general) === dayOf('2026-12-01'), outputOf(general).numFmt], [true, 'yyyy-mm-dd']);
+});
+
 test('金额与日期取值：无法确认的值返回 null', () => {
   assert.equal(amountOf('1,000.50'), '1000.5');
   assert.equal(amountOf('-0.00'), '0');
@@ -53,6 +80,21 @@ test('金额与日期取值：无法确认的值返回 null', () => {
   assert.equal(dayOf('2026/12/1') - dayOf('20261130'), 1);
   assert.equal(dayOf('2026-12-01 23:59:59'), dayOf('2026-12-01'));
   for (const value of ['', '2026-02-30', '12/01/2026', '1899-12-31', '2026-13-01']) assert.equal(dayOf(value), null);
+});
+
+test('调整摘要：一对里只有一行实际变了就提醒，整对粘回只改一行也算', () => {
+  const outcomes = new Map([
+    [1, { hit: HIT.PRECISE, pairNo: 1, partnerSeq: 2, writeoffType: '交易对冲', linkId: 'K1' }],
+    [2, { hit: HIT.PRECISE, pairNo: 1, partnerSeq: 1, writeoffType: '交易对冲', linkId: 'K1' }]]);
+  const keep = (seq) => ({ seq, action: 'set', writeoffType: '交易对冲', linkId: 'K1' });
+  const cancel = (seq) => ({ seq, action: 'cancel', writeoffType: '', linkId: '' });
+  // 整对粘回、只取消第一行：第二行没变，仍要提醒。
+  assert.deepEqual(summarizeAdjustments(outcomes, [cancel(1), keep(2)]), { rows: 2, added: 0, changed: 0, cancelled: 1, unchanged: 1, halfPairs: 1 });
+  assert.equal(summarizeAdjustments(outcomes, [{ ...keep(1), linkId: 'X' }, keep(2)]).halfPairs, 1);
+  assert.equal(summarizeAdjustments(outcomes, [cancel(1)]).halfPairs, 1);
+  // 两行都动了、或都原样粘回：不提醒。
+  assert.equal(summarizeAdjustments(outcomes, [cancel(1), cancel(2)]).halfPairs, 0);
+  assert.equal(summarizeAdjustments(outcomes, [keep(1), keep(2)]).halfPairs, 0);
 });
 
 test('配置：缺省值与规范化', () => {

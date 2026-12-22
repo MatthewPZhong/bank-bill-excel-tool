@@ -34,6 +34,10 @@ function serialToDateText(lexical, date1904) {
   return `${date} ${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}`;
 }
 
+function canonicalNumberText(lexical) {
+  try { return canonicalizeDecimal(lexical); } catch (_error) { return lexical; }
+}
+
 function encodeCell(cell) {
   if (!cell || cell.cellType === 'blank') return null;
   if (cell.cellType === 'text') return String(cell.decodedSemanticValue ?? '');
@@ -41,13 +45,18 @@ function encodeCell(cell) {
   const value = projected.value && typeof projected.value === 'object' ? String(projected.value.error) : projected.value;
   let format = projected.numFmtOverride;
   let text = rawText(cell);
+  const sourceFormat = cell.sourceFormat || 'General';
+  // 写出时没有另给格式的数值、日期单元格沿用原格式（日期类型的单元格写出的是序号，没有格式会显示成裸数字）。
+  if (format === null && (cell.cellType === 'number' || cell.cellType === 'date')) format = sourceFormat === 'General' ? null : sourceFormat;
   if (cell.cellType === 'number') {
-    const sourceFormat = cell.sourceFormat || 'General';
-    if (format === null) format = sourceFormat === 'General' ? null : sourceFormat;
     const { kind } = classifyExcelNumberFormat(String(sourceFormat).replace(/am\/pm|a\/p/gi, ''));
     if (kind === 'date' || kind === 'datetime') text = serialToDateText(cell.rawLexicalValue, cell.sourceDateSystem === 1904) || text;
+    // 其余数值取规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2，单号、业务主键、日期按这个文本比较，
+    //   与写出的值（数值 123）再读回来得到的文本一致。
+    else text = canonicalNumberText(text);
   } else if (cell.cellType === 'date') {
-    text = text.replace('T', ' ').replace(/(\.\d+)?Z?$/, '');
+    // 日期类型取所写的年月日时分秒，不做时区换算：去掉小数秒与时区后缀（Z、+08:00）。
+    text = text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
   } else if (cell.cellType === 'boolean') {
     text = cell.decodedSemanticValue ? 'TRUE' : 'FALSE';
   }

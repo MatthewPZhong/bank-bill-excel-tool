@@ -368,3 +368,169 @@ test('关联ID 取订单号而订单号重复时两对共用同一个值：照�
   assert.equal(second.run.stats.sharedLinkIds, 1);
   assert.match((await service.confirm()).message, /销账 5 行.*有 1 个关联ID 被两行以上共用/);
 });
+
+test('导入校验（文件形态）：大写 _XHHHH_ 写法、其他工作表有内容、表头或数据行是公式时整表不导入', async (t) => {
+  const { service, file, root } = await prepared(t);
+  const before = fs.readdirSync(path.join(root, 'inputs')).sort();
+  const importSource = async (name, sheets) => service.importFile({ kind: INPUT_KINDS.SOURCE, filePath: await writeBook(file(name), sheets) });
+
+  // AC_X0041_01 会被读取库解成 ACA01，与真正的 ACA01 变成同一个单号。
+  const escaped = await importSource('escape.xlsx', [['Sheet1', WRITEOFF_HEADERS, [writeoffRow({ 订单号: 'AC_X0041_01' }), writeoffRow({ 订单号: 'ACA01' })]]]);
+  assert.equal(escaped.status, 'rejected');
+  assert.match(escaped.errors[0].message, /「_X0041_」这样的写法.*不导入/);
+
+  // 第二个工作表也有数据：只读第一个会漏掉它。
+  const twoSheets = await importSource('two.xlsx', [['Sheet1', WRITEOFF_HEADERS, [writeoffRow()]], ['第二页', WRITEOFF_HEADERS, [reverseRow()]]]);
+  assert.equal(twoSheets.status, 'rejected');
+  assert.match(twoSheets.errors[0].message, /只读取第一个工作表「Sheet1」，但工作表「第二页」里也有内容/);
+
+  const headerFormula = [...WRITEOFF_HEADERS];
+  headerFormula[0] = { formula: '"业务主键"', result: '业务主键' };
+  const header = await importSource('header.xlsx', [['Sheet1', headerFormula, [writeoffRow()]]]);
+  assert.equal(header.status, 'rejected');
+  assert.match(header.errors[0].message, /表头第 1 列含公式/);
+
+  // 整行只有一个没有保存计算结果的公式：读出来是空的，但不能当成空行略过。
+  const blankFormula = WRITEOFF_HEADERS.map(() => null);
+  blankFormula[0] = { formula: 'Z99' };
+  const uncached = await importSource('uncached.xlsx', [['Sheet1', WRITEOFF_HEADERS, [writeoffRow(), blankFormula]]]);
+  assert.equal(uncached.status, 'rejected');
+  assert.match(uncached.errors[0].message, /业务主键含公式/);
+  assert.equal(uncached.errors[0].row, 3);
+
+  assert.deepEqual(fs.readdirSync(path.join(root, 'inputs')).sort(), before);
+  // 其他工作表是空的不算。
+  const emptySecond = await importSource('empty-second.xlsx', [['Sheet1', WRITEOFF_HEADERS, [writeoffRow()]], ['空表', [], []]]);
+  assert.equal(emptySecond.status, 'success', emptySecond.message);
+});
+
+test('分工表：同一渠道出现两次、两个「换汇渠道」列、分工取值是公式或错误值时不导入', async (t) => {
+  const { service, file } = await prepared(t);
+  const importAssignment = async (name, headers, rows) => service.importFile({ kind: INPUT_KINDS.ASSIGNMENT,
+    filePath: await writeBook(file(name), [['Sheet1', headers, rows]]) });
+  const headers = ['序号', '换汇渠道', '现有分工'];
+
+  const duplicated = await importAssignment('dup.xlsx', headers, [[1, 'JPM-US', 'Alex'], [2, 'CITI-SG', 'Alex'], [3, 'JPM-US', 'Blake']]);
+  assert.equal(duplicated.status, 'rejected');
+  assert.match(duplicated.errors[0].message, /换汇渠道「JPM-US」与第 2 行重复/);
+  assert.equal(duplicated.errors[0].row, 4);
+
+  const twoColumns = await importAssignment('two-columns.xlsx', ['换汇渠道', '换汇渠道', '现有分工'], [['JPM-US', 'CITI-SG', 'Alex']]);
+  assert.equal(twoColumns.status, 'rejected');
+  assert.match(twoColumns.errors[0].message, /不止一个「换汇渠道」列/);
+
+  // 公式的缓存值可能是旧的；错误值会变成一个可以选的“分工”。
+  const formula = await importAssignment('formula.xlsx', headers, [[1, 'JPM-US', { formula: 'D2', result: 'Alex' }]]);
+  assert.equal(formula.status, 'rejected');
+  assert.match(formula.errors[0].message, /「现有分工」含公式/);
+  const errorValue = await importAssignment('error.xlsx', headers, [[1, 'JPM-US', 'Alex'], [2, 'CITI-SG', { error: '#N/A' }]]);
+  assert.equal(errorValue.status, 'rejected');
+  assert.match(errorValue.errors[0].message, /「现有分工」含 Excel 错误值/);
+
+  // 原分工表仍在。
+  assert.deepEqual(service.getAssignment().options.find((item) => item.column === '现有分工').values.map((item) => item.value).sort(), ['Alex', 'Blake']);
+});
+
+test('回导调整另起一份结果文件再切换：切换失败时原结果与原调整不变；调整页重名、公式行不采用', async (t) => {
+  const { service, make, db, file, root } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.run();
+  const runs = () => fs.readdirSync(path.join(root, 'runs'));
+  const [original] = runs();
+  const adjust = (name, rows, sheets = []) => writeBook(file(name), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, rows], ...sheets]);
+  const written = () => service.listRows({ source: 'run', section: 'writeoff' }).total;
+  assert.equal(written(), 4);
+
+  // 主库切换失败（模拟写入失败）：新文件删掉，登记的仍是原文件，确认框看到的与实际一致。
+  const real = createPositionReconRepository(db);
+  const failing = make({ catalog: { ...real, replaceRunFile() { throw new Error('模拟主库写入失败'); } } });
+  const failed = await failing.importAdjustments({ filePath: await adjust('a0.xlsx', [writeoffRow({ 业务主键: 'KA' })]) });
+  assert.equal(failed.status, 'error');
+  assert.deepEqual(runs(), [original]);
+  assert.deepEqual([service.getState().run.adjustments, service.getState().run.stats.writtenOff, written()], [null, 4, 4]);
+
+  // 整对粘回、只取消 KA：KB 原样，仍提醒只动了一对中的一行。
+  const first = await service.importAdjustments({ filePath: await adjust('a1.xlsx', [
+    writeoffRow({ 业务主键: 'KA' }), reverseRow({ 业务主键: 'KB', 销账类型: '交易对冲', 关联ID: 'KA' })]) });
+  assert.equal(first.status, 'success', first.message);
+  assert.deepEqual([first.summary.cancelled, first.summary.unchanged, first.summary.halfPairs], [1, 1, 1]);
+  assert.match(first.message, /只调整了一对中的一行/);
+  assert.equal(runs().length, 1);
+  assert.notEqual(runs()[0], original, '换成了新文件，旧文件已删');
+  assert.equal(written(), 3);
+
+  // 两个名称只差空格的调整页：不知道读哪个，不采用；只有一个没算出结果的公式的行也不能当空行。
+  const twoSheets = await service.importAdjustments({ filePath: await writeBook(file('a2.xlsx'), [
+    [`${PENDING_SHEETS.ADJUST} `, WRITEOFF_HEADERS, [writeoffRow({ 业务主键: 'KF1' })]], [PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, []]]) });
+  assert.equal(twoSheets.status, 'rejected');
+  assert.match(twoSheets.errors[0].message, /有 2 个名为「调整销账订单」的工作表/);
+  const formulaRow = WRITEOFF_HEADERS.map(() => null);
+  formulaRow[0] = { formula: 'Z99' };
+  const withFormula = await service.importAdjustments({ filePath: await adjust('a3.xlsx', [formulaRow]) });
+  assert.equal(withFormula.status, 'rejected');
+  assert.match(withFormula.errors[0].message, /业务主键含公式/);
+  assert.deepEqual([service.getState().run.adjustments.rows, written()], [2, 3], '被拒绝的回导不影响已读入的调整');
+
+  // 空的调整页：清空并说明清掉了几行。
+  const cleared = await service.importAdjustments({ filePath: await adjust('a4.xlsx', []) });
+  assert.match(cleared.message, /已清空此前读入的 2 行调整.*将销账 4 行/);
+  assert.equal(written(), 4);
+});
+
+test('已保存的配置读不出来时不改用默认值运行；查询不删除与当前设置不符的运行结果', async (t) => {
+  const { service, store, db, root } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.saveConfig({ config: { general: { fuzzy: { dateTolerance: 0 } } } });
+  const saved = store.get('position_recon_writeoff_config_v1');
+
+  store.set('position_recon_writeoff_config_v1', '{"general":');
+  assert.match(service.getState().configError, /无法读取/);
+  const blocked = await service.run();
+  assert.equal(blocked.status, 'error');
+  assert.match(blocked.message, /配置无效/);
+  store.set('position_recon_writeoff_config_v1', saved);
+  assert.equal((await service.run()).status, 'success');
+
+  // 设置被改而运行结果没来得及作废（如两步之间异常退出）：查询只是不再使用它，不删文件、不删登记。
+  store.set('position_recon_period_v1', '2027-01');
+  const state = service.getState();
+  assert.deepEqual([state.stage, state.run], [STAGES.READY, null]);
+  assert.equal(service.listData().pending, null);
+  assert.equal(fs.readdirSync(path.join(root, 'runs')).length, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS total FROM position_recon_runs').get().total, 1);
+  assert.equal((await service.confirm()).status, 'error');
+  // 下一次运行把它换掉。
+  assert.equal((await service.run()).status, 'success');
+  assert.equal(fs.readdirSync(path.join(root, 'runs')).length, 1);
+  assert.equal(service.getState().run.period, '2027-01');
+});
+
+test('单号、业务主键存成数值时：与文本写法的同一个号相认，从待确认表原样粘回调整认到同一行', async (t) => {
+  const { service, file } = await setup(t).then((context) => ({ ...context, service: context.make() }));
+  const inputs = await writeInputs(file);
+  inputs[INPUT_KINDS.SOURCE] = await writeBook(file('numeric.xlsx'), [['Sheet1', WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 1001, 订单号: 'OTHER' }),                       // 行序靠前、同样能轧平，但不是被关联的那一单
+    writeoffRow({ 业务主键: 1002, 订单号: 555 }),                           // 订单号是数值 555
+    reverseRow({ 业务主键: 1003, 订单号: 'R1', 关联原单号: '555' })]]]);     // 关联原单号是文本 "555"
+  for (const [kind, filePath] of Object.entries(inputs)) assert.equal((await service.importFile({ kind, filePath })).status, 'success');
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const ran = await service.run();
+  assert.deepEqual([ran.run.stats.precise, ran.run.stats.fuzzy, ran.run.stats.missed], [2, 0, 1]);
+
+  await service.exportFile({ targetPath: file('pending.xlsx'), mode: 'pending' });
+  const pending = await readBook(file('pending.xlsx'));
+  const precise = pending[PENDING_SHEETS.PRECISE];
+  assert.deepEqual(column(precise, '业务主键'), [1002, 1003], '数值业务主键仍写成数值');
+  assert.deepEqual(column(precise, '关联ID'), ['1002', '1002']);
+  // 把 1002 那一行原样粘到调整页并清空两项（取消销账）：认到的必须是 1002，不是别的行。
+  const pasted = precise[1].slice(0, WRITEOFF_HEADERS.length);
+  pasted[WRITEOFF_HEADERS.indexOf('销账类型')] = null;
+  pasted[WRITEOFF_HEADERS.indexOf('关联ID')] = null;
+  const adjusted = await service.importAdjustments({ filePath: await writeBook(file('adjust.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [pasted]]]) });
+  assert.equal(adjusted.status, 'success', adjusted.message);
+  assert.deepEqual([adjusted.summary.cancelled, adjusted.summary.halfPairs], [1, 1]);
+  assert.deepEqual(service.listRows({ source: 'run', section: 'writeoff' }).rows.map((row) => String(row[0])), ['1003']);
+});
