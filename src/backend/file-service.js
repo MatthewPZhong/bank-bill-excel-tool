@@ -866,9 +866,50 @@ function buildMappedRows({
     [item.id, extractFeatureValue(row[item.sourceIndex], item.rule)]
   )));
   let currentRowFeatureValues = new Map();
+  // v3.2.35「存在Pending账单」：targets 为反向明细里要取终态值的列，按输出行的种类各算一份（主映射 / 拆分行 / 费用账单行）
   const pendingBillClassifier = pendingBillConfig
     ? compilePendingBillConfig(pendingBillConfig, { sourceIndexByField, featureFilters })
     : null;
+  const pendingBillTargetsOf = (lookup, extraSources = []) => (pendingBillConfig
+    ? collectPendingBillTargets({ config: pendingBillConfig, lookups: [lookup], extraSources, featureFilters })
+    : []);
+  const pendingBillTargets = {
+    main: pendingBillTargetsOf(mappingByField),
+    split: pendingBillTargetsOf(billSplitBaseMapping),
+    fee: pendingBillTargetsOf(
+      Object.fromEntries(Object.entries(billSplitBaseMapping || {}).filter(([field]) => (
+        !billSplitFeeFieldMappings.some((item) => item.templateField === field)
+      ))),
+      billSplitFeeFieldMappings.filter((item) => item.valueType === 'field')
+        .map((item) => ({ targetField: item.templateField, sourceField: item.value }))
+    )
+  };
+  // 识别值与存下的原始明细取单元格原文；原文无法核对的列不存进明细（之后改识别字段时据此拒绝重算）
+  function classifyPendingBillRow(row, sourceRowNumber) {
+    const marks = (accountSourceMarks && accountSourceMarks.get(sourceRowNumber)) || null;
+    const rowMark = marks && marks.get(-1);
+    const markAt = (index) => (marks ? marks.get(sourceColumnOffset + index) : null);
+    const isUnreadable = (index) => {
+      if (!accountSourceMarks) return false;
+      if (rowMark && rowMark.unknownValue !== undefined) return true;
+      const mark = markAt(index);
+      if (mark && typeof mark.sourceText === 'string') return mark.sourceText.includes('\uFFFD');
+      if (mark && (mark.excelError !== undefined || mark.unknownFormula !== undefined)) return true;
+      if (mark && mark.unknownValue !== undefined) return !mark.excelTextConstant;
+      return normalizeCell(row[index]) !== '' && typeof row[index] !== 'string';
+    };
+    const originals = accountSourceMarks
+      ? row.map((value, index) => {
+        const mark = markAt(index);
+        return mark && typeof mark.sourceText === 'string' ? mark.sourceText : value;
+      })
+      : row;
+    return {
+      ...pendingBillClassifier.classify(row, extractRowFeatureValues(row), { originals, isUnreadable }),
+      source: originals,
+      unreadable: accountSourceMarks ? sourceHeaders.map((_header, index) => index).filter(isUnreadable) : []
+    };
+  }
 
   // v3.2.21：原始账单预处理「跨 Sheet 回填」——在「过滤账单」之前，按配对值从同一工作簿的来源 sheet 回填待回填行的
   //   空单元格；配不上的行移除（不进入之后的过滤、映射与统计）并记入 issues。查重指纹仍取读到的原始单元格
@@ -2640,9 +2681,7 @@ function buildMappedRows({
       : '';
     // 开启查重但该行无法核对原文（含公式、编码有损等）时记下，生成提示据此说明有多少行未参与查重
     const sourceRowKeyMeta = sourceRowKey ? { sourceRowKey } : (duplicateRowKeys ? { sourceRowKeyUnavailable: true } : {});
-    const pendingBillMeta = pendingBillClassifier
-      ? { pendingBill: { ...pendingBillClassifier.classify(row, extractRowFeatureValues(row)), source: row } }
-      : {};
+    const pendingBillMark = pendingBillClassifier ? classifyPendingBillRow(row, rowNumbers[rowIndex + 1] || rowIndex + 2) : null;
     const rowUsesBillSplit = billSplitEnabled
       && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
     if (rowUsesBillSplit) {
@@ -2706,7 +2745,9 @@ function buildMappedRows({
     }
 
     const mainRowMeta = {
-      sourceRowNumber, ...sourceRowKeyMeta, ...pendingBillMeta, ...(rowUsesBillSplit ? {} : accountTextMeta(row, sourceRowNumber, mappingByField))
+      sourceRowNumber, ...sourceRowKeyMeta,
+      ...(pendingBillMark ? { pendingBill: { ...pendingBillMark, targets: pendingBillTargets.main } } : {}),
+      ...(rowUsesBillSplit ? {} : accountTextMeta(row, sourceRowNumber, mappingByField))
     };
     if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
       mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
@@ -3091,11 +3132,19 @@ function buildMappedRows({
       if (!compiledBillSplitRowFilter) {
         countAmountSplitHits();
       }
+      // 取消后金额归零的拆分账单一行都不输出：留一条没有发生额的行，状态仍要与已有记录比对（写明细时跳过）
+      if (!merged.length && pendingBillMark && (pendingBillMark.state === 'clear' || pendingBillMark.state === 'reverse')) {
+        const emptyRow = billSplitBaseRow.slice();
+        ['Credit Amount', 'Debit Amount'].map((field) => orderedTargetFields.indexOf(field)).filter((index) => index >= 0)
+          .forEach((index) => { emptyRow[index] = ''; });
+        rowMetas.push({ sourceRowNumber, pendingBill: { ...pendingBillMark, targets: pendingBillTargets.split } });
+        mappedRows.push(emptyRow);
+      }
       merged.forEach((entry) => {
         rowMetas.push({
           sourceRowNumber: entry.sourceRowNumber,
           ...sourceRowKeyMeta,
-          ...pendingBillMeta,
+          ...(pendingBillMark ? { pendingBill: { ...pendingBillMark, targets: entry.isFeeBill ? pendingBillTargets.fee : pendingBillTargets.split } } : {}),
           ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry),
           ...(entry.negativeAmountConverted ? { negativeAmountConverted: true } : {})
         });
@@ -3529,14 +3578,6 @@ function buildMappedRows({
   if (pendingBillClassifier) {
     mappedRows.pendingBill = {
       headers: sourceHeaders.map((header) => normalizeCell(header)),
-      targets: collectPendingBillTargets({
-        config: pendingBillConfig,
-        lookups: [mappingByField, billSplitMappingByField],
-        extraSources: billSplitFeeFieldMappings.filter((item) => item.valueType === 'field')
-          .map((item) => ({ targetField: item.templateField, sourceField: item.value })),
-        featureFilters
-      }),
-      hasClearRules: pendingBillConfig.rules.clear.length > 0,
       templateId: Number(pendingBillConfig.templateId || 0)
     };
   }

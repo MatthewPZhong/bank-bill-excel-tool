@@ -8,6 +8,7 @@ const {
   buildAutomationSummary, buildLogLines, buildNoticeLines, buildPendingBillConfig, createStatementPendingBills, isPendingBillEnabled, planIdentityUpdates
 } = require('../../../src/main-process/statement-pending-bill');
 const { EXPORT_HEADERS, createStatementPendingBillRecords } = require('../../../src/main-process/statement-pending-bill-records');
+const { mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
 
 const ACCOUNT = '6222020000001234';
 const RULES = {
@@ -51,11 +52,15 @@ test('回执：有未消除或需核对的记录为 warning，写笔数、日期
   assert.deepEqual(omitted, { status: 'warning', message: '存在 pending 记录：1 行与已有记录对不上，未计入本次账单，请核对' });
   assert.deepEqual(buildAutomationSummary({ notices: [notice('already-billed')], outstanding: [], unmatched: [{ count: 2 }] }),
     { status: 'ok', message: '1 行已在之前的日期计入，未重复出账；2 行的状态不在判定规则里，已按普通账单处理' });
+  // 已是取消类终态、还不能冲销的不写成仍为过渡态
+  assert.match(buildAutomationSummary({ notices: [notice('reversal-deferred')], outstanding: [openRecord(), openRecord()] }).message,
+    /2 笔未消除（账单日期 2026-12-18），已照常计入账单，其中 1 笔已变为取消类终态、等之后的账单再冲销/);
   [pending, review, reversed, omitted].forEach(({ message }) => assert.doesNotMatch(message, /1234|SECRET|100\.5/));
 });
 
 test('弹窗逐笔列出完整信息；日志只留账号末 4 位，不写识别值、金额与文件名', () => {
-  const plan = { notices: [notice('reversed', { reversalDate: '2026-12-20', finalStateText: 'cancel' })], unmatched: [{ fileIndex: 0, fileName: 'a.xlsx', count: 2 }] };
+  const plan = { notices: [notice('reversed', { reversalDate: '2026-12-20', finalStateText: 'cancel' })], unmatched: [{ fileIndex: 0, fileName: 'a.xlsx', count: 2 }],
+    traces: [{ fileIndex: 1, sourceRowNumber: 9, merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-18' }] };
   assert.deepEqual(buildNoticeLines(plan), [
     `2026-12-18，账户：${ACCOUNT}（USD），识别值：TX-SECRET，收入 100.5，已变为「cancel」，已生成反向明细，计入 2026-12-20`,
     'a.xlsx：2 行的状态不在判定规则里，已按普通账单处理'
@@ -66,6 +71,7 @@ test('弹窗逐笔列出完整信息；日志只留账号末 4 位，不写识�
   assert.match(lineOf('already-billed'), /已在 2026-12-18 的账单计入，文件里的这一行不重复出账$/);
   const log = buildLogLines(plan).join('\n');
   assert.match(log, /模板编号 3，第 1 个文件 第 5 行，账户号：\*+1234（USD），账单日期：2026-12-18，生成反向明细（冲销日 2026-12-20）/);
+  assert.match(log, /第 2 个文件 第 9 行，账户号：\*+1234（USD），账单日期：2026-12-18，同一笔已由记录或同批另一行处理，该行未计入本次账单/);
   assert.doesNotMatch(log, /6222|SECRET|100\.5|xlsx/);
 });
 
@@ -83,22 +89,22 @@ test('改识别字段：重算每条记录；算不出、为空或重复时拒�
   assert.deepEqual(planIdentityUpdates({ records, config: null }), []);
 });
 
-function createPendingBills({ logged = true } = {}) {
+function createPendingBills({ logged = true, listOpen = () => [openRecord()] } = {}) {
   const calls = [];
   const repository = {
-    listOpen: () => [openRecord()],
+    listOpen,
     saveBatch: (records) => { calls.push(['save', records.map((item) => item.templateName)]); return [{ id: 1 }]; },
     restore: (before) => { calls.push(['restore', before]); }
   };
   return {
     calls,
     service: createStatementPendingBills({
-      getRepository: () => repository, getTemplateName: () => 'DEMO-US', createBalanceLookup: () => () => false,
+      getRepository: () => repository, getTemplateName: () => 'DEMO-US', listSiblingTemplateIds: () => [], createBalanceLookup: () => () => false,
       appendActivityLogEntry: (entry) => { calls.push(['log', entry.level]); return logged; }, randomUUID: () => 'batch'
     })
   };
 }
-const planOf = (notices) => ({ notices, mutations: [{ templateId: 3 }], templateIds: [3], unmatched: [] });
+const planOf = (notices) => ({ notices, mutations: [{ templateId: 3 }], templateIds: [3], unmatched: [], traces: [] });
 
 test('写入顺序：先写日志再写记录；日志写不进时不写记录、返回 null；需核对的记为 warning', () => {
   const normal = createPendingBills();
@@ -110,6 +116,12 @@ test('写入顺序：先写日志再写记录；日志写不进时不写记录�
   const blocked = createPendingBills({ logged: false });
   assert.equal(blocked.service.commit(planOf([notice('recorded')])), null);
   assert.deepEqual(blocked.calls, [['log', 'info']]);
+});
+
+test('记录已写入、返回撤回函数之前出错：立即撤回并抛出原错误', () => {
+  const { service, calls } = createPendingBills({ listOpen: () => { throw new Error('读取失败'); } });
+  assert.throws(() => service.commit(planOf([notice('recorded')])), /读取失败/);
+  assert.deepEqual(calls.map(([name]) => name), ['log', 'save', 'restore']);
 });
 
 test('收尾：生成成功时带上提示；没有结果或返回错误时撤回记录', () => {
@@ -188,7 +200,7 @@ test('笔数很多时：日志逐笔都写，弹窗先列需核对与未计入�
   const base = { templateId: 1, merchantId: 'A0001234', currency: 'USD', billDate: '2026-12-18', reversalDate: '', creditAmount: '1', debitAmount: '', identityLabel: 'X', reviewReason: '', fileIndex: 0 };
   const notices = Array.from({ length: 250 }, (_item, index) => ({ ...base, kind: 'still-pending', sourceRowNumber: index + 2 }))
     .concat({ ...base, kind: 'review', reviewReason: 'amount-mismatch', omitted: true, sourceRowNumber: 900, identityLabel: 'LAST' });
-  const plan = { notices, unmatched: [] };
+  const plan = { notices, unmatched: [], traces: [] };
   const log = buildLogLines(plan);
   assert.equal(log.length, 251);
   assert.match(log[250], /第 900 行.*该行未计入本次账单$/);
@@ -198,4 +210,18 @@ test('笔数很多时：日志逐笔都写，弹窗先列需核对与未计入�
   assert.match(lines[30], /共 251 笔.*活动日志/);
   const moved = buildNoticeLines({ notices: [{ ...base, kind: 'cleared', omitted: true, finalStateText: 'paid', sourceRowNumber: 2 }], unmatched: [] });
   assert.match(moved[0], /记录已消除；已在 2026-12-18 的账单计入，文件里的这一行不重复出账$/);
+});
+
+test('分几次导入重做同一天：记录里的原账单、反向明细合并时同一笔只计最后一次导入的，普通行照常全部保留', () => {
+  const entry = (rows, metas) => Object.assign([['BillDate', 'Remark'], ...rows], { rowMetas: metas });
+  const original = { pendingBillRecord: 'original', pendingBillRecordKey: 'K1' };
+  const merged = mergeMappedDetailRows([
+    entry([['2026-12-20', '普通 1'], ['2026-12-20', '反向 旧'], ['2026-12-18', '原账单 旧']],
+      [{ sourceRowNumber: 2 }, { pendingBillRecord: 'reversal', pendingBillRecordKey: 'K1' }, original]),
+    entry([['2026-12-20', '普通 1'], ['2026-12-20', '反向 新'], ['2026-12-18', '原账单 1'], ['2026-12-18', '原账单 2']],
+      [{ sourceRowNumber: 2 }, { pendingBillRecord: 'reversal', pendingBillRecordKey: 'K1' }, { sourceRowNumber: 3, pendingBillRecordKey: 'K1' }, original])
+  ]);
+  assert.deepEqual(merged.slice(1).map((row) => row[1]), ['普通 1', '普通 1', '反向 新', '原账单 1', '原账单 2']);
+  assert.equal(merged.rowMetas.length, merged.length - 1);
+  assert.deepEqual(merged.rowMetas.map((meta) => meta.sourceRowNumber || 0), [2, 2, 0, 3, 0]);
 });

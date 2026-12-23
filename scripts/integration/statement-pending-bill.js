@@ -109,7 +109,8 @@ function parent() {
     if (featureFilters) database.saveTemplateFeatureFilters(template.id, featureFilters);
     const saved = database.saveMappings(template.id, mappingsOf(mappingOptions), bigAccounts, [], undefined, null, {
       pendingBillConfig: config,
-      ...(channel ? { channelAssignment: { mode: 'create' } } : {})
+      // channel：true 新建渠道，编号为加入已有渠道
+      ...(channel ? { channelAssignment: channel === true ? { mode: 'create' } : { mode: 'join', channelId: channel } } : {})
     });
     templates[key] = { id: template.id, name, bankName: `${key}行`, channelId: channel ? saved.channelAssignment.channelId : null };
   }
@@ -260,7 +261,12 @@ function parent() {
     seed('午');
     define('未', { channel: true });
     seed('未');
+    // 一个渠道两个子模板、共用一个账号；余额按渠道名（新建渠道的那个模板）记
+    define('酉', { channel: true });
+    seed('酉');
+    define('戌', { channel: templates['酉'].channelId });
     database.replaceAutomationInstitutionBindings([
+      { institutionCode: 'THREE', ownerKind: 'channel', ownerId: templates['酉'].channelId },
       { institutionCode: 'ONE', ownerKind: 'channel', ownerId: templates['午'].channelId },
       { institutionCode: 'TWO', ownerKind: 'channel', ownerId: templates['未'].channelId }
     ]);
@@ -268,18 +274,22 @@ function parent() {
     database = null;
 
     const deliveries = [];
-    function deliver(id, folder, institutionCode, startDate, endDate, filePath, rows) {
+    // source：[文件, 行数] 的数组，或一个文件加行数
+    function deliver(id, folder, institutionCode, startDate, endDate, source, rowCount) {
       const directory = path.join(temp, 'deliveries', id);
       fs.mkdirSync(directory, { recursive: true });
-      const name = 'statement.xlsx';
-      fs.copyFileSync(filePath, path.join(directory, name));
+      const files = (Array.isArray(source) ? source : [[source, rowCount]]).map(([filePath, rows], index) => {
+        const name = index ? `statement-${index + 1}.xlsx` : 'statement.xlsx';
+        fs.copyFileSync(filePath, path.join(directory, name));
+        return { name, billType: 'TRANSACTION', bytes: fs.statSync(filePath).size, sha256: sha256File(filePath), rows };
+      });
       fs.writeFileSync(path.join(directory, 'request.json'), JSON.stringify({
         version: 1, taskId: `${folder.split('_')[2]}-37cb-49e1-bc66-6f3f94316aae`, folder, institutionCode,
         institutionName: institutionCode, billType: 'B', branch: 'B', operations: ['CONVERT_TRANSACTION', 'GENERATE_BALANCE'],
         expectedFiles: 2, startDate, endDate, createdAt: '2026-12-23T01:00:00.000Z',
-        files: [{ name, billType: 'TRANSACTION', bytes: fs.statSync(filePath).size, sha256: sha256File(filePath), rows }]
+        files
       }, null, 2));
-      deliveries.push({ id, folder, directory, watch: institutionCode === 'ONE' ? templates['午'] : templates['未'] });
+      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉' }[institutionCode]] });
     }
     const folderOf = (date, code, seq) => `${date}_${code}_cccccc${seq}_090000`;
     const F1 = folderOf(D1, 'ONE', '01');
@@ -300,6 +310,14 @@ function parent() {
     const F5 = folderOf(D1, 'TWO', '05');
     deliver('q2', F5, 'TWO', D1, D1, writeSource('未', day1('cancel')), 5);
 
+    // 渠道重做冲销日时没有带上出过反向明细的那个子模板：反向明细仍在，余额不会多出这一笔
+    const F6 = folderOf(D1, 'THREE', '06');
+    const F7 = folderOf(D2, 'THREE', '07');
+    const other = (date, id, credit) => [writeSource('戌', [row(date, id, credit, '', 'paid')]), 1];
+    deliver('r1', F6, 'THREE', D1, D1, [[writeSource('酉', day1('pending')), 5], other(D1, 'G1', 9)]);
+    deliver('r2', F7, 'THREE', D2, D2, [[writeSource('酉', [...day1('cancel'), ...day2]), 6], other(D2, 'H1', 3)]);
+    deliver('r2changed', F7, 'THREE', D2, D2, [other(D2, 'H2', 4)]);
+
     const bundlePath = path.join(temp, 'bundle.json');
     const recordsPath = path.join(temp, 'records.xlsx');
     const child = spawnSync(require('electron'), [__filename], {
@@ -310,7 +328,7 @@ function parent() {
         PENDING_BILL_PLAN: JSON.stringify({
           steps, exported, exchange, deliveries, bundlePath, recordsPath, config: CONFIG,
           saveTemplateId: templates['辰'].id, saveMappings: mappingsOf(), balanceColumnMappings: mappingsOf({ balance: '摘要' }),
-          offMappings: mappingsOf({ pending: '' }), changeTemplate: templates['巳'], recordsTemplate: templates['甲'], openTemplate: templates['己']
+          offMappings: mappingsOf({ pending: '' }), featureTemplate: templates['辛'], changeTemplate: templates['巳'], recordsTemplate: templates['甲'], openTemplate: templates['己']
         }),
         BILLFLOW_EXCHANGE_ROOT: exchange,
         APP_USER_DATA_DIR: userData,
@@ -420,6 +438,10 @@ function parent() {
     const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
     equal([bundle.bundleVersion, bundle.templates.find((item) => item.name === templates['巳'].name).pendingBillConfig.identityFields], [18, ['流水号', '摘要']], '⑦ 模板包写 v18 并带设置');
     equal(result.bundle, { exported: 'success', cleared: false, imported: 'success', restored: true, identityFields: ['流水号', '摘要'] }, '⑦ 模板包往返');
+    equal([result.badBundle.enabled, result.badBundle.identityFields, result.badBundle.identityKeys, result.badBundle.mappingCount],
+      [true, ['流水号', '摘要'], [JSON.stringify(['A5', '摘要A5'])], result.badBundle.mappingCountBefore], '⑦ 模板包里的识别字段算不出已有记录：跳过这条模板，原映射、设置与记录都不动');
+    equal([result.feature.overlap.status, result.feature.sourceField, result.feature.renamed.status], ['error', '状态', 'success'], '⑦ 特征值即时保存：改成与识别字段同一个源字段时拦下，其他改动照常');
+    check(/同一个源字段「流水号」/.test(result.feature.overlap.message), '⑦ 特征值拦下的原因', result.feature.overlap.message);
     equal([result.records.resolved.total, result.records.resolved.rows[0].resolution, result.records.open.total], [1, 'reversed', 0], '⑦ 记录页：已消除一栏');
     equal([result.records.detail.pendingRow['状态'], result.records.detail.finalRow['状态'], result.records.detail.pendingRow['流水号']], ['pending', 'cancel', 'A5'], '⑦ 记录页：查看过渡态与终态两份明细');
     equal([result.records.filtered.total, result.records.exported.status], [0, 'success'], '⑦ 记录页：按日期查询、导出');
@@ -440,6 +462,9 @@ function parent() {
     equal([task('q1').result.status, Object.keys(task('q1').result).sort(), task('q1').state.records, task('q1').state.seeds], ['error', ['message', 'status'], [], [[D0, 1000]]], '⑧ 任务失败：仍是 error，记录与余额撤回');
     equal([task('q2').result.status, task('q2').result.files[0].rows], ['ok', 4], '⑧ 首次就是取消：ok，不计入账单');
     check(/1 笔取消类账单未计入账单/.test(task('q2').result.message), '⑧ 首次就是取消：在 message 里说明', task('q2').result.message);
+    equal([task('r2').result.status, task('r2').result.files[0].rows, task('r2').state.seeds.slice(-2)], ['ok', 3, [[D1, 1176], [D2, 1212]]], '⑧ 渠道：两个子模板一起生成，反向明细计入余额');
+    equal([task('r2changed').result.status, task('r2changed').result.files[0].rows, task('r2changed').state.seeds.slice(-1)], ['ok', 2, [[D2, 1173]]],
+      '⑧ 渠道：重做时缺出过反向明细的子模板，反向明细照样带上');
     const messages = Object.values(result.tasks).filter((item) => item.result.status !== 'error').map((item) => item.result.message);
     equal(messages.filter((text) => /1234|5678|A5/.test(text)), [], '⑧ 回执说明不写账号与识别值');
 
@@ -600,6 +625,29 @@ function child() {
         const restored = (await call('templates.list')).find((item) => item.name === change.name);
         state.bundle.restored = await enabledOf(restored.id);
         state.bundle.identityFields = ((await configOf(restored.id)) || {}).identityFields;
+
+        // 包里改成过渡态那行没有值的「支出」：算不出已有记录的识别值
+        const badBundlePath = `${plan.bundlePath}.bad.json`;
+        const bundleData = JSON.parse(fs.readFileSync(plan.bundlePath, 'utf8'));
+        bundleData.templates.find((item) => item.name === change.name).pendingBillConfig.identityFields = ['支出'];
+        writeFileSync(badBundlePath, JSON.stringify(bundleData));
+        const mappingCountOf = async () => (await call('templates.getMappings', restored.id)).mappings.length;
+        state.badBundle = { mappingCountBefore: await mappingCountOf() };
+        openPaths = [badBundlePath];
+        messageResponse = 1;
+        state.badBundle.status = (await call('templates.importBundle')).status;
+        messageResponse = 0;
+        Object.assign(state.badBundle, {
+          enabled: await enabledOf(restored.id), identityFields: ((await configOf(restored.id)) || {}).identityFields,
+          mappingCount: await mappingCountOf(), identityKeys: snapshot(change).records.map((item) => item.identity_key)
+        });
+
+        const featureId = plan.featureTemplate.id;
+        const filters = (await call('templates.getMappings', featureId)).template.featureFilters;
+        const saveFilters = (change) => call('templates.saveFeatureFilters', { templateId: featureId, featureFilters: filters.map((item) => ({ ...item, ...change })) });
+        state.feature = { overlap: await saveFilters({ sourceField: '流水号' }) };
+        state.feature.sourceField = (await call('templates.getMappings', featureId)).template.featureFilters[0].sourceField;
+        state.feature.renamed = await saveFilters({ name: '状态代码' });
 
         const list = (template, extra) => call('statementPendingBills.list', { templateId: template.id, ...extra });
         state.records = { resolved: await list(plan.recordsTemplate, { status: 'resolved' }), open: await list(plan.recordsTemplate, { status: 'open' }) };

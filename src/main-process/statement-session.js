@@ -217,17 +217,25 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const mergedRows = [Array.isArray(nonEmptyRows[0][0]) ? nonEmptyRows[0][0].slice() : []];
   const mergedRowMetas = [];
   const mergedIssues = [];
+  // v3.2.35「存在Pending账单」：分几次导入重做同一天时，记录里的原账单 / 反向明细会各带一次；合并时同一笔只计最后一次导入的
+  const pendingBillKeyOf = (meta) => (meta && meta.pendingBillRecordKey
+    ? JSON.stringify([meta.pendingBillRecordKey, meta.pendingBillRecord === 'reversal']) : '');
+  const lastEntryByPendingBill = new Map();
+  nonEmptyRows.forEach((rows, entryIndex) => (Array.isArray(rows.rowMetas) ? rows.rowMetas : []).forEach((meta) => {
+    if (pendingBillKeyOf(meta)) lastEntryByPendingBill.set(pendingBillKeyOf(meta), entryIndex);
+  }));
 
-  nonEmptyRows.forEach((rows) => {
-    rows.slice(1).forEach((row) => {
+  nonEmptyRows.forEach((rows, entryIndex) => {
+    const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+    const isRepeated = (meta) => lastEntryByPendingBill.size > 0 && Boolean(pendingBillKeyOf(meta))
+      && lastEntryByPendingBill.get(pendingBillKeyOf(meta)) !== entryIndex;
+    rows.slice(1).forEach((row, index) => {
+      if (isRepeated(metas[index])) return;
       mergedRows.push(Array.isArray(row) ? row.slice() : row);
     });
-
-    if (Array.isArray(rows.rowMetas)) {
-      rows.rowMetas.forEach((meta) => {
-        mergedRowMetas.push(meta ? { ...meta } : meta);
-      });
-    }
+    metas.forEach((meta) => {
+      if (!isRepeated(meta)) mergedRowMetas.push(meta ? { ...meta } : meta);
+    });
 
     if (Array.isArray(rows.issues)) {
       rows.issues.forEach((issue) => {

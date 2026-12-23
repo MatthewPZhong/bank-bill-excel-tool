@@ -4176,6 +4176,7 @@ function ensureStatementPendingBillSupport(db) {
       output_rows_json TEXT NOT NULL,
       reversal_date TEXT NOT NULL,
       reversal_rows_json TEXT NOT NULL,
+      reversal_alone INTEGER NOT NULL DEFAULT 0 CHECK (reversal_alone IN (0, 1)),
       batch_id TEXT NOT NULL,
       recorded_at TEXT NOT NULL,
       resolved_at TEXT NOT NULL,

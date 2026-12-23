@@ -46,6 +46,12 @@ function institutionKey(value) {
   return String(value === null || value === undefined ? '' : value).trim().toUpperCase();
 }
 
+// 本机报错文件的明细：错误另给落盘用的脱敏明细时取它（见 main.js createErrorResult）
+function reportLinesOf(error) {
+  if (Array.isArray(error.persistedDetailLines)) return error.persistedDetailLines;
+  return Array.isArray(error.detailLines) ? error.detailLines : [];
+}
+
 function resultStatusOf(pendingBills) {
   return pendingBills && pendingBills.automation.status === 'warning' ? 'warning' : 'ok';
 }
@@ -1273,7 +1279,7 @@ function createStatementPipeline({
           '处理失败，且部分余额文件未能自动还原；自动化已停用，请在本机按自动化日志里的恢复清单处理后重新启用',
           {
             fatal: true,
-            detailLines: [String(failure.message || ''), ...(Array.isArray(failure.detailLines) ? failure.detailLines : [])],
+            detailLines: [String(failure.message || ''), ...reportLinesOf(failure)],
             logLines: [mask(failure.message || '')]
           }
         ));
@@ -1283,7 +1289,7 @@ function createStatementPipeline({
         // 读取银行余额账单时抛出的错误带着从文件里读到的账号（新账号还不在余额管理里）：并入已知账号，一次完成脱敏
         addKnownAccounts(error.balanceCheckAccountValues);
         throw withAttemptNotes(new AutomationTaskError(normalizeCell(error.code) || 'AUTOMATION_GENERATE_FAILED', mask(error.message), {
-          detailLines: [String(error.message || ''), ...(Array.isArray(error.detailLines) ? error.detailLines : [])]
+          detailLines: [String(error.message || ''), ...reportLinesOf(error)]
         }));
       }
       throw withAttemptNotes(error);

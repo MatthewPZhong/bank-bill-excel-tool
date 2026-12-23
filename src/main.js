@@ -12812,6 +12812,12 @@ function registerTemplateHandlers() {
               allowStaleCheckField: true
             });
           }
+          // v3.2.35：覆盖已有模板时，已有的「Pending账单记录」按包里的识别字段重算识别值；算不出或重复时跳过这条模板。
+          //   须在清空原映射（upsertTemplate）之前算，已有模板的找法与 upsertTemplate 相同
+          const overwrittenTemplate = existingTemplate || database.getTemplateByName(entry.name);
+          const pendingBillIdentityUpdates = overwrittenTemplate
+            ? planPendingBillIdentityUpdates(overwrittenTemplate, entry.pendingBillConfig, bundleFeatureFilters)
+            : [];
           // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态。
           //   余额模板一律先按明细账单写入，等第三轮在同一事务内还原渠道归属、渠道账户映射后再启用：即使仍归属同一个渠道，
           //   包里也可能更正了该渠道的账户映射，提前启用时中途失败或退出会按旧账户映射补入余额（release/v3.2.24 Codex 审查第 1 轮 P1）
@@ -12855,9 +12861,9 @@ function registerTemplateHandlers() {
               preprocessSingleDateFilter: entry.preprocessSingleDateFilter === true,
               // v3.2.21：包内没有回填规则时清空（覆盖导入以包为准）
               crossSheetBackfillRule: entry.crossSheetBackfillRule || {},
-              // v3.2.35：同样以包为准；覆盖已有模板时已有记录按包里的识别字段重算
+              // v3.2.35：同样以包为准
               pendingBillConfig: entry.pendingBillConfig || {},
-              pendingBillIdentityUpdates: planPendingBillIdentityUpdates(template, entry.pendingBillConfig, bundleFeatureFilters)
+              pendingBillIdentityUpdates
             }
           );
 
@@ -13226,6 +13232,11 @@ function registerTemplateHandlers() {
         });
       }
       const featureFilters = validateFeatureFiltersPayload(payload.featureFilters, template);
+      // v3.2.35：特征值改了筛选字段后，识别字段与判定规则可能用到同一个源字段。这里即时保存、不经过映射保存的校验，单独检查
+      //   （不按表头核对：模板【更新】后可逐个修复特征值）
+      if (isPendingBillEnabled(database.getTemplateMappings(templateId)?.mappings)) {
+        validatePendingBillConfig(template.pendingBillConfig, { featureFilters });
+      }
       database.saveTemplateFeatureFilters(templateId, featureFilters, {
         pendingBillIdentityUpdates: planPendingBillIdentityUpdates(template, template.pendingBillConfig, featureFilters)
       });
@@ -15225,6 +15236,10 @@ const statementPendingBills = createStatementPendingBills({
   getTemplateName: (templateId) => {
     const template = database.getTemplate(templateId);
     return template ? template.name : '';
+  },
+  listSiblingTemplateIds: (templateId) => {
+    const channelId = Number((templateId && database.getTemplate(templateId) || {}).channelId || 0);
+    return channelId ? database.listStatementChannelTemplates(channelId).map((template) => Number(template.id)) : [];
   },
   createBalanceLookup: () => createBalanceDayLookup(ensureStorageRoot()),
   appendActivityLogEntry: (entry) => appendActivityLogEntry(entry),

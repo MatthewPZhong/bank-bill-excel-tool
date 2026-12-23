@@ -265,7 +265,10 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
     const singleDate = entry.detailRows && entry.detailRows.singleDateFilter;
     const singleDateKeepers = singleDate && Array.isArray(singleDate.keptInFilePaths) ? singleDate.keptInFilePaths : [];
     if (singleDateKeepers.length) singleDateNodes.add(node);
-    [...keepers, ...singleDateKeepers].forEach((keeper) => {
+    // v3.2.35：「存在Pending账单」按同批另一份文件去掉或替换过的同一笔（pending-bill-plan.js），同样须一起覆盖
+    const pendingBill = entry.detailRows && entry.detailRows.pendingBill;
+    const pendingBillKeepers = pendingBill && Array.isArray(pendingBill.keptInFilePaths) ? pendingBill.keptInFilePaths : [];
+    [...keepers, ...singleDateKeepers, ...pendingBillKeepers].forEach((keeper) => {
       const keeperNode = addNode(keeper);
       adjacency.get(node).add(keeperNode);
       adjacency.get(keeperNode).add(node);

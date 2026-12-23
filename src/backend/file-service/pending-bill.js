@@ -183,8 +183,10 @@ function collectPendingBillTargets({ config, lookups = [], extraSources = [], fe
 }
 
 // 生成前编译一次。sourceIndexByField：源表头 → 列下标；featureFilters 为本次启用的特征值。字段不在源文件表头中时拒绝生成。
-//   返回 { classify(row, featureValues) }，结果 { state, matched, parts, unverified, stateText }：
-//   matched 多于一项即命中多类规则（由处理计划拒绝）；parts 为识别字段各部分的原文；unverified 为识别值无法核对原值
+//   返回 { classify(row, featureValues, { originals, isUnreadable }) }，结果 { state, matched, parts, unverified, stateText }：
+//   matched 多于一项即命中多类规则（由处理计划拒绝）；parts 为识别字段各部分的原文；unverified 为识别值无法核对原值。
+//   判定规则与「过滤账单」一样按读到的值比较；识别值取单元格原文 originals（文本型工作簿的 00123 会被读成数字 123），
+//   isUnreadable(列下标) 为原文无法核对的列
 function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilters = [] }) {
   const config = normalizePendingBillConfig(rawConfig);
   const featuresById = featureFilterLookup(featureFilters);
@@ -207,14 +209,15 @@ function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilter
     return index;
   };
   const identity = config.identityFields.map((ref) => ({
-    index: indexOfRef(ref), sourceIndex: sourceIndexByRef.has(ref) ? sourceIndexByRef.get(ref) : indexOfRef(ref)
+    sourceIndex: sourceIndexByRef.has(ref) ? sourceIndexByRef.get(ref) : indexOfRef(ref),
+    column: featureColumns.find((column) => buildLogicValueFeatureCandidate(column.id) === ref) || null
   }));
   const groups = PENDING_BILL_RULE_GROUPS
     .filter(({ key }) => config.rules[key].length > 0)
     .map(({ key }) => ({ key, rules: compileRowFilterRules(config.rules[key], indexByRef) }));
   const stateIndexes = collectPendingBillRuleRefs(config).map(indexOfRef);
 
-  function classify(row, featureValues = new Map()) {
+  function classify(row, featureValues = new Map(), { originals = row, isUnreadable = () => false } = {}) {
     const cells = featureColumns.length ? Array.from({ length: width }, (_item, index) => (row ? row[index] : undefined)) : row;
     featureColumns.forEach((column) => cells.push(featureValues.has(column.id)
       ? featureValues.get(column.id)
@@ -223,8 +226,10 @@ function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilter
     return {
       state: matched.length === 1 ? matched[0] : '',
       matched,
-      parts: identity.map((item) => normalizeCell(cells[item.index])),
-      unverified: identity.some((item) => isUnverifiedLongNumber(row[item.sourceIndex])),
+      parts: identity.map(({ sourceIndex, column }) => (
+        normalizeCell(column ? extractFeatureValue(originals[sourceIndex], column.rule) : originals[sourceIndex])
+      )),
+      unverified: identity.some(({ sourceIndex }) => isUnreadable(sourceIndex) || isUnverifiedLongNumber(originals[sourceIndex])),
       stateText: Array.from(new Set(stateIndexes.map((index) => normalizeCell(cells[index])).filter(Boolean))).join(' / ')
     };
   }
@@ -241,11 +246,12 @@ function buildPendingBillIdentityLabel(parts) {
   return (Array.isArray(parts) ? parts : []).map((part) => normalizeCell(part)).filter(Boolean).join(' + ');
 }
 
-// 用记录里保存的原始明细（源字段 → 原文）按新设置重算识别值；缺字段时返回 null
+// 用记录里保存的原始明细（源字段 → 原文）按新设置重算识别值；缺字段（含当时原文无法核对而没有存下的）、或值超出可精确读取
+//   位数时返回 null
 function resolveIdentityPartsFromSource(source, config, featureFilters = []) {
   const featuresById = featureFilterLookup(featureFilters);
   const cells = isPlainObject(source) ? source : {};
-  const read = (field) => (Object.prototype.hasOwnProperty.call(cells, field) ? cells[field] : null);
+  const read = (field) => (Object.prototype.hasOwnProperty.call(cells, field) && !isUnverifiedLongNumber(cells[field]) ? cells[field] : null);
   const parts = (config && config.identityFields || []).map((ref) => {
     const featureId = parseLogicValueFeatureFilterRef(ref);
     if (featureId === null) return read(ref);

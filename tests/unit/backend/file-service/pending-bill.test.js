@@ -163,7 +163,62 @@ test('buildMappedRows：勾选时给每个源行带上判定与源行引用，�
   assert.deepEqual(mapped.map((row) => Array.from(row)), plain.map((row) => Array.from(row)));
   assert.equal(plain.pendingBill, undefined);
   assert.ok(plain.rowMetas.every((meta) => !Object.hasOwn(meta, 'pendingBill')));
-  assert.deepEqual([mapped.pendingBill.targets, mapped.pendingBill.hasClearRules, mapped.pendingBill.templateId], [['Remark'], true, 7]);
+  assert.deepEqual([mapped.pendingBill.templateId, mapped.rowMetas.map((meta) => meta.pendingBill.targets)], [7, [['Remark'], ['Remark']]]);
   assert.deepEqual(mapped.rowMetas.map((meta) => [meta.pendingBill.state, meta.pendingBill.parts, meta.pendingBill.stateText]),
     [['pending', ['TX1'], 'pending'], ['clear', ['TX2'], 'paid']]);
+});
+
+// 按文件原文写一份账单并映射；rows 为原文，extension 为 .xls 时即制表符分隔的文本型工作簿
+function mapFile(t, rows, { extension = '.csv', separator = ',', ...options } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-bill-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const inputFilePath = path.join(directory, `a${extension}`);
+  fs.writeFileSync(inputFilePath, `\uFEFF${[HEADERS, ...rows].map((row) => row.join(separator)).join('\n')}\n`, 'utf8');
+  return buildMappedRows({
+    inputFilePath,
+    orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Transaction Description'],
+    mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': '支出', 'Transaction Description': '摘要' },
+    expectedSourceHeaders: HEADERS,
+    singleDateFilter: () => true,
+    pendingBillConfig: normalizePendingBillConfig(options.config || config()),
+    ...options.overrides
+  });
+}
+
+test('文本型 .xls：识别值与存下的明细取单元格原文，00123 与 123 是两笔；金额与日期映射不变', (t) => {
+  const mapped = mapFile(t, [
+    ['20261218', 'A1', 'USD', '100', '', '00123', 'pending', '货款'], ['20261218', 'A1', 'USD', '100', '', '123', 'cancel', '货款']
+  ], { extension: '.xls', separator: '\t' });
+  const marks = mapped.rowMetas.map((meta) => meta.pendingBill);
+  assert.deepEqual(marks.map((mark) => [mark.parts, mark.unverified, mark.source[5]]), [[['00123'], false, '00123'], [['123'], false, '123']]);
+  assert.deepEqual(mapped.slice(1).map((row) => String(row[3])), ['100', '100']);
+  // 特征值同样按原文截取
+  const byFeature = mapFile(t, [['20261218', 'A1', 'USD', '100', '', '00123', 'pending', '货款']], {
+    extension: '.xls', separator: '\t', config: config({ identityFields: [numberRef] }), overrides: { featureFilters: [feature('f-no', '流水编号', '流水号', { length: 5 })] }
+  });
+  assert.deepEqual(byFeature.rowMetas[0].pendingBill.parts, ['00123']);
+});
+
+test('重算识别值：存下的明细里超出可精确读取位数的数字、当时原文无法核对而没有存下的列都算不出', () => {
+  assert.equal(resolveIdentityPartsFromSource({ 编号: 9007199254740992 }, { identityFields: ['编号'] }), null);
+  assert.deepEqual(resolveIdentityPartsFromSource({ 编号: 9007199254740991 }, { identityFields: ['编号'] }), ['9007199254740991']);
+});
+
+const SPLIT = {
+  enabled: true,
+  billSplitRows: [
+    { seqNo: 1, rowStatus: 'completed', mergedGroupSeq: null, currencySourceField: '币种', creditSourceField: '收入', debitSourceField: '' },
+    { seqNo: 2, rowStatus: 'completed', mergedGroupSeq: null, currencySourceField: '币种', creditSourceField: '', debitSourceField: '支出', isFeeBill: true }
+  ],
+  reuseModuleMapping: true,
+  feeFieldMappings: [{ templateField: 'Transaction Description', valueType: 'field', value: '状态' }]
+};
+
+test('拆分账单：各输出行分别记自己取自 Pending字段的列；取消后金额全部归零时仍留下状态，不进明细', (t) => {
+  const mapped = mapFile(t, [
+    ['2026-12-18', 'A1', 'USD', '100', '2', 'TX1', 'pending', '货款'], ['2026-12-18', 'A1', 'USD', '0', '0', 'TX2', 'cancel', '货款']
+  ], { overrides: { billSplitMerge: SPLIT } });
+  assert.deepEqual(mapped.rowMetas.map((meta) => [meta.sourceRowNumber, meta.pendingBill.state, meta.pendingBill.targets]),
+    [[2, 'pending', []], [2, 'pending', ['Transaction Description']], [3, 'reverse', []]]);
+  assert.deepEqual(mapped[3].slice(1, 5), ['A1', 'USD', '', '']);
 });

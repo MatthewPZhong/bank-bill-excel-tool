@@ -26,15 +26,18 @@ const COLUMNS = Object.freeze([
   ['outputRows', 'output_rows_json'],
   ['reversalDate', 'reversal_date'],
   ['reversalRows', 'reversal_rows_json'],
+  // 冲销日只有这一笔反向明细、没有别的明细（重新导入时据此再带上，见 pending-bill-plan.js）
+  ['reversalAlone', 'reversal_alone'],
   ['batchId', 'batch_id'],
   ['recordedAt', 'recorded_at'],
   ['resolvedAt', 'resolved_at'],
   ['updatedAt', 'updated_at']
 ]);
 const JSON_COLUMNS = new Set(['pendingSource', 'finalSource', 'outputRows', 'reversalRows']);
+const FLAG_COLUMNS = new Set(['billed', 'reversalAlone']);
 const SELECT_ALL = `SELECT id, ${COLUMNS.map(([name, column]) => `${column} AS ${name}`).join(', ')} FROM statement_pending_bills`;
 // 列表不带明细快照
-const LIST_COLUMNS = COLUMNS.filter(([name]) => !JSON_COLUMNS.has(name) && name !== 'identityKey' && name !== 'batchId');
+const LIST_COLUMNS = COLUMNS.filter(([name]) => !JSON_COLUMNS.has(name) && !['identityKey', 'batchId', 'reversalAlone'].includes(name));
 const SELECT_LIST = `SELECT id, ${LIST_COLUMNS.map(([name, column]) => `${column} AS ${name}`).join(', ')} FROM statement_pending_bills`;
 const MAX_PAGE_SIZE = 500;
 
@@ -56,6 +59,7 @@ function parseRecord(row) {
     ...row,
     templateId: Number(row.templateId),
     billed: Number(row.billed) === 1,
+    reversalAlone: Number(row.reversalAlone) === 1,
     pendingSource: row.pendingSource ? JSON.parse(row.pendingSource) : null,
     finalSource: row.finalSource ? JSON.parse(row.finalSource) : null,
     outputRows: row.outputRows ? JSON.parse(row.outputRows) : [],
@@ -66,7 +70,7 @@ function parseRecord(row) {
 function columnValue(record, name) {
   const value = record[name];
   if (name === 'templateId') return Number(value || 0);
-  if (name === 'billed') return value ? 1 : 0;
+  if (FLAG_COLUMNS.has(name)) return value ? 1 : 0;
   if (JSON_COLUMNS.has(name)) {
     return value === null || value === undefined || (Array.isArray(value) && !value.length) ? '' : JSON.stringify(value);
   }

@@ -24,7 +24,9 @@ const REVIEW_TEXT = Object.freeze({
   'changed-after-reversal': '已生成反向明细后状态又变化',
   'changed-after-excluded': '未计入账单的账单状态又变化',
   'changed-after-clear': '已消除后收支金额、账户或币种与记录不一致，可能不是同一笔',
-  'state-unmatched': '状态已变化，但不在判定规则里'
+  'state-unmatched': '状态已变化，但不在判定规则里',
+  'missing-in-file': '重新生成那天的账单时文件里没有这一笔，但它的一部分账户那天没有重新生成，先照原来计入',
+  'bill-day-missing': '原账单日的余额已不在余额管理里，无法确认是否已计入'
 });
 const KIND_SUMMARY = Object.freeze([
   ['reversed', '生成反向明细'],
@@ -37,6 +39,7 @@ const KIND_SUMMARY = Object.freeze([
   ['review', '需人工核对'],
   ['reversal-missing', '反向明细未带上'],
   ['reversal-deferred', '等待冲销'],
+  ['handled-billed', '已标记处理、仍照原来计入'],
   ['already-billed', '已在之前的日期计入、未重复出账'],
   ['merged', '同批文件重复、只计入一次']
 ]);
@@ -91,7 +94,8 @@ function describeOutcome(notice) {
     case 'excluded': return `状态为${finalText}，未计入账单，只留底`;
     case 'void': return '重新生成的账单里没有这一笔，记录作废';
     case 'reversal-missing': return `反向明细应计入 ${notice.reversalDate}，本次文件没有该账户，未带上`;
-    case 'reversal-deferred': return `已变为${finalText}，但本批账单不晚于原账单日，等之后的账单再冲销`;
+    case 'handled-billed': return `已变为${finalText}；这一笔已标记处理，重新生成 ${notice.billDate} 的账单时仍照原来计入`;
+    case 'reversal-deferred': return `已变为${finalText}，但本批账单不晚于原账单日，或冲销日的余额已生成、本批没有那天的明细，等之后的账单再冲销`;
     case 'already-billed': return `已在 ${notice.billDate} 的账单计入，文件里的这一行不重复出账`;
     case 'merged': return '同批另一份文件里有同一笔，只计入一次';
     case 'review': return `需人工核对：${REVIEW_TEXT[notice.reviewReason] || '与记录不一致'}`
@@ -121,16 +125,24 @@ function buildNoticeLines(plan) {
   return lines;
 }
 
-// 活动日志：每一笔都写（未计入、未重复出账的行不在记录页里，只能从这里查）；不写文件名、识别值与金额，账户号只留末 4 位，按文件序号与行号定位
+// 活动日志：每一笔、每一条去掉的行都写（未计入、未重复出账的行不在记录页里，只能从这里查）；不写文件名、识别值与金额，账户号只留末 4 位，
+//   按文件序号与行号定位
 function buildLogLines(plan, { fileLabel = '文件' } = {}) {
+  const positionOf = (item) => `第 ${item.fileIndex + 1} 个${fileLabel} 第 ${item.sourceRowNumber} 行`;
+  const accountOf = (item) => {
+    const currency = formatLoggedCurrency(item.currency);
+    return `账户号：${maskAccountNumber(item.merchantId)}${currency ? `（${currency}）` : ''}`;
+  };
   const lines = plan.notices.map((notice) => {
-    const currency = formatLoggedCurrency(notice.currency);
-    const position = Number.isInteger(notice.fileIndex) ? `第 ${notice.fileIndex + 1} 个${fileLabel} 第 ${notice.sourceRowNumber} 行` : '本批文件里没有';
+    const position = Number.isInteger(notice.fileIndex) ? positionOf(notice) : '本批文件里没有';
     const outcome = (KIND_SUMMARY.find(([kind]) => kind === notice.kind) || [])[1] || notice.kind;
-    return `模板编号 ${notice.templateId}，${position}，账户号：${maskAccountNumber(notice.merchantId)}${currency ? `（${currency}）` : ''}，`
+    return `模板编号 ${notice.templateId}，${position}，${accountOf(notice)}，`
       + `账单日期：${notice.billDate}，${outcome}${notice.reversalDate ? `（冲销日 ${notice.reversalDate}）` : ''}`
       + `${notice.reviewReason ? `：${REVIEW_TEXT[notice.reviewReason] || notice.reviewReason}` : ''}${notice.omitted ? '，该行未计入本次账单' : ''}`;
   });
+  plan.traces.forEach((item) => lines.push(
+    `${positionOf(item)}，${accountOf(item)}，账单日期：${item.billDate}，同一笔已由记录或同批另一行处理，该行未计入本次账单`
+  ));
   plan.unmatched.forEach((item) => lines.push(`第 ${item.fileIndex + 1} 个${fileLabel}：${item.count} 行的状态不在判定规则里，按普通账单处理`));
   return lines;
 }
@@ -151,7 +163,9 @@ function buildAutomationSummary({ notices, outstanding, unmatched = [] }) {
   const review = outstanding.filter((record) => record.reviewReason);
   const parts = [];
   if (pending.length) {
-    parts.push(`${pending.length} 笔仍为过渡态（账单日期 ${listText(uniqueSorted(pending.map((record) => record.billDate)))}），已照常计入账单，等待终态`);
+    const deferred = notices.filter((notice) => notice.kind === 'reversal-deferred').length;
+    parts.push(`${pending.length} 笔${deferred ? '未消除' : '仍为过渡态'}（账单日期 ${listText(uniqueSorted(pending.map((record) => record.billDate)))}），已照常计入账单，`
+      + (deferred ? `其中 ${deferred} 笔已变为取消类终态、等之后的账单再冲销` : '等待终态'));
   }
   if (review.length) {
     const reasons = uniqueSorted(review.map((record) => REVIEW_TEXT[record.reviewReason] || '与记录不一致'));
@@ -201,16 +215,24 @@ function planIdentityUpdates({ records, config, featureFilters = [] }) {
   return updates;
 }
 
-function createStatementPendingBills({ getRepository, getTemplateName, createBalanceLookup, appendActivityLogEntry, randomUUID }) {
+// listSiblingTemplateIds(templateId)：同一渠道的全部子模板编号；不属于渠道的返回空
+function createStatementPendingBills({ getRepository, getTemplateName, listSiblingTemplateIds, createBalanceLookup, appendActivityLogEntry, randomUUID }) {
   // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope
   function plan(entries, keptEntries, { batchEndDate = '' } = {}) {
     if (!hasPendingBill(entries)) return null;
     const repository = getRepository();
-    const templateIds = entries.map(resolvePendingBillTemplateId);
+    // 同一渠道的账单一起生成：没有参与本批的子模板，它已生成的反向明细在重做冲销日时也要带上
+    const siblingTemplateIds = new Map();
+    entries.forEach((entry) => {
+      const scope = String(entry && entry.scope !== undefined ? entry.scope : '');
+      siblingTemplateIds.set(scope, (siblingTemplateIds.get(scope) || []).concat(listSiblingTemplateIds(resolvePendingBillTemplateId(entry))));
+    });
+    const templateIds = entries.map(resolvePendingBillTemplateId).concat(...siblingTemplateIds.values());
     const result = planPendingBills({
       entries,
       keptEntries,
       records: repository.listByTemplates(templateIds),
+      siblingTemplateIds,
       hasBalance: createBalanceLookup(),
       batchEndDate
     });
@@ -230,7 +252,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, createBal
   function commit(result, { fileLabel, automation = false } = {}) {
     const { notices, mutations, templateIds } = result;
     const summary = summarizeNotices(notices);
-    if (notices.length || result.unmatched.length) {
+    if (notices.length || result.unmatched.length || result.traces.length) {
       const logged = appendActivityLogEntry({
         level: notices.some((notice) => ATTENTION_KINDS.has(notice.kind)) ? 'warning' : 'info',
         message: `${automation ? 'Billflow 任务：' : ''}生成账单前处理「${PENDING_BILL_LABEL}」，是否生成以随后的记录为准`,
@@ -245,25 +267,32 @@ function createStatementPendingBills({ getRepository, getTemplateName, createBal
         { batchId: randomUUID() }
       )
       : [];
-    return {
-      summary,
-      lines: buildNoticeLines(result),
-      automation: buildAutomationSummary({ notices, outstanding: repository.listOpen(templateIds), unmatched: result.unmatched }),
-      logLines: buildLogLines(result, { fileLabel }),
-      // 本次没有生成成功：撤回这次写入的记录。撤回失败不掩盖原错误，下次导入会按账单重新推导
-      rollback() {
-        if (!before.length) return;
-        try {
-          repository.restore(before);
-        } catch (error) {
-          appendActivityLogEntry({
-            level: 'error',
-            message: `生成失败后撤回「${PENDING_BILL_LABEL}」的记录未成功，请在【Pending账单记录】中核对`,
-            details: [String(error && error.message || error)]
-          });
-        }
+    // 本次没有生成成功：撤回这次写入的记录。撤回失败不掩盖原错误，下次导入会按账单重新推导
+    const rollback = () => {
+      if (!before.length) return;
+      try {
+        repository.restore(before);
+      } catch (error) {
+        appendActivityLogEntry({
+          level: 'error',
+          message: `生成失败后撤回「${PENDING_BILL_LABEL}」的记录未成功，请在【Pending账单记录】中核对`,
+          details: [String(error && error.message || error)]
+        });
       }
     };
+    try {
+      return {
+        summary,
+        lines: buildNoticeLines(result),
+        automation: buildAutomationSummary({ notices, outstanding: repository.listOpen(templateIds), unmatched: result.unmatched }),
+        logLines: buildLogLines(result, { fileLabel }),
+        rollback
+      };
+    } catch (error) {
+      // 记录已写入、调用方还没有拿到撤回函数
+      rollback();
+      throw error;
+    }
   }
 
   // 界面导入的结果带上处理说明；失败时撤回记录

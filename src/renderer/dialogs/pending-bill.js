@@ -483,6 +483,8 @@
           showLines(overlay, ['请把日期填完整；要导出全部日期的记录，请点【清空】']);
           return;
         }
+        // 刚输入、还没有生效的查询先生效，导出的就是输入框里写的范围
+        applyFilter();
         run(async () => {
           const result = await api.exportRecords(filter());
           if (result && result.status === 'cancelled') return '';
