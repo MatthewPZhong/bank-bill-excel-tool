@@ -125,6 +125,28 @@ test('改识别字段后用保存的原始明细重算；缺字段或特征值�
   assert.deepEqual(resolveIdentityPartsFromSource(source, { identityFields: [numberRef] }, [NUMBER_FEATURE]), ['TX1']);
 });
 
+// backlog B355：按位置截取的特征值没有长度等三项条件，只有起始位
+const partialFeature = (id, name, sourceField, partialStart) => feature(id, name, sourceField, { separator: 'partial', length: null, partialStart });
+
+test('「取筛选字段的部分值作为特征值」作识别字段与判定条件：前缀随状态变时仍认定为同一笔，不足起始位时没有识别值', () => {
+  const featureFilters = [partialFeature('f-no', '流水编号', '摘要', 5), partialFeature('f-st', '状态值', '状态', 4)];
+  const byPartial = validatePendingBillConfig(config({
+    identityFields: [numberRef],
+    rules: { pending: rule(statusRef, 'PEND'), clear: rule(statusRef, 'PAID'), reverse: rule(statusRef, 'CNCL') }
+  }), { headers: HEADERS, featureFilters });
+  const { classify } = compilePendingBillConfig(byPartial, { sourceIndexByField: indexOf(), featureFilters });
+  const result = (values) => { const { state, parts, stateText } = classify(rowOf(values)); return [state, parts, stateText]; };
+  assert.deepEqual(result({ 摘要: 'PND-TX5', 状态: 'ST PEND' }), ['pending', ['TX5'], 'PEND']);
+  assert.deepEqual(result({ 摘要: 'CXL-TX5', 状态: 'ST CNCL' }), ['reverse', ['TX5'], 'CNCL']);
+  assert.deepEqual(result({ 摘要: ' FIN-TX5 ', 状态: 'ST PAID' }), ['clear', ['TX5'], 'PAID']);
+  assert.equal(buildPendingBillIdentityKey(result({ 摘要: 'PND-', 状态: 'ST PEND' })[1]), '');
+  assert.deepEqual(resolveIdentityPartsFromSource({ 摘要: 'PND-TX5' }, byPartial, featureFilters), ['TX5']);
+  // 截取的位置不同也算同一个源字段，仍不能同时作识别字段与判定条件
+  invalid({ ...byPartial, identityFields: [numberRef] }, /用到同一个源字段「状态」/, {
+    headers: HEADERS, featureFilters: [partialFeature('f-no', '流水编号', '状态', 1), featureFilters[1]]
+  });
+});
+
 test('来源用到 Pending字段的输出列：直接映射、拼接、逻辑取值、特征值；账户、金额、日期列除外', () => {
   const targets = collectPendingBillTargets({
     config: config(),
@@ -199,6 +221,10 @@ test('文本型 .xls：识别值与存下的明细取单元格原文，00123 与
     extension: '.xls', separator: '\t', config: config({ identityFields: [numberRef] }), overrides: { featureFilters: [feature('f-no', '流水编号', '流水号', { length: 5 })] }
   });
   assert.deepEqual(byFeature.rowMetas[0].pendingBill.parts, ['00123']);
+  const byPartial = mapFile(t, [['20261218', 'A1', 'USD', '100', '', '00123', 'pending', '货款']], {
+    extension: '.xls', separator: '\t', config: config({ identityFields: [numberRef] }), overrides: { featureFilters: [partialFeature('f-no', '流水编号', '流水号', 2)] }
+  });
+  assert.deepEqual(byPartial.rowMetas[0].pendingBill.parts, ['0123']);
 });
 
 test('原生 .xlsx：识别字段是公式或错误值时标为无法核对，这些列不存进明细；="…" 写死的文本照常；映射结果不变', (t) => {

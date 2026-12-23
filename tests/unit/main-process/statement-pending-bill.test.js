@@ -9,6 +9,7 @@ const {
 } = require('../../../src/main-process/statement-pending-bill');
 const { EXPORT_HEADERS, createStatementPendingBillRecords } = require('../../../src/main-process/statement-pending-bill-records');
 const { mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
+const { buildLogicValueFeatureCandidate } = require('../../../src/backend/file-service/logic-value');
 const { splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
 
 const ACCOUNT = '6222020000001234';
@@ -88,6 +89,23 @@ test('改识别字段：重算每条记录；算不出、为空或重复时拒�
   rejected([records[0], stored(2, { 流水号: 'B', 参考号: '' })], ['参考号']);
   rejected([records[0], stored(2, { 流水号: 'B' })], ['参考号']);
   assert.deepEqual(planIdentityUpdates({ records, config: null }), []);
+});
+
+test('识别字段用部分值特征值：改起始位时按保存的原始明细重算，截到相同或取不到值时拒绝保存', () => {
+  const byPartial = { ...CONFIG, identityFields: [buildLogicValueFeatureCandidate('1')] };
+  const filters = (partialStart) => [{
+    id: '1', name: '流水尾段', sourceField: '流水号', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart
+  }];
+  const records = ['PND-A1', 'PND-B1'].map((number, index) => ({
+    id: index + 1, identityKey: JSON.stringify([number.slice(4)]), merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-18', pendingSource: { 流水号: number }
+  }));
+  assert.deepEqual(planIdentityUpdates({ records, config: byPartial, featureFilters: filters(5) }), []);
+  assert.deepEqual(planIdentityUpdates({ records, config: byPartial, featureFilters: filters(4) }),
+    [{ id: 1, identityKey: '["-A1"]', identityLabel: '-A1' }, { id: 2, identityKey: '["-B1"]', identityLabel: '-B1' }]);
+  const rejected = (partialStart, count) => assert.throws(() => planIdentityUpdates({ records, config: byPartial, featureFilters: filters(partialStart) }),
+    (error) => error.code === 'PENDING_BILL_IDENTITY_CONFLICT' && error.message.includes(`已有的 ${count} 笔记录`));
+  rejected(6, 1);
+  rejected(7, 2);
 });
 
 function createPendingBills({ logged = true, listOpen = () => [openRecord()] } = {}) {

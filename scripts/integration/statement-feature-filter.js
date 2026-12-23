@@ -214,8 +214,10 @@ function createMain(database, constantOverrides = {}) {
     'isCurrencyOnlyMerchantMapping',
     // 导入处理器（loadBundleImporter）用到的 main.js 函数
     'collectReferencedFeatureFilterIds', 'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes', 'findConflictingTemplateByHeaders',
-    'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig', 'buildCompatibleBigAccounts', 'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'extractFixedMappingValue'
+    'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig', 'buildCompatibleBigAccounts', 'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'extractFixedMappingValue',
+    'planPendingBillIdentityUpdates'
   ], {
+    planIdentityUpdates: require('../../src/main-process/statement-pending-bill').planIdentityUpdates,
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
     ...constantOverrides,
@@ -283,6 +285,7 @@ function loadBundleImporter(database, main, bundlePath) {
     ...TEMPLATE_TYPE_DEPS,
     ...main,
     createBundleSharedLocationPlan: require('../../src/main-process/template-bundle-shared-locations').createBundleSharedLocationPlan,
+    collectPendingBillFeatureIds: require('../../src/backend/file-service/pending-bill').collectPendingBillFeatureIds,
     database,
     normalizeCell,
     normalizeFeatureFilterList,

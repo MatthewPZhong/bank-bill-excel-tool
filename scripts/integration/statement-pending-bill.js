@@ -5,7 +5,8 @@
 //   ① 需求的三天例子：过渡态照常出账并记录 → 旧日期去掉 → 变成取消类终态时生成反向明细并计入当天余额；连续导入结果不变
 //   ② 冲销日不固定：n+2、n+3 才变，隔几天一次补做；冲销日没有其他交易
 //   ③ 变成「仅消除」的终态；首次出现就是取消类终态；拆不出的情形（金额变了、识别值为空或重复、命中多类规则）
-//   ④ 反向明细里来源用到 Pending字段的列取终态的值（直接映射、拼接、特征值），重做冲销日、原账单日后仍对得上
+//   ④ 反向明细里来源用到 Pending字段的列取终态的值（直接映射、拼接、特征值），重做冲销日、原账单日后仍对得上；
+//     「取筛选字段的部分值作为特征值」作识别字段与判定条件
 //   ⑤ 导入路径：按文件名映射（多模板）、选大账号后、补录余额后重新生成；与重复账单过滤一起用
 //   ⑥ 生成失败、记录写不进日志：记录撤回，余额不变
 //   ⑦ 保存映射的校验、改识别字段后重算、模板包往返、记录页的查询 / 查看 / 导出 / 标记已处理
@@ -230,6 +231,30 @@ function parent() {
     step('h2', '辛', [writeSource('辛', [...h1('ST CNCL'), row(D2, 'B1', 40, '', 'ST PAID')])]);
     // 撤掉两天的余额后整体重做：原账单日照旧输出原账单，冲销日仍带反向明细
     step('h3', '辛', [writeSource('辛', [...h1('ST CNCL'), row(D2, 'B1', 40, '', 'ST PAID')])], { dropSeeds: [D1, D2] });
+    // 部分值特征值：摘要前缀随状态变（PND- → CXL-），从第 5 位截取后是同一笔；状态从第 4 位截取作判定条件
+    define('心', {
+      featureFilters: [
+        { id: '1', name: '状态尾段', sourceField: '状态', separator: 'partial', partialStart: 4 },
+        { id: '2', name: '摘要尾段', sourceField: '摘要', separator: 'partial', partialStart: 5 }
+      ],
+      config: {
+        identityFields: [buildLogicValueFeatureCandidate('2')],
+        rules: {
+          pending: rule(buildLogicValueFeatureCandidate('1'), 'PEND'),
+          clear: rule(buildLogicValueFeatureCandidate('1'), 'PAID'),
+          reverse: rule(buildLogicValueFeatureCandidate('1'), 'CNCL')
+        }
+      },
+      extra: [map('Payment Detail', '字段筛选特征值', ['1']), map('CustomerRef', '摘要')]
+    });
+    seed('心');
+    const partialDay1 = (status, note) => [row(D1, 'A1', 100, '', 'ST PAID', { note: 'FIN-T1' }), row(D1, 'A5', '', 7, status, { note })];
+    const partialDay2 = [...partialDay1('ST CNCL', 'CXL-T5'), row(D2, 'B1', 40, '', 'ST PAID', { note: 'FIN-T9' })];
+    step('w1', '心', [writeSource('心', partialDay1('ST PEND', 'PND-T5'))]);
+    step('w2', '心', [writeSource('心', partialDay2)]);
+    step('w2again', '心', [writeSource('心', partialDay2)]);
+    // 不足起始位：识别值为空，不生成
+    step('w3', '心', [writeSource('心', [...partialDay2, row(D3, 'C1', 5, '', 'ST PEND', { note: 'PND' })])]);
     // 冲销日该账户没有其他交易（另一个账户有）：只用这笔反向明细算出余额
     define('壬');
     seed('壬');
@@ -464,6 +489,19 @@ function parent() {
     equal(detail('h3').map((item) => [item.date, item.id, item.credit, item.debit, item.state].join(' ')).sort(),
       [`${D1} A1 100 0 ST PAID`, `${D1} A5 0 7 ST PEND`, `${D2} A5 7 0 ST CNCL`, `${D2} B1 40 0 ST PAID`], '④ 两天一起重做：原账单与反向明细都在，状态各是当时的值');
     equal([seeds('h3', '辛'), records('h3', '辛').length], [[[D0, 1000], [D1, 1093], [D2, 1140]], 1], '④ 两天一起重做：余额不变');
+
+    equal([amounts('w1'), records('w1', '心').map((item) => [item.identity_label, item.status])], [[['A1', 100, 0], ['A5', 0, 7]], [['T5', 'open']]],
+      '④ 部分值特征值：过渡态照常出账，识别值从起始位截取');
+    const partialReversal = detail('w2').find((item) => item.id === 'A5');
+    equal([amounts('w2'), partialReversal.feature, partialReversal.ref], [[['A5', 7, 0], ['B1', 40, 0]], 'CNCL', 'PND-T5'],
+      '④ 部分值特征值：摘要前缀变了仍认定为同一笔，生成反向明细');
+    const partialAfter = [[[D0, 1000], [D1, 1093], [D2, 1140]], [['T5', 'resolved', 'reversed', D2]]];
+    const partialState = (id) => [seeds(id, '心'), records(id, '心').map((item) => [item.identity_label, item.status, item.resolution, item.reversal_date])];
+    equal(partialState('w2'), partialAfter, '④ 部分值特征值：余额与记录');
+    equal([amounts('w2again'), ...partialState('w2again')], [amounts('w2'), ...partialAfter], '④ 部分值特征值：重复导入不再冲销');
+    equal([of('w3').result.status, of('w3').result.errorCode, ...partialState('w3')], ['error', 'PENDING_BILL_ROWS_INVALID', ...partialAfter],
+      '④ 部分值特征值：不足起始位时不生成，余额与记录不变');
+    check(/第 5 行：识别字段的值为空/.test(JSON.stringify(of('w3').result.detailLines)), '④ 部分值特征值：给出行号与原因', of('w3').result.detailLines);
 
     equal([amounts('i2'), seeds('i2', '壬').slice(-1)], [[REVERSAL, ['Z1', 8, 0]], [[D2, 1160]]], '② 冲销日该账户没有其他交易：只有反向明细也算出余额');
 

@@ -42,13 +42,6 @@
 - **关闭条件**：启动时核对上次未完成的批次并撤回，或把记录与余额的写入合成可恢复的一步，补强制退出用例
 - **目标版本**：未定
 
-### B355（P2 · 待核验）「存在Pending账单」合入 release 时要与 `feat/feature-value-partial` 合并，并支持「部分值」特征值
-
-- **来源**：v3.2.35 `feat/statement-pending-bill`（2026-12-22）。两个分支都从 v3.2.34 开工，都改了特征值管理页、`feature-filter.js` 与 `src/renderer/dialogs/configuration.js`
-- **影响**：合并时有文本冲突；识别字段与判定规则选了「部分值」特征值时，按哪种口径取值还没有定，取错会认不出同一笔（资金相关）
-- **关闭条件**：两个分支都合入后，用「部分值」特征值分别作识别字段与判定条件，补单测与 `scripts/integration/statement-pending-bill.js` 用例并通过
-- **目标版本**：v3.2.35（两者同版发布时）
-
 ### B354（P1 · 待核验）「存在Pending账单」没有用真实账单与 Windows 核对过（资金红线 · 须人工复核）
 
 - **来源**：v3.2.35 `feat/statement-pending-bill`，[spec](../changes/v3.2.35/feat/statement-pending-bill/spec.md) §7
@@ -2309,6 +2302,14 @@
 - **触发实施**：下次新增场景算法（C4 / C5 等新场景类）时一并加
 
 ## 已完成
+
+### B355（P2 · 待核验）「存在Pending账单」合入 release 时要与 `feat/feature-value-partial` 合并，并支持「部分值」特征值
+
+- **来源**：v3.2.35 `feat/statement-pending-bill`（2026-12-22）。两个分支都从 v3.2.34 开工，都改了特征值管理页、`feature-filter.js` 与 `src/renderer/dialogs/configuration.js`
+- **影响**：合并时有文本冲突；识别字段与判定规则选了「部分值」特征值时，按哪种口径取值还没有定，取错会认不出同一笔（资金相关）
+- **关闭条件**：两个分支都合入后，用「部分值」特征值分别作识别字段与判定条件，补单测与 `scripts/integration/statement-pending-bill.js` 用例并通过
+- **目标版本**：v3.2.35（两者同版发布时）
+- **关闭**：v3.2.35（2026-12-23，`release/v3.2.35`）。两个分支都已合入（`5f2ec2a4`、`76256feb`）。口径沿用两份 spec：作识别字段从单元格原文截取，作判定条件从读到的值截取，不足起始位的识别值为空、拒绝生成（[spec](../changes/v3.2.35/feat/statement-pending-bill/spec.md) §3.1）；业务代码不用改。补了单测（`pending-bill.test.js`、`statement-pending-bill.test.js`）与 `scripts/integration/statement-pending-bill.js` 用例并通过。真实账单仍在 B353、B354 跟踪
 
 ### B351（P1 · 待核验）release/v3.2.34 集成后的 Codex 审查第 3 轮（约定的最后一轮）的 4 个 P1（资金红线）
 
