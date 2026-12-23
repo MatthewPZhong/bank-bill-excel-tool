@@ -4088,6 +4088,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { seq: 2, accountLabel: 'ACC1（USD）', billDate: '2026-11-02', rows: [{ fileName: 'a.xlsx', sourceRowNumber: 6, kept: true }, { fileName: 'b.xlsx', sourceRowNumber: 2, kept: false }] }
     ]
   };
+  // 怎样算重复、【取消】的作用收进标题 Tips；组数、去除行数与【确认】的后果随数据变化且影响明细和余额，常驻页面
+  const REVIEW_TIPS = '所有字段的值都相同，且账户号、账期相同的账单行，算作一组重复。点击【取消】返回主页面，不生成账单。';
   async function openReview(review = REVIEW, layoutOptions = null) {
     await setup(layoutOptions);
     await js(`cfg.api.files.importFile=payload=>cfg.invoke('importFile',[payload],{status:'success',message:'明细账单可导出；已去除重复账单行 2 行'});
@@ -4098,17 +4100,16 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('重复账单提醒：按组列出文件、行号、账户号、账期与保留/去除；【确认】按导入通道续跑，【取消】清除待确认不生成', async () => {
     await openReview();
-    assert.deepEqual(await js(`({title:cfg.review.querySelector('.dialog-title').textContent,
-      rows:[...cfg.review.querySelectorAll('tbody tr')].map(row=>[...row.cells].map(cell=>cell.textContent.trim())),
+    assert.deepEqual(await titleTips('.duplicate-rows-review-rule'), { title: '重复账单提醒', hidden: false, mark: 'Tips', bubble: REVIEW_TIPS, bodyHint: false });
+    assert.deepEqual(await js(`({rows:[...cfg.review.querySelectorAll('tbody tr')].map(row=>[...row.cells].map(cell=>cell.textContent.trim())),
       actions:[...cfg.review.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim()),
       summary:cfg.review.querySelector('.duplicate-rows-review-summary').textContent})`), {
-      title: '重复账单提醒',
       rows: [
         ['#1', 'a.xlsx', '2', 'ACC1（USD）', '2026-11-01', '保留'], ['a.xlsx', '4', '去除'],
         ['#2', 'a.xlsx', '6', 'ACC1（USD）', '2026-11-02', '保留'], ['b.xlsx', '2', '去除']
       ],
       actions: ['确认', '取消'],
-      summary: '以下账单行所有字段的值都相同，且账户号、账期相同，共 2 组。点击【确认】后每组只保留第一行（标为「保留」），其余 2 行不参与生成原始账单加工表与网银账单；点击【取消】返回主页面，不生成账单。'
+      summary: '共 2 组重复。点击【确认】后每组只保留第一行，其余 2 行不参与生成原始账单加工表与网银账单。'
     });
     await js(`cfg.review.querySelector('[data-action=confirm]').click();`); await tick();
     assert.deepEqual(await js(`cfg.calls.filter(call=>['importFile','complete','cancelReview'].includes(call.name)).map(call=>[call.name,call.args[0]])`),
@@ -4239,6 +4240,42 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         noHorizontalOverflow:wrapper.scrollWidth<=wrapper.clientWidth};})()`);
     assert.deepEqual(geometry, { visible: true, cardInViewport: true, tableScrolls: true, confirmLeftOfCancel: true, actionsBottomRight: true, noHorizontalOverflow: true });
     await layout.evidence(`duplicate-rows-review-${theme}`, { geometry });
+  });
+
+  for (const [name, width, height, zoom] of [['default', 1240, 860, 1], ['minimum', 1080, 760, 1], ['minimum-zoomed', 1080, 760, 1.5]]) {
+    await test(`重复账单提醒布局（${name}）：超出显示上限时说明与清单和标题左对齐、右侧留边，按钮完整可见，表格仍可查看`, async () => {
+      const groups = Array.from({ length: 30 }, (_value, index) => ({ seq: index + 1, accountLabel: '6222000000000001（USD）', billDate: '2026-11-01',
+        rows: [{ fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 2 + index, kept: true }, { fileName: 'SCB-GB-11月（副本）.xlsx', sourceRowNumber: 2 + index, kept: false }] }));
+      const review = { ...REVIEW, groups, totalGroups: 1234, totalRowCount: 6912, droppedRowCount: 5678, truncated: true,
+        dropPlanLines: Array.from({ length: 12 }, (_value, index) => `第 ${index + 1} 个文件 SCB-GB-11月（副本${index}）.xlsx：第 ${Array.from({ length: 40 }, (_v, row) => 2 + row * 3).join('、')} 行（40 行）`) };
+      for (const font of ['default', 'windows']) {
+        await openReview(review, { width, height, theme: 'light', zoom });
+        if (font === 'windows') await layout.useWindowsFont();
+        await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
+        const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),card=cfg.review.querySelector('.modal-card'),find=selector=>card.querySelector(selector);
+          const lines=element=>{const range=document.createRange();range.selectNodeContents(element);return [...range.getClientRects()].filter(box=>box.width>1);};
+          const title=lines(find('.dialog-title'))[0].left,right=rect(card).right-24,body=rect(find('.dialog-body')),wrapper=rect(find('.duplicate-rows-review-table-wrapper'));
+          const misplaced=['.duplicate-rows-review-summary','.duplicate-rows-review-truncated','.duplicate-rows-review-drop-plan'].filter(selector=>lines(find(selector)).some(box=>box.left<title-1||box.right>right));
+          const summary=lines(find('.duplicate-rows-review-summary'));
+          return {misplaced,summaryLines:new Set(summary.map(box=>Math.round(box.bottom))).size,
+            summaryClearOfHeader:summary[0].top-rect(find('.dialog-header')).bottom>=8,
+            buttonsVisible:[...card.querySelectorAll('.dialog-actions button')].every(button=>rect(button).bottom<=rect(card).bottom-8),
+            cardInViewport:rect(card).top>=0&&rect(card).bottom<=innerHeight,tableUsable:Math.min(wrapper.bottom,body.bottom)-wrapper.top>=100,
+            tableInset:find('.duplicate-rows-review-table-wrapper').scrollWidth<=find('.duplicate-rows-review-table-wrapper').clientWidth};})()`);
+        await layout.evidence(`duplicate-rows-review-truncated-${name}-${font}`, { geometry });
+        assert.deepEqual(geometry, { misplaced: [], summaryLines: zoom === 1 ? 1 : 2, summaryClearOfHeader: true, buttonsVisible: true, cardInViewport: true, tableUsable: true, tableInset: true }, font);
+      }
+    });
+  }
+
+  await test('重复账单提醒：真实悬停标题 Tips 时说明完整显示，不被卡片裁切', async () => {
+    const tipsCheck = require('../tips-check')({ js, assert, layout });
+    for (const theme of ['light', 'dark']) {
+      await openReview({ ...REVIEW, groups: REVIEW.groups.slice(0, 1), totalGroups: 1, droppedRowCount: 1 }, { width: 1080, height: 760, theme, zoom: 1 });
+      await layout.useWindowsFont();
+      await js('new Promise(resolve=>setTimeout(resolve,400))');
+      await tipsCheck.checkTitleTips('cfg.review', '重复账单提醒', REVIEW_TIPS, { evidence: `duplicate-rows-review-tips-${theme}` });
+    }
   });
 
   // v3.2.21 模板日期格式：「个性化映射设置」第一行「日期格式」勾选框，不勾选 = auto；勾选即弹出【日期格式】选日在前 / 月在前，
