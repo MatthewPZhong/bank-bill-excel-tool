@@ -5,8 +5,12 @@ const assert = require('node:assert/strict');
 
 const { FileValidationError } = require('../../../../src/backend/file-service/common');
 const {
+  FEATURE_FILTER_PARTIAL_SEPARATOR,
+  FEATURE_FILTER_PARTIAL_START_MAX,
+  FEATURE_FILTER_SEPARATOR_LABELS,
   buildFeatureFilterToken,
   collectFeatureFilterIds,
+  describeFeatureFilterRule,
   extractFeatureValue,
   getFeatureFilterRef,
   normalizeFeatureFilterList,
@@ -123,6 +127,76 @@ test('样例须符合条件且不能含所选分隔符', () => {
 test('未传表头时不校验源字段存在', () => {
   const normalized = normalizeFeatureFilterRule({ sourceField: '任意列', separator: 'comma', digitsOnly: true });
   assert.equal(normalized.sourceField, '任意列');
+});
+
+// ==================== v3.2.35 部分值：从左往右第 N 位取到末尾 ====================
+
+const partialRule = (partialStart, overrides = {}) => rule({ separator: 'partial', partialStart, ...overrides });
+
+test('部分值：含第 N 位取到末尾，不拆段；取值前后各去一次首尾空格', () => {
+  assert.equal(extractFeatureValue('FT24123456', partialRule(3)), '24123456');
+  assert.equal(extractFeatureValue('FT24123456', partialRule(1)), 'FT24123456');
+  assert.equal(extractFeatureValue('FT24123456', partialRule(10)), '6');
+  assert.equal(extractFeatureValue('PAY/FT-24 备注_$', partialRule(5)), 'FT-24 备注_$', '分隔符原样保留');
+  assert.equal(extractFeatureValue('  FT24123456  ', partialRule(3)), '24123456', '先去首尾空格再数位');
+  assert.equal(extractFeatureValue('AB  1234', partialRule(3)), '1234', '截取后再去首尾空格');
+});
+
+test('部分值：中文、emoji 各算一位；数值按读入的值截取；不足 N 位、空单元格为空', () => {
+  assert.equal(extractFeatureValue('付款单123456', partialRule(4)), '123456');
+  assert.equal(extractFeatureValue('😀😀AB', partialRule(3)), 'AB');
+  assert.equal(extractFeatureValue(123456, partialRule(3)), '3456');
+  for (const value of ['AB', '', '   ', null, undefined]) assert.equal(extractFeatureValue(value, partialRule(3)), '', JSON.stringify(value));
+});
+
+test('部分值：规则只存起始位与样例，三项条件一律清空；起始位文本转成整数', () => {
+  assert.deepEqual(partialRule('5', { length: 10, letterPrefixCount: 2, digitsOnly: true, sample: ' XXXXABC ' }), {
+    sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'XXXXABC', partialStart: 5
+  });
+  assert.equal(partialRule(200).partialStart, 200);
+  assert.equal(partialRule(3, { sample: 'ABC' }).sample, 'ABC', '样例刚好 N 位');
+});
+
+test('部分值：起始位须为 1–200 的整数；样例不足 N 位、筛选字段不在表头时拒绝', () => {
+  for (const start of [undefined, null, '', '  ', true, [3], {}]) assertRuleError({ separator: 'partial', partialStart: start }, /请填写选取的起始位/);
+  for (const start of [0, 201, -1, 1.5, '0', '1.5', '3a', '1e2', '+3', NaN]) {
+    assertRuleError({ separator: 'partial', partialStart: start }, /起始位须为 1–200 的整数/);
+  }
+  assertRuleError({ separator: 'partial', partialStart: 3, sample: 'AB' }, /输入特征值「AB」不足 3 位，取不到特征值/);
+  assertRuleError({ separator: 'partial', partialStart: 3, sourceField: '备注' }, /筛选字段不存在：备注/);
+});
+
+// 线下调拨单【导入模板配置】按规整前后完全相等核对：拆分模式多出一个键，v3.2.33 / v3.2.34 导出的文件就导不进来。
+test('只有部分值模式的规则带 partialStart；拆分模式忽略传入的起始位', () => {
+  for (const separator of Object.keys(FEATURE_FILTER_SEPARATOR_LABELS).filter((key) => key !== 'partial')) {
+    assert.deepEqual(Object.keys(rule({ separator, length: 6, partialStart: 3 })),
+      ['sourceField', 'separator', 'length', 'letterPrefixCount', 'digitsOnly', 'sample'], `分隔符 ${separator || '不拆分'}`);
+  }
+});
+
+test('部分值：特征值列表保存、改起始位、读取生效规则与描述', () => {
+  const [saved] = normalizeFeatureFilterList([{ name: '尾号', sourceField: '附言', separator: 'partial', partialStart: '3', sample: '' }], { headers: HEADERS });
+  assert.deepEqual(saved, { id: '1', name: '尾号', sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 3 });
+  assert.deepEqual(normalizeFeatureFilterList([saved], { headers: HEADERS, knownIds: new Set(['1']) }), [saved], '再规整一遍不变');
+  // 只改起始位也算改了条件：筛选字段已不在表头时照常拦下
+  const stale = { ...saved, sourceField: '备注' };
+  const options = { headers: HEADERS, knownIds: new Set(['1']), preserved: [stale] };
+  assert.deepEqual(normalizeFeatureFilterList([stale], options), [stale]);
+  assertFeatureError(() => normalizeFeatureFilterList([{ ...stale, partialStart: 4 }], options), /特征值「尾号」：筛选字段不存在：备注/);
+  const resolved = resolveUsedFeatureFilters([saved], [{ templateField: 'Remark', ref: '1' }], { headers: HEADERS })['1'];
+  assert.equal(extractFeatureValue('FT24123456', resolved), '24123456');
+  assert.equal(describeFeatureFilterRule(resolved), '源字段「附言」，取第 3 位开始往后的值');
+});
+
+test('部分值的分隔符键与起始位上限：网银账单、退款订单回填、平盘订单销账处理三处一致', () => {
+  const { REFUND_BACKFILL_FIELD_MAP } = require('../../../../src/constants/refund-backfill-fields');
+  const position = require('../../../../src/backend/position-recon/match-rules');
+  assert.equal(FEATURE_FILTER_PARTIAL_SEPARATOR, 'partial');
+  assert.deepEqual([REFUND_BACKFILL_FIELD_MAP.featureValue.partialSeparator, position.PARTIAL_SEPARATOR],
+    [FEATURE_FILTER_PARTIAL_SEPARATOR, FEATURE_FILTER_PARTIAL_SEPARATOR]);
+  assert.deepEqual([REFUND_BACKFILL_FIELD_MAP.featureValue.partialStartMax, position.PARTIAL_START_MAX],
+    [FEATURE_FILTER_PARTIAL_START_MAX, FEATURE_FILTER_PARTIAL_START_MAX]);
+  assert.equal(FEATURE_FILTER_SEPARATOR_LABELS.partial, '取筛选字段的部分值作为特征值');
 });
 
 // ==================== v3.2.18 多特征值 ====================

@@ -13,6 +13,8 @@
 //      主映射残留该值但不生效时不要求选特征值、不记未命中
 //   ⑦ BillDate 取该值时，所选特征值源列里的“合计”标签仍按合计行跳过，合计金额不作为交易导出（资金红线回归）
 //   ⑧ v3.2.22 新增分隔符 - _ $：保存 → 读回保留键名 → 生成按所选分隔符取值 → 回读导出明细
+//   ⑨ v3.2.35 部分值（从左往右第 N 位取到末尾）：保存 → 读回带起始位 → 直接映射、逻辑取值候补、拆分映射按位截取；
+//      不足 N 位留空并提示（逻辑取值取下一个候补）；回读导出明细；模板包导出再导入一致，起始位无效的包被拒；其他特征值不带起始位
 //   UI 由 renderer lifecycle 覆盖；本脚本验证数据与文件在整条链路上的结果。
 //
 // 用法：node scripts/integration/statement-feature-filter.js
@@ -741,6 +743,98 @@ function verifyNewSeparators(dir, { database, main }) {
   );
 }
 
+// ⑨ v3.2.35 部分值：直接映射、逻辑取值候补、拆分映射、模板包
+function verifyPartialValue(dir, { database, main }) {
+  const LOGIC = CONSTANTS.LOGIC_VALUE_MAPPING_FIELD;
+  const template = database.upsertTemplate({ name: 'BANKG-部分值', sourceFileName: 'g.xlsx', headers: HEADERS });
+  const saved = saveFeatureFilters(main, database, template.id, [
+    { name: '尾号', sourceField: '附言', separator: 'partial', partialStart: '3', sample: 'FT24123456' },
+    { name: '流水号', ...SERIAL_RULE }
+  ]);
+  const expectedPartial = { id: '1', name: '尾号', sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'FT24123456', partialStart: 3 };
+  assertEq(saved, [expectedPartial, { id: '2', name: '流水号', ...NORMALIZED_SERIAL }], '⑨ 部分值只存起始位与样例；其他特征值不带起始位');
+  assertEq(database.getTemplate(template.id).featureFilters, saved, '⑨ 保存后读回一致');
+  assertThrows(() => main.validateFeatureFiltersPayload(saved.concat([{ name: '坏', sourceField: '附言', separator: 'partial', partialStart: '201' }]), database.getTemplate(template.id)),
+    /特征值「坏」：起始位须为 1–200 的整数/, '⑨ 起始位越界：保存被拒');
+
+  const mappings = mappingsFor({ Remark: { feature: '1' }, Reference: LOGIC })
+    .map((item) => (item.templateField === 'Reference' ? { ...item, mappedFields: [buildLogicValueFeatureCandidate('1'), '账号'] } : item));
+  const saveMappings = (rows) => {
+    const validated = main.validateTemplateConfiguration({
+      template, mappings: rows, enumValues: ENUM_VALUES, featureFilters: database.getTemplate(template.id).featureFilters
+    });
+    database.saveMappings(template.id, validated.mappings, [], [], undefined, null, {});
+  };
+  saveMappings(mappings);
+  const sourcePath = path.join(dir, 'source-g.xlsx');
+  writeSource(sourcePath, [
+    ['2026-11-01', ' FT24123456 / 货款 ', 'USD', '100', '', 'ACC1'],
+    ['2026-11-02', 'FT', 'USD', '', '30', 'ACC1'],
+    ['2026-11-03', '付款00123', 'USD', '5', '', 'ACC1'],
+    ['2026-11-04', 'X', 'USD', '', '', 'ACC1']
+  ]);
+  const detailRows = generate(main, database, template.id, sourcePath);
+  const expected = [['24123456 / 货款', '24123456 / 货款'], ['', 'ACC1'], ['00123', '00123']];
+  assertEq(pickColumns(detailRows, ['Remark', 'Reference']), [...expected, ['', 'ACC1']],
+    '⑨ 第 3 位取到末尾（先去首尾空格、含分隔符、前导零不丢）；不足 3 位留空，逻辑取值取下一个候补');
+  assertEq(
+    detailRows.issues.filter((issue) => issue.type === 'feature-value-unmatched').map((issue) => [issue.rowNumber, issue.misses.map((miss) => [miss.featureName, miss.sourceField, miss.rawValue])]),
+    [[3, [['尾号', '附言', 'FT']]]],
+    '⑨ 不足 N 位沿用未筛出提示，收支均空的行不提示'
+  );
+  const outputPath = path.join(dir, 'detail-g.xlsx');
+  writeWorkbookRows({ rows: buildDetailExportRows(detailRows), outputFilePath: outputPath });
+  const exported = readSheet(outputPath);
+  assertEq(exported.rows.map((row) => [row[exported.header.indexOf('Remark')], row[exported.header.indexOf('Reference')]]), expected, '⑨ 回读导出明细');
+
+  // 模板包：导出 → 读包 → 按包内容规整后一致；手改起始位的包，该模板被拒
+  const entry = database.listTemplateBundleEntries().find((item) => item.name === template.name);
+  const bundlePath = path.join(dir, 'bundle-g.json');
+  fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
+  const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
+  assertEq(normalizeFeatureFilterList(readEntry.featureFilters), saved, '⑨ 模板包导出再导入：特征值一致');
+  const target = openDatabase(path.join(dir, 'import-g.sqlite'));
+  const targetMain = createMain(target);
+  const imported = target.upsertTemplate({ templateKey: readEntry.templateKey, name: readEntry.name, sourceFileName: readEntry.sourceFileName, headers: readEntry.headers });
+  const validated = targetMain.validateTemplateConfiguration({
+    template: imported,
+    mappings: targetMain.normalizeMappingRows({ template: imported, mappings: readEntry.mappings, enumValues: ENUM_VALUES }),
+    enumValues: ENUM_VALUES,
+    featureFilters: normalizeFeatureFilterList(readEntry.featureFilters)
+  });
+  target.saveMappings(imported.id, validated.mappings, [], [], undefined, [], { preserveOwn: false, featureFilters: normalizeFeatureFilterList(readEntry.featureFilters) });
+  assertEq(pickColumns(generate(targetMain, target, imported.id, sourcePath), ['Remark', 'Reference']), [...expected, ['', 'ACC1']], '⑨ 导入新库后生成结果一致');
+  assertThrows(() => normalizeFeatureFilterList(readEntry.featureFilters.map((item) => (item.id === '1' ? { ...item, partialStart: null } : item))),
+    /特征值「尾号」：请填写选取的起始位/, '⑨ 包内缺少起始位：该模板不导入');
+
+  // 拆分/合并「不复用」：拆分映射选用部分值
+  const split = database.upsertTemplate({ name: 'BANKH-部分值拆分', sourceFileName: 'h.xlsx', headers: HEADERS });
+  saveFeatureFilters(main, database, split.id, [{ name: '尾号', sourceField: '附言', separator: 'partial', partialStart: 5 }]);
+  const splitMain = main.validateTemplateConfiguration({
+    template: split,
+    mappings: mappingsFor({
+      Currency: '', 'Credit Amount': '', 'Debit Amount': '', Remark: '附言', Reference: '',
+      [CONSTANTS.BILL_SPLIT_MERGE_MAPPING_FIELD]: CONSTANTS.BILL_SPLIT_MERGE_ENABLED_OPTION,
+      [CONSTANTS.REUSE_MODULE_MAPPING_FIELD]: '否'
+    }),
+    enumValues: ENUM_VALUES,
+    featureFilters: database.getTemplate(split.id).featureFilters
+  });
+  database.saveMappings(split.id, splitMain.mappings, [], [], undefined, null, {});
+  database.saveBillSplitMappings(split.id, main.validateBillSplitMappingsPayload([
+    { templateField: 'BillDate', mappedField: '交易日期', mappedFields: [] },
+    { templateField: 'MerchantId', mappedField: '账号', mappedFields: [] },
+    { templateField: 'Reference', mappedField: FEATURE, mappedFields: ['1'] }
+  ], split));
+  database.saveBillSplitRowCount(split.id, 1);
+  database.saveBillSplitRow(split.id, { seqNo: 1, currencySourceField: '币种', creditSourceField: '收入', debitSourceField: '支出', amountSourceField: '', rowStatus: 'completed' });
+  const splitPath = path.join(dir, 'source-h.xlsx');
+  writeSource(splitPath, [['2026-11-01', 'INV/123456', 'USD', '10', '', 'ACC9'], ['2026-11-02', 'INV', 'USD', '', '5', 'ACC9']]);
+  const splitRows = generate(main, database, split.id, splitPath);
+  assertEq(pickColumns(splitRows, ['Reference', 'Credit Amount', 'Debit Amount']), [['123456', '10', ''], ['', '', '5']], '⑨ 拆分映射按位截取，金额不变');
+  assertEq(splitRows.issues.filter((issue) => issue.type === 'feature-value-unmatched').map((issue) => issue.rowNumber), [3], '⑨ 拆分路径不足 N 位同样提示');
+}
+
 async function run() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-feature-filter-'));
   try {
@@ -752,6 +846,7 @@ async function run() {
     verifyBillSplitNotReuse(dir, context);
     verifySummaryRowWithFeatureBillDate(dir, context);
     verifyNewSeparators(dir, context);
+    verifyPartialValue(dir, context);
   } finally {
     openedDatabases.splice(0).forEach((database) => {
       try { database.close(); } catch (error) { console.error('关闭测试主库失败', error); }

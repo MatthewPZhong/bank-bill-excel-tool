@@ -846,13 +846,12 @@
 
     function featureRowHtml(feature, options) {
       const partial = feature.separator === options.partialSeparator;
-      const separators = [...Object.entries(options.separators), [options.partialSeparator, '取部分值']];
       const number = (value) => (value === null || value === undefined ? '' : escapeHtml(value));
       return `
         <tr data-feature-row data-id="${escapeHtml(feature.id)}">
           <td><input class="position-recon-input compact" type="text" data-fv="name" maxlength="30" value="${escapeHtml(feature.name)}" aria-label="特征值名" /></td>
           <td><select class="position-recon-input compact" data-fv="sourceField" aria-label="取值字段">${optionsHtml(options.fields, feature.sourceField, '请选择')}</select></td>
-          <td><select class="position-recon-input compact" data-fv="separator" aria-label="取值方式">${optionsHtml(separators, feature.separator)}</select></td>
+          <td><select class="position-recon-input compact" data-fv="separator" aria-label="取值方式">${optionsHtml(Object.entries(options.separators), feature.separator)}</select></td>
           <td><input class="position-recon-input compact narrow" type="number" min="1" max="${options.partialStartMax}" step="1" data-fv="partialStart" value="${number(feature.partialStart)}" aria-label="起始位"${partial ? '' : ' disabled'} /></td>
           <td><input class="position-recon-input compact narrow" type="number" min="1" step="1" data-fv="length" value="${number(feature.length)}" aria-label="特征长度"${partial ? ' disabled' : ''} /></td>
           <td><input class="position-recon-input compact narrow" type="number" min="0" step="1" data-fv="letterPrefixCount" value="${number(feature.letterPrefixCount)}" aria-label="前几位英文"${partial ? ' disabled' : ''} /></td>

@@ -87,6 +87,17 @@ test('付款方式可改线上，固定值逐行写入，特征值与逻辑取�
   assert.deepEqual(built.notices.map(({ kind, count }) => [kind, count]), [['feature-missing', 1]]);
 });
 
+// v3.2.35 部分值特征值：第 N 位取到末尾；不足 N 位留空并提示，作为逻辑取值候补时取下一个候补。
+test('部分值特征值：按起始位截取单元格原文（前导零不丢），不足位数留空并提示、逻辑取值取下一个候补', (t) => {
+  const filePath = workFile(t, [HEADERS, ['2026-12-18', 'R1', '1', '2', '5', '', 'USD', 'TT-00123 / X'], ['2026-12-18', 'R9', '1', '2', '6', '', 'USD', 'TT']]);
+  const featureFilters = [{ id: '1', name: '尾号', sourceField: 'Details', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 4 }];
+  const built = build(filePath, template({
+    ...BASE, channel_serial_no: { mode: 'logic', sources: [FEATURE_REF, 'Ref'] }, remark: { mode: 'feature', sources: ['1'] }
+  }, { featureFilters }));
+  assert.deepEqual(built.rows.map((row) => pick(row.values, 'channel_serial_no', 'remark')), [['00123 / X', '00123 / X'], ['R9', '']]);
+  assert.deepEqual(built.notices.map(({ kind, count }) => [kind, count]), [['feature-missing', 1]]);
+});
+
 test('账户映射只作用于两个账户列，忽略账号里的空格；查不到保留原值并提示', (t) => {
   const filePath = workFile(t, [HEADERS, ['2026-12-18', '0012 34', '0012 34', '77', '5', '', 'USD', '']]);
   const built = build(filePath, template(BASE, { accountMappings: [{ billAccount: '001234', officeAccount: 'MO-01' }] }));

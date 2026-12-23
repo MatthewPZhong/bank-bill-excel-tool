@@ -341,12 +341,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       title: rf.title(),
       toolbar: rf.all('.feature-filter-toolbar > *').map(el => el.textContent.trim()),
       bodyHidden: rf.q('.feature-filter-body').hidden,
+      nameFocused: document.activeElement === rf.q('#refund-fv-name'),
       sources: rf.all('#refund-fv-source option').map(o => o.value),
       separators: rf.all('#refund-fv-separator option').map(o => o.textContent)
     })`), {
       title: '匹配特征值管理',
       toolbar: ['新增', '特征值', '', '删除'],
-      bodyHidden: true,
+      bodyHidden: false,
+      nameFocused: true,
       sources: ['', ...BANK_STATEMENT_FIELDS],
       separators: ['不拆分（整格匹配）', '空格', '/', ',', '.', '\\', '-', '_', '$', '取筛选字段的部分值作为特征值']
     });
@@ -441,6 +443,54 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       rf.set('#refund-fv-separator', 'space', 'change'); rf.set('#refund-fv-sample', 'FT24123456'); })()`);
     await saveTop();
     assert.deepEqual(await js('rf.updates()[1]'), [21, { config: { ...REFUND_CONFIG, featureValues: [PARTIAL_FEATURE, SPLIT_FEATURE] } }]);
+  });
+
+  // v3.2.35：没有特征值时不用再点【新增】
+  await test('匹配特征值管理：没有特征值时打开即为新增，什么都没填【保存】只关闭；填了照常校验并保存；删掉最后一个后同样回到新增', async () => {
+    await reset();
+    await setup(fullFields);
+    await openManage(21);
+    await enableFeatureMatch();
+    const blank = `({ pick: rf.q('#refund-fv-pick').value, bodyHidden: rf.q('.feature-filter-body').hidden, name: rf.q('#refund-fv-name').value, source: rf.q('#refund-fv-source').value,
+      separator: rf.q('#refund-fv-separator').value, sample: rf.q('#refund-fv-sample').value, partialHidden: rf.q('[data-role="partial-row"]').hidden,
+      focused: document.activeElement === rf.q('#refund-fv-name') })`;
+    const blankState = { pick: '', bodyHidden: false, name: '', source: '', separator: 'space', sample: '', partialHidden: true, focused: true };
+    await openChild('refund-feature-manage');
+    assert.deepEqual(await js(blank), blankState);
+    await saveTop();
+    assert.deepEqual(await js(`({ alert: rf.alert(), title: rf.title(), writes: rf.writes().length })`), { alert: null, title: '退款订单回填设置', writes: 0 }, '没填直接关闭');
+    // 手动点【新增】后空着保存：照旧提示必填
+    await openChild('refund-feature-manage');
+    await js(`rf.click('[data-action="add"]')`);
+    await saveTop();
+    assert.ok((await js('rf.alert()')).join().includes('请输入特征值名'));
+    await js('rf.closeAlert()');
+    await tick();
+    await js(`rf.click('[data-action="cancel"]')`);
+    await tick();
+    // 不点【新增】直接填写并保存
+    await openChild('refund-feature-manage');
+    await js(`rf.set('#refund-fv-name', '参考号')`);
+    await saveTop();
+    assert.ok((await js('rf.alert()')).join().includes('请选择筛选字段'));
+    await js('rf.closeAlert()');
+    await tick();
+    await js(`(() => { rf.set('#refund-fv-source', 'Payment Detail', 'change'); rf.set('#refund-fv-separator', 'partial', 'change');
+      rf.set('#refund-fv-sample', 'XXXXABC123'); rf.set('#refund-fv-partial-start', '5'); })()`);
+    await saveTop();
+    assert.deepEqual(await js('rf.updates()'), [[21, { config: { ...REFUND_CONFIG, featureValues: [PARTIAL_FEATURE] } }]]);
+    // 删掉最后一个：弹窗不关，直接回到新增
+    await openChild('refund-feature-manage');
+    assert.equal(await js(`rf.q('#refund-fv-pick').value`), '0');
+    await js(`rf.click('[data-action="delete"]')`);
+    await tick();
+    await js(`rf.click('[data-action="confirm"]')`);
+    await tick();
+    await tick();
+    assert.deepEqual(await js('rf.updates()[1]'), [21, { config: { ...REFUND_CONFIG, featureValues: [] } }]);
+    assert.deepEqual(await js(blank), blankState);
+    await saveTop();
+    assert.deepEqual(await js(`({ title: rf.title(), updates: rf.updates().length })`), { title: '退款订单回填设置', updates: 2 });
   });
 
   await test('匹配特征值管理：校验不通过时提示且不写库（部分值起始位、样例不足 N 位、名称）', async () => {
