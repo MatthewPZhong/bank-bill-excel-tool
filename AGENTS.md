@@ -86,6 +86,7 @@
 - [VCC 纯 hash 与映射血缘合同；原表预检与正式导入](src/backend/vcc-financial-op/README.md)：纯函数依赖、旧导出兼容；导入的读取方式、预检线程、内存准入与验证入口。
 - [设置 → 账户管理](src/main-process/bank-accounts/README.md)：清结算银行账户表的存放、导入/导出、对外只读接口与验证入口。
 - [网银账单「余额校验」模式](src/main-process/balance-check/README.md)：余额账单与余额管理记录的比对与补入口径、明细+余额账单模板在制作网银账单时的自动核对、IPC 登记与验证入口。
+- [网银账单「存在Pending账单」](src/main-process/statement-pending-bill/README.md)：过渡态 / 终态的识别字段与判定规则、反向明细与冲销日、记录与撤回、Billflow `warning` 回执、验证入口。
 - [Billflow 自动化对接](src/main-process/billflow-automation/README.md)：设置 → AI设置的启用开关与银行对照、交换目录的任务处理、无交易结转与回滚口径、验证入口。
 - [Amazon Inbounds单管理](src/main-process/amazon-inbounds/README.md)：原始表导入比对、置入汇率制单与重新制单、Batch # 与 USD 口径、数据管理三栏与回导关联表、IPC 登记与验证入口。
 - [业务OP校验](src/main-process/biz-op-check/README.md)：由下线的业务OP数据核对重做；区间核对口径、按（类型，日期，BU）替换、结果版本与「输入已变更」、自管的 run-data 目录、IPC 登记与验证入口。

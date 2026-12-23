@@ -34,8 +34,10 @@ function accountKeyOf(merchantId, currency) {
   return JSON.stringify([merchantId, currency]);
 }
 
+// v3.2.35：batchOnly 表示只为「存在Pending账单」记去掉的旧日期（按本批最晚日期判断，见 pending-bill-plan.js），不走本模块的逐文件口径
 function isSingleDateFilterEnabled(detailRows) {
-  return Boolean(detailRows && detailRows.singleDateFilter && typeof detailRows.singleDateFilter === 'object');
+  return Boolean(detailRows && detailRows.singleDateFilter && typeof detailRows.singleDateFilter === 'object'
+    && detailRows.singleDateFilter.batchOnly !== true);
 }
 
 function hasSingleDateFilter(entries) {
@@ -285,6 +287,7 @@ function findSingleDateDaysWithoutEvidence(entries, { hasBalance }) {
 module.exports = {
   collectSingleDateDroppedDays,
   collectSingleDateKeptDays,
+  collectSourceRows,
   dropSingleDateRows,
   findSingleDateDaysWithoutEvidence,
   hasSingleDateFilter,

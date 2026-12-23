@@ -86,6 +86,8 @@ const {
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
   ensureTemplateSingleDateFilterSupport,
+  ensureTemplatePendingBillSupport,
+  ensureStatementPendingBillSupport,
   ensureTemplateTypeSupport,
   ensureTemplateBalanceCheckFieldSupport,
   ensureTemplateKeySupport,
@@ -117,6 +119,7 @@ const { createOfflineAllocationStore } = require('./database/offline-allocation-
 const { createBizOpCheckRepository } = require('./database/biz-op-check-repository');
 const { createPositionReconRepository } = require('./database/position-recon-repository');
 const { createTableFileProcessingRepository } = require('./database/table-file-processing-repository');
+const { createStatementPendingBillRepository } = require('./database/statement-pending-bill-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 const statementAccountSource = require('./database/statement-account-source');
 const statementSharedLocationRepository = require('./database/statement-shared-location-repository');
@@ -272,6 +275,7 @@ class AppDatabase {
     this.ensureTemplatePreprocessRowFilterSupport();
     this.ensureTemplateCrossSheetBackfillSupport();
     this.ensureTemplateSingleDateFilterSupport();
+    this.ensureTemplatePendingBillSupport();
     this.ensureTemplateTypeSupport();
     this.ensureTemplateBalanceCheckFieldSupport();
     this.ensureAccountMappingTemplateSupport();
@@ -519,6 +523,8 @@ class AppDatabase {
       this.ensureTableFileProcessingSupport();
       // v3.2.33：线下调拨单制作的模板、原始账单目录与调拨单行（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureOfflineAllocationSupport();
+      // v3.2.35：「存在Pending账单」的记录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureStatementPendingBillSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -678,6 +684,14 @@ class AppDatabase {
 
   ensureTemplateSingleDateFilterSupport() {
     return ensureTemplateSingleDateFilterSupport(this.db);
+  }
+
+  ensureTemplatePendingBillSupport() {
+    return ensureTemplatePendingBillSupport(this.db);
+  }
+
+  ensureStatementPendingBillSupport() {
+    return ensureStatementPendingBillSupport(this.db);
   }
 
   ensureTemplateTypeSupport() {
@@ -1159,8 +1173,9 @@ class AppDatabase {
   }
 
   // v3.2.18：【特征值管理】即时保存特征值列表；已保存映射的特征值引用（main / split）
-  saveTemplateFeatureFilters(templateId, featureFilters) {
-    return templateRepository.saveTemplateFeatureFilters(this.db, templateId, featureFilters);
+  // pendingBillIdentityUpdates（v3.2.35）：识别字段用到的特征值改了条件时，同一事务更新「Pending账单记录」的识别值
+  saveTemplateFeatureFilters(templateId, featureFilters, options) {
+    return templateRepository.saveTemplateFeatureFilters(this.db, templateId, featureFilters, options);
   }
 
   listTemplateFeatureFilterReferences(templateId, featureFilterMappingValue, options = {}) {
@@ -1895,6 +1910,11 @@ class AppDatabase {
   // v3.2.33：表格文件数据处理的台账仓储（流程与执行记录；明细不进库，见 table-file-processing-repository.js）
   tableFileProcessingCatalog() {
     return createTableFileProcessingRepository(this.db);
+  }
+
+  // v3.2.35：「存在Pending账单」记录的仓储（见 statement-pending-bill-repository.js）
+  statementPendingBills() {
+    return createStatementPendingBillRepository(this.db);
   }
 
   // v3.2.26：Amazon Inbounds单管理仓储 facade（原始表、制单运行、关联表；结果表由关联表派生）

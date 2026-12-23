@@ -79,7 +79,8 @@ test('实际 G2 装配覆盖全部 83 个 taskKey、三 adapter 和四历史 rou
   //   v3.2.33 线下调拨单制作再加 11 项 exclude（查询与各类预检）。
   //   v3.2.34 平盘订单销账处理再加 6 项 exclude（state、assignment:get、config:get、data:list、data:rows、cancel）；
   //   平盘重做用新前缀 positionRecon:，不建存档批次，下面“没有旧平盘 scope 与旧前缀的策略”照旧成立。
-  assert.equal(compiled.archivePolicies.length, 253);
+  //   v3.2.35「存在Pending账单」的记录查询再加 2 项 exclude（list、get）。
+  assert.equal(compiled.archivePolicies.length, 255);
   assert.equal(compiled.archivePolicies.some((policy) => (
     policy.scopeId === 'position-reconciliation-process' || policy.channel.startsWith('position-reconciliation:')
   )), false);

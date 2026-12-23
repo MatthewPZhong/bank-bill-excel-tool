@@ -127,6 +127,8 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('template:get-mappings', 'read-only-query'),
   createExcludePolicy('template:list', 'read-only-query'),
   createExcludePolicy('template:list-children', 'read-only-query'),
+  createExcludePolicy('template:pending-bills:get', 'read-only-query'),
+  createExcludePolicy('template:pending-bills:list', 'read-only-query'),
   createExcludePolicy('vccOpCalc:balance:get', 'read-only-query'),
   createExcludePolicy('vccOpCalc:balance:list-months', 'read-only-query'),
   createExcludePolicy('vccFinancialOp:data-manager:delete-targets', 'read-only-query'),

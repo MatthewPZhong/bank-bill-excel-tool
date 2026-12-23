@@ -11,6 +11,7 @@ const {
 const { isFieldCompareOperator } = require('../backend/file-service/row-filter-rules');
 const { parseLogicValueFeatureFilterRef } = require('../backend/file-service/logic-value');
 const { normalizeCrossSheetBackfillRule } = require('../backend/file-service/cross-sheet-backfill');
+const { PENDING_BILL_RULE_GROUPS, collectPendingBillFeatureIds, normalizePendingBillConfig } = require('../backend/file-service/pending-bill');
 
 function normalizeHeaderList(headers) {
   return Array.isArray(headers) ? headers.map((header) => normalizeCell(header)) : [];
@@ -50,6 +51,8 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+    PENDING_BILL_MAPPING_FIELD,
+    PENDING_BILL_ENABLED_OPTION,
     BILL_SPLIT_MERGE_MAPPING_FIELD,
     BILL_SPLIT_MERGE_ENABLED_OPTION,
     REUSE_MODULE_MAPPING_FIELD,
@@ -81,6 +84,8 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
     // 币种取自账单内容（只有勾选状态，不引用源字段）
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+    // v3.2.35：存在Pending账单（只有勾选状态；识别字段与判定规则另行收集）
+    PENDING_BILL_MAPPING_FIELD,
     BILL_SPLIT_MERGE_MAPPING_FIELD,
     REUSE_MODULE_MAPPING_FIELD,
     BILL_SPLIT_ROW_FILTER_MAPPING_FIELD,
@@ -332,6 +337,29 @@ function createTemplateHeaderUpdateTools(constants = {}) {
       });
     }
 
+    // v3.2.35：「存在Pending账单」的识别字段与判定规则（特征值引用的筛选字段按特征值收集）
+    const pendingBillConfig = normalizePendingBillConfig(input.pendingBillConfig);
+    const pendingBillActive = Boolean(PENDING_BILL_MAPPING_FIELD)
+      && findSwitchValue(mappings, PENDING_BILL_MAPPING_FIELD) === PENDING_BILL_ENABLED_OPTION;
+    if (pendingBillConfig) {
+      pendingBillConfig.identityFields.filter((field) => parseLogicValueFeatureFilterRef(field) === null).forEach((field) => {
+        push({ area: 'pending-bill-identity', target: '', role: '', field, active: pendingBillActive });
+      });
+      PENDING_BILL_RULE_GROUPS.forEach(({ key, label }) => {
+        const plainRules = pendingBillConfig.rules[key].map((group) => ({
+          ...group,
+          conditions: group.conditions.map((condition) => ({
+            ...condition,
+            field: parseLogicValueFeatureFilterRef(condition.field) === null ? condition.field : '',
+            value: isFieldCompareOperator(normalizeCell(condition.op)) && parseLogicValueFeatureFilterRef(condition.value) !== null ? '' : condition.value
+          }))
+        }));
+        const from = references.length;
+        pushRowFilterRules(plainRules, 'pending-bill-rule', pendingBillActive);
+        references.slice(from).forEach((reference) => { reference.groupLabel = label; });
+      });
+    }
+
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列。生成不读它（只在生成后的自动核对里读取），失效时不拦截生成：
     //   active 恒为 false，模板【更新】时照常列出。
     if (normalizeCell(input.balanceCheckField)) {
@@ -342,6 +370,7 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     const usedIds = usedFeatureFilterIds(billSplitMappingActive
       ? (rowFilterActive ? billSplitMappings.concat(mappings) : billSplitMappings)
       : mappings);
+    if (pendingBillActive) collectPendingBillFeatureIds(pendingBillConfig).forEach((id) => usedIds.add(id));
     // 筛选字段是列名而不是映射表达式：以固定值前缀开头的真实列名同样登记（生成时按列名读取）。
     (Array.isArray(input.featureFilters) ? input.featureFilters : []).forEach((featureFilter) => {
       const id = normalizeCell(featureFilter && featureFilter.id);
@@ -408,6 +437,10 @@ function formatFieldReferenceLine(reference) {
       return reference.role === 'match'
         ? `原始账单预处理 · 跨 Sheet 回填 · 本表配对字段 ← ${field}${suffix}`
         : `原始账单预处理 · 跨 Sheet 回填 · 回填字段第 ${reference.target} 行 ← ${field}${suffix}`;
+    case 'pending-bill-identity':
+      return `存在Pending账单 · 识别字段 ← ${field}${suffix}`;
+    case 'pending-bill-rule':
+      return `存在Pending账单 · ${reference.groupLabel} #${reference.target} 第 ${reference.role} 个条件${reference.compare ? '（比较字段）' : ''} ← ${field}${suffix}`;
     case 'balance-check':
       return `Balance（余额校验） ← ${field}（不影响生成；修改前制作网银账单时无法自动核对）`;
     case 'feature-filter':

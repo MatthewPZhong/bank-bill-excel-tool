@@ -507,6 +507,13 @@ contextBridge.exposeInMainWorld('desktopApi', {
       return () => ipcRenderer.removeListener('window:maximized-state', wrapped);
     }
   },
+  // v3.2.35 个性化映射设置「存在Pending账单」【Pending账单记录】：查询、查看、导出、标记已处理
+  statementPendingBills: {
+    list: (payload) => ipcRenderer.invoke('template:pending-bills:list', payload),
+    get: (payload) => ipcRenderer.invoke('template:pending-bills:get', payload),
+    exportRecords: (payload) => ipcRenderer.invoke('template:pending-bills:export', payload),
+    markHandled: (payload) => ipcRenderer.invoke('template:pending-bills:mark-handled', payload)
+  },
   templates: {
     list: () => ipcRenderer.invoke('template:list'),
     // v3.2.15：以下三个旧的主/子模板入口已停用（主进程直接拒绝），只因冻结的归档登记保留，界面不再调用。

@@ -2724,6 +2724,36 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .row-filter-rules-card .single-date-filter-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .row-filter-rules-card .single-date-filter-label input { accent-color: var(--primary); }
 
+/* v3.2.35 个性化映射设置「存在Pending账单」：设置页沿用上面的规则设置样式，记录页沿用 Inbounds单 数据管理的样式（amazon-inbounds-*） */
+.pending-bill-settings-card .scenario-config-label:has(.title-tips) { width: 120px; min-width: 120px; }
+.pending-bill-identity-editor { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.pending-bill-identity-editor > .mapping-select { width: min(100%, 320px); }
+.pending-bill-identity-editor > .concat-field-picker { align-self: stretch; flex-wrap: wrap; }
+/* 展开的字段列表占整行，在按钮与拼接顺序下方；字段多时在列表内滚动 */
+.pending-bill-identity-editor .concat-picker-panel { order: 1; flex: 1 0 100%; max-height: 220px; overflow-y: auto; }
+.pending-bill-identity-editor .concat-picker-panel:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 2px 12px; }
+.pending-bill-identity-editor .concat-picker-option { min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 4px; font-size: 14px; cursor: pointer; overflow-wrap: anywhere; }
+.pending-bill-identity-editor .concat-picker-option input { flex: 0 0 auto; margin: 0; accent-color: var(--primary); }
+.pending-bill-identity-editor .concat-picker-index:empty { display: none; }
+.pending-bill-identity-editor .concat-preview-wrapper { flex: 1 1 0; }
+.pending-bill-rule-groups { gap: 20px; }
+.pending-bill-rule-group { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.pending-bill-rule-group > .scenario-config-multi-rows { align-self: stretch; }
+.pending-bill-rule-group h4 { margin: 0; line-height: 36px; font-size: 14px; font-weight: 600; color: var(--text); }
+.amazon-inbounds-manager-card.pending-bill-records-card { width: min(96vw, 1360px); }
+.pending-bill-records-card .data-table.pending-bill-records-table thead th, .pending-bill-records-card .data-table.pending-bill-records-table tbody td { padding-left: 11px; padding-right: 11px; }
+.pending-bill-records-card .data-table.pending-bill-records-table :is(th, td):first-child { padding-left: 16px; }
+.pending-bill-records-table .pending-bill-state-cell { text-align: center; }
+/* 列放不下横向滚动时，操作列固定在右侧 */
+.pending-bill-records-card .data-table.pending-bill-records-table .amazon-inbounds-row-actions { position: sticky; right: 0; background: var(--panel, #fff); box-shadow: inset 1px 0 0 var(--line-soft, #ececec); }
+.pending-bill-records-card .data-table.pending-bill-records-table th.amazon-inbounds-row-actions { z-index: 2; background: var(--bg-soft, #f8fafd); box-shadow: inset 1px 0 0 var(--line-soft, #ececec), inset 0 -1px 0 var(--line-soft, #ececec); }
+.pending-bill-identity { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.pending-bill-detail-table { table-layout: fixed; }
+.pending-bill-detail-table th:first-child { width: 28%; }
+.pending-bill-detail-table th small { margin-left: 8px; font-size: 12px; font-weight: 400; }
+.pending-bill-detail-table td { overflow-wrap: anywhere; }
+.pending-bill-detail-table tr.is-changed td { background: var(--warning-soft, #fff7e6); }
+
 /* v3.2.21 原始账单预处理「跨 Sheet 回填」规则设置（沿用 scenario-config-* 样式；待回填行条件复用上方过滤规则设置弹窗） */
 .scenario-config-card.cross-sheet-backfill-card .dialog-header .icon-close { margin-left: auto; }
 .cross-sheet-backfill-card .scenario-config-multi-wrap { min-width: 0; }

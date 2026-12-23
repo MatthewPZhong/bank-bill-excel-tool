@@ -138,11 +138,13 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   // v3.2.34 平盘对账（重做）· 平盘订单销账处理：state / assignment:get / config:get / data:list / data:rows / cancel（exclude 164 → 170）、
   //   import / assignment:save / period:save / config:save / run / adjustments:import / confirm / export（support 50 → 58）；IPC 总数 297 → 311
   // v3.2.34 线下调拨单制作【调拨策略表】：offlineAllocation:template:save-strategies（support 58 → 59）；IPC 总数 311 → 312
-  assert.equal(actual.length, 312);
+  // v3.2.35 个性化映射设置「存在Pending账单」：template:pending-bills:list / get（exclude 170 → 172）、export / mark-handled（support 59 → 61）；
+  //   IPC 总数 312 → 316
+  assert.equal(actual.length, 316);
   assert.equal(registry.channels('reserve').length, 36);
   assert.equal(registry.channels('no-file').length, 47);
-  assert.equal(registry.channels('exclude').length, 170);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 59);
+  assert.equal(registry.channels('exclude').length, 172);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 61);
   assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));
@@ -281,15 +283,16 @@ test('36 file 与 47 no-file mutation 逐项显式分类且精确闭合', () => 
   // v3.2.33 表格文件数据处理新增 7 个 exclude 通道（146 → 153）。
   // v3.2.33 线下调拨单制作新增 11 个 exclude 通道（153 → 164）。
   // v3.2.34 平盘订单销账处理新增 6 个 exclude 通道（164 → 170）。
-  assert.equal(excludeInventory.length, 170);
-  assert.equal(excludeChannels.size, 170);
+  // v3.2.35「存在Pending账单」的记录查询新增 2 个 exclude 通道（170 → 172）。
+  assert.equal(excludeInventory.length, 172);
+  assert.equal(excludeChannels.size, 172);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 170);
-  assert.equal(registry.list().length, 36 + 47 + 170);
+  assert.equal(registry.channels('exclude').length, 172);
+  assert.equal(registry.list().length, 36 + 47 + 172);
   assert.deepEqual(registry.channels().filter((channel) => channel.startsWith('position-reconciliation:')), []);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));

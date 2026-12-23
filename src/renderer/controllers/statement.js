@@ -102,7 +102,7 @@ const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
   return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-    || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+    || code.startsWith('PENDING_BILL_') || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }
@@ -111,6 +111,13 @@ function hasAlertableErrorDetails(result) {
 function buildSingleDateAlertText(result) {
   return Array.isArray(result.singleDateDroppedLines) && result.singleDateDroppedLines.length
     ? `以下旧日期明细所在日期的账单已经做过，已去除，请核对：\n${result.singleDateDroppedLines.join('\n')}`
+    : '';
+}
+
+// v3.2.35：「存在Pending账单」逐笔处理结果（记录、消除、反向明细、去掉的旧日期与须核对的账单），由主进程给出
+function buildPendingBillAlertText(result) {
+  return Array.isArray(result.pendingBillLines) && result.pendingBillLines.length
+    ? `「存在Pending账单」的处理结果，请核对：\n${result.pendingBillLines.join('\n')}`
     : '';
 }
 
@@ -133,7 +140,9 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
     : '';
   // v3.2.26：「单一日期文件过滤原始账单」去掉的明细：当场弹窗逐条列出；没有报错文件、不等余额处理时点状态框可再看
   const singleDateAlertText = buildSingleDateAlertText(result);
-  const statusAlertText = detailAlertText || (result.errorReportReady ? '' : singleDateAlertText);
+  const pendingBillAlertText = buildPendingBillAlertText(result);
+  const statusAlertText = detailAlertText
+    || (result.errorReportReady ? '' : [singleDateAlertText, pendingBillAlertText].filter(Boolean).join('\n\n'));
 
   setStatus(result.message, tone, {
     errorReportReady: Boolean(result.errorReportReady),
@@ -161,6 +170,10 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
 
   if (allowAlerts && singleDateAlertText) {
     ui.alertNative(singleDateAlertText);
+  }
+
+  if (allowAlerts && pendingBillAlertText) {
+    ui.alertNative(pendingBillAlertText);
   }
 
   // v1.4.9 PR #16 review P1 Fix C: ACI-12 — 拆分/合并账单全部未命中聚合告警
@@ -532,6 +545,8 @@ async function handleOpenAccountMappings() {
         // v3.2.26：去掉的旧日期明细要核对，回到本页时同样弹窗（有报错文件或等补录余额时，点状态框看不到这份清单）
         const singleDateAlertText = buildSingleDateAlertText(result);
         if (singleDateAlertText) ui.alertNative(singleDateAlertText);
+        const pendingBillAlertText = buildPendingBillAlertText(result);
+        if (pendingBillAlertText) ui.alertNative(pendingBillAlertText);
       } else present(kind, result);
     }
     async function perform(kind,work) {

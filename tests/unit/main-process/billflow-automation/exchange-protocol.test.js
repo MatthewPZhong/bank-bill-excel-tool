@@ -156,3 +156,9 @@ test('回执：成功带版本与产物清单（只有 name / billType / rows）
   });
   assert.deepEqual(buildErrorResult('具体原因'), { status: 'error', message: '具体原因' });
 });
+
+test('回执 warning（v3.2.35）：只有状态与说明不同，其余字段不变；其他取值一律按 ok', () => {
+  const input = { ruleVersion: '3.2.35', message: '存在 pending 记录：1 笔', files: [{ name: 'a.xlsx', billType: 'TRANSACTION', rows: 39, channel: 'DEMO-NG' }] };
+  assert.deepEqual(buildOkResult({ ...input, status: 'warning' }), { status: 'warning', ...input });
+  ['ok', '', undefined, 'WARNING', 'error'].forEach((status) => assert.equal(buildOkResult({ ...input, status }).status, 'ok'));
+});

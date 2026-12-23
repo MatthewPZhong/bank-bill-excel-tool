@@ -248,6 +248,7 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
   const displayPath = new Map();
   const adjacency = new Map();
   const singleDateNodes = new Set();
+  const pendingBillNodes = new Set();
   const addNode = (filePath) => {
     const key = path.resolve(String(filePath));
     if (!adjacency.has(key)) {
@@ -265,7 +266,11 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
     const singleDate = entry.detailRows && entry.detailRows.singleDateFilter;
     const singleDateKeepers = singleDate && Array.isArray(singleDate.keptInFilePaths) ? singleDate.keptInFilePaths : [];
     if (singleDateKeepers.length) singleDateNodes.add(node);
-    [...keepers, ...singleDateKeepers].forEach((keeper) => {
+    // v3.2.35：「存在Pending账单」按同批另一份文件去掉或替换过的同一笔（pending-bill-plan.js），同样须一起覆盖
+    const pendingBill = entry.detailRows && entry.detailRows.pendingBill;
+    const pendingBillKeepers = pendingBill && Array.isArray(pendingBill.keptInFilePaths) ? pendingBill.keptInFilePaths : [];
+    if (pendingBillKeepers.length) pendingBillNodes.add(node);
+    [...keepers, ...singleDateKeepers, ...pendingBillKeepers].forEach((keeper) => {
       const keeperNode = addNode(keeper);
       adjacency.get(node).add(keeperNode);
       adjacency.get(keeperNode).add(node);
@@ -292,7 +297,8 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
     if (replacedCount === 0 || replacedCount === component.length) return;
     conflicts.push({
       filePaths: component.sort((left, right) => position.get(left) - position.get(right)).map((key) => displayPath.get(key)),
-      ...(component.some((key) => singleDateNodes.has(key)) ? { singleDate: true } : {})
+      ...(component.some((key) => singleDateNodes.has(key)) ? { singleDate: true } : {}),
+      ...(component.some((key) => pendingBillNodes.has(key)) ? { pendingBill: true } : {})
     });
   });
   return conflicts;
@@ -305,14 +311,17 @@ function describeDuplicateKeeperReplacementConflicts(conflicts) {
   const relatedNames = Array.from(new Set(list.flatMap((conflict) => (
     Array.isArray(conflict && conflict.filePaths) ? conflict.filePaths : []
   )))).map(quote).join('、');
+  const removed = list.some((conflict) => conflict && conflict.singleDate) ? '重复账单或旧日期明细' : '重复账单';
+  const pendingBill = list.some((conflict) => conflict && conflict.pendingBill) ? '，或一起生成了含Pending账单的同一天明细' : '';
   return {
-    message: `上次导入时${relatedNames}之间去除过${list.some((conflict) => conflict && conflict.singleDate) ? '重复账单或旧日期明细' : '重复账单'}，只覆盖其中一部分会让交易丢失或重复入账，请把${relatedNames}一起重新导入`,
+    message: `上次导入时${relatedNames}之间去除过${removed}${pendingBill}，只覆盖其中一部分会让交易丢失或重复入账，请把${relatedNames}一起重新导入`,
     detailLines: list.map((conflict) => `须一起重新导入：${(Array.isArray(conflict && conflict.filePaths) ? conflict.filePaths : []).map(quote).join('、')}`)
   };
 }
 
 module.exports = {
   buildSourceRowKey,
+  cloneDetailRowsWith,
   describeDuplicateKeeperReplacementConflicts,
   findDuplicateKeeperReplacementConflicts,
   dropDuplicateSourceRows,

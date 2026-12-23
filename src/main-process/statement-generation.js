@@ -1284,6 +1284,10 @@ function createStatementGenerationHelpers(deps) {
     if (!context.preparedDetailRows && config.singleDateFilterEnabled) {
       throw new FileValidationError('FILE_READ', '模板已勾选「单一日期文件过滤原始账单」，无法从源文件重新生成，请重新导入文件');
     }
+    // v3.2.35：状态处理与记录在导入时完成；从源文件重新映射会重复出账或漏掉反向明细，拒绝。
+    if (!context.preparedDetailRows && config.pendingBillConfig) {
+      throw new FileValidationError('FILE_READ', '模板已勾选「存在Pending账单」，无法从源文件重新生成，请重新导入文件');
+    }
     const preparedBatch = context.preparedDetailRows
       ? buildPreparedStatementBatchFromEntries({
           config,

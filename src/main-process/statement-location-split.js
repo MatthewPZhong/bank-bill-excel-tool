@@ -14,7 +14,14 @@ function normalizeText(value) {
 
 const locationKey = (location) => normalizeText(location).normalize('NFC').toLowerCase();
 
-// 返回各数据行的地区（与 detailRows.slice(1) 同序）；没有交易的文件全部为 ''
+// v3.2.35「存在Pending账单」：拆分账单第一行没有金额时的占位行（file-service.js buildPendingBillLeadRow），只用来认定是哪一笔
+function isPendingBillPlaceholder(detailRows, index) {
+  const meta = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas[index] : null;
+  return Boolean(meta && meta.pendingBill && meta.pendingBill.placeholder);
+}
+
+// 返回各数据行的地区（与 detailRows.slice(1) 同序）；没有交易的文件全部为 ''。null 为不带上的占位行：它的账户属于这份文件里
+//   没有交易的另一个地区，跟着别的行走会认错是哪一笔
 function resolveRowLocations(detailRows, { homeLocation, locate }) {
   const header = Array.isArray(detailRows[0]) ? detailRows[0] : [];
   const indexOf = (field) => header.findIndex((name) => normalizeText(name) === field);
@@ -23,19 +30,27 @@ function resolveRowLocations(detailRows, { homeLocation, locate }) {
   const creditIndex = indexOf('Credit Amount');
   const debitIndex = indexOf('Debit Amount');
   let previous = '';
-  const locations = detailRows.slice(1).map((row) => {
+  const isPlaceholder = (index) => isPendingBillPlaceholder(detailRows, index);
+  const ownLocation = (cells) => locate(
+    merchantIdIndex < 0 ? '' : normalizeText(cells[merchantIdIndex]),
+    currencyIndex < 0 ? '' : normalizeText(cells[currencyIndex])
+  );
+  const locations = detailRows.slice(1).map((row, index) => {
     const cells = Array.isArray(row) ? row : [];
+    if (isPlaceholder(index)) return ownLocation(cells);
     const skipped = creditIndex >= 0 && debitIndex >= 0
       && isZeroOrBlankAmount(cells[creditIndex]) && isZeroOrBlankAmount(cells[debitIndex]);
     if (skipped) return previous;
-    previous = locate(
-      merchantIdIndex < 0 ? '' : normalizeText(cells[merchantIdIndex]),
-      currencyIndex < 0 ? '' : normalizeText(cells[currencyIndex])
-    ) || homeLocation;
+    previous = ownLocation(cells) || homeLocation;
     return previous;
   });
-  const first = locations.find((location) => location !== '') || '';
-  return locations.map((location) => location || first);
+  const present = new Set(locations.filter((location, index) => location !== '' && !isPlaceholder(index)));
+  const first = locations.find((location, index) => location !== '' && !isPlaceholder(index)) || '';
+  return locations.map((location, index) => {
+    if (!isPlaceholder(index) || !present.size || present.has(location)) return location || first;
+    // 占位行紧跟着同一源行的其他行：查不到自己的地区时随它们走
+    return location === '' ? (locations[index + 1] || first) : null;
+  });
 }
 
 // 源行号 → 提示归哪个地区：「拆分/合并明细账单」一行可以拆到几个地区，按行号的提示只留在其中第一个，不重复也不丢
@@ -43,7 +58,7 @@ function resolveIssueLocations(detailRows, rowLocations, present) {
   const result = new Map();
   detailRows.slice(1).forEach((_row, index) => {
     const meta = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas[index] : null;
-    if (!meta || meta.sourceRowNumber === undefined) return;
+    if (!meta || meta.sourceRowNumber === undefined || rowLocations[index] === null) return;
     const known = result.get(meta.sourceRowNumber);
     if (known === undefined || present.indexOf(rowLocations[index]) < present.indexOf(known)) result.set(meta.sourceRowNumber, rowLocations[index]);
   });
