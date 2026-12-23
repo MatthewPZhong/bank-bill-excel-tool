@@ -91,20 +91,20 @@ describe('退款订单回填设置：根据特征值匹配', () => {
     }
   });
 
-  test('拆分分隔符、条件上限、名称上限和网银账单特征值一致；部分值选项排在最后', () => {
+  test('分隔符选项（含部分值，排在最后）、条件上限、名称上限和网银账单特征值一致', () => {
     const {
       FEATURE_FILTER_SEPARATOR_LABELS,
       FEATURE_FILTER_MAX_LENGTH,
       FEATURE_FILTER_NAME_MAX_LENGTH
     } = require('../../src/backend/file-service/feature-filter');
     const backendKeys = Object.keys(FEATURE_FILTER_SEPARATOR_LABELS);
-    assert.deepEqual(Object.keys(literal('REFUND_FEATURE_SPLITTERS')), backendKeys);
+    assert.equal(backendKeys.at(-1), 'partial');
+    assert.deepEqual(Object.keys(literal('REFUND_FEATURE_SPLITTERS')), backendKeys.slice(0, -1), '部分值不拆段');
     const options = literal('REFUND_FEATURE_SEPARATOR_OPTIONS');
-    assert.deepEqual(options.map((option) => option.value), [...backendKeys, 'partial']);
-    for (const option of options.slice(1, -1)) {
+    assert.deepEqual(options.map((option) => option.value), backendKeys);
+    for (const option of options.slice(1)) {
       assert.equal(option.label, FEATURE_FILTER_SEPARATOR_LABELS[option.value], option.value);
     }
-    assert.equal(options.at(-1).label, '取筛选字段的部分值作为特征值');
     assert.equal(scalar('REFUND_FEATURE_COUNT_MAX'), FEATURE_FILTER_MAX_LENGTH);
     assert.equal(scalar('REFUND_FEATURE_NAME_MAX_LENGTH'), FEATURE_FILTER_NAME_MAX_LENGTH);
   });

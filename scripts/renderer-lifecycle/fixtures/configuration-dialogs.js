@@ -73,7 +73,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.rules=[{targetField:'Credit Amount',conditionField:'Currency',conditionValue:'C',mappedField:'Amount',rowIndex:0},{targetField:'Debit Amount',conditionField:'Currency',conditionValue:'D',mappedField:'Amount',rowIndex:1}];
       cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates,channelsApi:{list:()=>Promise.resolve(cfg.channels||null)}});
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
+      cfg.logs=[];cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:entry=>{cfg.logs.push(entry);},
         scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
         appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'取清结算系统银行账户信息表',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
       cfg.openMapping=()=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A')})).handle;
@@ -2323,6 +2323,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       name:card.querySelector('.feature-filter-name'),source:card.querySelector('.feature-filter-source'),separator:card.querySelector('.feature-filter-separator'),
       length:card.querySelector('.feature-filter-length'),prefix:card.querySelector('.feature-filter-prefix'),digits:card.querySelector('.feature-filter-digits'),
       digitsLabel:card.querySelector('.feature-filter-digits-label'),sample:card.querySelector('.feature-filter-sample'),
+      partialRow:card.querySelector('[data-role="partial-row"]'),start:card.querySelector('.refund-fv-partial-start'),preview:card.querySelector('[data-role="partial-preview"]'),
+      conditions:[...card.querySelectorAll('[data-role="condition"]')],
       save:card.querySelector('[data-action="save"]'),cancel:card.querySelector('[data-action="cancel"]')};};
     cfg.pickFeature=id=>{const pick=cfg.ff().pick;pick.value=id;pick.dispatchEvent(new Event('change'));};
     cfg.type=(input,value)=>{input.value=value;input.dispatchEvent(new Event('input'));};
@@ -2381,14 +2383,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`cfg.fv('Remark').value`), '1');
     await js(`cfg.manage().click();`);
     assert.deepEqual(await titleTips('.feature-filter-hint'), { title: '特征值管理', hidden: false, mark: 'Tips',
-      bubble: `每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段，筛不出时留空。选择「${FEATURE}」的字段在「选择特征值」中选用；保存与删除立即生效。`,
+      bubble: `每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时留空。选择「${FEATURE}」的字段在「选择特征值」中选用；保存与删除立即生效。`,
       bodyHint: false });
     assert.deepEqual(await js(`Array.from(cfg.ff().card.querySelector('.feature-filter-toolbar').children).map(el=>el.tagName==='SELECT'?'SELECT':el.textContent.trim())`),
       ['新增', '特征值', 'SELECT', '删除']);
     assert.deepEqual(await js(`[cfg.ff().pick.value,Array.from(cfg.ff().pick.options).map(o=>o.textContent),cfg.ff().body.hidden,cfg.ff().name.value,cfg.ff().source.value,cfg.ff().separator.value,cfg.ff().sample.value]`),
       ['1', ['', '流水号'], false, '流水号', '附言', 'space', 'FT24123456']);
     assert.deepEqual(await js(`Array.from(cfg.ff().separator.options).map(o=>[o.value,o.textContent])`), [['', '不拆分（整格匹配）'], ['space', '空格'], ['slash', '/'],
-      ['comma', ','], ['dot', '.'], ['backslash', '\\'], ['hyphen', '-'], ['underscore', '_'], ['dollar', '$']]);
+      ['comma', ','], ['dot', '.'], ['backslash', '\\'], ['hyphen', '-'], ['underscore', '_'], ['dollar', '$'], ['partial', '取筛选字段的部分值作为特征值']]);
+    // 与后端标签表同键同名（不拆分一项界面另带说明）
+    const { FEATURE_FILTER_SEPARATOR_LABELS } = require('../../../src/backend/file-service/feature-filter');
+    assert.deepEqual(await js(`Array.from(cfg.ff().separator.options).slice(1).map(o=>[o.value,o.textContent])`), Object.entries(FEATURE_FILTER_SEPARATOR_LABELS).slice(1));
     assert.deepEqual(await js(`Array.from(cfg.ff().card.querySelectorAll('.dialog-actions button')).map(b=>b.textContent.trim())`), ['保存', '取消']);
 
     await js('cfg.ff().add.click();');
@@ -2408,13 +2413,148 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.errors'), []);
   });
 
-  await test('特征值管理：没有特征值时下拉默认空白、设置区隐藏，【保存】直接关闭', async () => {
+  await test('特征值管理：没有特征值时打开即为新增（设置区显示、光标在特征值名），什么都没填【保存】只关闭；填了就照常校验并保存；点过【新增】的空白不放行', async () => {
     await setup();
     await openFeatureMapping();
-    await js('cfg.manage().click();');
-    assert.deepEqual(await js(`[cfg.ff().pick.value,Array.from(cfg.ff().pick.options).map(o=>o.value),cfg.ff().body.hidden]`), ['', [''], true]);
+    await js('cfg.manage().click();'); await tick();
+    const blank = `[cfg.ff().pick.value,Array.from(cfg.ff().pick.options).map(o=>o.value),cfg.ff().body.hidden,cfg.ff().name.value,cfg.ff().source.value,cfg.ff().separator.value,
+      cfg.ff().sample.value,cfg.ff().length.value,cfg.ff().prefix.value,cfg.ff().digits.checked,cfg.ff().partialRow.hidden,document.activeElement===cfg.ff().name]`;
+    const blankState = ['', [''], false, '', '', 'space', '', '', '', false, true, true];
+    assert.deepEqual(await js(blank), blankState);
+    await js('cfg.ff().save.click();'); await tick();
+    assert.equal(await js('cfg.top()===cfg.overlay'), true, '没填直接关闭');
+    assert.equal(await js('cfg.featureSaves().length'), 0);
+    // 手动点【新增】后空着保存：照旧提示必填
+    await js('cfg.manage().click();cfg.ff().add.click();cfg.ff().save.click();'); await tick();
+    assert.match(await js('cfg.top().textContent'), /请输入特征值名/);
+    await js('cfg.host.closeTop();cfg.ff().cancel.click();'); await tick();
+    // 自动带出的新增页填了一部分：照常校验；填齐后保存
+    await js(`cfg.manage().click();cfg.ff().name.value='流水号';cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请选择筛选字段/);
+    assert.equal(await js('cfg.featureSaves().length'), 0);
+    await js(`cfg.host.closeTop();cfg.ff().source.value='附言';cfg.type(cfg.ff().sample,'FT24123456');cfg.ff().save.click();`); await tick();
+    assert.deepEqual(await js('cfg.featureSaves()'), [{ templateId: 9, featureFilters: [
+      { name: '流水号', sourceField: '附言', separator: 'space', length: 10, letterPrefixCount: 2, digitsOnly: true, sample: 'FT24123456' }] }]);
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+    // 已有特征值时照旧回显最早新增的一个；删掉最后一个后同样回到新增
+    await js('cfg.manage().click();'); await tick();
+    assert.deepEqual(await js(`[cfg.ff().pick.value,cfg.ff().name.value,document.activeElement===cfg.ff().name]`), ['1', '流水号', false]);
+    await js('cfg.ff().del.click();'); await tick();
+    await js(`cfg.top().querySelector('[data-action="confirm"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), []);
+    assert.deepEqual(await js(blank), blankState, '删到没有特征值后直接显示新增');
     await js('cfg.ff().save.click();'); await tick();
     assert.equal(await js('cfg.top()===cfg.overlay'), true);
+    assert.equal(await js('cfg.featureSaves().length'), 2);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('特征值管理：选「取筛选字段的部分值作为特征值」后只填起始位，三项条件隐藏、样例只用于预览；校验、保存、回显、切回拆分', async () => {
+    await setup();
+    await openFeatureMapping(`,featureFilters:${JSON.stringify([SERIAL])}`);
+    await js(`cfg.manage().click();cfg.ff().add.click();cfg.sep=value=>{const s=cfg.ff().separator;s.value=value;s.dispatchEvent(new Event('change'));};void 0;`);
+    const mode = `[cfg.ff().partialRow.hidden,cfg.ff().conditions.map(el=>el.hidden),cfg.ff().sample.placeholder]`;
+    assert.deepEqual(await js(mode), [true, Array(6).fill(false), '如 FT24123456，输入后自动填写下面的条件']);
+    await js(`cfg.sep('partial');`);
+    assert.deepEqual(await js(mode), [false, Array(6).fill(true), '如 FT24123456，用于预览选取结果']);
+    assert.equal(await js(`cfg.ff().partialRow.textContent.replace(/\\s+/g,' ').trim()`), '选取从左往右数第 位开始往后的值作为特征值 选取特征值样例');
+    // 预览：含第 N 位；取不到时说明；起始位无效时不显示。输入特征值不反推条件
+    await js(`cfg.type(cfg.ff().sample,' FT24123456 ');`);
+    for (const [start, preview] of [['3', '24123456'], ['10', '6'], ['11', '（取不到值）'], ['', ''], ['0', ''], ['201', ''], ['1.5', ''], ['abc', '']]) {
+      await js(`cfg.type(cfg.ff().start,${JSON.stringify(start)});`);
+      assert.equal(await js('cfg.ff().preview.textContent'), preview, `起始位 ${JSON.stringify(start)}`);
+    }
+    assert.deepEqual(await js('[cfg.ff().length.value,cfg.ff().prefix.value,cfg.ff().digits.checked]'), ['', '', false]);
+    await js(`cfg.ff().name.value='尾号';cfg.ff().source.value='附言';void 0;`);
+    for (const [start, sample, pattern] of [['', '', /请填写选取的起始位/], ['0', '', /起始位须为 1–200 的整数/], ['201', '', /起始位须为 1–200 的整数/], ['1.5', '', /起始位须为 1–200 的整数/],
+      ['3', 'AB', /输入特征值「AB」不足 3 位，取不到特征值/]]) {
+      await js(`cfg.type(cfg.ff().start,${JSON.stringify(start)});cfg.type(cfg.ff().sample,${JSON.stringify(sample)});cfg.ff().save.click();`); await tick();
+      assert.match(await js('cfg.top().textContent'), pattern);
+      await js('cfg.host.closeTop();');
+    }
+    assert.equal(await js('cfg.featureSaves().length'), 0);
+    await js(`cfg.type(cfg.ff().start,'3');cfg.type(cfg.ff().sample,'FT24123456');cfg.ff().save.click();`); await tick();
+    const PARTIAL = { name: '尾号', sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'FT24123456', partialStart: 3 };
+    assert.deepEqual(await js('cfg.featureSaves()'), [{ templateId: 9, featureFilters: [SERIAL, PARTIAL] }], '已有的拆分特征值原样提交，不带起始位');
+    // 映射行选用后悬停说明；重新打开回显，未改动不写库
+    await js(`cfg.pick('Remark','${FEATURE}');cfg.choose('Remark','2');`);
+    assert.match(await js(`cfg.fv('Remark').title`), /筛选字段：附言；取第 3 位开始往后的值/);
+    await js(`cfg.manage().click();cfg.pickFeature('2');`);
+    assert.deepEqual(await js(`[cfg.ff().separator.value,cfg.ff().start.value,cfg.ff().partialRow.hidden,cfg.ff().preview.textContent]`), ['partial', '3', false, '24123456']);
+    await js('cfg.ff().save.click();'); await tick();
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+    assert.equal(await js('cfg.featureSaves().length'), 1, '未改动不写库');
+    // 只改起始位也算改动；切到拆分特征值时起始位行收起，切回拆分模式保存后不带起始位
+    await js(`cfg.manage().click();cfg.pickFeature('2');cfg.type(cfg.ff().start,'5');cfg.ff().save.click();`); await tick();
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), [SERIAL, { ...PARTIAL, id: '2', partialStart: 5 }]);
+    await js(`cfg.manage().click();`);
+    assert.deepEqual(await js('[cfg.ff().separator.value,cfg.ff().partialRow.hidden,cfg.ff().start.value]'), ['space', true, '']);
+    await js(`cfg.pickFeature('2');cfg.sep('slash');cfg.type(cfg.ff().sample,'FT24123456');`);
+    assert.deepEqual(await js('[cfg.ff().partialRow.hidden,cfg.ff().conditions.some(el=>el.hidden),cfg.ff().length.value,cfg.ff().prefix.value,cfg.ff().digits.checked]'), [true, false, '10', '2', true]);
+    await js('cfg.ff().save.click();'); await tick();
+    assert.deepEqual(await js('cfg.featureSaves()[2].featureFilters[1]'), { id: '2', name: '尾号', sourceField: '附言', separator: 'slash', length: 10, letterPrefixCount: 2, digitsOnly: true, sample: 'FT24123456' });
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('特征值管理：分隔符切到部分值再切回（或反向）后，已隐藏的输入不算改动：没填的新增区与未改的特征值【保存】只关闭，结果不确定时按原列表提交', async () => {
+    const PARTIAL = { id: '2', name: '尾号', sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'FT24123456', partialStart: 3 };
+    const open = async (list) => {
+      await setup();
+      await openFeatureMapping(list ? `,featureFilters:${JSON.stringify(list)}` : '');
+      await js(`cfg.sep=value=>{const s=cfg.ff().separator;s.value=value;s.dispatchEvent(new Event('change'));};cfg.manage().click();`); await tick();
+    };
+    const closedWith = async (saves, message) => {
+      await js('cfg.ff().save.click();'); await tick();
+      assert.deepEqual(await js('[cfg.top()===cfg.overlay,cfg.featureSaves().length]'), [true, saves], message);
+    };
+    await open();
+    await js(`cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(0, '自动显示的新增区：切走再切回等于没填');
+    // 停在部分值上就是改动，照常校验
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请输入特征值名/);
+
+    await open([SERIAL, PARTIAL]);
+    await js(`cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(0, '拆分特征值：残留的起始位不算改动');
+    await js(`cfg.manage().click();cfg.pickFeature('2');cfg.sep('slash');cfg.type(cfg.ff().length,'9');cfg.type(cfg.ff().prefix,'1');cfg.ff().digits.checked=true;cfg.sep('partial');`);
+    await closedWith(0, '部分值特征值：残留的三项条件不算改动');
+    // 当前模式用得到的控件改了照常写库
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.sep('space');cfg.type(cfg.ff().length,'');`);
+    await closedWith(1, '来回切换后改了长度');
+    assert.deepEqual(await js('cfg.featureSaves()[0].featureFilters'), [{ ...SERIAL, length: null }, PARTIAL]);
+
+    // 结果不确定：列表为空时提交空列表；引用已删除列、样例含换行的特征值原样提交
+    await open();
+    await js(`cfg.ff().name.value='发票号';cfg.ff().source.value='附言';cfg.type(cfg.ff().sample,'INV001');
+      cfg.next.featureSave={status:'error',message:'同步模板库文件失败（测试）'};cfg.ff().save.click();`); await tick();
+    await js('cfg.host.closeTop();cfg.ff().cancel.click();'); await tick();
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(2, '列表为空');
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), []);
+    const STALE = { ...SERIAL, sourceField: '流水列', length: 11, digitsOnly: false, sample: 'FT2412\n3456' };
+    await open([STALE, PARTIAL]);
+    await js(`cfg.pickFeature('2');cfg.ff().del.click();`); await tick();
+    await js(`cfg.next.featureSave={status:'error',message:'删除特征值失败（测试）'};cfg.top().querySelector('[data-action="confirm"]').click();`); await tick();
+    await js('cfg.host.closeTop();');
+    await js(`cfg.top().querySelector('[data-action="cancel"]').click();`); await tick();
+    await js(`cfg.pickFeature('1');cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(2, '已删除的筛选字段');
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), [STALE, PARTIAL]);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('特征值管理：校验提示显示输入的样例，活动日志只记固定文案', async () => {
+    await setup();
+    await openFeatureMapping();
+    await js(`cfg.manage().click();cfg.ff().name.value='卡号样例';cfg.ff().source.value='附言';cfg.ff().separator.value='partial';cfg.ff().separator.dispatchEvent(new Event('change'));
+      cfg.type(cfg.ff().sample,'6222020200112233');cfg.type(cfg.ff().start,'20');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /输入特征值「6222020200112233」不足 20 位，取不到特征值/);
+    await js('cfg.host.closeTop();');
+    // 拆分模式的样例校验同样不把样例写进日志
+    await js(`cfg.ff().separator.value='space';cfg.ff().separator.dispatchEvent(new Event('change'));cfg.type(cfg.ff().sample,'6222020200112233');cfg.type(cfg.ff().length,'5');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /6222020200112233/);
+    assert.deepEqual(await js('cfg.logs.map(entry=>[entry.message,entry.details])'), Array(2).fill(['特征值管理：特征值设置未通过校验，未写库', []]));
     assert.equal(await js('cfg.featureSaves().length'), 0);
     assert.deepEqual(await js('cfg.errors'), []);
   });
@@ -2603,7 +2743,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js('cfg.host.closeTop();');
     await js('cfg.ff().cancel.click();'); await tick();
     await js('cfg.manage().click();');
-    assert.deepEqual(await js('[cfg.ff().pick.value,cfg.ff().body.hidden]'), ['', true]);
+    assert.deepEqual(await js('[cfg.ff().pick.value,cfg.ff().body.hidden,cfg.ff().name.value]'), ['', false, '']);
     await js('cfg.ff().save.click();'); await tick();
     assert.deepEqual(await js('cfg.featureSaves().map(payload=>payload.featureFilters.map(item=>item.name))'), [['发票号'], []]);
     assert.equal(await js('cfg.top()===cfg.overlay'), true);
@@ -2783,11 +2923,29 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const title=card.querySelector('.dialog-title').getBoundingClientRect();
       return { fits: rect.top>=0&&rect.bottom<=innerHeight&&rect.left>=0&&rect.right<=innerWidth,
         toolbarRightOfTitle: toolbar.every(r=>r.left>=title.right), toolbarOneLine: toolbar.every(r=>Math.abs((r.top+r.bottom)/2-(toolbar[0].top+toolbar[0].bottom)/2)<4),
-        controls: [...card.querySelectorAll('.feature-filter-toolbar button, .feature-filter-toolbar select, .feature-filter-grid select, .feature-filter-grid input, .dialog-actions button')].map(inside) };
+        controls: [...card.querySelectorAll('.feature-filter-toolbar button, .feature-filter-toolbar select, .feature-filter-grid select, .feature-filter-grid input, .dialog-actions button')]
+          .filter(element=>element.getClientRects().length).map(inside) };
     })()`);
     assert.deepEqual(geometry, { fits: true, toolbarRightOfTitle: true, toolbarOneLine: true, controls: Array(12).fill(true) });
     await js('new Promise((resolve) => setTimeout(resolve, 250))');
     await layout.evidence('feature-filter-dialog', { geometry });
+    // v3.2.35 部分值：起始位行在分隔符正下方、左缘对齐，三项条件不占位，固定选项放得下
+    const separatorLeft = await js(`cfg.ff().separator.getBoundingClientRect().left`);
+    await js(`(()=>{const f=cfg.ff();f.separator.value='partial';f.separator.dispatchEvent(new Event('change'));cfg.type(f.sample,'FT24123456');cfg.type(f.start,'3');})()`);
+    await layout.settle();
+    const partial = await js(`(() => {
+      const f=cfg.ff(),card=f.card.getBoundingClientRect(),separator=f.separator.getBoundingClientRect(),row=f.partialRow,rect=row.getBoundingClientRect(),preview=f.preview.getBoundingClientRect();
+      return { fits: card.top>=0&&card.bottom<=innerHeight&&card.left>=0&&card.right<=innerWidth, separatorLeft: separator.left,
+        rowAligned: Math.abs(rect.left-separator.left)<=1&&rect.top>=separator.bottom&&rect.right<=card.right, rowNoOverflow: row.scrollWidth<=row.clientWidth+1,
+        conditionsShown: f.conditions.filter(el=>el.getClientRects().length).length, preview: f.preview.textContent, previewInside: preview.width>0&&preview.right<=card.right&&preview.bottom<=card.bottom,
+        startShown: f.start.contains(document.elementFromPoint(f.start.getBoundingClientRect().x+8,f.start.getBoundingClientRect().y+8)) };
+    })()`);
+    await js('new Promise((resolve) => setTimeout(resolve, 250))');
+    await layout.evidence('feature-filter-dialog-partial', { partial });
+    assert.deepEqual(partial, { fits: true, separatorLeft, rowAligned: true, rowNoOverflow: true, conditionsShown: 0, preview: '24123456', previewInside: true, startShown: true });
+    await layout.useWindowsFont();
+    assert.deepEqual(await layout.unfitOptions('.feature-filter-separator'), []);
+    await js('delete document.body.dataset.platform; void 0;');
     await layout.click('.feature-filter-card [data-action="save"]');
     assert.match(await js('cfg.top().textContent'), /请输入特征值名/);
   });

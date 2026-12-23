@@ -1627,6 +1627,11 @@
     // ==================== v3.2.16「字段筛选特征值」/ v3.2.18 多特征值 ====================
     // 匹配与名称口径与 src/backend/file-service/feature-filter.js 一致（后端为准，保存时再次校验）。
     // v3.2.18：模板可有多个特征值 [{ id, name, ...rule }]；映射行 mappedFields[0] 为所选特征值 id。
+    // v3.2.35：部分值模式——不拆段，从左往右第 partialStart 位取到末尾；只有该模式的特征值带 partialStart。
+    const FEATURE_FILTER_PARTIAL_SEPARATOR = 'partial';
+    const FEATURE_FILTER_PARTIAL_START_MAX = 200;
+    // 校验提示含用户输入的样例（可能是真实流水号、卡号），活动日志只记这句固定文案
+    const FEATURE_FILTER_INVALID_LOG = '特征值管理：特征值设置未通过校验，未写库';
     const FEATURE_FILTER_SEPARATOR_OPTIONS = [
       { value: '', label: '不拆分（整格匹配）' },
       { value: 'space', label: '空格' },
@@ -1637,7 +1642,8 @@
       // v3.2.22：新增 - _ $
       { value: 'hyphen', label: '-' },
       { value: 'underscore', label: '_' },
-      { value: 'dollar', label: '$' }
+      { value: 'dollar', label: '$' },
+      { value: FEATURE_FILTER_PARTIAL_SEPARATOR, label: '取筛选字段的部分值作为特征值' }
     ];
     const FEATURE_FILTER_MAX_LENGTH = 200;
     const FEATURE_FILTER_NAME_MAX_LENGTH = 30;
@@ -1685,6 +1691,26 @@
       return true;
     }
 
+    // 部分值：去首尾空格后从左往右第 start 位（含，按字符计）取到末尾，再去首尾空格。
+    function sliceFeatureFilterPartial(text, start) {
+      return Array.from(String(text ?? '').trim()).slice(start - 1).join('').trim();
+    }
+
+    // 起始位：界面为文本、库中为数字，都须为 1–200 的整数；无效时记错误并返回 null。
+    function parseFeatureFilterPartialStart(rawValue, errors = []) {
+      const text = String(rawValue ?? '').trim();
+      if (text === '') {
+        errors.push('请填写选取的起始位');
+        return null;
+      }
+      const start = /^\d+$/.test(text) ? Number(text) : NaN;
+      if (!Number.isInteger(start) || start < 1 || start > FEATURE_FILTER_PARTIAL_START_MAX) {
+        errors.push(`起始位须为 1–${FEATURE_FILTER_PARTIAL_START_MAX} 的整数`);
+        return null;
+      }
+      return start;
+    }
+
     // 输入特征值（样例）后推导：长度、开头连续英文位数、其余是否全为数字。
     function deriveFeatureFilterFromSample(sample) {
       const chars = Array.from(String(sample ?? '').trim());
@@ -1701,6 +1727,9 @@
 
     function describeFeatureFilter(rule) {
       if (!rule) return '尚未选择特征值';
+      if (rule.separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+        return `筛选字段：${rule.sourceField}；取第 ${rule.partialStart} 位开始往后的值`;
+      }
       const separator = FEATURE_FILTER_SEPARATOR_OPTIONS.find((option) => option.value === rule.separator);
       const parts = [`筛选字段：${rule.sourceField}`, `分隔符：${separator ? separator.label : '不拆分'}`];
       if (rule.length !== null && rule.length !== undefined) parts.push(`长度 ${rule.length}`);
@@ -1745,6 +1774,18 @@
         errors.push(`筛选字段不存在：${sourceField}`);
       }
       const separator = String(draft.separator || '');
+      if (separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+        // 只按位置截取，三项条件不存；输入特征值只用于预览，填了须不少于起始位
+        const partialStart = parseFeatureFilterPartialStart(draft.partialStart, errors);
+        const sample = String(draft.sample || '').trim();
+        if (!errors.length && sample && Array.from(sample).length < partialStart) {
+          errors.push(`输入特征值「${sample}」不足 ${partialStart} 位，取不到特征值`);
+        }
+        return {
+          errors: nameErrors.concat(errors),
+          rule: { name, sourceField, separator, length: null, letterPrefixCount: null, digitsOnly: false, sample, partialStart }
+        };
+      }
       const length = parseFeatureFilterCount(draft.length, '特征长度', errors);
       const letterPrefixCount = parseFeatureFilterCount(draft.letterPrefixCount, '前几位英文', errors, { allowZero: true });
       const digitsOnly = draft.digitsOnly === true;
@@ -1844,6 +1885,7 @@
       let currentList = cloneFeatureFilters(featureFilters);
       // null：设置区隐藏；''：新增；其他：正在修改的特征值 id
       let editingId = null;
+      const isAddingFirst = () => editingId === '' && !currentList.length;
       const sourceOptions = ['<option value=""></option>']
         .concat((headers || [])
           .filter((header) => String(header ?? '').trim() !== '')
@@ -1855,7 +1897,7 @@
 
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">特征值管理${titleTipsHtml(`每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段，筛不出时留空。选择「${FEATURE_FILTER_MAPPING_FIELD}」的字段在「选择特征值」中选用；保存与删除立即生效。`)}</div>
+          <div class="dialog-title">特征值管理${titleTipsHtml(`每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时留空。选择「${FEATURE_FILTER_MAPPING_FIELD}」的字段在「选择特征值」中选用；保存与删除立即生效。`)}</div>
           <div class="feature-filter-toolbar">
             <button class="secondary-btn small" type="button" data-action="add">新增</button>
             <label class="feature-filter-toolbar-label" for="feature-filter-pick">特征值</label>
@@ -1865,21 +1907,28 @@
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="feature-filter-body" hidden>
-          <div class="feature-filter-grid">
+          <div class="feature-filter-grid refund-fv-grid">
             <label class="feature-filter-label" for="feature-filter-name">特征值名</label>
             <input id="feature-filter-name" class="mapping-text-input feature-filter-name" type="text" maxlength="${FEATURE_FILTER_NAME_MAX_LENGTH}" placeholder="如 流水号" spellcheck="false" />
             <label class="feature-filter-label" for="feature-filter-source">筛选字段</label>
             <select id="feature-filter-source" class="mapping-select feature-filter-source">${sourceOptions}</select>
             <label class="feature-filter-label" for="feature-filter-sample">输入特征值</label>
-            <input id="feature-filter-sample" class="mapping-text-input feature-filter-sample" type="text" placeholder="如 FT24123456，输入后自动填写下面的条件" spellcheck="false" />
+            <input id="feature-filter-sample" class="mapping-text-input feature-filter-sample" type="text" spellcheck="false" />
             <label class="feature-filter-label" for="feature-filter-separator">分隔符</label>
             <select id="feature-filter-separator" class="mapping-select feature-filter-separator">${separatorOptions}</select>
-            <label class="feature-filter-label" for="feature-filter-length">特征长度</label>
-            <input id="feature-filter-length" class="mapping-text-input feature-filter-length" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
-            <label class="feature-filter-label" for="feature-filter-prefix">前几位是英文字母</label>
-            <input id="feature-filter-prefix" class="mapping-text-input feature-filter-prefix" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
-            <span class="feature-filter-label">纯数字</span>
-            <label class="feature-filter-check">
+            <div class="refund-fv-partial-row" data-role="partial-row" hidden>
+              <span class="refund-fv-partial-text">选取从左往右数第</span>
+              <input id="feature-filter-partial-start" class="mapping-text-input refund-fv-partial-start" type="text" inputmode="numeric" aria-label="选取的起始位" spellcheck="false" />
+              <span class="refund-fv-partial-text">位开始往后的值作为特征值</span>
+              <span class="refund-fv-partial-text refund-fv-partial-sample-label">选取特征值样例</span>
+              <span class="refund-fv-partial-preview" data-role="partial-preview"></span>
+            </div>
+            <label class="feature-filter-label" data-role="condition" for="feature-filter-length">特征长度</label>
+            <input id="feature-filter-length" class="mapping-text-input feature-filter-length" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <label class="feature-filter-label" data-role="condition" for="feature-filter-prefix">前几位是英文字母</label>
+            <input id="feature-filter-prefix" class="mapping-text-input feature-filter-prefix" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <span class="feature-filter-label" data-role="condition">纯数字</span>
+            <label class="feature-filter-check" data-role="condition">
               <input class="feature-filter-digits" type="checkbox" />
               <span class="feature-filter-digits-label"></span>
             </label>
@@ -1901,7 +1950,36 @@
       const digitsInput = dialog.querySelector('.feature-filter-digits');
       const digitsLabel = dialog.querySelector('.feature-filter-digits-label');
       const sampleInput = dialog.querySelector('.feature-filter-sample');
+      const partialRow = dialog.querySelector('[data-role="partial-row"]');
+      const partialStartInput = dialog.querySelector('.refund-fv-partial-start');
+      const partialPreview = dialog.querySelector('[data-role="partial-preview"]');
+      const conditionNodes = Array.from(dialog.querySelectorAll('[data-role="condition"]'));
       const writeScope = createDialogWriteScope(overlay, dialog);
+      // v3.2.35：没有特征值时打开即为新增，光标落在「特征值名」；已有特征值时按默认规则落焦
+      registerModal(overlay, { initialFocus: () => (isAddingFirst() ? nameInput : null) });
+
+      function isPartialMode() {
+        return separatorSelect.value === FEATURE_FILTER_PARTIAL_SEPARATOR;
+      }
+
+      // 「选取特征值样例」右侧：样例与起始位都有效时显示截取结果，取不到时显示「（取不到值）」
+      function syncPartialPreview() {
+        const sample = String(sampleInput.value || '').trim();
+        const start = parseFeatureFilterPartialStart(partialStartInput.value);
+        const text = sample && start !== null ? (sliceFeatureFilterPartial(sample, start) || '（取不到值）') : '';
+        partialPreview.textContent = text;
+        partialPreview.title = text;
+      }
+
+      function syncSeparatorMode() {
+        const partial = isPartialMode();
+        partialRow.hidden = !partial;
+        conditionNodes.forEach((node) => { node.hidden = partial; });
+        sampleInput.placeholder = partial
+          ? '如 FT24123456，用于预览选取结果'
+          : '如 FT24123456，输入后自动填写下面的条件';
+        syncPartialPreview();
+      }
 
       function syncDigitsLabel() {
         const prefixText = String(prefixInput.value || '').trim();
@@ -1911,6 +1989,7 @@
       }
 
       // v3.2.22：设置区控件的当前值（原样，不做规范化）；回显已有特征值后记为快照，用来判断用户是否改动
+      //   v3.2.35：没有特征值时自动显示的新增区同样记快照，什么都没填时【保存】只关闭；点【新增】打开的不记，照常校验
       let formSnapshot = null;
       // v3.2.22：任一次保存或删除失败后，库中结果不确定（如已写库、同步模板库文件失败），之后的【保存】一律提交，
       //   不再按快照跳过（切换特征值再选回会重建快照，不能靠作废快照）。失败后关闭再从同一主弹窗重开时由主弹窗带入；
@@ -1928,7 +2007,8 @@
           length: lengthInput.value,
           letterPrefixCount: prefixInput.value,
           digitsOnly: digitsInput.checked,
-          sample: sampleInput.value
+          sample: sampleInput.value,
+          partialStart: partialStartInput.value
         };
       }
 
@@ -1946,7 +2026,9 @@
         prefixInput.value = item && item.letterPrefixCount ? String(item.letterPrefixCount) : '';
         digitsInput.checked = Boolean(item && item.digitsOnly);
         sampleInput.value = item ? String(item.sample || '') : '';
+        partialStartInput.value = item ? String(item.partialStart ?? '') : '';
         syncDigitsLabel();
+        syncSeparatorMode();
         body.hidden = false;
         formSnapshot = item ? readDraft() : null;
       }
@@ -1961,12 +2043,15 @@
         renderFeatureFilterOptions(pickSelect, currentList, selectedId);
       }
 
-      // v3.2.22：特征值下拉默认空白；已有特征值时默认选中最早新增的一个并回显（列表即新增顺序：新增追加在末尾，保存保序）
+      // v3.2.22：已有特征值时默认选中最早新增的一个并回显（列表即新增顺序：新增追加在末尾，保存保序）
+      // v3.2.35：没有特征值时（打开时，或删掉最后一个后）直接显示新增区，不用再点【新增】
       function applyDefaultSelection() {
         const first = currentList[0] || null;
         renderPick(first ? first.id : '');
         if (!first) {
-          hideForm();
+          editingId = '';
+          showForm(null);
+          formSnapshot = readDraft();
           return;
         }
         editingId = String(first.id);
@@ -1975,13 +2060,14 @@
 
       // v3.2.22：正在修改的已有特征值，设置区与回显时的快照一致（如打开后默认选中即点【保存】）视为未改动。
       //   按控件值比较：单行输入框会去掉模板包带入的换行、无法回显的值显示为空，与库中原文比较会误判为改动。
+      //   v3.2.35：只比较当前分隔符用得到的控件，切换分隔符后已隐藏的输入不算改动。
       function isDraftUnchanged(draft) {
         if (!formSnapshot) return false;
-        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+        const unused = draft.separator === FEATURE_FILTER_PARTIAL_SEPARATOR ? ['length', 'letterPrefixCount', 'digitsOnly'] : ['partialStart'];
+        return Object.keys(formSnapshot).every((key) => unused.includes(key) || formSnapshot[key] === draft[key]);
       }
 
       applyDefaultSelection();
-      syncDigitsLabel();
 
       pickSelect.addEventListener('change', () => {
         const item = findFeatureFilterById(currentList, pickSelect.value);
@@ -2002,7 +2088,14 @@
       });
 
       prefixInput.addEventListener('input', syncDigitsLabel);
+      separatorSelect.addEventListener('change', syncSeparatorMode);
+      partialStartInput.addEventListener('input', syncPartialPreview);
       sampleInput.addEventListener('input', () => {
+        // 部分值模式下输入特征值只用于预览，不反推条件
+        if (isPartialMode()) {
+          syncPartialPreview();
+          return;
+        }
         const derived = deriveFeatureFilterFromSample(sampleInput.value);
         if (!derived) return;
         lengthInput.value = String(derived.length);
@@ -2054,6 +2147,7 @@
               currentList = cloneFeatureFilters(result.featureFilters);
               resultUncertain = false;
               applyDefaultSelection();
+              if (isAddingFirst()) nameInput.focus();
               if (typeof onChange === 'function') onChange(cloneFeatureFilters(currentList));
             }
           });
@@ -2070,9 +2164,9 @@
       dialog.querySelector('.icon-close').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
-        // 空选（设置区隐藏）或已有特征值未改动：结果确定时直接关闭、不写库
+        // 空选（设置区隐藏）、已有特征值未改动或自动显示的新增区没填任何内容：结果确定时直接关闭、不写库
         const draft = editingId === null ? null : readDraft();
-        const unchanged = editingId === null || (Boolean(editingId) && isDraftUnchanged(draft));
+        const unchanged = editingId === null || isDraftUnchanged(draft);
         if (unchanged && !resultUncertain) {
           closeManager('submitted');
           return;
@@ -2089,7 +2183,8 @@
           const others = currentList.filter((item) => String(item.id) !== editingId);
           const { errors, rule } = validateFeatureFilterDraft(draft, headers, others);
           if (errors.length) {
-            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'), { onConfirm: null }));
+            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'),
+              { onConfirm: null, logMessage: FEATURE_FILTER_INVALID_LOG }));
             return;
           }
           nextList = editingId

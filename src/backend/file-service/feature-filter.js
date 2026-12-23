@@ -3,17 +3,22 @@
 // v3.2.16「字段筛选特征值」：从原始账单的一个源字段里按分隔符拆段，取第一个满足条件的片段。
 // v3.2.18：一个模板可有多个具名特征值（templates.feature_filter_json 存数组），
 //   映射行在 mapped_fields_json 里存所选特征值的 id；选同一特征值的目标字段共用同一个结果。
+// v3.2.35：分隔符选「取筛选字段的部分值作为特征值」时不拆段，从左往右第 partialStart 位取到末尾（口径同退款订单回填）。
 // 渲染端 configuration.js 有同口径的样例与名称校验，改动规则时两边一起改。
 
 const { FEATURE_FILTER_FIELD_TOKEN_PREFIX, FileValidationError, normalizeCell } = require('./common');
 
 const FEATURE_FILTER_MAX_LENGTH = 200;
 const FEATURE_FILTER_NAME_MAX_LENGTH = 30;
+// v3.2.35：部分值模式的分隔符键与起始位上限；与 src/constants/refund-backfill-fields.js featureValue、
+//   src/backend/position-recon/match-rules.js 的同名取值一致（tests/unit/backend/file-service/feature-filter.test.js 钉死）。
+const FEATURE_FILTER_PARTIAL_SEPARATOR = 'partial';
+const FEATURE_FILTER_PARTIAL_START_MAX = 200;
 // v3.2.18：v3.2.16/3.2.17 的单套规则升级为特征值时使用的 id 与名称（启动迁移 migrations.js 同口径）。
 const LEGACY_FEATURE_FILTER_ID = '1';
 const LEGACY_FEATURE_FILTER_NAME = '特征值1';
 
-// 分隔符存键名而非字符本身：空格经 normalizeCell 会被裁掉。'' 表示不拆分、整格匹配。
+// 分隔符存键名而非字符本身：空格经 normalizeCell 会被裁掉。'' 表示不拆分、整格匹配。部分值模式不拆段，不在此表。
 const FEATURE_FILTER_SEPARATOR_SPLITTERS = Object.freeze({
   '': null,
   space: /\s+/u,
@@ -36,7 +41,8 @@ const FEATURE_FILTER_SEPARATOR_LABELS = Object.freeze({
   backslash: '\\',
   hyphen: '-',
   underscore: '_',
-  dollar: '$'
+  dollar: '$',
+  [FEATURE_FILTER_PARTIAL_SEPARATOR]: '取筛选字段的部分值作为特征值'
 });
 
 function fail(message, name = '') {
@@ -114,9 +120,30 @@ function matchesFeatureFilter(token, rule) {
   return true;
 }
 
+// 部分值：去首尾空格后从左往右第 start 位（含，按码点计）取到末尾，再去首尾空格；不足 start 位为 ''。
+function sliceFeaturePartial(cellValue, start) {
+  return Array.from(normalizeCell(cellValue)).slice(start - 1).join('').trim();
+}
+
 function extractFeatureValue(cellValue, rule) {
+  if (rule.separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+    return sliceFeaturePartial(cellValue, rule.partialStart);
+  }
   const match = splitFeatureTokens(cellValue, rule.separator).find((token) => matchesFeatureFilter(token, rule));
   return match === undefined ? '' : match;
+}
+
+// 部分值模式的起始位：1–200 的整数（数值或数字文本）；无效时抛错。
+function parsePartialStart(value, name) {
+  const text = ['number', 'string'].includes(typeof value) ? normalizeCell(value) : '';
+  if (text === '') {
+    throw fail('请填写选取的起始位', name);
+  }
+  const start = /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!Number.isInteger(start) || start < 1 || start > FEATURE_FILTER_PARTIAL_START_MAX) {
+    throw fail(`起始位须为 1–${FEATURE_FILTER_PARTIAL_START_MAX} 的整数`, name);
+  }
+  return start;
 }
 
 // 规范化并校验一条筛选条件；headers 为模板表头时校验源字段存在；name 只用于错误提示。失败抛 FileValidationError。
@@ -137,6 +164,15 @@ function normalizeFeatureFilterRule(raw, { headers = null, name = '' } = {}) {
   }
 
   const separator = normalizeCell(raw.separator);
+  if (separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+    // 只按位置截取，三项条件不存；输入特征值只用于界面预览，填了须不少于起始位
+    const partialStart = parsePartialStart(raw.partialStart, name);
+    const sample = normalizeCell(raw.sample);
+    if (sample && Array.from(sample).length < partialStart) {
+      throw fail(`输入特征值「${sample}」不足 ${partialStart} 位，取不到特征值`, name);
+    }
+    return { sourceField, separator, length: null, letterPrefixCount: null, digitsOnly: false, sample, partialStart };
+  }
   if (!Object.prototype.hasOwnProperty.call(FEATURE_FILTER_SEPARATOR_SPLITTERS, separator)) {
     throw fail(`不支持的分隔符：${separator}`, name);
   }
@@ -157,6 +193,7 @@ function normalizeFeatureFilterRule(raw, { headers = null, name = '' } = {}) {
     }
   }
 
+  // 拆分模式不带 partialStart：旧版本保存的特征值与导出的配置规整后须原样不变（线下调拨单导入配置按完全相等核对）
   const rule = {
     sourceField,
     separator,
@@ -343,6 +380,9 @@ function resolveUsedFeatureFilters(featureFilters, refs, { headers = null } = {}
 }
 
 function describeFeatureFilterRule(rule) {
+  if (rule.separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+    return `源字段「${rule.sourceField}」，取第 ${rule.partialStart} 位开始往后的值`;
+  }
   const parts = [`源字段「${rule.sourceField}」`, `分隔符：${FEATURE_FILTER_SEPARATOR_LABELS[rule.separator] || '不拆分'}`];
   if (rule.length !== null) parts.push(`长度 ${rule.length}`);
   if (rule.letterPrefixCount !== null) parts.push(`前 ${rule.letterPrefixCount} 位英文`);
@@ -353,6 +393,8 @@ function describeFeatureFilterRule(rule) {
 module.exports = {
   FEATURE_FILTER_MAX_LENGTH,
   FEATURE_FILTER_NAME_MAX_LENGTH,
+  FEATURE_FILTER_PARTIAL_SEPARATOR,
+  FEATURE_FILTER_PARTIAL_START_MAX,
   FEATURE_FILTER_SEPARATOR_LABELS,
   LEGACY_FEATURE_FILTER_ID,
   LEGACY_FEATURE_FILTER_NAME,

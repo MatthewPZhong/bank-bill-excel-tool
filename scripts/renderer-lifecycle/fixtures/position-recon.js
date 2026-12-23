@@ -68,7 +68,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         savePeriod: (payload) => pr.respond('savePeriod', payload, () => { pr.period = payload.period; pr.discard(); return { status: 'success', period: payload.period, message: '对账账期已设为 ' + payload.period }; }),
         getConfig: () => pr.respond('getConfig', undefined, () => ({ status: 'success', config: pr.config, configError: null, channels: pr.channels(),
           options: { orderTypes: ['平盘交易单', '渠道账单'], writeoffTypes: { 平盘交易单: ['交易对冲', '其他'], 渠道账单: ['资金关联销账', '其他'] }, linkIdFields: ['业务主键', '订单号'],
-            operators: ['等于', '包含'], fields: ['业务主键', '订单号', '关联原单号', '最新操作时间', '备注', '扩展信息'], separators: { '': '不拆分', space: '空格', slash: '/' },
+            operators: ['等于', '包含'], fields: ['业务主键', '订单号', '关联原单号', '最新操作时间', '备注', '扩展信息'], separators: { '': '不拆分', space: '空格', slash: '/', partial: '取筛选字段的部分值作为特征值' },
             partialSeparator: 'partial', partialStartMax: 200, maxToleranceDays: 3660 } })),
         saveConfig: (payload) => pr.respond('saveConfig', payload, () => { pr.config = payload.config; pr.discard(); return { status: 'success', config: payload.config, message: '配置已保存' }; }),
         run: () => pr.respond('run', undefined, () => { pr.discard(); pr.run = { period: pr.period, channels: pr.channels(), stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-' + pr.count('run') };
@@ -443,6 +443,42 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const inherited = await selects();
     assert.equal(inherited.filter((item) => item.disabled).length, enabled.length);
     assert.deepEqual(inherited.filter((item) => !item.arrow || item.size !== '12px' || !item.room), []);
+  });
+
+  // v3.2.35 取值方式与网银账单同名：「取筛选字段的部分值作为特征值」（原「取部分值」）；选项名变长后表格在自己的框里，不撑宽配置区。
+  for (const width of [1320, 1240, 900]) await test(`平盘订单销账处理 配置：取值方式的部分值选项与其他模块同名、只出现一次，选中后只填起始位，表格不撑宽配置区（宽 ${width}）`, async () => {
+    await setup({ layout: { width, height: 900, theme: 'light' } });
+    await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
+    const state = await js(`(async () => {
+      const card = pr.top();
+      card.querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      const empty = card.querySelector('.position-recon-empty.compact').textContent;
+      card.querySelector('[data-action="add-feature"]').click(); await pr.settle();
+      const fv = (name) => card.querySelector('[data-feature-row] [data-fv="' + name + '"]');
+      const separators = [...fv('separator').options].map((option) => [option.value, option.textContent]);
+      fv('separator').value = 'partial'; fv('separator').dispatchEvent(new Event('change', { bubbles: true })); await pr.settle();
+      const disabled = Object.fromEntries(['partialStart', 'length', 'letterPrefixCount', 'digitsOnly'].map((name) => [name, fv(name).disabled]));
+      const content = card.querySelector('.position-recon-manager-content'), wrap = card.querySelector('.position-recon-feature-table').parentElement;
+      window.fvTable = () => ({ contentOverflow: content.scrollWidth - content.clientWidth, wrapOverflow: wrap.scrollWidth - wrap.clientWidth, nameFits: fv('name').getBoundingClientRect().width >= 110 });
+      return { empty, separators, disabled, ...fvTable(), errors: __testErrors };
+    })()`);
+    await layout.settle();
+    await js('new Promise((resolve) => setTimeout(resolve, 250))');
+    await layout.evidence(`position-config-feature-partial-${width}`, { state });
+    const { wrapOverflow, ...rest } = state;
+    assert.deepEqual(rest, {
+      empty: '还没有特征值',
+      separators: [['', '不拆分'], ['space', '空格'], ['slash', '/'], ['partial', '取筛选字段的部分值作为特征值']],
+      disabled: { partialStart: false, length: true, letterPrefixCount: true, digitsOnly: true },
+      contentOverflow: 0,
+      nameFits: true,
+      errors: []
+    });
+    await layout.useWindowsFont();
+    const windowsFont = await js('fvTable()');
+    // 应用默认窗口宽 1240：表格不用横向滚动；更窄时只在表格自己的框里滚动
+    if (width >= 1240) assert.deepEqual([wrapOverflow, windowsFont.wrapOverflow], [0, 0], '默认窗口宽度下表格不用横向滚动');
+    assert.deepEqual([windowsFont.contentOverflow, windowsFont.nameFits], [0, true]);
   });
 
   for (const theme of ['light', 'dark']) await test(`平盘订单销账处理：导入文件、首次选择分工与设置账期的说明在标题 Tips 里（${theme}）`, async () => {

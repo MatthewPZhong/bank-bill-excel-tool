@@ -5748,7 +5748,8 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
   margin-top: 8px;
 }
 
-/* v3.2.28「匹配特征值管理」：外观同网银账单「特征值管理」（.feature-filter-*）。
+/* v3.2.28「匹配特征值管理」：外观同网银账单「特征值管理」（.feature-filter-*）；v3.2.35 起网银账单与线下调拨单的
+   「特征值管理」也有部分值模式，共用下面的 .refund-fv-grid / .refund-fv-partial-*。
    标签列最小宽度 = 最长标签「前几位是英文字母」（8 个字），部分值模式隐藏三项后分隔符下拉框左缘不跳；
    起始位行放在第 2 列，左缘与分隔符下拉框对齐；「选取特征值样例」与前文相隔 3 个字（扣掉行内间距）。 */
 .refund-fv-grid .feature-filter-label {

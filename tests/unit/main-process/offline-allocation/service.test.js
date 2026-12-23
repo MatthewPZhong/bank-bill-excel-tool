@@ -492,6 +492,45 @@ test('模板配置：导出再导入还原全部设置；网银模板文件与�
   assert.match(await message(JSON.stringify(bad)), /「付款方式」只能选择/);
 });
 
+// v3.2.35 部分值特征值：保存 → 导出 → 导入新环境一致；v3.2.33 / v3.2.34 导出的拆分特征值（没有 partialStart 键）照常导入。
+test('模板配置：部分值特征值导出再导入一致，起始位被改坏时整份不导入；不带起始位的旧文件照常导入', async (t) => {
+  const source = setup(t);
+  const templateId = createTemplate(source, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const { featureFilters } = source.service.saveFeatureFilters({ templateId, featureFilters: [
+    { name: '尾号', sourceField: 'Reference', separator: 'partial', partialStart: '3', sample: '000101' },
+    { name: '流水', sourceField: 'Narrative', separator: 'space', length: 8, letterPrefixCount: 0, digitsOnly: true, sample: '', partialStart: '' }
+  ] });
+  assert.deepEqual(featureFilters, [
+    { id: '1', name: '尾号', sourceField: 'Reference', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: '000101', partialStart: 3 },
+    { id: '2', name: '流水', sourceField: 'Narrative', separator: 'space', length: 8, letterPrefixCount: null, digitsOnly: true, sample: '' }
+  ]);
+  const mappings = [...SCB_MAPPINGS, { field: 'remark', mode: 'feature', sources: ['1'], value: '' }];
+  assert.equal(source.service.saveMappings({ templateId, mappings, rowFilter: {}, dateFormat: 'auto' }).status, 'success');
+  const bundlePath = path.join(source.directory, 'templates.json');
+  assert.equal((await source.service.exportTemplateFile({ targetPath: bundlePath })).templateCount, 1);
+
+  const target = setup(t);
+  const prepared = await target.service.prepareTemplateFileImport({ filePath: bundlePath });
+  assert.equal(prepared.status, 'success', prepared.message);
+  const [imported] = target.service.commitTemplateFileImport({ importToken: prepared.importToken }).templates;
+  assert.deepEqual(imported.featureFilters, featureFilters);
+
+  const text = fs.readFileSync(bundlePath, 'utf8');
+  const prepare = async (mutate) => {
+    const content = JSON.parse(text);
+    mutate(content.allocationTemplates[0]);
+    const filePath = path.join(target.directory, 'changed.json');
+    fs.writeFileSync(filePath, JSON.stringify(content));
+    return target.service.prepareTemplateFileImport({ filePath });
+  };
+  assert.match((await prepare((item) => { item.featureFilters[0].partialStart = '3'; })).message, /「特征值」的内容不完整或被改过/);
+  assert.match((await prepare((item) => { delete item.featureFilters[0].partialStart; })).message, /请填写选取的起始位/);
+  assert.match((await prepare((item) => { item.featureFilters[0].partialStart = 0; })).message, /起始位须为 1–200 的整数/);
+  // 旧版本导出的文件里只有拆分特征值，没有 partialStart 键
+  const legacy = await prepare((item) => { item.featureFilters.shift(); item.mappings.find(({ field }) => field === 'remark').sources = ['2']; });
+  assert.equal(legacy.status, 'success', legacy.message);
+});
+
 // release/v3.2.33 审查第 2 轮 P1（资金红线）：账号写成 JSON 数字时 6543210987654324456 读成 …4000，编码损坏的账号变成 �，都能覆盖原来的模板并生成调拨单。
 test('模板配置被改坏（账号等写成数字、编码损坏、内容缺失）：整份不导入，不替换已有模板', async (t) => {
   const context = setup(t);
