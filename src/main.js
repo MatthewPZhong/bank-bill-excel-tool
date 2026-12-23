@@ -3263,11 +3263,19 @@ function identifyAccountBlocks(detailRows, options = {}) {
     return credit !== '' || debit !== '';
   }
 
+  // v3.2.35「存在Pending账单」：状态在判定规则里、有识别值的行，收支为空（如取消后金额清空）也要留下并随本段分配账户，
+  //   否则同批另一份文件里同一笔的过渡态会照常出账。没有勾选的模板没有这项标记，裁剪不变
+  function isPendingBillRow(index) {
+    const mark = rowMetas[index] && rowMetas[index].pendingBill;
+    return Boolean(mark && Array.isArray(mark.matched) && mark.matched.length && Array.isArray(mark.parts) && mark.parts.some((part) => part !== ''));
+  }
+
   function trimBlock(startIndex, endIndex) {
-    while (endIndex >= startIndex && !isTransactionRow(dataRows[endIndex])) {
+    const isTrimmable = (index) => !isTransactionRow(dataRows[index]) && !isPendingBillRow(index);
+    while (endIndex >= startIndex && isTrimmable(endIndex)) {
       endIndex--;
     }
-    while (startIndex <= endIndex && !isTransactionRow(dataRows[startIndex])) {
+    while (startIndex <= endIndex && isTrimmable(startIndex)) {
       startIndex++;
     }
     return { startIndex, endIndex };
@@ -4236,6 +4244,14 @@ function isAllTransactionsSkippedByBackfill(fileEntries) {
       && entry.detailRows.issues.some((issue) => issue && issue.type === 'cross-sheet-backfill-skipped'));
 }
 
+// v3.2.35：「存在Pending账单」处理后没有交易的生成组（只有未计入的取消类账单），Billflow 合并交付时不参与生成，返回这些组的文件下标。
+//   组里另有交易被「跨 Sheet 回填」跳过的不算：照常进入生成，按回填的口径整批失败，不能连同那些交易和逐行原因一起丢掉
+function listPendingEmptiedFileIndexes(pendingPlan, entries) {
+  return new Set((pendingPlan ? pendingPlan.emptiedFileGroups : [])
+    .filter((fileIndexes) => !isAllTransactionsSkippedByBackfill(fileIndexes.map((index) => entries[index])))
+    .flat());
+}
+
 // v3.2.21：按文件名映射一次导入多个模板时，任一模板组的交易全部被「跨 Sheet 回填」跳过（组内各文件只剩表头）则整批取消
 //   （用户决定，2026-11-22：整组交易都配不上多半是规则或文件有误，修正后重新导入；不只跳过该组，避免空组参与大账号聚合、
 //   混合模式判定，以及余额补录后丢失其逐行原因）。逐行列出这些组的回填跳过（报错文件带配对值；活动日志只记行号与原因）
@@ -4370,6 +4386,15 @@ function createErrorResult({
     errorReportReady: true,
     errorReportFileName: report.fileName
   };
+}
+
+// 须把文件 / 账户 / 行号等明细带回界面弹窗列出的导入错误，直接导入、按文件名映射、选择大账号三个入口共用：
+//   v3.2.16 币种未维护大账号（spec D1）；v3.2.21 渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId；v3.2.35「存在Pending账单」
+function isDetailedImportErrorCode(errorCode) {
+  const code = String(errorCode || '');
+  return code.startsWith('CURRENCY_BIG_ACCOUNT_') || code.startsWith('PENDING_BILL_') || [
+    'CHANNEL_BALANCE_MODE_MISMATCH', 'CHANNEL_BALANCE_ROWS_INCOMPLETE', 'ROW_CURRENCY_NOT_MAINTAINED', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+  ].includes(code);
 }
 
 // logMessage（可选）：界面状态框转写活动日志时用的摘要（消息含用户填写的名称、可能以账号命名时给脱敏后的文字）
@@ -12195,19 +12220,16 @@ function registerTemplateHandlers() {
 
       // v3.2.35：「存在Pending账单」的设置同口径：勾选时须设置完整、字段在模板表头中，且 Balance 选「通过发生额计算」；
       //   未勾选时只规范化保存（保留草稿）。改了识别字段时重算已有记录的识别值，算不出或重复则不保存。
-      if (templateConfiguration.usesPendingBill && !templateConfiguration.mappings.some((mapping) => (
-        mapping.templateField === 'Balance' && normalizeCell(mapping.mappedField) === BALANCE_CALCULATED_OPTION
-      ))) {
-        throw new FileValidationError('PENDING_BILL_CONFIG_INVALID', `勾选「${PENDING_BILL_LABEL}」时，Balance 须选「${BALANCE_CALCULATED_OPTION}」`);
-      }
-      const pendingBillOptions = { headers: template.headers, featureFilters: template.featureFilters };
-      let pendingBillConfig = null;
-      if (payload.pendingBillConfig && typeof payload.pendingBillConfig === 'object') {
-        pendingBillConfig = templateConfiguration.usesPendingBill
-          ? validatePendingBillConfig(payload.pendingBillConfig, pendingBillOptions)
-          : (normalizePendingBillConfig(payload.pendingBillConfig) || {});
-      } else if (templateConfiguration.usesPendingBill) {
-        validatePendingBillConfig(template.pendingBillConfig, pendingBillOptions);
+      const submitsPendingBillConfig = Boolean(payload.pendingBillConfig) && typeof payload.pendingBillConfig === 'object';
+      let pendingBillConfig = submitsPendingBillConfig ? (normalizePendingBillConfig(payload.pendingBillConfig) || {}) : null;
+      if (templateConfiguration.usesPendingBill) {
+        const validatedPendingBillConfig = assertPendingBillSavable({
+          mappings: templateConfiguration.mappings,
+          config: submitsPendingBillConfig ? payload.pendingBillConfig : template.pendingBillConfig,
+          headers: template.headers,
+          featureFilters: template.featureFilters
+        });
+        if (submitsPendingBillConfig) pendingBillConfig = validatedPendingBillConfig;
       }
       const pendingBillIdentityUpdates = planPendingBillIdentityUpdates(
         template, pendingBillConfig || template.pendingBillConfig, template.featureFilters
@@ -12810,6 +12832,12 @@ function registerTemplateHandlers() {
               balanceCheckField: entry.balanceCheckField,
               headers: entry.headers,
               allowStaleCheckField: true
+            });
+          }
+          // v3.2.35：「存在Pending账单」按保存映射时的同一规则校验：否则设置不完整、字段重叠的包会先覆盖掉可用的模板，制作账单时才报错
+          if (validated.usesPendingBill) {
+            assertPendingBillSavable({
+              mappings: validated.mappings, config: entry.pendingBillConfig, headers: entry.headers, featureFilters: bundleFeatureFilters
             });
           }
           // v3.2.35：覆盖已有模板时，已有的「Pending账单记录」按包里的识别字段重算识别值；算不出或重复时跳过这条模板。
@@ -15246,10 +15274,20 @@ const statementPendingBills = createStatementPendingBills({
   randomUUID
 });
 
+// template 为改之前的模板：识别值的取法与它相同时不重算
 function planPendingBillIdentityUpdates(template, config, featureFilters) {
   return planIdentityUpdates({
-    records: database.statementPendingBills().listByTemplates([template.id]), config, featureFilters
+    records: database.statementPendingBills().listByTemplates([template.id]), config, featureFilters,
+    previous: { config: template.pendingBillConfig, featureFilters: template.featureFilters }
   });
+}
+
+// 勾选「存在Pending账单」时的保存校验，映射保存与模板包导入共用：Balance 选「通过发生额计算」，设置完整、字段在模板表头中
+function assertPendingBillSavable({ mappings, config, headers, featureFilters }) {
+  if (!mappings.some((mapping) => mapping.templateField === 'Balance' && normalizeCell(mapping.mappedField) === BALANCE_CALCULATED_OPTION)) {
+    throw new FileValidationError('PENDING_BILL_CONFIG_INVALID', `勾选「${PENDING_BILL_LABEL}」时，Balance 须选「${BALANCE_CALCULATED_OPTION}」`);
+  }
+  return validatePendingBillConfig(config, { headers, featureFilters });
 }
 
 // 查重之前的处理：先按「单一日期文件过滤原始账单」去掉旧日期明细，再处理「存在Pending账单」。只算不写，预检与执行同一口径。
@@ -19624,8 +19662,8 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
           dropPlanLines: buildDuplicateDropPlanSummary(scan, { includeFileName: false })
         };
       }
-      // v3.2.35：「存在Pending账单」处理后没有交易的生成组（只有未计入的取消类账单），合并交付时不参与生成；分渠道交付时按没有交易的渠道处理
-      const emptiedFileIndexes = new Set(filtered.pendingPlan && !splitByChannel ? filtered.pendingPlan.emptiedFileIndexes : []);
+      // v3.2.35：「存在Pending账单」处理后没有交易的生成组，合并交付时不参与生成；分渠道交付时按没有交易的渠道处理
+      const emptiedFileIndexes = splitByChannel ? new Set() : listPendingEmptiedFileIndexes(filtered.pendingPlan, entries);
       const generated = generateMultiTemplateGroupFiles({
         fileEntries: entries.filter((_entry, index) => !emptiedFileIndexes.has(index)),
         fallbackTemplateConfig: plan.syntheticTemplateConfig,
@@ -21320,13 +21358,8 @@ async function handleFilenameMappingImport(prepared) {
     }
 
     if (error instanceof FileValidationError) {
-      // v3.2.16：币种未维护大账号需要把文件 / 币种 / 行号带回界面弹窗（spec D1）；
-      //   v3.2.21：渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId 同样带回明细
-      //   v3.2.22 B45：还原不完整时报错文件写不出也返回恢复指引
-      const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
-        || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
-        || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-        || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+      // v3.2.22 B45：还原不完整时报错文件写不出也返回恢复指引
+      const buildResult = isDetailedImportErrorCode(error.code)
         ? createDetailedErrorResult
         : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
       return buildResult({
@@ -22175,13 +22208,7 @@ function registerFileHandlers() {
       }
 
       if (error instanceof FileValidationError) {
-        // v3.2.16：币种未维护大账号需要把文件 / 币种 / 行号带回界面弹窗（spec D1）；
-        //   v3.2.21：渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId 同样带回明细
-        const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
-          || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
-          || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
-          || String(error.code || '').startsWith('PENDING_BILL_')
+        const buildResult = isDetailedImportErrorCode(error.code)
           ? createDetailedErrorResult
           : createErrorResult;
         return buildResult({
@@ -22619,13 +22646,7 @@ function registerFileHandlers() {
       }
 
       if (error instanceof FileValidationError) {
-        // v3.2.16：币种未维护大账号需要把文件 / 币种 / 行号带回界面弹窗（spec D1）；
-        //   v3.2.21：渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId 同样带回明细
-        const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
-          || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
-          || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
-          || String(error.code || '').startsWith('PENDING_BILL_')
+        const buildResult = isDetailedImportErrorCode(error.code)
           ? createDetailedErrorResult
           : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
         // v3.2.22 B45（Codex 第七、八轮）：多模板分组生成的错误（还原不完整、导出位置不安全、写出期间被改动等）报错文件名、

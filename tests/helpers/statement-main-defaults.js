@@ -53,7 +53,8 @@ const MAIN_FUNCTIONS = [
   'entriesShareLocations', 'addCurrencyMappedBigAccounts', 'readCurrencyAccountMapping', 'writeAssignedMerchantId', 'withoutOverriddenAccountFlags',
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
   'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
-  'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog'
+  'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
+  'isDetailedImportErrorCode', 'assertPendingBillSavable'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的

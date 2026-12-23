@@ -7,6 +7,7 @@
 //   - 会话里始终保存拆分前的条目：拆出的条目带 splitSource 指回原条目，重新生成时按当时的账户表与勾选重新拆。
 
 const { isZeroOrBlankAmount } = require('../backend/file-service/normalizers');
+const { dropSupersededPendingBillRows } = require('./statement-session');
 
 function normalizeText(value) {
   return value === null || value === undefined ? '' : String(value).trim();
@@ -102,13 +103,14 @@ function pickEntryRows(entry, locations, location, { primary, issueLocations, lo
       })
     };
   }
-  return { ...entry, detailRows: rows, splitSource: entry };
+  return { ...entry, detailRows: rows };
 }
 
 // entries：同一归属（普通模板或渠道）的条目；locations：[原地区, ...共用地区]；locate(merchantId, currency) → 地区（locations 之一）
 //   或 ''。返回 [{ location, entries }]，按 locations 的顺序，只含有行的地区；没有任何交易时全部归原地区
-function splitEntriesByLocation({ entries, locations, locate }) {
+function splitEntriesByLocation({ entries: sourceEntries, locations, locate }) {
   const homeLocation = locations[0];
+  const entries = dropSupersededPendingBillRows(sourceEntries);
   const cache = new Map();
   const cachedLocate = (merchantId, currency) => {
     const key = JSON.stringify([merchantId, currency]);
@@ -124,13 +126,14 @@ function splitEntriesByLocation({ entries, locations, locate }) {
   entries.forEach((entry, index) => {
     const present = locations.filter((location) => rowLocations[index].includes(location));
     if (!present.length) {
-      byLocation.get(fallback).push({ ...entry, splitSource: entry });
+      byLocation.get(fallback).push({ ...entry, splitSource: sourceEntries[index] });
       return;
     }
     const issueLocations = resolveIssueLocations(entry.detailRows, rowLocations[index], present);
     present.forEach((location, order) => {
       const piece = pickEntryRows(entry, rowLocations[index], location, { primary: order === 0, issueLocations, locate: cachedLocate, homeLocation });
       // 旧日期明细所依据的另一个文件：在拆分前的整组里核对，都在时不再按地区核对（那个文件可能没有本地区的行）
+      piece.splitSource = sourceEntries[index];
       const info = piece.detailRows.singleDateFilter;
       if (info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.every((filePath) => groupFilePaths.has(filePath))) {
         piece.detailRows.singleDateFilter = { ...info, keptInFilePaths: [] };

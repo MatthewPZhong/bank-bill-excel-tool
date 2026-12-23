@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { cloneDetailRowsWith } = require('../backend/file-service/duplicate-source-rows');
 
 function cloneRowsWithMetadata(rows = []) {
   const clonedRows = Array.isArray(rows)
@@ -170,7 +171,7 @@ function removeStatementSessionEntriesByFilePath(session, targetFilePath) {
     return;
   }
 
-  session.fileEntries = session.fileEntries.filter((entry) => entry.filePath !== normalizedPath);
+  session.fileEntries = dropWithdrawnPendingBillRows(session.fileEntries, normalizedPath).filter((entry) => entry.filePath !== normalizedPath);
   session.batches = session.batches.map((batch) => ({
     ...batch,
     entryIds: batch.entryIds.filter((entryId) => !removedEntryIds.includes(entryId))
@@ -207,6 +208,53 @@ function getStatementSessionEntries(session, scope = 'all') {
   return session.fileEntries.slice();
 }
 
+// v3.2.35「存在Pending账单」：分几次导入重做同一天时，同一笔（原账单、反向明细按账户与币种分开）以最后一次重做它的导入为准，
+//   那次没有输出（已取消、已作废）的也不再取之前的。decided、pendingBillToken 见 pending-bill-plan.js。
+function lastPendingBillBatches(mappedRowsList) {
+  const lastBatchByToken = new Map();
+  mappedRowsList.forEach((rows) => {
+    const pendingBill = rows && rows.pendingBill;
+    ((pendingBill && pendingBill.decided) || []).forEach((token) => lastBatchByToken.set(token, pendingBill.batch));
+  });
+  return lastBatchByToken;
+}
+
+// 返回 isSuperseded(rows, meta)：rows 里的这一行已被之后的导入取代
+function createPendingBillSupersededCheck(mappedRowsList) {
+  const lastBatchByToken = lastPendingBillBatches(mappedRowsList);
+  return (rows, meta) => Boolean(meta && meta.pendingBillToken) && lastBatchByToken.has(meta.pendingBillToken)
+    && lastBatchByToken.get(meta.pendingBillToken) !== (rows.pendingBill && rows.pendingBill.batch);
+}
+
+// 同一模板 / 渠道的全部条目里去掉已被取代的行，条目本身不改。按地区拆开之前须先去掉：取代它的那次导入在这个地区可能没有
+//   勾选本功能的条目，拆开后就看不到了
+function dropSupersededPendingBillRows(entries) {
+  return dropDetailRowsWhere(entries, createPendingBillSupersededCheck(entries.map((entry) => entry && entry.detailRows)));
+}
+
+// 覆盖旧记录、移除 filePath 的条目之前：那次导入是最后一次重做某一笔、且判定为不计入（withdrawn：已取消、已作废）的，
+//   把更早导入里的这一笔一起去掉。否则移除后没有条目再写明它已取消，【导出全部】又会从更早的导入里带出来
+function dropWithdrawnPendingBillRows(entries, filePath) {
+  const lastBatchByToken = lastPendingBillBatches(entries.map((entry) => entry.detailRows));
+  const withdrawn = new Set(entries.filter((entry) => entry.filePath === filePath).flatMap(({ detailRows }) => {
+    const pendingBill = detailRows && detailRows.pendingBill;
+    return ((pendingBill && pendingBill.withdrawn) || []).filter((token) => lastBatchByToken.get(token) === pendingBill.batch);
+  }));
+  return withdrawn.size ? dropDetailRowsWhere(entries, (_rows, meta) => Boolean(meta) && withdrawn.has(meta.pendingBillToken)) : entries;
+}
+
+// 逐条目去掉 isDropped(rows, meta) 的行；没有要去掉的条目原样返回，原条目不改
+function dropDetailRowsWhere(entries, isDropped) {
+  return entries.map((entry) => {
+    const rows = entry && entry.detailRows;
+    const metas = rows && Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+    if (!metas.some((meta) => isDropped(rows, meta))) return entry;
+    const detailRows = cloneDetailRowsWith(rows, rows.filter((_row, index) => index === 0 || !isDropped(rows, metas[index - 1])));
+    detailRows.rowMetas = metas.filter((meta) => !isDropped(rows, meta));
+    return { ...entry, detailRows };
+  });
+}
+
 function mergeMappedDetailRows(mappedRowsList = []) {
   const nonEmptyRows = mappedRowsList.filter((rows) => Array.isArray(rows) && rows.length > 0);
 
@@ -217,23 +265,16 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const mergedRows = [Array.isArray(nonEmptyRows[0][0]) ? nonEmptyRows[0][0].slice() : []];
   const mergedRowMetas = [];
   const mergedIssues = [];
-  // v3.2.35「存在Pending账单」：分几次导入重做同一天时，同一笔（原账单、反向明细按账户与币种分开）以最后一次重做它的导入为准，
-  //   那次没有输出（已取消、已作废）的也不再取之前的。decided、pendingBillToken 见 pending-bill-plan.js
-  const lastBatchByToken = new Map();
-  nonEmptyRows.forEach(({ pendingBill }) => ((pendingBill && pendingBill.decided) || [])
-    .forEach((token) => lastBatchByToken.set(token, pendingBill.batch)));
+  const isSuperseded = createPendingBillSupersededCheck(nonEmptyRows);
 
   nonEmptyRows.forEach((rows) => {
     const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
-    const batch = rows.pendingBill && rows.pendingBill.batch;
-    const isRepeated = (meta) => Boolean(meta && meta.pendingBillToken) && lastBatchByToken.has(meta.pendingBillToken)
-      && lastBatchByToken.get(meta.pendingBillToken) !== batch;
     rows.slice(1).forEach((row, index) => {
-      if (isRepeated(metas[index])) return;
+      if (isSuperseded(rows, metas[index])) return;
       mergedRows.push(Array.isArray(row) ? row.slice() : row);
     });
     metas.forEach((meta) => {
-      if (!isRepeated(meta)) mergedRowMetas.push(meta ? { ...meta } : meta);
+      if (!isSuperseded(rows, meta)) mergedRowMetas.push(meta ? { ...meta } : meta);
     });
 
     if (Array.isArray(rows.issues)) {
@@ -302,6 +343,7 @@ module.exports = {
   clearStatementExportCache,
   cloneRowsWithMetadata,
   createStatementImportSession,
+  dropSupersededPendingBillRows,
   getOrCreateStatementImportSession,
   getStatementSessionEntries,
   getStatementSessionKey,

@@ -10,7 +10,7 @@ const {
   applyPendingBillPlan, buildReversalRows, compareOutputRows, findEmptiedScopes, hasPendingBill, planPendingBills, recordKeyOf, resolvePendingBillTemplateId
 } = require('../../../../src/backend/file-service/pending-bill-plan');
 const { describeDuplicateKeeperReplacementConflicts, findDuplicateKeeperReplacementConflicts } = require('../../../../src/backend/file-service/duplicate-source-rows');
-const { mergeMappedDetailRows } = require('../../../../src/main-process/statement-session');
+const { mergeMappedDetailRows, removeStatementSessionEntriesByFilePath } = require('../../../../src/main-process/statement-session');
 
 const HEADER = ['BillDate', 'ValueDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'TransactionId', 'Status', 'Remark'];
 const SOURCE_HEADERS = ['日期', '账号', '币种', '收入', '支出', '流水号', '状态'];
@@ -55,7 +55,8 @@ function createWorld() {
   const session = [];
   let records = [];
   let nextId = 1;
-  const importFiles = (files, options = {}) => {
+  // cover：选择【覆盖旧记录】，会话里先去掉同一路径的旧条目
+  const importFiles = (files, { cover = false, ...options } = {}) => {
     const plan = planPendingBills({
       entries: files, records, hasBalance: ({ merchantId, currency, billDate }) => done.has(`${merchantId}|${currency}|${billDate}`), ...options
     });
@@ -66,6 +67,11 @@ function createWorld() {
       assert.equal(new Set(records.map(recordKeyOf)).size, records.length, '同一笔只有一条记录');
     });
     const entries = applyPendingBillPlan(files, plan);
+    if (cover) {
+      const covered = { fileEntries: session.slice(), batches: [], currentBatchId: '' };
+      files.forEach((item) => removeStatementSessionEntriesByFilePath(covered, item.filePath));
+      session.splice(0, session.length, ...covered.fileEntries);
+    }
     session.push(...entries);
     const output = entries.flatMap((entry) => entry.detailRows.slice(1));
     output.forEach((row) => done.add(`${row[2]}|${row[3]}|${row[0]}`));
@@ -1088,4 +1094,140 @@ test('原账单日重做、几份文件里的日期不同且其中一天已做�
   assert.throws(() => world.importFiles([
     file([bill(D2, 'X', '100', '', 'pending')], { filePath: '/a.xlsx' }), file([paid(D3, 'X', '100'), paid(D4, 'P4')], { filePath: '/b.xlsx' })
   ], task), /账单日期不同/);
+});
+
+// ===== release/v3.2.35 集成审查第 1 轮的复现 =====
+test('同一会话【导出全部】：取消或作废那一笔的文件被反复覆盖后，之前导入的仍不会带出来', () => {
+  for (const [rows, resolution] of [[[bill(D1, 'X', '100', '', 'cancel'), paid(D1, 'Y')], 'excluded'], [[paid(D1, 'Y')], 'void']]) {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    [false, true, true, true].forEach((cover) => {
+      world.importFiles([file(rows, { filePath: '/b.xlsx' })], { cover });
+      assert.deepEqual([world.exportAll(), world.stateOf('X')[0][1]], [[['Y', 'USD', 5]], resolution]);
+    });
+  }
+});
+
+test('已消除后原账单日的余额被删除：转为核对但仍记得已消除，余额补回后变成取消类终态时提示核对，不自动冲销', () => {
+  const prepare = () => {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.importFiles([file([bill(D1, 'X', '100', '', 'paid'), paid(D2, 'P2')])]);
+    world.done.delete(`A1|USD|${D1}`);
+    const moved = world.importFiles([file([paid(D3, 'X', '100'), paid(D3, 'P3')])]);
+    assert.deepEqual([moved.rows.map((row) => row[1]), world.stateOf('X')], [['P3'], [['open', '', 'cleared-bill-day-missing', '']]]);
+    return world;
+  };
+  const cancelled = prepare();
+  cancelled.done.add(`A1|USD|${D1}`);
+  const next = cancelled.importFiles([file([bill(D3, 'X', '100', '', 'cancel'), paid(D4, 'P4')])]);
+  assert.deepEqual([next.rows.map((row) => row[1]), cancelled.stateOf('X')], [['P4'], [['open', '', 'cleared-then-reversed', '']]]);
+  // 余额没补回、状态仍是仅消除：继续提示，不因此重新算作已消除；补回后恢复为已消除
+  const restored = prepare();
+  const again = [file([paid(D3, 'X', '100'), paid(D4, 'P4')])];
+  assert.deepEqual([restored.importFiles(again).kinds, restored.stateOf('X')[0][2]], [['review'], 'cleared-bill-day-missing']);
+  restored.done.add(`A1|USD|${D1}`);
+  restored.importFiles(again);
+  assert.deepEqual(restored.stateOf('X'), [['resolved', 'cleared', '', '']]);
+});
+
+test('已消除后状态变成判定规则里没有的值：提示补规则；之后变成取消类终态仍提示核对，状态又认得时恢复为已消除', () => {
+  const at = (status, date = D3) => [file([bill(D1, 'X', '100', '', status), paid(date, `P${date}`)])];
+  const prepare = () => {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.importFiles(at('paid', D2));
+    const unknown = world.importFiles(at('failed'));
+    assert.deepEqual([unknown.kinds, unknown.plan.notices[0].finalStateText, world.stateOf('X')], [['review'], 'failed', [['open', '', 'cleared-state-unmatched', '']]]);
+    return world;
+  };
+  const cancelled = prepare();
+  assert.deepEqual([cancelled.importFiles(at('cancel', D4)).rows.length, cancelled.stateOf('X')], [1, [['open', '', 'cleared-then-reversed', '']]]);
+  const restored = prepare();
+  restored.importFiles(at('paid', D4));
+  assert.deepEqual(restored.stateOf('X'), [['resolved', 'cleared', '', '']]);
+  // 更早下载的文件里状态不认识：不当成状态又变了
+  const older = createWorld();
+  older.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+  older.importFiles(at('paid', D4));
+  assert.deepEqual([older.importFiles(at('failed', D3)).kinds, older.stateOf('X')], [[], [['resolved', 'cleared', '', '']]]);
+});
+
+test('已取消勾选的子模板里已消除后又取消、待核对的账单：重做它的账单日同样拒绝', () => {
+  const world = createWorld();
+  const scope = 'channel:1';
+  const siblings = { siblingTemplateIds: new Map([[scope, [1, 2]]]) };
+  const on = (bills) => [file(bills, { scope })];
+  world.importFiles(on([bill(D1, 'X', '100', '', 'pending')]), siblings);
+  world.importFiles(on([bill(D1, 'X', '100', '', 'paid'), paid(D2, 'P2')]), siblings);
+  world.importFiles(on([bill(D1, 'X', '100', '', 'cancel'), paid(D3, 'P3')]), siblings);
+  assert.equal(world.stateOf('X')[0][2], 'cleared-then-reversed');
+  const disabled = Object.assign(file([bill(D1, 'X', '100', '', 'cancel')], { filePath: '/off.xlsx', scope, enabled: false }), { matchedTemplateId: 1 });
+  world.done.clear();
+  assert.throws(() => world.importFiles([disabled, file([paid(D1, 'Q')], { filePath: '/on.xlsx', scope, templateId: 2 })], siblings),
+    (error) => error.code === 'PENDING_BILL_TEMPLATE_DISABLED');
+});
+
+test('拆分账单第一行没有金额、也没写币种，又没有对应的账单：过渡态、取消类终态拒绝，不用手续费的币种建记录', () => {
+  const blankLead = (status) => splitRows(D1, status, [['0', '', ''], ['', '2', 'EUR']]);
+  ['pending', 'cancel'].forEach((status) => {
+    refusedWith(() => createWorld().importFiles([file([paid(D1, 'P1'), blankLead(status)])]), /第 3 行：拆分账单的第一行没有写明账户或币种/);
+  });
+});
+
+test('记录与提示的金额：多个币种分别写明，不算到第一行的币种上；同币种相加不经浮点', () => {
+  const amounts = (lines) => {
+    const world = createWorld();
+    const [notice] = world.importFiles([file([splitRows(D1, 'pending', lines)])]).plan.notices;
+    assert.deepEqual([notice.creditAmount, notice.debitAmount], [world.records[0].creditAmount, world.records[0].debitAmount]);
+    return [notice.currency, notice.creditAmount, notice.debitAmount];
+  };
+  assert.deepEqual(amounts([['100', '', 'USD'], ['', '2', 'EUR']]), ['USD', '100', '2 EUR']);
+  assert.deepEqual(amounts([['100.00', '', 'USD'], ['20', '', 'EUR']]), ['USD', '100 USD、20 EUR', '']);
+  assert.deepEqual(amounts([['0', '', 'USD'], ['', '2', 'EUR']]), ['USD', '', '2 EUR']);
+  assert.deepEqual(amounts([['10000.03', '', 'USD'], ['0.10', '', 'USD']]), ['USD', '10000.13', '']);
+  assert.deepEqual(amounts([['12345678901234567.89', '', 'USD'], ['0.01', '', 'USD']]), ['USD', '12345678901234567.9', '']);
+});
+
+test('重做账单日时遇到规则外的状态：首次就是取消、没有过渡态明细的记录留下当前这一行，两份明细不会都空', () => {
+  const world = createWorld();
+  world.done.add(`A1|USD|${D1}`);
+  world.importFiles([file([bill(D1, 'X', '100', '', 'cancel'), paid(D2, 'P2')])]);
+  assert.deepEqual([world.stateOf('X')[0][2], world.records[0].pendingSource], ['not-recorded', null]);
+  world.done.clear();
+  world.importFiles([file([bill(D1, 'X', '100', '', 'processing'), paid(D1, 'P1')])]);
+  assert.deepEqual([world.stateOf('X')[0][2], world.records[0].pendingSource.流水号, world.records[0].finalSource], ['state-unmatched', 'X', null]);
+});
+
+test('原表有同名列、第一列原文无法核对：存下的明细里不拿后面的同名列代替它', () => {
+  const entry = file([bill(D1, 'X', '100', '', 'pending')]);
+  entry.detailRows.pendingBill.headers = [...SOURCE_HEADERS, '参考号', '参考号'];
+  const { pendingBill: mark } = entry.detailRows.rowMetas[0];
+  Object.assign(mark, { source: [...mark.source, '#N/A', 'TX-02'], unreadable: [SOURCE_HEADERS.length] });
+  const world = createWorld();
+  world.importFiles([entry]);
+  assert.equal(Object.hasOwn(world.records[0].pendingSource, '参考号'), false);
+  assert.equal(world.records[0].pendingSource.流水号, 'X');
+});
+
+test('同一会话【导出全部】：取消那一笔的文件被不含那天的新文件覆盖后，之前导入的仍不带出来；重做时照常计入的不受影响', () => {
+  for (const cancelled of [[bill(D1, 'X', '100', '', 'cancel'), paid(D1, 'Y')], [paid(D1, 'Y')]]) {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.importFiles([file(cancelled, { filePath: '/b.xlsx' })]);
+    world.importFiles([file([paid(D2, 'P2')], { filePath: '/b.xlsx' })], { cover: true });
+    assert.deepEqual(world.exportAll(), [['P2', 'USD', 5]]);
+  }
+  // 重做那次仍计入：那次的文件被覆盖后，账里这一笔仍在，之前导入的照常带出
+  const kept = createWorld();
+  kept.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+  kept.importFiles([file([bill(D1, 'X', '100', '', 'paid')], { filePath: '/b.xlsx' })]);
+  kept.importFiles([file([paid(D2, 'P2')], { filePath: '/b.xlsx' })], { cover: true });
+  assert.deepEqual(kept.exportAll(), [['X', 'USD', 100], ['P2', 'USD', 5]]);
+  // 几份文件的一次导入里，照常计入的写在另一份：两份一起覆盖时不当成已取消
+  const pair = createWorld();
+  pair.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+  pair.importFiles([file([bill(D1, 'X', '100', '', 'paid')], { filePath: '/b.xlsx' }), file([paid(D1, 'Y')], { filePath: '/c.xlsx' })]);
+  pair.importFiles([file([paid(D2, 'P2')], { filePath: '/b.xlsx' }), file([paid(D2, 'P3')], { filePath: '/c.xlsx' })], { cover: true });
+  assert.deepEqual(pair.exportAll(), [['X', 'USD', 100], ['P2', 'USD', 5], ['P3', 'USD', 5]]);
 });

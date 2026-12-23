@@ -349,7 +349,7 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     'scopeDuplicateEntries', 'unscopeDuplicateEntries', 'buildTemplateCatalogStamp', 'isImportConfigStampCurrent', 'checkImportConfigGuard',
     'resolveReusedSingleTemplateEntries', 'buildDuplicateReviewConfigStamp', 'isDuplicateReviewConfigCurrent',
     // v3.2.22：需要识别或分配大账号且全部文件只有表头时的拦截
-    'isMultiBigAccountMapping', 'usesBigAccountMerchantMapping', 'isHeaderOnlyDetailRows', 'allEntriesHeaderOnly', 'createNoTransactionDataResult']
+    'isMultiBigAccountMapping', 'usesBigAccountMerchantMapping', 'isHeaderOnlyDetailRows', 'allEntriesHeaderOnly', 'createNoTransactionDataResult', 'isDetailedImportErrorCode']
     .forEach((name) => scope.set(name, evaluate(functionSource(name))));
   let handlerNode = null;
   (function visit(node) {

@@ -530,14 +530,18 @@ function parent() {
     const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
     equal([bundle.bundleVersion, bundle.templates.find((item) => item.name === templates['巳'].name).pendingBillConfig.identityFields], [18, ['流水号', '摘要']], '⑦ 模板包写 v18 并带设置');
     equal(result.bundle, { exported: 'success', cleared: false, imported: 'success', restored: true, identityFields: ['流水号', '摘要'] }, '⑦ 模板包往返');
-    equal([result.badBundle.enabled, result.badBundle.identityFields, result.badBundle.identityKeys, result.badBundle.mappingCount],
-      [true, ['流水号', '摘要'], [JSON.stringify(['A5', '摘要A5'])], result.badBundle.mappingCountBefore], '⑦ 模板包里的识别字段算不出已有记录：跳过这条模板，原映射、设置与记录都不动');
+    const { before: untouched, ...badBundles } = result.badBundle;
+    equal([untouched.config.identityFields, untouched.identityKeys], [['流水号', '摘要'], [JSON.stringify(['A5', '摘要A5'])]], '⑦ 坏模板包导入前的模板');
+    Object.entries({
+      identity: '识别字段算不出已有记录', overlap: '识别字段与 Pending字段重叠', missing: '没有「存在Pending账单」的设置', balance: 'Balance 没有选「通过发生额计算」'
+    }).forEach(([key, reason]) => equal(badBundles[key], untouched, `⑦ 模板包里${reason}：跳过这条模板，原映射、设置与记录都不动`));
     equal([result.feature.overlap.status, result.feature.sourceField, result.feature.renamed.status], ['error', '状态', 'success'], '⑦ 特征值即时保存：改成与识别字段同一个源字段时拦下，其他改动照常');
     check(/同一个源字段「流水号」/.test(result.feature.overlap.message), '⑦ 特征值拦下的原因', result.feature.overlap.message);
     equal([result.records.resolved.total, result.records.resolved.rows[0].resolution, result.records.open.total], [1, 'reversed', 0], '⑦ 记录页：已消除一栏');
     equal([result.records.detail.pendingRow['状态'], result.records.detail.finalRow['状态'], result.records.detail.pendingRow['流水号']], ['pending', 'cancel', 'A5'], '⑦ 记录页：查看过渡态与终态两份明细');
     equal([result.records.filtered.total, result.records.exported.status], [0, 'success'], '⑦ 记录页：按日期查询、导出');
     check(fs.existsSync(recordsPath) && detailRowsOfRecords(XLSX, recordsPath).length === 1, '⑦ 记录页：导出一行', recordsPath);
+    equal(result.records.staleHandled, ['PENDING_BILL_RECORD_CHANGED', 'open'], '⑦ 记录页：列表打开之后记录有更新，不标记');
     equal([result.records.handled.status, result.records.afterHandled], ['success', ['resolved', 'handled']], '⑦ 记录页：标记已处理');
 
     // ⑧
@@ -727,21 +731,32 @@ function child() {
         state.bundle.restored = await enabledOf(restored.id);
         state.bundle.identityFields = ((await configOf(restored.id)) || {}).identityFields;
 
-        // 包里改成过渡态那行没有值的「支出」：算不出已有记录的识别值
-        const badBundlePath = `${plan.bundlePath}.bad.json`;
-        const bundleData = JSON.parse(fs.readFileSync(plan.bundlePath, 'utf8'));
-        bundleData.templates.find((item) => item.name === change.name).pendingBillConfig.identityFields = ['支出'];
-        writeFileSync(badBundlePath, JSON.stringify(bundleData));
-        const mappingCountOf = async () => (await call('templates.getMappings', restored.id)).mappings.length;
-        state.badBundle = { mappingCountBefore: await mappingCountOf() };
-        openPaths = [badBundlePath];
-        messageResponse = 1;
-        state.badBundle.status = (await call('templates.importBundle')).status;
-        messageResponse = 0;
-        Object.assign(state.badBundle, {
-          enabled: await enabledOf(restored.id), identityFields: ((await configOf(restored.id)) || {}).identityFields,
-          mappingCount: await mappingCountOf(), identityKeys: snapshot(change).records.map((item) => item.identity_key)
-        });
+        // 改坏包里这条模板再导入，返回导入后模板的样子
+        const importBadBundle = async (mutate) => {
+          const badBundlePath = `${plan.bundlePath}.bad.json`;
+          const bundleData = JSON.parse(fs.readFileSync(plan.bundlePath, 'utf8'));
+          mutate(bundleData.templates.find((item) => item.name === change.name));
+          writeFileSync(badBundlePath, JSON.stringify(bundleData));
+          openPaths = [badBundlePath];
+          messageResponse = 1;
+          await call('templates.importBundle');
+          messageResponse = 0;
+          const { template, mappings } = await call('templates.getMappings', restored.id);
+          return {
+            enabled: await enabledOf(restored.id), config: template.pendingBillConfig, mappings,
+            identityKeys: snapshot(change).records.map((item) => item.identity_key)
+          };
+        };
+        const { template: goodTemplate, mappings: goodMappings } = await call('templates.getMappings', restored.id);
+        state.badBundle = {
+          before: { enabled: true, config: goodTemplate.pendingBillConfig, mappings: goodMappings, identityKeys: snapshot(change).records.map((item) => item.identity_key) },
+          // 过渡态那行没有值的「支出」：算不出已有记录的识别值
+          identity: await importBadBundle((entry) => { entry.pendingBillConfig.identityFields = ['支出']; }),
+          // 与保存映射同一规则：识别字段与 Pending字段重叠、没有设置、余额方式不对
+          overlap: await importBadBundle((entry) => { entry.pendingBillConfig.identityFields = ['流水号', '状态']; }),
+          missing: await importBadBundle((entry) => { delete entry.pendingBillConfig; }),
+          balance: await importBadBundle((entry) => { entry.mappings.find((item) => item.templateField === 'Balance').mappedField = '余额'; })
+        };
 
         const featureId = plan.featureTemplate.id;
         const filters = (await call('templates.getMappings', featureId)).template.featureFilters;
@@ -757,7 +772,9 @@ function child() {
         savePath = plan.recordsPath;
         state.records.exported = await call('statementPendingBills.exportRecords', { templateId: plan.recordsTemplate.id, status: 'resolved' });
         const open = await list(plan.openTemplate, { status: 'open' });
-        state.records.handled = await call('statementPendingBills.markHandled', { id: open.rows[0].id });
+        const stale = await call('statementPendingBills.markHandled', { id: open.rows[0].id, updatedAt: '2020-01-01T00:00:00.000Z' });
+        state.records.staleHandled = [stale.errorCode, ...snapshot(plan.openTemplate).records.map((item) => item.status)];
+        state.records.handled = await call('statementPendingBills.markHandled', { id: open.rows[0].id, updatedAt: open.rows[0].updatedAt });
         state.records.afterHandled = snapshot(plan.openTemplate).records.map((item) => [item.status, item.resolution])[0];
 
         await call('automation.setEnabled', true);

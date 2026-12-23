@@ -26,7 +26,8 @@
 4. `applyPreGenerationFilters`（main.js，替代原来直接调 `applySingleDateFilter` 的三处）：逐文件口径（若勾选）→ `statementPendingBills.plan`。预检与执行同一口径；执行时在 `applyConfirmedDuplicateRowFilter` 里 `commit`（先写日志、再写记录）。
 5. 处理后的条目去掉 `rowMetas[].pendingBill`，只留 `detailRows.pendingBill = { processed: true, batch, decided, keptInFilePaths? }`（条目序列化进会话，不带源行；再调用不会重复处理）。
    - `keptInFilePaths`：须与本文件一起覆盖的其他文件（含同一笔、带上存下的明细、写同一账户同一天），接入既有的覆盖冲突检查，提示里补「或一起生成了含Pending账单的同一天明细」。没有勾选的条目原样返回、记不了关联，所以记在勾选了的文件上（检查是双向的）。
-   - 输出行与追加行带 `pendingBillToken = [uid, original / reversal, 账户, 币种]`；`decided` 列出本批重做了哪些 token，含因取消、作废而没有输出的。`mergeMappedDetailRows` 对每个 token 只取最后一个 `decided` 含它的批次。`uid` 是记录的固定编号，改识别字段后不变。
+   - 输出行与追加行带 `pendingBillToken = [uid, original / reversal, 账户, 币种]`；`decided` 列出本批重做了哪些 token，含因取消、作废而没有输出的（这些另记在 `withdrawn`）。`mergeMappedDetailRows` 对每个 token 只取最后一个 `decided` 含它的批次。`uid` 是记录的固定编号，改识别字段后不变。
+   - 覆盖旧记录时 `removeStatementSessionEntriesByFilePath` 先按被移除条目的 `withdrawn` 去掉更早导入里的同一 token，否则移除后没有条目再写明它已取消。按地区拆开前 `splitEntriesByLocation` 先在整组里去掉已被取代的行（`dropSupersededPendingBillRows`），会话仍保存原条目。
 6. `withPendingBillRun` 包住两个导入入口的执行：失败时撤回记录，成功时把 `pendingBillLines` 带回界面。执行阶段会复制 `prepared`，所以用共用的容器 `pendingBillRun` 传递，不直接记在 `prepared` 上。
 
 报错明细里的文件名可能就是账号：`persistedDetailLines` 是写进日志与报错文件的版本，只写文件序号与行号。
@@ -56,7 +57,7 @@
 
 - `exchange-protocol.js`：`buildOkResult({ status })` 允许 `ok` / `warning`。
 - `statement-pipeline.js`：`generateDetail` 返回 `pendingBills: { automation: { status, message }, logLines, rollback }`；任务失败时与余额一起撤回。
-- `generateAutomationStatementFiles` 传 `batchStartDate`、`batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileIndexes` 给出，合并交付时先去掉这些文件再生成，分渠道交付由 `skipsEmptyGroups` 跳过。
+- `generateAutomationStatementFiles` 传 `batchStartDate`、`batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileGroups`（逐组的文件下标）给出，合并交付时先去掉这些文件再生成；交易另有被跨 Sheet 回填跳过的组不去掉（`listPendingEmptiedFileIndexes`），由生成阶段按回填的口径整批失败；分渠道交付由 `skipsEmptyGroups` 跳过。
 - `job-runner.js`：账本记 `resultStatus`，补写与重投沿用；账本自身的 `status` 仍为 `ok`。
 
 ## 6. 兼容与回滚

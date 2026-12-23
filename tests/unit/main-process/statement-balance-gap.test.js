@@ -1394,6 +1394,7 @@ test('主进程：指定模板导入时模板与库里渠道的输出名称相�
       STATEMENT_SOURCE_FRESHNESS_FAILURE: { code: 'STATEMENT_SOURCE_FRESHNESS_FAILURE' },
       FileValidationError,
       createErrorResult: (payload) => ({ status: 'error', ...payload }),
+      isDetailedImportErrorCode: loadMainFunction('isDetailedImportErrorCode'),
       statementImportSessionForInvocation: () => { calls.session += 1; throw new FileValidationError('REACHED_SESSION', '已进入建立会话'); }
     });
     const prepared = { previewOnly: false, inputFilePaths: ['/tmp/a.xlsx'] };

@@ -33,11 +33,18 @@ const REVIEW_REASONS = Object.freeze({
   changedAfterExcluded: 'changed-after-excluded',
   changedAfterClear: 'changed-after-clear',
   stateUnmatched: 'state-unmatched',
+  clearedStateUnmatched: 'cleared-state-unmatched',
+  clearedBillDayMissing: 'cleared-bill-day-missing',
   missingInFile: 'missing-in-file',
   billDayMissing: 'bill-day-missing'
 });
 // 无法确认当时是否已计入、或已消除后又变化：之后变成取消类终态也不自动冲销
 const MANUAL_REASONS = Object.freeze([REVIEW_REASONS.notRecorded, REVIEW_REASONS.clearedThenReversed, REVIEW_REASONS.changedAfterClear]);
+// 已消除之后才转为核对的：仍按已消除判断，之后变成取消类终态时提示核对，不自动冲销
+const CLEARED_REVIEW_REASONS = Object.freeze([REVIEW_REASONS.clearedStateUnmatched, REVIEW_REASONS.clearedBillDayMissing]);
+const reviveCleared = (record) => (CLEARED_REVIEW_REASONS.includes(record.reviewReason)
+  ? { ...record, status: RECORD_STATUS.resolved, resolution: RESOLUTIONS.cleared, reviewReason: '' }
+  : record);
 const REFUSAL_ROW_LIMIT = 30;
 const FINAL_STATES = new Set(['clear', 'reverse']);
 // 要按识别值认定的状态：过渡态、取消类终态
@@ -67,12 +74,15 @@ function headerIndex(header, field) {
   return (Array.isArray(header) ? header : []).findIndex((cell) => normalizeCell(cell) === field);
 }
 
-// 同名列取第一列，与映射取值一致。skipped：不写进结果的列下标（原文无法核对的列）
+// 同名列取第一列，与映射取值一致。skipped：不写进结果的列下标（原文无法核对的列），也不拿后面的同名列代替它
 function rowToObject(header, row, skipped = []) {
   const result = {};
+  const seen = new Set();
   (Array.isArray(header) ? header : []).forEach((cell, index) => {
     const field = normalizeCell(cell);
-    if (field && !skipped.includes(index) && !Object.prototype.hasOwnProperty.call(result, field)) result[field] = row && row[index] !== undefined && row[index] !== null ? row[index] : '';
+    if (!field || seen.has(field)) return;
+    seen.add(field);
+    if (!skipped.includes(index)) result[field] = row && row[index] !== undefined && row[index] !== null ? row[index] : '';
   });
   return result;
 }
@@ -82,13 +92,6 @@ function objectToRow(header, item) {
     const field = normalizeCell(cell);
     return Object.prototype.hasOwnProperty.call(item, field) ? item[field] : '';
   });
-}
-
-function amountOf(value) {
-  const text = normalizeCell(value).replace(/,/g, '');
-  if (text === '') return 0;
-  const number = Number(text);
-  return Number.isFinite(number) ? number : text;
 }
 
 // 按明细输出支持的 12 位小数取值，不经浮点（有效数字超过 15 位的金额转成数字会丢掉末位）
@@ -108,12 +111,31 @@ function exactAmountOf(value) {
 // 不留容差
 const sameAmount = (left, right) => exactAmountOf(left) === exactAmountOf(right);
 
-// 一行里收支金额的合计（记录列表展示用；拆分出的多行相加）
-function sumAmounts(rows, field) {
-  const values = rows.map((row) => amountOf(row[field]));
-  if (values.some((value) => typeof value !== 'number')) return normalizeCell(rows[0] && rows[0][field]);
-  const total = values.reduce((sum, value) => sum + value, 0);
-  return total === 0 ? '' : String(Number(total.toFixed(12)));
+// 一笔里收支金额的合计（记录列表与提示用；拆分出的多行按 账户 + 币种 分别相加）。与 owner（记录所在的账户与币种）不同的
+//   写明币种，账户也不同时写明账户，不把别的币种的金额算到记录的币种上
+function sumAmounts(rows, field, owner) {
+  const totals = new Map();
+  for (const row of rows) {
+    const scaled = exactAmountOf(row[field]);
+    if (!/^-?\d+$/.test(scaled)) return normalizeCell(rows[0][field]);
+    const key = accountKeyOf(...accountOfRow(row));
+    totals.set(key, (totals.get(key) || BigInt(0)) + BigInt(scaled));
+  }
+  const ownKey = accountKeyOf(normalizeCell(owner.merchantId), normalizeCell(owner.currency));
+  const listed = Array.from(totals).filter(([, total]) => total !== BigInt(0));
+  if (listed.every(([key]) => key === ownKey)) return listed.length ? formatScaledAmount(listed[0][1]) : '';
+  return listed.map(([key, total]) => {
+    const [merchantId, currency] = JSON.parse(key);
+    const account = merchantId === normalizeCell(owner.merchantId) ? '' : `（账户 ${merchantId}）`;
+    return `${formatScaledAmount(total)} ${currency}${account}`.trim();
+  }).join('、');
+}
+
+// exactAmountOf 的结果换回十进制，去掉末尾的 0
+function formatScaledAmount(scaled) {
+  const digits = String(scaled < BigInt(0) ? -scaled : scaled).padStart(13, '0');
+  const fraction = digits.slice(-12).replace(/0+$/, '');
+  return `${scaled < BigInt(0) ? '-' : ''}${digits.slice(0, -12)}${fraction ? `.${fraction}` : ''}`;
 }
 
 // 终态行与记录逐行比对收支、账户、币种；一致返回 ''，否则返回需人工核对的原因
@@ -244,6 +266,7 @@ function createRefusals() {
 
 const REFUSAL_TEXT = Object.freeze({
   incomplete: '过渡态或终态的账单缺少账单日期、账户号或币种，或收支同时有值',
+  incompleteLead: '拆分账单的第一行没有写明账户或币种，无法认定是哪一笔，请补全后重新导入',
   emptyIdentity: '识别字段的值为空，请改用需要拼接字段或其他字段',
   unverifiedIdentity: '识别字段的值是公式、错误值，或超出可精确读取的位数，无法核对原值，请把该列改成文本后重新导出账单',
   unverifiedAccount: '账户号、币种或账单日期读出来与原文不同，或无法核对原文（如 00123 读成 123），无法认定是哪一笔，请把这些列改成文本后重新导出账单',
@@ -443,7 +466,7 @@ function planScope({ files, recordsByTemplate, siblings, hasBalance, batchStartD
     const disabled = Array.from(disabledTemplateIds).flatMap((templateId) => recordsByTemplate.get(templateId) || []).filter((record) => (
       record.reversalDate
         ? findReplayDays([{ homeFiles, records: [record], context }]).size > 0
-        : record.billed && record.status === RECORD_STATUS.open && !MANUAL_REASONS.includes(record.reviewReason)
+        : record.billed && record.status === RECORD_STATUS.open && !isUnconfirmed(record)
           && record.outputRows.some((row) => context.isRedone(homeFiles[0].bankName, ...accountOfRow(row), record.billDate))
     ));
     const removed = new Set(outcome.dropped.map((row) => itemKeyOf(row.fileIndex, row.sourceRowNumber)));
@@ -545,8 +568,16 @@ function createDayContext({ keptDays, liveDays, presentAccounts, isDone, batchMi
   };
 }
 
+const homeFileIndexes = new WeakMap();
 function homeFileOf(files, accountKey) {
-  return files.find((file) => file.items.some((item) => item.outputs.some((output) => output.accountKey === accountKey))) || files[0];
+  if (!homeFileIndexes.has(files)) {
+    const index = new Map();
+    files.forEach((file) => file.items.forEach((item) => item.outputs.forEach((output) => {
+      if (!index.has(output.accountKey)) index.set(output.accountKey, file);
+    })));
+    homeFileIndexes.set(files, index);
+  }
+  return homeFileIndexes.get(files).get(accountKey) || files[0];
 }
 
 // 本批文件里的行与记录比对。返回 { groups, resolutions }
@@ -556,10 +587,14 @@ function resolveTemplate({ templateId, files, homeFiles, records, outcome, conte
 
   // ===== 按识别值 + 账户 + 币种归组：过渡态、取消类终态的行，以及对应到已有记录的行 =====
   const groups = new Map();
+  const groupsByIdentity = new Map();
   const isTracked = ({ item, mark }) => !item.empty && TRACKED_STATES.has(mark.state);
   const join = (observation, identityKey, { merchantId, currency }) => {
     const key = recordKeyOf({ templateId, identityKey, merchantId, currency });
-    if (!groups.has(key)) groups.set(key, { key, identityKey, merchantId, currency, parts: observation.mark.parts, observations: [], tracked: false });
+    if (!groups.has(key)) {
+      groups.set(key, { key, identityKey, merchantId, currency, parts: observation.mark.parts, observations: [], tracked: false });
+      groupsByIdentity.set(identityKey, (groupsByIdentity.get(identityKey) || []).concat(groups.get(key)));
+    }
     const group = groups.get(key);
     group.observations.push(observation);
     if (isTracked(observation)) group.tracked = true;
@@ -581,21 +616,30 @@ function resolveTemplate({ templateId, files, homeFiles, records, outcome, conte
     } else if (incomplete || !item.lead.merchantId || !item.lead.currency) partial.push({ observation, identityKey, incomplete });
     else join(observation, identityKey, item.lead);
   }));
+  const recordsByIdentity = new Map();
+  if (partial.length) {
+    records.filter((record) => record.resolution !== RESOLUTIONS.void).forEach((record) => {
+      if (!recordsByIdentity.has(record.identityKey)) recordsByIdentity.set(record.identityKey, []);
+      recordsByIdentity.get(record.identityKey).push(record);
+    });
+  }
   partial.forEach(({ observation, identityKey, incomplete }) => {
     const { file, item } = observation;
     // 可能对应的：识别值相同、账户对得上（账户不明时不限）的已有记录，以及本批里过渡态、取消类终态的账单
     const merchantIds = new Set(item.untouchable ? [] : item.outputs.map((output) => output.merchantId).concat(item.lead.merchantId).filter(Boolean));
-    const isHost = (host, ids) => host.identityKey === identityKey && (!merchantIds.size || ids.some((id) => merchantIds.has(normalizeCell(id))));
-    const hosts = new Map(records
-      .filter((record) => record.resolution !== RESOLUTIONS.void && isHost(record, [record.merchantId].concat(record.outputRows.map((row) => row.MerchantId))))
+    const isHost = (ids) => !merchantIds.size || ids.some((id) => merchantIds.has(normalizeCell(id)));
+    const hosts = new Map((recordsByIdentity.get(identityKey) || [])
+      .filter((record) => isHost([record.merchantId].concat(record.outputRows.map((row) => row.MerchantId))))
       .map((record) => [recordKeyOf(record), record]));
-    groups.forEach((group) => {
-      if (group.tracked && isHost(group, group.observations.flatMap((other) => other.item.outputs.map((output) => output.merchantId)))) hosts.set(group.key, group);
+    (groupsByIdentity.get(identityKey) || []).forEach((group) => {
+      if (group.tracked && isHost(group.observations.flatMap((other) => other.item.outputs.map((output) => output.merchantId)))) hosts.set(group.key, group);
     });
     if (incomplete) {
       // 缺账户、币种或日期就无法核对是不是那一笔
       if (isTracked(observation) || hosts.size) refusals.add(file, item.sourceRowNumber, REFUSAL_TEXT.incomplete);
     } else if (hosts.size > 1) refusals.add(file, item.sourceRowNumber, REFUSAL_TEXT.ambiguousRecord);
+    // 要新建记录却不知道拆分第一行的账户或币种：不拿其他拆分行的代替，那一行以后写明了会认成另一笔而重复计入
+    else if (!hosts.size && isTracked(observation)) refusals.add(file, item.sourceRowNumber, REFUSAL_TEXT.incompleteLead);
     else join(observation, identityKey, hosts.size ? Array.from(hosts.values())[0] : (item.outputs[0] || item.lead));
   });
 
@@ -750,14 +794,15 @@ function replayReversedRecords({ homeFiles: files, records, resolved: { resoluti
       const [merchantId, currency] = accountOfRow(rows[0]);
       outcome.notices.push(noticeOf({
         ...record, merchantId, currency,
-        creditAmount: sumAmounts(rows, 'Credit Amount'), debitAmount: sumAmounts(rows, 'Debit Amount')
+        creditAmount: sumAmounts(rows, 'Credit Amount', { merchantId, currency }), debitAmount: sumAmounts(rows, 'Debit Amount', { merchantId, currency })
       }, 'reversal-missing'));
     });
   });
 }
 
 // 文件里这一笔没有发生额（如渠道取消后把金额改成 0）：与记录的金额对不上，提示人工核对
-function reviewEmptied(record, observation, { outcome, batchLatest }) {
+function reviewEmptied(stored, observation, { outcome, batchLatest }) {
+  const record = reviveCleared(stored);
   // 更早下载的旧账单、已标记处理的不看
   const cleared = record.resolution === RESOLUTIONS.cleared && !(record.finalBatchDate && batchLatest < record.finalBatchDate);
   if (record.status !== RECORD_STATUS.open && !cleared) return;
@@ -819,7 +864,7 @@ function noticeOf(record, kind, observation = null, { omitted = false } = {}) {
 // 一组（同一笔账单）与记录比对，决定输出哪一行、记录怎么变
 function resolveGroup({ group, record: stored, current, state }, context) {
   const { templateId, bankName, outcome, files, batchLatest, createUid, isDone, isLive, isRedone, isUntouched, isWritten } = context;
-  const record = stored && stored.resolution !== RESOLUTIONS.void ? stored : null;
+  const record = stored && stored.resolution !== RESOLUTIONS.void ? reviveCleared(stored) : null;
   const kept = group.observations.filter(({ item }) => item.kept);
   const source = () => rowToObject(current.file.info.headers, current.mark.source, current.mark.unreadable);
   const currentRows = current.item.outputRows();
@@ -848,7 +893,7 @@ function resolveGroup({ group, record: stored, current, state }, context) {
       drop(observation);
       outcome.notices.push(noticeOf({
         ...group, templateId, ...identity, billDate: observation.item.outputs[0].billDate,
-        creditAmount: sumAmounts(currentRows, 'Credit Amount'), debitAmount: sumAmounts(currentRows, 'Debit Amount')
+        creditAmount: sumAmounts(currentRows, 'Credit Amount', group), debitAmount: sumAmounts(currentRows, 'Debit Amount', group)
       }, 'merged', observation));
     });
     outcome.recordUids.push({ fileIndex: position.file.fileIndex, sourceRowNumber: position.item.sourceRowNumber, uid: uidOf(base) });
@@ -873,8 +918,8 @@ function resolveGroup({ group, record: stored, current, state }, context) {
   const identity = { identityLabel: buildPendingBillIdentityLabel(group.parts) };
   const currentOutput = () => ({
     billDate: currentDate,
-    creditAmount: sumAmounts(currentRows, 'Credit Amount'),
-    debitAmount: sumAmounts(currentRows, 'Debit Amount'),
+    creditAmount: sumAmounts(currentRows, 'Credit Amount', group),
+    debitAmount: sumAmounts(currentRows, 'Debit Amount', group),
     outputRows: currentRows
   });
   // 重新记为本次出账的过渡态账单
@@ -917,6 +962,11 @@ function resolveGroup({ group, record: stored, current, state }, context) {
   const review = (target, reviewReason, options) => save({
     ...target, status: RECORD_STATUS.open, resolution: '', reviewReason, ...(FINAL_STATES.has(state) ? finalFields() : {})
   }, 'review', options);
+  // 状态不在判定规则里：提示里写明新状态
+  const reviewUnmatched = (target, reviewReason, options) => {
+    review(target, reviewReason, options);
+    outcome.notices[outcome.notices.length - 1].finalStateText = current.mark.stateText;
+  };
   // 只提示、不改记录：已人工处理的不再重新打开
   const remind = (reviewReason) => note({ ...record, reviewReason, finalStateText: current.mark.stateText }, 'review', { omitted: true });
   // 更早下载的旧账单：里面的状态早于已记下的终态，不当成状态又变了
@@ -1028,13 +1078,13 @@ function resolveGroup({ group, record: stored, current, state }, context) {
     outputOnce();
     if (record.status === RECORD_STATUS.resolved) {
       // 已消除：本次计入的日期、金额以当前文件为准，否则之后单独重做新的一天时会被当成已在原日期出账而漏掉
-      if (outputChanged()) save({ ...record, ...currentOutput() });
+      if (outputChanged() || record !== stored) save({ ...record, ...currentOutput() });
       return;
     }
     const pendingFields = { pendingStateText: record.pendingStateText, pendingSource: record.pendingSource };
     if (!state) {
-      review(openRecord(pendingFields), REVIEW_REASONS.stateUnmatched);
-      outcome.notices[outcome.notices.length - 1].finalStateText = current.mark.stateText;
+      // 首次出现就是取消类的记录没有过渡态明细：留下当前这一行，否则两份明细都空了，之后改设置时算不出识别值
+      reviewUnmatched(openRecord(record.pendingSource ? pendingFields : {}), REVIEW_REASONS.stateUnmatched);
     } else if (state === 'clear') {
       save({ ...openRecord(pendingFields), ...finalFields(), status: RECORD_STATUS.resolved, resolution: RESOLUTIONS.cleared }, 'cleared');
     } else {
@@ -1053,10 +1103,10 @@ function resolveGroup({ group, record: stored, current, state }, context) {
     !isDone(bankName, ...accountOfRow(row), record.billDate) && !isRedone(bankName, ...accountOfRow(row), record.billDate)
   ));
   const needsManual = record.status === RECORD_STATUS.resolved ? state === 'reverse' : MANUAL_REASONS.includes(record.reviewReason);
-  const matters = kept.length || FINAL_STATES.has(state) || record.reviewReason === REVIEW_REASONS.billDayMissing;
+  const matters = kept.length || FINAL_STATES.has(state) || [REVIEW_REASONS.billDayMissing, REVIEW_REASONS.clearedBillDayMissing].includes(stored.reviewReason);
   if (billDayMissing && (handled ? kept.length : !needsManual && matters)) {
     if (handled) remind(REVIEW_REASONS.billDayMissing);
-    else review(record, REVIEW_REASONS.billDayMissing, { omitted: true });
+    else review(record, record.status === RECORD_STATUS.resolved ? REVIEW_REASONS.clearedBillDayMissing : REVIEW_REASONS.billDayMissing, { omitted: true });
     return;
   }
   if (handled) {
@@ -1067,7 +1117,12 @@ function resolveGroup({ group, record: stored, current, state }, context) {
   if (record.status === RECORD_STATUS.resolved) {
     if (state === 'reverse') review(record, REVIEW_REASONS.clearedThenReversed, { omitted: true });
     else if (mismatch && !isOlderDownload()) review(record, REVIEW_REASONS.changedAfterClear, { omitted: true });
-    else if (kept.length) note(record, 'already-billed');
+    else if (!state && !isOlderDownload()) reviewUnmatched(record, REVIEW_REASONS.clearedStateUnmatched, { omitted: true });
+    else {
+      // 之前因余额不在或状态不认识转为核对的，现在对得上了
+      if (record !== stored) save(record);
+      if (kept.length) note(record, 'already-billed');
+    }
     return;
   }
   if (MANUAL_REASONS.includes(record.reviewReason)) {
@@ -1082,8 +1137,7 @@ function resolveGroup({ group, record: stored, current, state }, context) {
     return;
   }
   if (!state) {
-    review(record, REVIEW_REASONS.stateUnmatched, { omitted: true });
-    outcome.notices[outcome.notices.length - 1].finalStateText = current.mark.stateText;
+    reviewUnmatched(record, REVIEW_REASONS.stateUnmatched, { omitted: true });
     return;
   }
   if (state === 'pending') {
@@ -1121,7 +1175,8 @@ function resolveGroup({ group, record: stored, current, state }, context) {
 // 按计划改条目，不改原数组。去掉的旧日期记进 singleDateFilter.droppedRows（余额续算、提示、日志与「单一日期文件过滤」共用）；
 //   处理后的条目不再带源行引用，只留 pendingBill.processed，再调用不会重复处理。
 function applyPendingBillPlan(keptEntries, plan) {
-  return (Array.isArray(keptEntries) ? keptEntries : []).map((entry, fileIndex) => {
+  const written = new Set();
+  const nextEntries = (Array.isArray(keptEntries) ? keptEntries : []).map((entry, fileIndex) => {
     const detailRows = entry && entry.detailRows;
     if (!Array.isArray(detailRows)) return entry;
     const appended = plan.appended[fileIndex] || [];
@@ -1141,7 +1196,13 @@ function applyPendingBillPlan(keptEntries, plan) {
     // pendingBillToken：分几次导入后【导出全部】时，同一笔以最后一次重做的为准（statement-session.js mergeMappedDetailRows）
     const pushRow = (row, meta, uid, kind) => {
       rows.push(row);
-      rowMetas.push(uid ? { ...meta, pendingBillToken: tokenOf(uid, kind, normalizeCell(row[merchantIndex]), normalizeCell(row[currencyIndex])) } : meta);
+      if (!uid) {
+        rowMetas.push(meta);
+        return;
+      }
+      const pendingBillToken = tokenOf(uid, kind, normalizeCell(row[merchantIndex]), normalizeCell(row[currencyIndex]));
+      written.add(pendingBillToken);
+      rowMetas.push({ ...meta, pendingBillToken });
     };
     source.slice(1).forEach((row, index) => {
       const { pendingBill: mark, ...meta } = (source.rowMetas && source.rowMetas[index]) || {};
@@ -1173,6 +1234,12 @@ function applyPendingBillPlan(keptEntries, plan) {
     }
     return { ...entry, detailRows: next };
   });
+  // withdrawn：本批重做了、却没有写出的（已取消、已作废）；这次导入的文件之后被覆盖时，更早导入里的这些也要去掉（statement-session.js）
+  nextEntries.forEach((entry, fileIndex) => {
+    const withdrawn = pendingInfoOf(keptEntries[fileIndex]) ? plan.decided[fileIndex].filter((token) => !written.has(token)) : [];
+    if (withdrawn.length) entry.detailRows.pendingBill.withdrawn = withdrawn;
+  });
+  return nextEntries;
 }
 
 // 处理前有交易、处理后一行不剩的生成组：[{ scope, fileIndexes, fileNames }]

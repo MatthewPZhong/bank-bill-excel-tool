@@ -53,6 +53,8 @@ function toListItem(record) {
     pendingStateText: record.pendingStateText,
     finalStateText: record.finalStateText,
     reversalDate: record.reversalDate,
+    // 列表所见的版本：【标记已处理】时带回核对
+    updatedAt: record.updatedAt,
     recordedAtText: localTimeText(record.recordedAt),
     resolvedAtText: localTimeText(record.resolvedAt),
     ...describeRecord(record)
@@ -135,6 +137,10 @@ function createStatementPendingBillRecords({ getRepository, getTemplateName, pic
       const repository = getRepository();
       const record = repository.get(payload && payload.id);
       if (!record || record.status !== RECORD_STATUS.open) return failed('这条记录已不在「未消除」里，请刷新后再试', 'PENDING_BILL_RECORD_CHANGED');
+      // 列表打开期间被另一次导入（如 Billflow 任务）更新过：用户确认的不是现在的内容
+      if (String(payload.updatedAt || '') !== String(record.updatedAt || '')) {
+        return failed('这条记录在打开列表之后有更新，没有标记；列表已刷新，请核对最新内容后再标记', 'PENDING_BILL_RECORD_CHANGED');
+      }
       // 先写日志再改：没有生成账单、只凭人工确认的处理必须留有依据
       const logged = appendActivityLogEntry({
         level: 'info',

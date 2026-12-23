@@ -436,7 +436,7 @@
           onConfirm: () => {
             returnToModal(overlay);
             return run(async () => {
-              const result = await api.markHandled({ id: row.id });
+              const result = await api.markHandled({ id: row.id, updatedAt: row.updatedAt });
               render();
               return result && result.status === 'success' ? '' : (result && result.message) || '标记未完成';
             });

@@ -5039,7 +5039,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.top()===cfg.overlay'), true);
   });
 
-  const PENDING_ROWS = `cfg.pendingRows=(count,section='open')=>Array.from({length:count},(_,index)=>({id:index+1,billDate:'2026-12-18',merchantId:'ACC-DEMO-'+(index+1),currency:'USD',creditAmount:'100',debitAmount:'',
+  const PENDING_ROWS = `cfg.pendingRows=(count,section='open')=>Array.from({length:count},(_,index)=>({id:index+1,updatedAt:'2026-12-18T01:00:0'+(index%10)+'.000Z',billDate:'2026-12-18',merchantId:'ACC-DEMO-'+(index+1),currency:'USD',creditAmount:'100',debitAmount:'',
     identityLabel:'TX-'+(index+1),pendingStateText:'pending',finalStateText:section==='open'?'':'cancel',reversalDate:section==='open'?'':'2026-12-20',stateKey:section==='open'?(index?'open':'review'):'reversed',
     stateText:section==='open'?(index?'等待终态':'需核对'):'已冲销',note:section==='open'&&!index?'收支金额、账户或币种与记录不一致':'',recordedAtText:'2026-12-18 09:00',resolvedAtText:section==='open'?'':'2026-12-20 09:00'}));void 0;`;
   async function openPendingRecords({ rows = 2, layoutOptions = null } = {}) {
@@ -5088,7 +5088,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`cfg.calls.filter(call=>call.name==='pendingHandle').length`), 0);
     await js(`cfg.next.pendingHandle={status:'error',message:'记录已变化，请刷新'};cfg.act(1,'标记已处理');`);
     await press('标记已处理'); await tick();
-    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='pendingHandle').map(call=>call.args[0])`), [{ id: 2 }]);
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='pendingHandle').map(call=>call.args[0])`), [{ id: 2, updatedAt: '2026-12-18T01:00:01.000Z' }]);
     assert.match(await js('cfg.top().textContent'), /记录已变化，请刷新/);
   });
 

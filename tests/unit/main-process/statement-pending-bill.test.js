@@ -91,6 +91,33 @@ test('改识别字段：重算每条记录；算不出、为空或重复时拒�
   assert.deepEqual(planIdentityUpdates({ records, config: null }), []);
 });
 
+test('改识别字段：过渡态、终态两份明细都要算得出且相同，否则拒绝；识别值的取法没变时不重算、不拦', () => {
+  const byPartial = { ...CONFIG, identityFields: [buildLogicValueFeatureCandidate('1')] };
+  const filters = (partialStart, sourceField = '流水号', name = '流水尾段') => [{
+    id: '1', name, sourceField, separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart
+  }];
+  const record = (overrides = {}) => ({
+    id: 1, identityKey: '["TX5"]', merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-18',
+    pendingSource: { 流水号: 'PND-TX5', 摘要: 'XXold' }, finalSource: { 流水号: 'FIN-TX5', 摘要: '' }, ...overrides
+  });
+  const plan = (records, partialStart, sourceField, extra = {}) => planIdentityUpdates({ records, config: byPartial, featureFilters: filters(partialStart, sourceField), ...extra });
+  const rejected = (run) => assert.throws(run, (error) => error.code === 'PENDING_BILL_IDENTITY_CONFLICT' && /过渡态与终态的识别值不同/.test(error.message));
+  assert.deepEqual(plan([record()], 5), []);
+  assert.deepEqual(plan([record()], 6).map((item) => item.identityKey), ['["X5"]']);
+  // 起始位改到前缀里：两种状态截出的值不同；终态那份为空、缺字段
+  rejected(() => plan([record()], 1));
+  rejected(() => plan([record()], 3, '摘要'));
+  rejected(() => plan([record({ finalSource: { 摘要: 'x' } })], 6));
+  // 只有终态明细（首次就是取消）的按它算
+  assert.deepEqual(plan([record({ pendingSource: null })], 1).map((item) => item.identityKey), ['["FIN-TX5"]']);
+  // 只改了特征值名称、判定规则：已有记录即使算不出也不拦
+  const broken = record({ pendingSource: null, finalSource: null });
+  const previous = { config: { ...byPartial, rules: {} }, featureFilters: filters(5, '流水号', '旧名称') };
+  assert.deepEqual(plan([broken], 5, '流水号', { previous }), []);
+  rejected(() => plan([broken], 6, '流水号', { previous }));
+  rejected(() => plan([broken], 5, '流水号', { previous: { config: null, featureFilters: [] } }));
+});
+
 test('识别字段用部分值特征值：改起始位时按保存的原始明细重算，截到相同或取不到值时拒绝保存', () => {
   const byPartial = { ...CONFIG, identityFields: [buildLogicValueFeatureCandidate('1')] };
   const filters = (partialStart) => [{
@@ -204,6 +231,17 @@ test('记录页查看与导出：过渡态、终态两份明细各成列；取�
   assert.equal((await createRecords().service.exportRecords({ templateId: 3 })).errorCode, 'PENDING_BILL_EXPORT_EMPTY');
 });
 
+test('标记已处理：列表打开之后记录有更新时不改，也不写日志', () => {
+  const { service, calls } = createRecords({ stored: [{ updatedAt: '2026-12-19T01:00:00.000Z' }] });
+  assert.equal(service.list({ templateId: 3 }).rows[0].updatedAt, '2026-12-19T01:00:00.000Z');
+  calls.length = 0;
+  [{ id: 1, updatedAt: '2026-12-18T01:00:00.000Z' }, { id: 1 }].forEach((payload) => {
+    assert.equal(service.markHandled(payload).errorCode, 'PENDING_BILL_RECORD_CHANGED');
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(service.markHandled({ id: 1, updatedAt: '2026-12-19T01:00:00.000Z' }).status, 'success');
+});
+
 test('标记已处理：先写日志再改；日志写不进或已不在未消除里时不改；日志不写账号与识别值', () => {
   const normal = createRecords({ stored: [{}] });
   assert.equal(normal.service.markHandled({ id: 1 }).status, 'success');
@@ -308,7 +346,7 @@ test('Billflow 任务里一个生成组只有首次取消的账单：别的组�
     appendActivityLogEntry: () => true, randomUUID: () => 'batch'
   });
   const { plan, entries } = fresh.plan([empty, normal], [empty, normal], options);
-  assert.deepEqual([plan.emptiedFileIndexes, plan.notices.map((item) => item.kind), entries.map((entry) => entry.detailRows.length - 1)], [[0], ['excluded'], [0, 1]]);
+  assert.deepEqual([plan.emptiedFileGroups, plan.notices.map((item) => item.kind), entries.map((entry) => entry.detailRows.length - 1)], [[[0]], ['excluded'], [0, 1]]);
   const rejected = (run) => assert.throws(run, (error) => error.code === 'PENDING_BILL_NO_ROWS');
   rejected(() => fresh.plan([empty], [empty], options));
   rejected(() => fresh.plan([empty, normal], [empty, normal]));
@@ -333,4 +371,26 @@ test('不同地区共用模板：拆分账单第一行的占位行归到它自�
   // 占位行没写币种、查不到地区：随同一源行的其他行走
   const unknown = [3, '2026-12-18', 'A1', '', '0', '', true];
   assert.deepEqual(split([[2, '2026-12-18', 'A1', 'USD', '5', ''], unknown, fee]), [['GB', ['', 'EUR'], 1], ['US', ['USD'], 0]]);
+});
+
+test('不同地区共用模板【导出全部】：取消那一笔的导入在原地区只有没勾选的子模板，拆地区后也不再带出之前的', () => {
+  const header = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
+  const entryOf = (filePath, rows, pendingBill) => ({
+    filePath,
+    detailRows: Object.assign([header, ...rows.map(([currency, credit]) => ['2026-12-18', 'A1', currency, credit, ''])], {
+      rowMetas: rows.map(([, , token], index) => ({ sourceRowNumber: index + 2, ...(token ? { pendingBillToken: token } : {}) })),
+      ...(pendingBill ? { pendingBill: { processed: true, ...pendingBill } } : {})
+    })
+  });
+  const first = entryOf('/一.xlsx', [['EUR', '100', 'X'], ['EUR', '1']], { batch: '一', decided: ['X'] });
+  // 第二批：勾选的子模板只剩美区交易，欧区的交易在没勾选的子模板里
+  const entries = [first, entryOf('/二甲.xlsx', [['USD', '20']], { batch: '二', decided: ['X'] }), entryOf('/二乙.xlsx', [['EUR', '7']])];
+  const locate = (_merchantId, currency) => ({ USD: 'US', EUR: 'GB' }[currency] || '');
+  const groups = splitEntriesByLocation({ entries, locations: ['GB', 'US'], locate });
+  const credits = Object.fromEntries(groups.map((group) => [group.location, mergeMappedDetailRows(group.entries.map((entry) => entry.detailRows)).slice(1).map((row) => row[3])]));
+  assert.deepEqual(credits, { GB: ['1', '7'], US: ['20'] });
+  // 会话仍保存原条目，原条目不改；行号与行一一对应
+  assert.equal(groups[0].entries[0].splitSource, first);
+  assert.equal(first.detailRows.length, 3);
+  assert.deepEqual(groups[0].entries[0].detailRows.rowMetas.map((meta) => meta.sourceRowNumber), [3]);
 });

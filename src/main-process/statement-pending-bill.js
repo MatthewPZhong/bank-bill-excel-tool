@@ -5,7 +5,7 @@
 //   这里负责：下发设置、取余额与记录算出计划、写日志与记录（失败可撤回）、提示文案、改识别字段后重算已有记录。
 const { FileValidationError, normalizeCell } = require('../backend/file-service/common');
 const {
-  PENDING_BILL_LABEL, buildPendingBillIdentityKey, buildPendingBillIdentityLabel, normalizePendingBillConfig,
+  PENDING_BILL_LABEL, buildPendingBillIdentityKey, buildPendingBillIdentityLabel, describePendingBillIdentityRule, normalizePendingBillConfig,
   resolveIdentityPartsFromSource, validatePendingBillConfig
 } = require('../backend/file-service/pending-bill');
 const {
@@ -25,8 +25,10 @@ const REVIEW_TEXT = Object.freeze({
   'changed-after-excluded': '未计入账单的账单状态又变化',
   'changed-after-clear': '已消除后收支金额、账户或币种与记录不一致，可能不是同一笔',
   'state-unmatched': '状态已变化，但不在判定规则里',
+  'cleared-state-unmatched': '已消除后状态又变化，但不在判定规则里',
   'missing-in-file': '重新生成那天的账单时文件里没有这一笔，但它的一部分账户那天没有重新生成，先照原来计入',
-  'bill-day-missing': '原账单日的余额已不在余额管理里，无法确认是否已计入'
+  'bill-day-missing': '原账单日的余额已不在余额管理里，无法确认是否已计入',
+  'cleared-bill-day-missing': '已消除，但原账单日的余额已不在余额管理里，无法确认是否已计入'
 });
 const KIND_SUMMARY = Object.freeze([
   ['reversed', '生成反向明细'],
@@ -44,6 +46,7 @@ const KIND_SUMMARY = Object.freeze([
   ['merged', '同批文件重复、只计入一次']
 ]);
 const ATTENTION_KINDS = new Set(['review', 'reversal-missing']);
+const UNMATCHED_REASONS = new Set(['state-unmatched', 'cleared-state-unmatched']);
 
 // 映射行中「存在Pending账单」是否勾选
 function isPendingBillEnabled(mappings) {
@@ -99,7 +102,7 @@ function describeOutcome(notice) {
     case 'already-billed': return `已在 ${notice.billDate} 的账单计入，文件里的这一行不重复出账`;
     case 'merged': return '同批另一份文件里有同一笔，只计入一次';
     case 'review': return `需人工核对：${REVIEW_TEXT[notice.reviewReason] || '与记录不一致'}`
-      + `${notice.reviewReason === 'state-unmatched' && notice.finalStateText ? `（${finalText}），请在【设置】中补充规则` : ''}${omitted}`;
+      + `${UNMATCHED_REASONS.has(notice.reviewReason) && notice.finalStateText ? `（${finalText}），请在【设置】中补充规则` : ''}${omitted}`;
     default: return '';
   }
 }
@@ -186,16 +189,22 @@ function buildAutomationSummary({ notices, outstanding, unmatched = [] }) {
   };
 }
 
-// 改了识别字段（或识别字段用到的特征值的条件）：用记录里保存的原始明细重算每条记录的识别值。算不出、为空或重复时拒绝保存，
-//   否则旧记录对应不上之后的账单，会漏冲销或重复冲销。返回要更新的 [{ id, identityKey, identityLabel }]。
-function planIdentityUpdates({ records, config, featureFilters = [] }) {
+// 改了识别字段（或识别字段用到的特征值的条件）：用记录里保存的原始明细重算每条记录的识别值。过渡态、终态两份明细都要算得出，
+//   且算出的相同：账单还会以任一种状态再出现，只有一份对得上就会认不出同一笔。算不出、为空、两份不同或重复时拒绝保存，
+//   否则旧记录对应不上之后的账单，会漏冲销、重复冲销或重复出账。返回要更新的 [{ id, identityKey, identityLabel }]。
+// previous：改之前的 { config, featureFilters }；识别值的取法没有变时不重算（只改判定规则、特征值名称等不受已有记录影响）
+function planIdentityUpdates({ records, config, featureFilters = [], previous = null }) {
   const normalized = normalizePendingBillConfig(config);
   if (!normalized || !normalized.identityFields.length || !records.length) return [];
+  if (previous && describePendingBillIdentityRule(normalized, featureFilters) === describePendingBillIdentityRule(normalizePendingBillConfig(previous.config), previous.featureFilters)) return [];
   const seen = new Set();
   const failed = [];
   const updates = [];
   records.forEach((record) => {
-    const parts = resolveIdentityPartsFromSource(record.pendingSource || record.finalSource, normalized, featureFilters);
+    const sources = [record.pendingSource, record.finalSource].filter(Boolean);
+    const candidates = sources.map((source) => resolveIdentityPartsFromSource(source, normalized, featureFilters));
+    const keys = new Set(candidates.map((item) => (item ? buildPendingBillIdentityKey(item) : '')));
+    const parts = keys.size === 1 ? candidates[0] : null;
     const identityKey = parts ? buildPendingBillIdentityKey(parts) : '';
     const uniqueKey = JSON.stringify([identityKey, record.merchantId, record.currency]);
     if (!identityKey || seen.has(uniqueKey)) {
@@ -208,7 +217,7 @@ function planIdentityUpdates({ records, config, featureFilters = [] }) {
   if (failed.length) {
     throw new FileValidationError(
       'PENDING_BILL_IDENTITY_CONFLICT',
-      `「${PENDING_BILL_LABEL}」：按新的识别字段，已有的 ${failed.length} 笔记录取不到识别值或识别值重复（账单日期 `
+      `「${PENDING_BILL_LABEL}」：按新的识别字段，已有的 ${failed.length} 笔记录取不到识别值、过渡态与终态的识别值不同或识别值重复（账单日期 `
         + `${listText(uniqueSorted(failed.map((record) => record.billDate)))}），之后无法对应到这些账单，请改选其他识别字段`
     );
   }
@@ -219,7 +228,7 @@ function planIdentityUpdates({ records, config, featureFilters = [] }) {
 function createStatementPendingBills({ getRepository, getTemplateName, listSiblingTemplateIds, createBalanceLookup, appendActivityLogEntry, randomUUID }) {
   // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope。
   //   处理后一行不剩的生成组：界面导入拒绝；Billflow（有 batchEndDate）只要别的组还有交易就照常继续，
-  //   emptiedFileIndexes 给出这些组的文件，由调用方按无交易处理
+  //   emptiedFileGroups 逐组给出这些组的文件下标，由调用方按无交易处理
   function plan(entries, keptEntries, { batchStartDate = '', batchEndDate = '' } = {}) {
     if (!hasPendingBill(entries)) return null;
     const repository = getRepository();
@@ -250,7 +259,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
         { detailLines: [`文件：${emptied.flatMap((item) => item.fileNames).join('、')}`, ...buildNoticeLines(result)] }
       ), { persistedDetailLines: buildLogLines(result) });
     }
-    return { entries: nextEntries, plan: { ...result, emptiedFileIndexes: emptied.flatMap((item) => item.fileIndexes) } };
+    return { entries: nextEntries, plan: { ...result, emptiedFileGroups: emptied.map((item) => item.fileIndexes) } };
   }
 
   // 生成之前：先写日志（写不进时返回 null，调用方不生成），再写记录。返回撤回函数与提示

@@ -262,6 +262,24 @@ function resolveIdentityPartsFromSource(source, config, featureFilters = []) {
   return parts.some((part) => part === null) ? null : parts.map((part) => normalizeCell(part));
 }
 
+// 识别值的取法：识别字段及其中特征值的条件（不含名称、输入示例）。两次相同即识别值不会变；没有识别字段、特征值不存在或条件不合法时返回 ''
+function describePendingBillIdentityRule(config, featureFilters = []) {
+  const featuresById = featureFilterLookup(featureFilters);
+  const fields = (config && config.identityFields) || [];
+  try {
+    const rules = fields.map((ref) => {
+      const featureId = parseLogicValueFeatureFilterRef(ref);
+      if (featureId === null) return ref;
+      const { sample: _sample, ...rule } = normalizeFeatureFilterRule(featuresById.get(featureId));
+      return rule;
+    });
+    return rules.length ? JSON.stringify(rules) : '';
+  } catch (error) {
+    if (!(error instanceof FileValidationError)) throw error;
+    return '';
+  }
+}
+
 module.exports = {
   PENDING_BILL_LABEL,
   PENDING_BILL_RULE_GROUPS,
@@ -272,6 +290,7 @@ module.exports = {
   collectPendingBillSourceFields,
   collectPendingBillTargets,
   compilePendingBillConfig,
+  describePendingBillIdentityRule,
   normalizePendingBillConfig,
   resolveIdentityPartsFromSource,
   validatePendingBillConfig
