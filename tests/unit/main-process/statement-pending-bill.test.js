@@ -9,6 +9,7 @@ const {
 } = require('../../../src/main-process/statement-pending-bill');
 const { EXPORT_HEADERS, createStatementPendingBillRecords } = require('../../../src/main-process/statement-pending-bill-records');
 const { mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
+const { splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
 
 const ACCOUNT = '6222020000001234';
 const RULES = {
@@ -293,4 +294,25 @@ test('Billflow 任务里一个生成组只有首次取消的账单：别的组�
   const rejected = (run) => assert.throws(run, (error) => error.code === 'PENDING_BILL_NO_ROWS');
   rejected(() => fresh.plan([empty], [empty], options));
   rejected(() => fresh.plan([empty, normal], [empty, normal]));
+});
+
+test('不同地区共用模板：拆分账单第一行的占位行归到它自己的地区；那个地区在文件里没有交易时不带上，也不影响按行号的提示', () => {
+  const header = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
+  const entryOf = (rows) => {
+    const detailRows = [header].concat(rows.map(([, ...row]) => row));
+    detailRows.rowMetas = rows.map(([sourceRowNumber, , , , , , lead]) => ({ sourceRowNumber, pendingBill: { lead: Boolean(lead), placeholder: Boolean(lead) } }));
+    detailRows.forEach((row) => { row.length = Math.min(row.length, 5); });
+    detailRows.issues = [{ type: 'currency-unmapped', rowNumber: 3 }];
+    return { filePath: '/a.xlsx', detailRows };
+  };
+  const locate = (_merchantId, currency) => ({ USD: 'US', EUR: 'GB' }[currency] || '');
+  const split = (rows) => splitEntriesByLocation({ entries: [entryOf(rows)], locations: ['GB', 'US'], locate })
+    .map(({ location, entries }) => [location, entries[0].detailRows.slice(1).map((row) => row[2]), entries[0].detailRows.issues.length]);
+  const placeholder = [3, '2026-12-18', 'A1', 'USD', '0', '', true];
+  const fee = [3, '2026-12-18', 'A1', 'EUR', '', '2'];
+  assert.deepEqual(split([[2, '2026-12-18', 'A1', 'USD', '5', ''], placeholder, fee]), [['GB', ['EUR'], 1], ['US', ['USD', 'USD'], 0]]);
+  assert.deepEqual(split([[2, '2026-12-18', 'A1', 'EUR', '5', ''], placeholder, fee]), [['GB', ['EUR', 'EUR'], 1]]);
+  // 占位行没写币种、查不到地区：随同一源行的其他行走
+  const unknown = [3, '2026-12-18', 'A1', '', '0', '', true];
+  assert.deepEqual(split([[2, '2026-12-18', 'A1', 'USD', '5', ''], unknown, fee]), [['GB', ['', 'EUR'], 1], ['US', ['USD'], 0]]);
 });

@@ -219,8 +219,9 @@ test('原生 .xlsx：识别字段是公式或错误值时标为无法核对，�
   const mapped = map(normalizePendingBillConfig(config()));
   assert.deepEqual(mapped.rowMetas.map(({ pendingBill }) => [pendingBill.parts[0], pendingBill.unverified, pendingBill.unreadable]).slice(0, 3),
     [['TX1', false, [7]], ['TX2', true, [5]], ['TX3', false, []]]);
-  // 错误值；写死的文本与存的结果不同（结果没有随公式更新）
-  assert.deepEqual([3, 4].map((index) => mapped.rowMetas[index].pendingBill.unverified), [true, true]);
+  // 错误值无法核对；写死的文本与存的结果不同（结果没有随公式更新）时以公式里写的为准，存下的明细也是
+  assert.deepEqual([3, 4].map((index) => mapped.rowMetas[index].pendingBill.unverified), [true, false]);
+  assert.deepEqual([mapped.rowMetas[4].pendingBill.parts, mapped.rowMetas[4].pendingBill.source[5]], [['TX5'], 'TX5']);
   assert.deepEqual(mapped.map((item) => Array.from(item)), map(null).map((item) => Array.from(item)));
 });
 
@@ -260,4 +261,44 @@ test('拆分账单：金额全部归零、仍为过渡态的同样留下参与�
   assert.throws(() => planPendingBills({ entries: [{ filePath: '/a.csv', detailRows: Object.assign(mapped, {
     singleDateFilter: { bankName: 'B', usesBalance: true, batchOnly: true, droppedRows: [] }
   }) }], hasBalance: () => false }), (error) => /第 2 行：同时命中/.test(error.detailLines.join()));
+});
+
+test('拆分账单第一行没有金额：留占位行，币种照拆分设置第一行取；合并后净额为 0 的一组同样；第一行有金额时只标出它', (t) => {
+  const headers = HEADERS.concat('手续费', '手续费币种');
+  const [main, fee] = SPLIT.billSplitRows;
+  const split = (rows) => ({ ...SPLIT, feeFieldMappings: [], billSplitRows: rows });
+  const map = (rows, billSplitMerge) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-bill-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const inputFilePath = path.join(directory, 'a.csv');
+    fs.writeFileSync(inputFilePath, `\uFEFF${[headers, ...rows].map((row) => row.join(',')).join('\n')}\n`, 'utf8');
+    const mapped = buildMappedRows({
+      inputFilePath, orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
+      mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': '支出' },
+      expectedSourceHeaders: headers, singleDateFilter: () => true, pendingBillConfig: normalizePendingBillConfig(config()), billSplitMerge
+    });
+    return mapped.slice(1).map((row, index) => {
+      const { lead = false, placeholder = false } = mapped.rowMetas[index].pendingBill;
+      return [row[2], row[3], row[4], lead, placeholder];
+    });
+  };
+  const two = split([main, { ...fee, currencySourceField: '手续费币种', debitSourceField: '手续费' }]);
+  const row = (credit, feeAmount, currency = 'USD') => ['2026-12-18', 'A1', currency, credit, '', 'TX1', 'pending', '货款', feeAmount, 'EUR'];
+  assert.deepEqual(map([row('100', '2')], two), [['USD', '100', '', true, false], ['EUR', '', '2', false, false]]);
+  assert.deepEqual(map([row('0', '2')], two), [['USD', '0', '', true, true], ['EUR', '', '2', false, false]]);
+  assert.deepEqual(map([row('100', '0')], two), [['USD', '100', '', true, false]]);
+  assert.deepEqual(map([row('0', '0')], two), [['USD', '', '', true, true]]);
+  // 状态不在判定规则里的：还有其他行输出时同样留，要按第一行认定是不是已有记录的那一笔；一行都不输出的不留
+  const failed = (credit, feeAmount) => row(credit, feeAmount).map((value) => (value === 'pending' ? 'failed' : value));
+  assert.deepEqual(map([failed('0', '2')], two), [['USD', '0', '', true, true], ['EUR', '', '2', false, false]]);
+  assert.deepEqual(map([failed('0', '0')], two), []);
+  // 第 1、3 行合并，净额为 0 时整组不输出；只剩第 2 行
+  const merged = split([
+    { ...main, mergedGroupSeq: 1 }, { ...fee, currencySourceField: '手续费币种', debitSourceField: '手续费' },
+    { ...main, seqNo: 3, mergedGroupSeq: 1, creditSourceField: '', debitSourceField: '收入' }
+  ]);
+  assert.deepEqual(map([row('100', '2')], merged), [['USD', '0', '', true, true], ['EUR', '', '2', false, false]]);
+  // 合并后有净额：合并出的那一行就是第一行
+  const netted = split([{ ...main, mergedGroupSeq: 1 }, { ...fee, mergedGroupSeq: 1, debitSourceField: '手续费' }]);
+  assert.deepEqual(map([row('100', '2')], netted).map(([currency, , , ...flags]) => [currency, ...flags]), [['USD', true, false]]);
 });

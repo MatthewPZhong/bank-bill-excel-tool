@@ -196,6 +196,21 @@ function parent() {
     step('t1', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'pending')])]);
     step('t2', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'cancel'), row(D1, 'A6', 5, '', 'paid')])], { exportAll: true });
 
+    // 拆分账单（美元本金 + 欧元手续费）：本金归零后重做当天，之后被取消
+    define('房', { extra: [map('是否拆分/合并明细账单', '是')] });
+    database.saveBillSplitRowCount(templates['房'].id, 2);
+    [['币种', '收入', ''], ['备注房', '', '支出']].forEach(([currencySourceField, creditSourceField, debitSourceField], index) => {
+      database.saveBillSplitRow(templates['房'].id, { seqNo: index + 1, currencySourceField, creditSourceField, debitSourceField, amountSourceField: '', rowStatus: 'completed' });
+    });
+    seed('房');
+    upsertBalanceSeedRecord(storageRoot, {
+      templateName: '房行-GB', merchantId: ACCOUNT, currency: 'EUR', billDate: D0, endBalance: 500, generationMethod: '人工录入', overwrite: true
+    });
+    const splitDay = (credit, status) => [row(D1, 'A5', credit, 2, status, { extra: 'EUR' }), row(D1, 'A6', 10, '', 'paid')];
+    step('v1', '房', [writeSource('房', splitDay(100, 'pending'))]);
+    step('v2', '房', [writeSource('房', splitDay(0, 'pending'))], { dropSeeds: [D1] });
+    step('v3', '房', [writeSource('房', [...splitDay(0, 'cancel'), ...day2])]);
+
     // ④ 特征值：状态列是「ST PEND」这类文本，Pending字段与输出列都用特征值；识别字段用拼接
     define('辛', {
       featureFilters: [{ id: '1', name: '状态码', sourceField: '状态', separator: 'space', length: 4, letterPrefixCount: 4 }],
@@ -381,7 +396,7 @@ function parent() {
       const dateText = (value) => (typeof value === 'number' ? new Date(Date.UTC(1899, 11, 30) + value * 86400000).toISOString().slice(0, 10) : value);
       return rows.slice(1).map((cells) => ({
         date: dateText(at(cells, 'BillDate')), valueDate: dateText(at(cells, 'ValueDate')), credit: Number(at(cells, 'Credit Amount') || 0), debit: Number(at(cells, 'Debit Amount') || 0),
-        id: at(cells, 'ChannelOrderNo'), state: at(cells, 'Extra Information'), text: at(cells, 'Transaction Description'),
+        currency: at(cells, 'Currency'), id: at(cells, 'ChannelOrderNo'), state: at(cells, 'Extra Information'), text: at(cells, 'Transaction Description'),
         feature: at(cells, 'Payment Detail'), ref: at(cells, 'CustomerRef')
       }));
     }
@@ -434,6 +449,13 @@ function parent() {
     equal([of('f3').result.status, of('f3').result.errorCode, records('f3', '己')], ['error', 'PENDING_BILL_ROWS_INVALID', records('f2', '己')], '③ 识别字段是公式：不生成，记录不动');
     check(/第 2 行：识别字段的值是公式/.test(JSON.stringify(of('f3').result.detailLines)), '③ 识别字段是公式：给出行号', of('f3').result.detailLines);
     equal([of('t2').exportAll, detail('t2-all').map((item) => [item.id, item.credit]), seeds('t2', '亥').slice(-1)], ['success', [['A6', 5]], [[D1, 1005]]], '③ 重做同一天时已取消：【导出全部】与余额都不含这一笔');
+
+    const splitRows = (id) => (detail(id) || []).map((item) => [item.id, item.currency, item.credit, item.debit].join(' ')).sort();
+    equal([splitRows('v1'), records('v1', '房').length], [['A5 EUR 0 2', 'A5 USD 100 0', 'A6 USD 10 0'], 1], '③ 拆分账单：两行都出账，只记一条记录');
+    equal([splitRows('v2'), records('v2', '房').map((item) => [item.identity_label, item.status]), seeds('v2', '房').filter(([date]) => date === D1).sort((a, b) => a[1] - b[1])],
+      [['A5 EUR 0 2', 'A6 USD 10 0'], [['A5', 'open']], [[D1, 498], [D1, 1010]]], '③ 拆分账单本金归零后重做当天：仍是同一条记录，明细里没有归零的那一行');
+    equal([splitRows('v3'), records('v3', '房').map((item) => [item.status, item.resolution, item.reversal_date]), seeds('v3', '房').filter(([date]) => date === D2).sort((a, b) => a[1] - b[1])],
+      [['A5 EUR 2 0', 'B1 USD 40 0'], [['resolved', 'reversed', D2]], [[D2, 500], [D2, 1050]]], '③ 拆分账单之后取消：只冲销还在账里的手续费');
 
     // ④
     const featureReversal = detail('h2').find((item) => item.id === 'A5');

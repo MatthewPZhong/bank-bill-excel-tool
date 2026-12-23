@@ -518,6 +518,10 @@ function buildMappedRows({
   const billSplitRows = billSplitEnabled && Array.isArray(billSplitMerge.billSplitRows)
     ? billSplitMerge.billSplitRows.filter((r) => r && r.rowStatus === 'completed')
     : [];
+  // 拆分设置的第一行；与它合并的行算同一条（合并组的编号是组内最小的序号）
+  const billSplitSlotOf = (row) => Number(row.mergedGroupSeq ?? row.seqNo);
+  const billSplitLeadRow = billSplitRows.reduce((lead, row) => (!lead || billSplitSlotOf(row) < billSplitSlotOf(lead) ? row : lead), null);
+  const isBillSplitLead = (row) => Object.is(billSplitSlotOf(row), billSplitSlotOf(billSplitLeadRow));
   const billSplitAmountRules = billSplitEnabled && Array.isArray(billSplitMerge.billSplitAmountRules)
     ? billSplitMerge.billSplitAmountRules
     : [];
@@ -891,13 +895,17 @@ function buildMappedRows({
     const marks = ((accountSourceMarks || sourceCellMarks) && (accountSourceMarks || sourceCellMarks).get(sourceRowNumber)) || null;
     const rowMark = marks && marks.get(-1);
     const markAt = (index) => (marks ? marks.get(sourceColumnOffset + index) : null);
+    // ="…" 这种写死的文本：以公式里写的为准（存的结果可能是改公式之前的）；不是这种写法时为 null
+    const constantTextOf = (mark) => {
+      const matched = mark && /^"((?:[^"]|"")*)"$/.exec(mark.unknownFormula);
+      return matched ? matched[1].replace(/""/g, '"') : null;
+    };
     const isUnreadable = (index) => {
       if (!accountSourceMarks) {
-        // 原生工作簿：公式存的结果可能没有随引用的单元格更新，不当成原值；="…" 这种写死的文本、且与存的结果相同的除外
+        // 原生工作簿：公式存的结果可能没有随引用的单元格更新，不当成原值
         const mark = markAt(index);
         if (!mark) return false;
-        const isConstant = () => mark.unknownFormula === `"${String(row[index] ?? '').replace(/"/g, '""')}"`;
-        return mark.excelError !== undefined || mark.unknownValue !== undefined || (mark.unknownFormula !== undefined && !isConstant());
+        return mark.excelError !== undefined || mark.unknownValue !== undefined || (mark.unknownFormula !== undefined && constantTextOf(mark) === null);
       }
       if (rowMark && rowMark.unknownValue !== undefined) return true;
       const mark = markAt(index);
@@ -911,7 +919,7 @@ function buildMappedRows({
         const mark = markAt(index);
         return mark && typeof mark.sourceText === 'string' ? mark.sourceText : value;
       })
-      : row;
+      : (marks ? row.map((value, index) => constantTextOf(markAt(index)) ?? value) : row);
     return {
       ...pendingBillClassifier.classify(row, extractRowFeatureValues(row), { originals, isUnreadable }),
       source: originals,
@@ -2005,6 +2013,42 @@ function buildMappedRows({
     return { creditValue, debitValue, feeDivisionByZero, negativeAmountConverted, negativeAmountConflict };
   }
 
+  // 拆分行的币种：{ value, issue }，issue 为按币种映射表认不出时的提示
+  function normalizeSplitRowCurrency(rawCurrency) {
+    // 未开字段值过滤时拆分行的币种不查表、原样输出（原口径）；「币种取自账单内容」只把 usd 这类写法转成大写代码（用户决定，2026-12-15）
+    //   账户映射按币种维护、或勾选了共用地区时币种决定账号，「美元」也要认成 USD，按下面的口径查表（v3.2.31）
+    if (!compiledBillSplitRowFilter && !mapsAccountByCurrency) {
+      return { value: rowCurrencyFromContent ? toKnownCurrencyCode(rawCurrency, currencyMappings) : rawCurrency };
+    }
+    // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
+    // 账户映射按币种维护时币种也决定账号，同一口径（v3.2.31）
+    const { value, issue } = resolveCurrencyValue(rawCurrency, currencyMappings, {
+      allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent && !mapsAccountByCurrency,
+      knownCodeCase: rowCurrencyFromContent || mapsAccountByCurrency
+    });
+    return { value: normalizeCell(value), issue };
+  }
+
+  // 「存在Pending账单」：拆分设置的第一行（或它所在的合并组）没有金额、不输出时的占位行，账户与币种同它有金额时一样取值
+  function buildPendingBillLeadRow(originalRow, baseRow, expanded, amount) {
+    const member = expanded.find(isBillSplitLead);
+    const source = member ? member.rowArray : baseRow;
+    const leadRow = source.slice();
+    // 占位行不输出：读到的长数字不记，币种认不出也不提示
+    const rawCurrency = member || !billSplitLeadRow
+      ? ''
+      : normalizeCell(captureCells(new Map(), () => readSourceCell(originalRow, billSplitLeadRow.currencySourceField)));
+    const currency = rawCurrency ? normalizeSplitRowCurrency(rawCurrency).value : '';
+    const currencyIndex = orderedTargetFields.indexOf('Currency');
+    if (currencyIndex >= 0 && currency) leadRow[currencyIndex] = currency;
+    else if (rowsWithFilledCurrency.has(source)) rowsWithFilledCurrency.add(leadRow);
+    [['Credit Amount', amount], ['Debit Amount', '']].forEach(([field, value]) => {
+      const index = orderedTargetFields.indexOf(field);
+      if (index >= 0) leadRow[index] = value;
+    });
+    return leadRow;
+  }
+
   function expandBillSplitForRow(originalRow, baseMappedRow, sourceRowNumber) {
     // Compute the N expanded rows for one source row.
     // baseMappedRow already contains all non-amount fields from main mappings (reuseModule = true default).
@@ -2035,28 +2079,18 @@ function buildMappedRows({
     const resolvedCurrencyByKey = new Map();
     const resolveSplitRowCurrency = (rawCurrency, sourceField) => {
       if (!rawCurrency) return rawCurrency;
-      // 未开字段值过滤时拆分行的币种不查表、原样输出（原口径）；「币种取自账单内容」只把 usd 这类写法转成大写代码（用户决定，2026-12-15）
-      //   账户映射按币种维护、或勾选了共用地区时币种决定账号，「美元」也要认成 USD，按下面的口径查表（v3.2.31）
-      if (!compiledBillSplitRowFilter && !mapsAccountByCurrency) {
-        return rowCurrencyFromContent ? toKnownCurrencyCode(rawCurrency, currencyMappings) : rawCurrency;
-      }
       const key = `${sourceField}\u0000${rawCurrency}`;
       if (!resolvedCurrencyByKey.has(key)) {
-        // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
-        // 账户映射按币种维护时币种也决定账号，同一口径（v3.2.31）
-        const currencyResult = resolveCurrencyValue(rawCurrency, currencyMappings, {
-          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent && !mapsAccountByCurrency,
-          knownCodeCase: rowCurrencyFromContent || mapsAccountByCurrency
-        });
-        if (currencyResult.issue) {
+        const { value, issue } = normalizeSplitRowCurrency(rawCurrency);
+        if (issue) {
           issues.push({
-            ...currencyResult.issue,
-            rawValue: maskRestoredLongIntegers(currencyResult.issue.rawValue),
+            ...issue,
+            rawValue: maskRestoredLongIntegers(issue.rawValue),
             rowNumber: sourceRowNumber,
             sourceField
           });
         }
-        resolvedCurrencyByKey.set(key, normalizeCell(currencyResult.value));
+        resolvedCurrencyByKey.set(key, value);
       }
       return resolvedCurrencyByKey.get(key);
     };
@@ -3140,20 +3174,20 @@ function buildMappedRows({
       if (!compiledBillSplitRowFilter) {
         countAmountSplitHits();
       }
-      // 金额全部归零的拆分账单一行都不输出：留一条没有发生额的行，状态与金额仍要与已有记录、同批另一份文件比对（写明细时跳过）
-      //   命中多类规则的同样留下，由处理计划拒绝
-      if (!merged.length && pendingBillMark && pendingBillMark.matched.length > 0) {
-        const emptyRow = billSplitBaseRow.slice();
-        ['Credit Amount', 'Debit Amount'].map((field) => orderedTargetFields.indexOf(field)).filter((index) => index >= 0)
-          .forEach((index) => { emptyRow[index] = ''; });
-        rowMetas.push({ sourceRowNumber, pendingBill: { ...pendingBillMark, targets: pendingBillTargets.split } });
-        mappedRows.push(emptyRow);
+      // 「存在Pending账单」按拆分设置第一行的账户与币种认定同一笔（lead）。第一行没有金额、不输出时留一条占位行，免得归到剩下那一行的
+      //   币种上；全部归零的，状态在判定规则里才留，用来与已有记录、同批另一份文件比对。占位行不进明细，处理计划用完即去掉。
+      //   还有其他行输出时写 0：按表头分段认账号会裁掉段首、段尾收支都是空白的行
+      if (pendingBillMark && (merged.length > 0 || pendingBillMark.matched.length > 0) && !merged.some(isBillSplitLead)) {
+        rowMetas.push({ sourceRowNumber, pendingBill: { ...pendingBillMark, targets: pendingBillTargets.split, lead: true, placeholder: true } });
+        mappedRows.push(buildPendingBillLeadRow(row, billSplitBaseRow, expanded, merged.length ? '0' : ''));
       }
       merged.forEach((entry) => {
         rowMetas.push({
           sourceRowNumber: entry.sourceRowNumber,
           ...sourceRowKeyMeta,
-          ...(pendingBillMark ? { pendingBill: { ...pendingBillMark, targets: entry.isFeeBill ? pendingBillTargets.fee : pendingBillTargets.split } } : {}),
+          ...(pendingBillMark ? { pendingBill: {
+            ...pendingBillMark, targets: entry.isFeeBill ? pendingBillTargets.fee : pendingBillTargets.split, ...(isBillSplitLead(entry) ? { lead: true } : {})
+          } } : {}),
           ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry),
           ...(entry.negativeAmountConverted ? { negativeAmountConverted: true } : {})
         });
