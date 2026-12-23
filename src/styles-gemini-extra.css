@@ -2781,13 +2781,19 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .date-format-card .scenario-config-label.date-format-label { width: auto; min-width: 120px; white-space: nowrap; }
 .date-format-card .date-format-select { flex: 0 0 240px; width: 240px; min-width: 0; }
 
-/* v3.2.19 重复账单提醒：说明 + 可滚动表格，【确认】在右下、【取消】在其右 */
+/* v3.2.19 重复账单提醒：说明 + 可滚动表格，【确认】在右下、【取消】在其右。
+   文字左右留 28px 与标题对齐；表格自带 12px 内边距与 16px 单元格边距，列名本就与标题对齐，不再加。
+   窗口矮时先压缩表格，仍放不下时正文滚动，底部按钮始终完整 */
 .modal-card.duplicate-rows-review-card { width: min(860px, calc(100vw - 48px)); }
 .duplicate-rows-review-card .dialog-header .icon-close { margin-left: auto; }
-.duplicate-rows-review-body { display: flex; flex-direction: column; gap: 10px; }
+/* 标题 Tips 在原位展开：窗口放大到只剩五百多像素宽时按剩余宽度收窄，否则右侧被卡片裁掉 */
+.duplicate-rows-review-card .title-tips-bubble { max-width: min(320px, calc(100vw - 240px)); }
+.duplicate-rows-review-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; padding: 14px 0 12px; }
+.duplicate-rows-review-body > :not(.table-wrapper) { flex: none; padding: 0 28px; }
+.duplicate-rows-review-card .dialog-header, .duplicate-rows-review-card .dialog-actions { flex: none; }
 .duplicate-rows-review-summary { margin: 0; font-size: 13px; line-height: 1.6; color: var(--text); }
 .duplicate-rows-review-truncated { margin: 0; font-size: 12px; color: var(--muted); }
-.duplicate-rows-review-table-wrapper { max-height: min(52vh, 420px); overflow: auto; }
+.duplicate-rows-review-table-wrapper { min-height: 120px; max-height: min(52vh, 420px); overflow: auto; }
 .duplicate-rows-review-table td { vertical-align: middle; }
 .duplicate-rows-review-table tr.is-dropped .duplicate-rows-review-action { color: var(--danger); font-weight: 500; }
 .duplicate-rows-review-table tr.is-kept .duplicate-rows-review-action { color: var(--muted); }

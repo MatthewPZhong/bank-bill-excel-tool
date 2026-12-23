@@ -2666,11 +2666,11 @@
       }).join('');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">重复账单提醒</div>
+          <div class="dialog-title">重复账单提醒${titleTipsHtml('同一模板或同一渠道内，整行内容完全相同，且账户号、币种、账期也相同的明细行，算作一组重复。点击【取消】返回主页面，不生成账单。')}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="dialog-body duplicate-rows-review-body">
-          <p class="duplicate-rows-review-summary">以下账单行所有字段的值都相同，且账户号、账期相同，共 ${totalGroups} 组。点击【确认】后每组只保留第一行（标为「保留」），其余 ${droppedRowCount} 行不参与生成原始账单加工表与网银账单；点击【取消】返回主页面，不生成账单。</p>
+          <p class="duplicate-rows-review-summary">共 ${totalGroups} 组重复。点击【确认】后每组只保留第一行，其余 ${droppedRowCount} 行不参与生成原始账单加工表与网银账单。</p>
           ${result.truncated ? `<p class="duplicate-rows-review-truncated">仅列出前 ${displayedRowCount} 行，共 ${totalGroups} 组 ${totalRowCount} 行；全部去除的行号见表格下方清单。</p>` : ''}
           <div class="table-wrapper duplicate-rows-review-table-wrapper">
             <table class="data-table duplicate-rows-review-table">
