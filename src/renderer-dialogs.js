@@ -4,6 +4,7 @@
       modalBridge,
       configurationServices,
       configurationApi,
+      pendingBillApi,
       dialogApis,
       reportLog,
       appConstants,
@@ -38,9 +39,15 @@
       ui: { createOverlay, createAlertDialog, createConfirmDialog, escapeHtml, pushAlert }
     });
 
+    // v3.2.35：映射关系管理「存在Pending账单」的设置页与记录页
+    const { createPendingBillSettingsDialog, createPendingBillRecordsDialog } = global.__pendingBillDialogs.createPendingBillDialogs({
+      api: pendingBillApi, modalBridge,
+      ui: { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert }
+    });
+
     const { createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog, titleTipsHtml, bindFloatingTips, parseLogicValueFeatureCandidate, describeLogicValueCandidate, renderFeatureFilterOptions, findFeatureFilterById, describeTemplateDateFormat, templateDateFormatRowTips, rowFilterFieldCompareHint, looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog } = global.ConfigurationDialogs.createConfigurationDialogs({
       services: configurationServices, api: configurationApi, modalBridge,
-      ui: { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert, setStatus, applyStatementResult, applyManualBalancePromptStatus, createFeedbackScope, openBalanceManagement },
+      ui: { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert, setStatus, applyStatementResult, applyManualBalancePromptStatus, createFeedbackScope, openBalanceManagement, createPendingBillSettingsDialog, createPendingBillRecordsDialog },
       constants: { BALANCE_DISABLED_OPTION, BALANCE_CALCULATED_OPTION, MERCHANT_ID_SELF_INPUT_OPTION, MERCHANT_ID_CURRENCY_ONLY_OPTION, ADVANCED_MAPPING_FIELDS, CONCAT_FIELDS_MAPPING_FIELD, FEATURE_FILTER_MAPPING_FIELD, LOGIC_VALUE_MAPPING_FIELD, AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD, AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION }
     });
 

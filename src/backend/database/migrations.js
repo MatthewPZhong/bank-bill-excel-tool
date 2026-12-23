@@ -284,6 +284,13 @@ function ensureTemplateSingleDateFilterSupport(db) {
   }
 }
 
+// v3.2.35：个性化映射设置「存在Pending账单」的识别字段与判定规则（JSON；'' 表示未设置）。开关存为映射行，设置随映射【保存】落库。
+function ensureTemplatePendingBillSupport(db) {
+  if (!hasColumn(db, 'templates', 'pending_bill_config_json')) {
+    db.exec("ALTER TABLE templates ADD COLUMN pending_bill_config_json TEXT NOT NULL DEFAULT '';");
+  }
+}
+
 // v3.2.24：模板类型（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）。'detail' 明细账单（缺省，存量模板）、
 //   'balance' 余额账单（只能是渠道子模板，供「余额校验」模式读取）。
 function ensureTemplateTypeSupport(db) {
@@ -4142,7 +4149,47 @@ function ensureTableFileProcessingSupport(db) {
   `);
 }
 
+// v3.2.35：「存在Pending账单」的记录。纯新增，幂等，每次启动执行。同一笔账单（模板 + 识别值 + 账户 + 币种）只有一条，
+//   只存过渡态 / 取消类终态的账单及其明细快照，不存整批账单。不设到模板表的外键（删除模板不删记录）。
+function ensureStatementPendingBillSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS statement_pending_bills (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      template_id INTEGER NOT NULL,
+      template_name TEXT NOT NULL,
+      identity_key TEXT NOT NULL,
+      identity_label TEXT NOT NULL,
+      merchant_id TEXT NOT NULL,
+      currency TEXT NOT NULL,
+      bill_date TEXT NOT NULL,
+      credit_amount TEXT NOT NULL,
+      debit_amount TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+      resolution TEXT NOT NULL CHECK (resolution IN ('', 'cleared', 'reversed', 'excluded', 'handled', 'void')),
+      review_reason TEXT NOT NULL,
+      billed INTEGER NOT NULL CHECK (billed IN (0, 1)),
+      pending_state_text TEXT NOT NULL,
+      final_state_text TEXT NOT NULL,
+      pending_source_json TEXT NOT NULL,
+      final_source_json TEXT NOT NULL,
+      final_batch_date TEXT NOT NULL,
+      output_rows_json TEXT NOT NULL,
+      reversal_date TEXT NOT NULL,
+      reversal_rows_json TEXT NOT NULL,
+      batch_id TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      resolved_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (template_id, identity_key, merchant_id, currency)
+    );
+    CREATE INDEX IF NOT EXISTS idx_statement_pending_bills_status
+      ON statement_pending_bills (template_id, status, bill_date);
+  `);
+}
+
 module.exports = {
+  ensureStatementPendingBillSupport,
+  ensureTemplatePendingBillSupport,
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,

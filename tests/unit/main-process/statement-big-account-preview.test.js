@@ -1945,6 +1945,8 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     isDuplicateRowFilterEnabled: () => false,
     // v3.2.26：单一日期文件过滤原始账单——本测试的模板未勾选
     isSingleDateFilterActive: () => false,
+    // v3.2.35：存在Pending账单——本测试的模板未勾选
+    isPendingBillEnabled: () => false,
     // v3.2.21：跨 Sheet 回填全部跳过时按没有交易数据返回（逐行原因按「行号:原因」简写）
     archiveOperationContext: { getStore: () => null },
     buildImportWarningDetailLines: (warnings) => warnings.map((warning) => `${warning.rowNumber}:${warning.reason}`),

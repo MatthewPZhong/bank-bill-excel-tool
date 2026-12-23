@@ -43,6 +43,7 @@ const failures = [];
     await load('src/renderer/scenario-change-router.js');
     await load('src/renderer/dialogs/scenarios.js');
     await load('src/renderer/configuration-services.js');
+    await load('src/renderer/dialogs/pending-bill.js');
     await load('src/renderer/dialogs/configuration.js');
     await js(`window.__testErrors = []; window.__rendererModalHost = window.__modalHost.createModalHost({
       root: document.getElementById('modalRoot'), document, reportError: error => window.__testErrors.push(String(error?.message || error))
@@ -60,7 +61,7 @@ const failures = [];
       configurationServices.acceptBootstrap(deps.state || {});
       configurationServices.applyPreviewTemplates(deps.state?.templates || []);
       return window.__rendererDialogs.createRendererDialogs({...deps, scenarioCommands: commands, scenarioSubscriptions: router,
-        configurationServices, configurationApi: deps.desktopApi || {}, dialogApis: deps.desktopApi || {}, reportLog: deps.desktopApi?.app?.reportLog });
+        configurationServices, configurationApi: deps.desktopApi || {}, pendingBillApi: deps.desktopApi?.statementPendingBills || {}, dialogApis: deps.desktopApi || {}, reportLog: deps.desktopApi?.app?.reportLog });
     }; void 0;`);
   };
   const test = async (label, work) => {

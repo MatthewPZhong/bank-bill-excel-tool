@@ -79,6 +79,11 @@ function cloneRowsWithMetadata(rows = []) {
     };
   }
 
+  // v3.2.35：「存在Pending账单」的映射信息，处理后为处理结果（只读，共用同一对象）
+  if (rows.pendingBill && typeof rows.pendingBill === 'object') {
+    clonedRows.pendingBill = rows.pendingBill;
+  }
+
   if (Array.isArray(rows.singleDateDroppedDays)) {
     clonedRows.singleDateDroppedDays = rows.singleDateDroppedDays.map((day) => ({ ...day }));
     if (rows.singleDateBankName !== undefined) clonedRows.singleDateBankName = rows.singleDateBankName;

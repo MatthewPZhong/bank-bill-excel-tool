@@ -86,6 +86,15 @@ v3.2.25 起，本软件可以无人值守地为 Billflow（AI 团队的账单自
 - `job-runner.js` 在任务开始时读一次设置传给管线；账本条目记 `deliveryMode`（`merged` / `by-channel`，缺省 `merged`）。`decideDelivery`：新的投递内容相同但交付方式不同时重新处理，同一次投递补写回执仍按原产物。
 - 管线自检：各份行数之和等于合并口径，每笔明细当天的余额须在同一渠道的余额账单里，否则整个任务失败并还原。
 
+## 回执状态 warning（v3.2.35）
+
+规则见 [spec](../../../changes/v3.2.35/feat/statement-pending-bill/spec.md)，对外说明见 [BILLFLOW_INTEGRATION.md](../../../docs/BILLFLOW_INTEGRATION.md)「成功，但有 pending 记录」。
+
+- 只有勾选「存在Pending账单」的模板会出现。管线在生成后取 `generated.pendingBills.automation` 的 `status` 与 `message`（`src/main-process/statement-pending-bill.js` `buildAutomationSummary`），交给 `buildOkResult`；产物、`DONE` 与写入顺序同 `ok`。
+- 账本条目的 `status` 仍是 `ok`（账本自己的成功 / 失败），回执状态另记在 `resultStatus`（只在 `warning` 时写），补写回执与内容相同的重新投递照原样写回。
+- 任务失败时，本次写入的 pending 记录与余额一起撤回；处理说明写不进自动化日志时不交付。
+- 没有账单文件的任务不经过 Pending 处理，回执为 `ok`。
+
 ## IPC
 
 `automation:get-settings`、`automation:list-bindings`（只读查询）、`automation:set-enabled`、`automation:set-split-by-channel`、`automation:open-log`（界面操作）、`automation:save-bindings`（support action，只写主库）。登记见 `archive-center/task-policy-registry.js` 与 `execution-descriptors/legacy-task-policies.js`；渲染层边界为 `renderer-dialog-ai-settings`（`architecture/boundaries.json`）。自动化任务不进存档中心。

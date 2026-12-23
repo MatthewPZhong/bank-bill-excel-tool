@@ -122,6 +122,17 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     kind: 'support-action',
     reason: 'statement-template-feature-filter'
   }),
+  // v3.2.35 个性化映射设置「存在Pending账单」【Pending账单记录】：导出为用户另存的 Excel；标记已处理仅主库写入，不产生文件。
+  Object.freeze({
+    channel: 'template:pending-bills:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'template:pending-bills:mark-handled',
+    kind: 'support-action',
+    reason: 'statement-pending-bill'
+  }),
   // v3.2.26 Amazon Inbounds单管理：原始表入库、制单 / 重新制单、删除原始表、回导关联表（仅主库写入，不产生文件）；
   //   本批结果表、原始表另存为、数据管理各栏导出为用户另存的 Excel。选文件与比对见 staging-preflight-only。
   Object.freeze({
@@ -545,6 +556,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'template:get-mappings',
     'template:list',
     'template:list-children',
+    'template:pending-bills:get',
+    'template:pending-bills:list',
     'vccOpCalc:balance:get',
     'vccOpCalc:balance:list-months',
     'vccFinancialOp:data-manager:delete-targets',

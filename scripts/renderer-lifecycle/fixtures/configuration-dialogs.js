@@ -70,11 +70,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           delete:id=>cfg.invoke('channelDelete',[id],{status:'success',message:'渠道已删除'})}};
       cfg.api.files={saveBalanceSeed:payload=>cfg.invoke('seed',[payload],{status:'success'}),completeBigAccountSelection:payload=>cfg.invoke('simpleSelection',[payload],{status:'success'}),
         importBalanceSeedFile:()=>cfg.invoke('balanceImport',[],{status:'cancelled'})};
+      cfg.pendingApi={list:query=>cfg.invoke('pendingList',[query],{status:'success',total:0,rows:[]}),get:payload=>cfg.invoke('pendingGet',[payload],{status:'error',message:'记录不存在'}),
+        exportRecords:query=>cfg.invoke('pendingExport',[query],{status:'success',filePath:'/导出/记录.xlsx',rowCount:1}),markHandled:payload=>cfg.invoke('pendingHandle',[payload],{status:'success'})};
       cfg.rules=[{targetField:'Credit Amount',conditionField:'Currency',conditionValue:'C',mappedField:'Amount',rowIndex:0},{targetField:'Debit Amount',conditionField:'Currency',conditionValue:'D',mappedField:'Amount',rowIndex:1}];
       cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates,channelsApi:{list:()=>Promise.resolve(cfg.channels||null)}});
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
       cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
-        scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
+        scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),pendingBillApi:cfg.pendingApi,
         appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'取清结算系统银行账户信息表',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
       cfg.openMapping=()=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A')})).handle;
         cfg.overlay=cfg.top();cfg.select=cfg.overlay.querySelector('[data-role="template-select"]');cfg.save=cfg.overlay.querySelector('[data-action="done"]');};
@@ -2374,7 +2376,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.errors'), []);
   });
 
-  await test('特征值管理：【管理】打开后默认选中最早新增的特征值并回显；工具栏与设置区顺序，分隔符含 - _ $，【新增】样例推导后保存立即落库并刷新映射行，【保存】在【取消】左侧', async () => {
+  await test('特征值管理：【管理】打开后默认选中最早新增的特征值并回显；工具栏与设置区顺序，分隔符含 - _ $，【新增】样例推导后保存立即落库并刷新映射行，【保存】在【返回】左侧', async () => {
     await setup();
     await js(`cfg.featureMappings=[{templateField:'Remark',mappedField:'${FEATURE}',mappedFields:['1']}];void 0;`);
     await openFeatureMapping(`,featureFilters:${JSON.stringify([SERIAL])}`);
@@ -2389,7 +2391,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['1', ['', '流水号'], false, '流水号', '附言', 'space', 'FT24123456']);
     assert.deepEqual(await js(`Array.from(cfg.ff().separator.options).map(o=>[o.value,o.textContent])`), [['', '不拆分（整格匹配）'], ['space', '空格'], ['slash', '/'],
       ['comma', ','], ['dot', '.'], ['backslash', '\\'], ['hyphen', '-'], ['underscore', '_'], ['dollar', '$']]);
-    assert.deepEqual(await js(`Array.from(cfg.ff().card.querySelectorAll('.dialog-actions button')).map(b=>b.textContent.trim())`), ['保存', '取消']);
+    // v3.2.35：【取消】改为【返回】，行为不变
+    assert.deepEqual(await js(`Array.from(cfg.ff().card.querySelectorAll('.dialog-actions button')).map(b=>b.textContent.trim())`), ['保存', '返回']);
 
     await js('cfg.ff().add.click();');
     assert.deepEqual(await js(`[cfg.ff().body.hidden,cfg.ff().pick.value,cfg.ff().name.value,cfg.ff().separator.value]`), [false, '', '', 'space']);
@@ -4464,8 +4467,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md）
   // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板文件先选渠道与模板（D6）
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
-  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '按正负号拆分的发生额',
-    '根据发生额做映射的户名', '根据发生额做映射的账户号', '优先识读文件名/sheet名', '采用双向子串识别账户号'];
+  // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方
+  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '存在Pending账单',
+    '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
   // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
@@ -4488,13 +4492,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
-  await test('个性化映射设置：主进程的七个高级字段与两行设置按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在最后；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
+  await test('个性化映射设置：勾选行按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在勾选行最后，其下是三个下拉框行；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
     assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式'].includes(name)).sort());
     await openPersonalizedMapping();
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 10, 11, 12, 14, 11]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 11, 14, 11, 10, 11, 12]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4727,6 +4731,166 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(checks, { insideViewport: true, noHorizontalOverflow: true, longNameWraps: true, typeOneLine: true, checkboxColumn: true, exportLeftOfCancel: true });
     assert.equal(width, 640);
     await layout.evidence(`template-bundle-export-${theme}`, { geometry });
+  });
+
+  // ---------------------------------------------------------------------------
+  // v3.2.35「存在Pending账单」（spec：changes/v3.2.35/feat/statement-pending-bill/spec.md §4）
+  const PENDING_FIELD = '存在Pending账单';
+  const PENDING_FEATURES = [{ id: '1', name: '状态码', sourceField: '附言', separator: 'space', length: 4, letterPrefixCount: 4, digitsOnly: false, sample: 'PAID' }];
+  const PENDING_CONFIG = {
+    identityFields: ['交易日期', '币种'],
+    rules: { pending: [{ seq: 1, conditions: [{ field: '附言', op: '等于', value: 'pending' }] }], clear: [], reverse: [{ seq: 1, conditions: [{ field: '附言', op: '等于', value: 'cancel' }] }] }
+  };
+  async function openPendingMapping({ checked = false, config = null, layoutOptions = null } = {}) {
+    await setup(layoutOptions);
+    await js(`cfg.tpl={id:9,name:'SCB-GB',headers:['交易日期','金额','币种','附言','对手户名']};
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{...cfg.tpl,featureFilters:${JSON.stringify(PENDING_FEATURES)}},pendingBillConfig:${JSON.stringify(config)},
+        targetFields:['BillDate','Remark',...${JSON.stringify(PREPROCESS_FIELDS)},...${JSON.stringify(MAIN_ADVANCED_FIELDS)},...${JSON.stringify(SPLIT_FIELDS)}],
+        preprocessFields:${JSON.stringify(PREPROCESS_FIELDS)},advancedMappingFields:${JSON.stringify(MAIN_ADVANCED_FIELDS)},billSplitGroupFields:${JSON.stringify(SPLIT_FIELDS)},
+        mappings:${JSON.stringify(checked ? [{ templateField: PENDING_FIELD, mappedField: '是', mappedFields: [] }] : [])}})).handle;
+      cfg.overlay=cfg.top();
+      cfg.pendingRow=()=>cfg.overlay.querySelector('tr[data-template-field="${PENDING_FIELD}"]');
+      cfg.pendingBox=()=>cfg.pendingRow().querySelector('.mapping-toggle-checkbox');
+      cfg.setPending=checked=>{const box=cfg.pendingBox();box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.pendingButtons=()=>[...cfg.pendingRow().querySelectorAll('button')].map(button=>[button.textContent.trim(),button.hidden]);
+      cfg.openPending=()=>{cfg.pendingRow().querySelector('.pending-bill-settings-btn').click();cfg.dlg=cfg.top();cfg.identity=cfg.dlg.querySelector('[data-role="identity"]');};
+      cfg.pickIdentity=label=>{const option=[...cfg.identity.options].find(item=>item.textContent===label);cfg.identity.value=option.value;cfg.identity.dispatchEvent(new Event('change'));};
+      cfg.concat=label=>{const option=[...cfg.dlg.querySelectorAll('.concat-picker-panel label')].find(item=>item.lastElementChild.textContent===label);option.querySelector('input').click();};
+      cfg.group=key=>cfg.dlg.querySelector('[data-rule-group="'+key+'"]');
+      cfg.cond=(key,label,op,value,index=0)=>{const field=(name)=>cfg.group(key).querySelectorAll('.scenario-config-multi-row')[index].querySelector('[data-multi-field="'+name+'"]');
+        const set=(control,next)=>{control.value=next;control.dispatchEvent(new Event(control.tagName==='INPUT'?'input':'change',{bubbles:true}));};
+        set(field('field'),[...field('field').options].find(item=>item.textContent===label).value);set(field('op'),op);set(field('value'),value);};
+      cfg.savePending=()=>cfg.dlg.querySelector('[data-action="save"]').click();
+      cfg.savedPending=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].mappings.filter(m=>m.templateField==='${PENDING_FIELD}').map(m=>m.mappedField),call.args[0].pendingBillConfig]);
+      void 0;`);
+  }
+
+  await test('存在Pending账单：默认不勾选、按钮隐藏；勾选后右侧为【设置】【Pending账单记录】，取消勾选隐藏；勾选与设置随映射【保存】提交，【取消】不改设置', async () => {
+    await openPendingMapping();
+    assert.deepEqual(await js('[cfg.pendingBox().checked,cfg.pendingButtons()]'), [false, [['设置', true], ['Pending账单记录', true]]]);
+    await js('cfg.setPending(true);');
+    assert.deepEqual(await js('cfg.pendingButtons()'), [['设置', false], ['Pending账单记录', false]]);
+    await js('cfg.setPending(false);');
+    assert.deepEqual(await js('cfg.pendingButtons()'), [['设置', true], ['Pending账单记录', true]]);
+    await openPendingMapping({ checked: true, config: PENDING_CONFIG });
+    assert.deepEqual(await js('[cfg.pendingBox().checked,cfg.pendingButtons().map(item=>item[1])]'), [true, [false, false]]);
+    await js(`cfg.openPending();cfg.pickIdentity('金额');cfg.dlg.querySelector('[data-action="cancel"]').click();`);
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedPending()'), [[['是'], PENDING_CONFIG]]);
+  });
+
+  await test('Pending账单设置：识别字段与判定规则分成两块；识别字段可选源字段、特征值与「需要拼接字段」；判定规则三组，字段含特征值；保存后随映射提交', async () => {
+    await openPendingMapping({ checked: true });
+    await js('cfg.openPending();');
+    assert.deepEqual(await js(`({title:cfg.dlg.querySelector('.dialog-title').textContent,labels:[...cfg.dlg.querySelectorAll('.scenario-config-label')].map(item=>item.firstChild.textContent.trim()),
+      groups:[...cfg.dlg.querySelectorAll('.pending-bill-rule-group h4')].map(item=>item.textContent),identity:[...cfg.identity.options].map(item=>item.textContent),
+      optgroups:[...cfg.identity.querySelectorAll('optgroup')].map(item=>item.label),fields:[...cfg.group('pending').querySelector('[data-multi-field="field"]').options].map(item=>item.textContent),
+      picker:cfg.dlg.querySelector('.concat-field-picker').hidden,actions:[...cfg.dlg.querySelectorAll('.dialog-actions button')].map(item=>item.textContent.trim())})`), {
+      title: 'Pending账单设置', labels: ['识别字段', '判定规则'], groups: ['过渡态', '终态（仅消除）', '终态（生成反向账单）'],
+      identity: ['请选择字段', '需要拼接字段', '交易日期', '金额', '币种', '附言', '对手户名', '状态码（特征值）'], optgroups: ['源字段', '特征值'],
+      fields: ['请选择字段', '交易日期', '金额', '币种', '附言', '对手户名', '状态码（特征值）'], picker: true, actions: ['保存', '取消']
+    });
+    // 拼接：按勾选顺序
+    await js(`cfg.pickIdentity('需要拼接字段');cfg.dlg.querySelector('.concat-picker-trigger').click();cfg.concat('对手户名');cfg.concat('交易日期');void 0;`);
+    assert.deepEqual(await js(`[cfg.dlg.querySelector('.concat-field-picker').hidden,cfg.dlg.querySelector('.concat-preview').textContent]`), [false, '对手户名 交易日期']);
+    await js(`cfg.cond('pending','状态码（特征值）','等于','PEND');cfg.cond('clear','状态码（特征值）','等于','PAID');cfg.cond('reverse','附言','包含','cancel');cfg.savePending();void 0;`);
+    assert.equal(await js('cfg.top()===cfg.overlay'), true, '设置通过校验后回到映射弹窗');
+    assert.equal(await js(`cfg.calls.filter(call=>call.name==='mappingSave').length`), 0, '未随【设置】落库');
+    // 再次打开回显刚才的草稿
+    await js('cfg.openPending();');
+    assert.deepEqual(await js(`[cfg.identity.selectedOptions[0].textContent,cfg.dlg.querySelector('.concat-preview').textContent,cfg.group('pending').querySelector('[data-multi-field="field"]').selectedOptions[0].textContent]`),
+      ['需要拼接字段', '对手户名 交易日期', '状态码（特征值）']);
+    await js(`cfg.dlg.querySelector('.icon-close').click();cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    const [[flag, config]] = await js('cfg.savedPending()');
+    const feature = config.rules.pending[0].conditions[0].field;
+    assert.deepEqual([flag, config.identityFields, feature.charCodeAt(0), feature.endsWith('1'), config.rules.clear[0].conditions[0].value, config.rules.reverse[0].conditions[0]],
+      [['是'], ['对手户名', '交易日期'], 0, true, 'PAID', { field: '附言', op: '包含', value: 'cancel' }]);
+  });
+
+  await test('Pending账单设置：缺识别字段、过渡态或终态时不能保存；识别字段与判定规则用到同一源字段（含特征值的筛选字段）时指明字段并拦截', async () => {
+    await openPendingMapping({ checked: true });
+    await js('cfg.openPending();cfg.savePending();');
+    const text = await js('cfg.top().textContent');
+    ['请选择识别字段', '请设置「过渡态」的判定规则', '请至少设置一种终态的判定规则'].forEach((message) => assert.match(text, new RegExp(message)));
+    await js(`cfg.top().querySelector('button.primary-btn,.dialog-actions button').click();`);
+    assert.equal(await js('cfg.top()===cfg.dlg'), true, '提示关闭后仍在设置页');
+    // 状态取自「附言」提取的特征值，识别字段选「附言」：同一个源字段
+    await js(`cfg.pickIdentity('附言');cfg.cond('pending','状态码（特征值）','等于','PEND');cfg.cond('reverse','状态码（特征值）','等于','CANC');cfg.savePending();void 0;`);
+    assert.match(await js('cfg.top().textContent'), /识别字段「附言」也用在了判定规则里/);
+    await js(`cfg.top().querySelector('button.primary-btn,.dialog-actions button').click();cfg.pickIdentity('对手户名');cfg.savePending();`);
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+  });
+
+  const PENDING_ROWS = `cfg.pendingRows=(count,section='open')=>Array.from({length:count},(_,index)=>({id:index+1,billDate:'2026-12-18',merchantId:'ACC-DEMO-'+(index+1),currency:'USD',creditAmount:'100',debitAmount:'',
+    identityLabel:'TX-'+(index+1),pendingStateText:'pending',finalStateText:section==='open'?'':'cancel',reversalDate:section==='open'?'':'2026-12-20',stateKey:section==='open'?(index?'open':'review'):'reversed',
+    stateText:section==='open'?(index?'等待终态':'需核对'):'已冲销',note:section==='open'&&!index?'收支金额、账户或币种与记录不一致':'',recordedAtText:'2026-12-18 09:00',resolvedAtText:section==='open'?'':'2026-12-20 09:00'}));void 0;`;
+  async function openPendingRecords({ rows = 2, layoutOptions = null } = {}) {
+    await openPendingMapping({ checked: true, config: PENDING_CONFIG, layoutOptions });
+    await js(PENDING_ROWS);
+    await js(`cfg.next.pendingList={status:'success',total:${rows},rows:cfg.pendingRows(${Math.min(rows, 200)})};cfg.pendingRow().querySelector('.pending-bill-records-btn').click();
+      cfg.rec=cfg.top();cfg.headers=()=>[...cfg.rec.querySelectorAll('thead th')].map(item=>item.textContent);cfg.nav=label=>[...cfg.rec.querySelectorAll('[data-section]')].find(item=>item.textContent===label).click();
+      cfg.act=(index,label)=>[...cfg.rec.querySelectorAll('tbody tr')[index].querySelectorAll('button')].find(item=>item.textContent===label).click();cfg.queries=()=>cfg.calls.filter(call=>call.name==='pendingList').map(call=>call.args[0]);void 0;`);
+    await tick();
+  }
+
+  await test('Pending账单记录：左侧两栏、右上日期与查询、底部导出与返回；切栏与筛选按条件查询，滚动续载，空列表时【导出】不可用', async () => {
+    await openPendingRecords({ rows: 201 });
+    assert.deepEqual(await js(`({nav:[...cfg.rec.querySelectorAll('[data-section]')].map(item=>[item.textContent,item.classList.contains('active')]),headers:cfg.headers(),count:cfg.rec.querySelector('[data-role="count"]').textContent,
+      states:[...cfg.rec.querySelectorAll('tbody tr')].slice(0,2).map(row=>row.querySelector('.amazon-inbounds-state').textContent),footer:[...cfg.rec.querySelectorAll('.dialog-actions button')].map(item=>[item.textContent,item.disabled])})`), {
+      nav: [['未消除', true], ['已消除', false]], headers: ['账单日期', '账户号', '币种', '收入', '支出', '识别值', '过渡态的值', '记录时间', '状态', '操作'],
+      count: '共 201 条，已显示 200 条', states: ['需核对', '等待终态'], footer: [['导出', false], ['返回', false]]
+    });
+    await js(`cfg.next.pendingList={status:'success',total:201,rows:[{...cfg.pendingRows(1)[0],id:201}]};cfg.rec.querySelector('[data-role="scroller"]').dispatchEvent(new Event('scroll'));`); await tick();
+    assert.deepEqual(await js(`[cfg.rec.querySelectorAll('tbody tr').length,cfg.queries().at(-1).offset]`), [201, 200]);
+    await js(`cfg.next.pendingList={status:'success',total:1,rows:cfg.pendingRows(1,'resolved')};cfg.nav('已消除');`); await tick();
+    assert.deepEqual(await js(`[cfg.headers().slice(6,10),cfg.rec.querySelector('tbody tr').cells[6].textContent,cfg.rec.querySelector('.amazon-inbounds-state').textContent]`),
+      [['状态变化', '变更时间', '反向账单日期', '处理结果'], 'pending → cancel', '已冲销']);
+    await js(`{const date=cfg.rec.querySelector('[data-field="date"]');date.value='2026-12-19';date.dispatchEvent(new Event('change'));}`); await tick();
+    await js(`{const search=cfg.rec.querySelector('[data-field="search"]');search.value='TX-9';search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));}`); await tick();
+    assert.deepEqual(await js('cfg.queries().at(-1)'), { templateId: 9, status: 'resolved', date: '2026-12-19', query: 'TX-9', offset: 0, limit: 200 });
+    assert.deepEqual(await js(`[cfg.rec.querySelector('.amazon-inbounds-empty').textContent,cfg.rec.querySelector('[data-action="export"]').disabled]`), ['没有符合条件的记录', true]);
+    await js(`cfg.rec.querySelector('[data-action="return"]').click();`);
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+  });
+
+  await test('Pending账单记录：【查看】并排两份明细；【导出】按当前筛选；【标记已处理】先确认，取消不提交，失败给出原因；导出期间不能关闭', async () => {
+    await openPendingRecords();
+    await js(`cfg.next.pendingGet={status:'success',record:{stateText:'已冲销',note:'已变为终态，已生成反向明细',reversalDate:'2026-12-20',recordedAtText:'2026-12-18 09:00',resolvedAtText:'2026-12-20 09:00'},fields:['流水号','状态'],
+      pendingRow:{流水号:'TX-1',状态:'pending'},finalRow:{流水号:'TX-1',状态:'cancel'}};cfg.act(0,'查看');`); await tick();
+    assert.deepEqual(await js(`[...cfg.top().querySelectorAll('tbody tr')].map(row=>[row.classList.contains('is-changed'),...[...row.cells].map(cell=>cell.textContent)])`),
+      [[false, '流水号', 'TX-1', 'TX-1'], [true, '状态', 'pending', 'cancel']]);
+    await js(`cfg.top().querySelector('[data-action="return"]').click();cfg.exporting=cfg.defer();cfg.next.pendingExport=cfg.exporting;cfg.rec.querySelector('[data-action="export"]').click();cfg.rec.querySelector('.icon-close').click();`);
+    assert.deepEqual(await js(`[cfg.top()===cfg.rec,cfg.rec.querySelector('[data-action="return"]').disabled]`), [true, true]);
+    await js(`cfg.exporting.resolve({status:'success',filePath:'/导出/记录.xlsx',rowCount:2});`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='pendingExport').map(call=>call.args[0])`), [{ templateId: 9, status: 'open', date: '', query: '' }]);
+    await js(`if(cfg.top()!==cfg.rec)cfg.top().querySelector('.dialog-actions button').click();cfg.act(1,'标记已处理');`);
+    assert.match(await js('cfg.top().textContent'), /TX-2.*标记为已处理/);
+    const press = (label) => js(`[...cfg.top().querySelectorAll('.dialog-actions button')].find(item=>item.textContent.trim()==='${label}').click();`);
+    await press('取消'); await tick();
+    assert.equal(await js(`cfg.calls.filter(call=>call.name==='pendingHandle').length`), 0);
+    await js(`cfg.next.pendingHandle={status:'error',message:'记录已变化，请刷新'};cfg.act(1,'标记已处理');`);
+    await press('标记已处理'); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='pendingHandle').map(call=>call.args[0])`), [{ id: 2 }]);
+    assert.match(await js('cfg.top().textContent'), /记录已变化，请刷新/);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`Pending账单设置与记录布局（${theme}）：弹窗在窗口内，记录表操作列完整可见，长识别值不撑宽其他列`, async () => {
+    const layoutOptions = { width: 1180, height: 760, theme, zoom: 1 };
+    await openPendingMapping({ checked: true, config: PENDING_CONFIG, layoutOptions });
+    await js('cfg.openPending();'); await layout.settle();
+    const settings = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),card=rect(cfg.dlg.querySelector('.modal-card')),body=cfg.dlg.querySelector('.dialog-body');
+      return {inside:card.left>=0&&card.top>=0&&card.right<=innerWidth&&card.bottom<=innerHeight,noOverflow:body.scrollWidth<=body.clientWidth,
+        labelLeftOfRules:rect(cfg.dlg.querySelectorAll('.scenario-config-label')[1]).right<=rect(cfg.group('pending')).left+1};})()`);
+    assert.deepEqual(settings, { inside: true, noOverflow: true, labelLeftOfRules: true });
+    await layout.evidence(`pending-bill-settings-${theme}`, { settings });
+    await openPendingRecords({ rows: 30, layoutOptions });
+    await js(`cfg.rec.querySelector('tbody tr .pending-bill-identity').textContent='LONG-'.repeat(40);`); await layout.settle();
+    const records = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),card=rect(cfg.rec.querySelector('.modal-card')),pane=rect(cfg.rec.querySelector('[data-role="scroller"]'));
+      const buttons=[...cfg.rec.querySelectorAll('tbody tr:first-child [data-row-action]')].map(rect);
+      return {inside:card.left>=0&&card.top>=0&&card.right<=innerWidth&&card.bottom<=innerHeight,actionsVisible:buttons.every(item=>item.left>=pane.left&&item.right<=pane.right+1),oneLine:Math.abs(buttons[0].top-buttons[1].top)<=1};})()`);
+    assert.deepEqual(records, { inside: true, actionsVisible: true, oneLine: true });
+    await layout.evidence(`pending-bill-records-${theme}`, { records });
   });
 
 };

@@ -167,7 +167,8 @@ function createJobRunner({
       exchangeIo.writeResult(root, folderName, buildOkResult({
         ruleVersion: getRuleVersion(),
         files: entry.outputs,
-        message: entry.resultMessage || ''
+        message: entry.resultMessage || '',
+        status: entry.resultStatus
       }), { done: true });
     } catch (_error) {
       reissued = false;
@@ -353,7 +354,8 @@ function createJobRunner({
       } catch (_error) {
         previousSeedRestores = [];
       }
-      const okEntry = ({ seedMarks, seedRestores, resultMessage, resultPending }) => ({
+      // status 是账本自己的结论（成功 / 失败）；resultStatus 是写给对方的回执状态，补写与重复投递时照原样写回
+      const okEntry = ({ seedMarks, seedRestores, resultMessage, resultStatus, resultPending }) => ({
         status: 'ok',
         readyMtimeMs,
         fingerprint,
@@ -362,10 +364,11 @@ function createJobRunner({
         // 覆盖过原记录的那些记录的标记（只有哈希）：撤回时据此确认原记录的备份齐全
         seedRestoreMarks: (Array.isArray(seedRestores) ? seedRestores : []).map((item) => item.afterMark),
         resultMessage: resultMessage || '',
+        ...(resultStatus === 'warning' ? { resultStatus } : {}),
         ...(splitByChannel ? { deliveryMode } : {}),
         resultPending
       });
-      const { notes, seedMarks, seedRestores, resultMessage } = await pipeline.runTask({
+      const { notes, seedMarks, seedRestores, resultMessage, resultStatus } = await pipeline.runTask({
         request,
         stagedFiles,
         stagingDirectory,
@@ -381,14 +384,15 @@ function createJobRunner({
             .forEach((note) => {
               // 没有人确认就去掉的交易必须留有记录，写不进就不交付（由管线整体还原余额）
               if (log.append({ ...context, level: 'info', event: '处理说明', details: [note] }) === false) {
-                throw new AutomationTaskError('SINGLE_DATE_LOG_FAILED', '去除旧日期明细的记录写不进自动化日志，没有交付；请检查日志能否写入后重新投递');
+                throw new AutomationTaskError('SINGLE_DATE_LOG_FAILED', '去除旧日期明细或「存在Pending账单」的处理记录写不进自动化日志，没有交付；请检查日志能否写入后重新投递');
               }
             });
           delivered = exchangeIo.writeOutputs(root, folderName, outputs);
           if (restoreStore) restoreStore.write(key, state.seedRestores);
           try {
             ledger.set(key, okEntry({
-              seedMarks: state.seedMarks, seedRestores: state.seedRestores, resultMessage: state.resultMessage, resultPending: true
+              seedMarks: state.seedMarks, seedRestores: state.seedRestores,
+              resultMessage: state.resultMessage, resultStatus: state.resultStatus, resultPending: true
             }));
           } catch (error) {
             // 账本没记上：恢复记录退回上一次的内容，与账本里上一次的标记保持一致
@@ -408,13 +412,15 @@ function createJobRunner({
       // 余额已提交、产物已在 outbox、账本已记为待写回执：写回执。写不成时保持待补写，下一轮按相同产物补写，不重新生成。
       let resultPending = false;
       try {
-        exchangeIo.writeResult(root, folderName, buildOkResult({ ruleVersion: getRuleVersion(), files: delivered, message: resultMessage }), { done: true });
+        exchangeIo.writeResult(root, folderName, buildOkResult({
+          ruleVersion: getRuleVersion(), files: delivered, message: resultMessage, status: resultStatus
+        }), { done: true });
       } catch (_error) {
         resultPending = true;
       }
       if (!resultPending) {
         try {
-          ledger.set(key, okEntry({ seedMarks, seedRestores, resultMessage, resultPending: false }));
+          ledger.set(key, okEntry({ seedMarks, seedRestores, resultMessage, resultStatus, resultPending: false }));
         } catch (_error) {
           // 回执已写出、账本仍是「待写回执」：下一轮会再写一次相同的回执，不影响结论
         }
@@ -422,9 +428,9 @@ function createJobRunner({
       notes.forEach((note) => log.append({ ...context, level: 'info', event: '处理说明', details: [note] }));
       log.append({
         ...context,
-        level: resultPending ? 'warning' : 'info',
+        level: resultPending || resultStatus === 'warning' ? 'warning' : 'info',
         event: resultPending ? '已生成，回执待补写' : '交付',
-        details: delivered.map((file) => `${file.channel ? `${file.channel} ` : ''}${file.billType} ${file.rows} 行`)
+        details: (resultStatus === 'warning' ? ['回执状态 warning'] : []).concat(delivered.map((file) => `${file.channel ? `${file.channel} ` : ''}${file.billType} ${file.rows} 行`))
       });
       return { status: 'ok' };
     } catch (error) {

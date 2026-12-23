@@ -60,6 +60,17 @@ const {
   readRowsWithMetadata
 } = require('./file-service/readers');
 const {
+  PENDING_BILL_LABEL,
+  PENDING_BILL_RULE_GROUPS,
+  collectPendingBillFeatureIds,
+  collectPendingBillSourceFields,
+  collectPendingBillTargets,
+  compilePendingBillConfig,
+  normalizePendingBillConfig,
+  validatePendingBillConfig
+} = require('./file-service/pending-bill');
+const { hasPendingBill } = require('./file-service/pending-bill-plan');
+const {
   CROSS_SHEET_BACKFILL_LABEL,
   applyCrossSheetBackfill,
   collectCrossSheetBackfillMainFields,
@@ -317,6 +328,9 @@ function buildMappedRows({
   //   在 rowMetas[i].accountTextChanged 记下是哪些字段，这样的行不去掉，也不能证明某天已做过。不改映射结果。
   //   返回是否核对的函数，只在读到文本型工作簿时调用（核对要再读一次文件）
   singleDateFilter = null,
+  // v3.2.35：「存在Pending账单」的设置（main.js 只在勾选且设置有效时下发，否则为 null）——每个源行的状态、识别值与源行引用
+  //   写入 rowMetas[i].pendingBill（同一源行拆出的多行共用一个对象），由 pending-bill-plan.js 处理后去掉。不改映射结果。
+  pendingBillConfig = null,
   // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
   //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
   //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
@@ -852,6 +866,9 @@ function buildMappedRows({
     [item.id, extractFeatureValue(row[item.sourceIndex], item.rule)]
   )));
   let currentRowFeatureValues = new Map();
+  const pendingBillClassifier = pendingBillConfig
+    ? compilePendingBillConfig(pendingBillConfig, { sourceIndexByField, featureFilters })
+    : null;
 
   // v3.2.21：原始账单预处理「跨 Sheet 回填」——在「过滤账单」之前，按配对值从同一工作簿的来源 sheet 回填待回填行的
   //   空单元格；配不上的行移除（不进入之后的过滤、映射与统计）并记入 issues。查重指纹仍取读到的原始单元格
@@ -2623,6 +2640,9 @@ function buildMappedRows({
       : '';
     // 开启查重但该行无法核对原文（含公式、编码有损等）时记下，生成提示据此说明有多少行未参与查重
     const sourceRowKeyMeta = sourceRowKey ? { sourceRowKey } : (duplicateRowKeys ? { sourceRowKeyUnavailable: true } : {});
+    const pendingBillMeta = pendingBillClassifier
+      ? { pendingBill: { ...pendingBillClassifier.classify(row, extractRowFeatureValues(row)), source: row } }
+      : {};
     const rowUsesBillSplit = billSplitEnabled
       && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
     if (rowUsesBillSplit) {
@@ -2686,7 +2706,7 @@ function buildMappedRows({
     }
 
     const mainRowMeta = {
-      sourceRowNumber, ...sourceRowKeyMeta, ...(rowUsesBillSplit ? {} : accountTextMeta(row, sourceRowNumber, mappingByField))
+      sourceRowNumber, ...sourceRowKeyMeta, ...pendingBillMeta, ...(rowUsesBillSplit ? {} : accountTextMeta(row, sourceRowNumber, mappingByField))
     };
     if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
       mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
@@ -3075,6 +3095,7 @@ function buildMappedRows({
         rowMetas.push({
           sourceRowNumber: entry.sourceRowNumber,
           ...sourceRowKeyMeta,
+          ...pendingBillMeta,
           ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry),
           ...(entry.negativeAmountConverted ? { negativeAmountConverted: true } : {})
         });
@@ -3505,6 +3526,21 @@ function buildMappedRows({
     });
   }
 
+  if (pendingBillClassifier) {
+    mappedRows.pendingBill = {
+      headers: sourceHeaders.map((header) => normalizeCell(header)),
+      targets: collectPendingBillTargets({
+        config: pendingBillConfig,
+        lookups: [mappingByField, billSplitMappingByField],
+        extraSources: billSplitFeeFieldMappings.filter((item) => item.valueType === 'field')
+          .map((item) => ({ targetField: item.templateField, sourceField: item.value })),
+        featureFilters
+      }),
+      hasClearRules: pendingBillConfig.rules.clear.length > 0,
+      templateId: Number(pendingBillConfig.templateId || 0)
+    };
+  }
+
   Object.defineProperty(mappedRows, 'summaryBreak', {
     value: sourceSummaryBreak || null, enumerable: false, writable: true, configurable: true
   });
@@ -3856,6 +3892,13 @@ module.exports = {
   findDuplicateKeeperReplacementConflicts,
   scanDuplicateSourceRows,
   dropSingleDateRows,
+  hasPendingBill,
+  PENDING_BILL_LABEL,
+  PENDING_BILL_RULE_GROUPS,
+  collectPendingBillFeatureIds,
+  collectPendingBillSourceFields,
+  normalizePendingBillConfig,
+  validatePendingBillConfig,
   hasSingleDateFilter,
   scanSingleDateRows,
   buildFeatureFilterToken,

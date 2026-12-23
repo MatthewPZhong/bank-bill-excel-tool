@@ -1,0 +1,31 @@
+# 存在Pending账单（网银账单）
+
+v3.2.35 新增。明细带过渡态（如 pending）时照常出账并记录，之后变成终态再消除，或自动生成一笔反向明细。需求与决策见 [spec](../../../changes/v3.2.35/feat/statement-pending-bill/spec.md)，实现见 [techdoc](../../../changes/v3.2.35/feat/statement-pending-bill/techdoc.md)。本目录只放说明，代码在下表的文件里。
+
+## 职责
+
+| 位置 | 职责 |
+| --- | --- |
+| `src/backend/file-service/pending-bill.js` | 设置的规范化、校验、编译，逐行判定状态。纯函数 |
+| `src/backend/file-service/pending-bill-plan.js` | 处理计划：去掉做过的旧日期、与记录比对、反向明细、记录变更。纯函数，不写数据 |
+| `src/main-process/statement-pending-bill.js` | 取余额与记录算计划，写日志与记录、失败撤回，弹窗 / 日志 / Billflow 文案，改识别字段后重算 |
+| `src/main-process/statement-pending-bill-records.js` | 【Pending账单记录】页的查询、查看、导出、标记已处理 |
+| `src/backend/database/statement-pending-bill-repository.js` | 主 SQLite `statement_pending_bills` 的读写与撤回 |
+| `src/renderer/dialogs/pending-bill.js` | 设置、记录、详情三个弹窗 |
+
+处理位置：过滤账单 → 映射 → 确定大账号 → **Pending 处理** → 重复账单过滤 → 生成。
+
+## 不能破坏的约定（资金相关）
+
+- 识别字段（认定同一笔）与 Pending字段（判断状态）不能用到同一个源字段。幂等键 = 模板 + 识别值 + 账户 + 币种，数据库唯一索引。
+- 只有收支金额、账户、币种与记录一致时才自动冲销；其余一律提示人工核对，不静默去掉。
+- 反向明细计入发现变化的那次导入里最晚的账单日期，不改已交付的日期；整行存进记录，重做当天时原样带上。
+- 先写日志，写不进就不生成；再写记录；生成失败撤回到生成前。
+- 去掉的每一行都要有说明（`notices`）。日志只写文件序号、行号与账号末 4 位，不写文件名、识别值与金额。
+- 只支持 Balance 选「通过发生额计算」的模板。
+
+## 验证入口
+
+- 单测：`tests/unit/backend/file-service/pending-bill.test.js`、`pending-bill-plan.test.js`、`tests/unit/backend/database/statement-pending-bill-repository.test.js`、`tests/unit/main-process/statement-pending-bill.test.js`
+- 集成：`scripts/integration/statement-pending-bill.js`、`scripts/integration/billflow-automation.js`
+- 界面：lifecycle 夹具 `configuration-dialogs`、`statement-controller`

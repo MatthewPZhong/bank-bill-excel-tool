@@ -196,9 +196,10 @@ function decideDelivery({ entry, readyMtimeMs, fingerprint = '', outputsIntact =
 }
 
 // channel 只在分渠道交付时有（如「ZXC-EU」）；合并交付的字段与之前相同
-function buildOkResult({ ruleVersion, files, message = '' }) {
+// status（v3.2.35）：产物照常交付，但有未消除的 pending 记录等需要对方知道的情况时为 warning，其余字段不变
+function buildOkResult({ ruleVersion, files, message = '', status = 'ok' }) {
   return {
-    status: 'ok',
+    status: status === 'warning' ? 'warning' : 'ok',
     message: String(message || ''),
     ruleVersion: String(ruleVersion || ''),
     files: (Array.isArray(files) ? files : []).map((file) => ({

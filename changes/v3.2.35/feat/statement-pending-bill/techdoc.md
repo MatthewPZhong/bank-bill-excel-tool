@@ -1,0 +1,66 @@
+# 网银账单：存在Pending账单 技术方案
+
+- 目标版本：v3.2.35
+- 适用分支：`feat/statement-pending-bill`
+- 依据：同目录 `spec.md`
+- 格式来源：`changes/v3.2.34/feat/offline-allocation-strategy/techdoc.md`
+
+## 1. 模块
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/backend/file-service/pending-bill.js` | 纯函数：设置的规范化 / 校验 / 编译、行状态判定、Pending 列推导 |
+| `src/backend/file-service/pending-bill-plan.js` | 纯函数：处理计划（去旧日期、与记录比对、反向明细）与按计划改条目 |
+| `src/main-process/statement-pending-bill.js` | 编排：查余额与记录、应用计划、写入与撤回、弹窗 / 日志 / Billflow 文案 |
+| `src/backend/database/statement-pending-bill-repository.js` | `statement_pending_bills` 读写、分页查询、撤回 |
+| `src/main-process/statement-pending-bill-records.js` | 记录页的查询、查看、导出、标记已处理 |
+| `src/renderer/dialogs/pending-bill.js` | 【设置】页、【Pending账单记录】页与详情页；由 `configuration.js` 以 `pendingBillKit`（共用的规则编辑器、拼接选择、Tips）与 `pendingBillApi` 装配 |
+
+`src/main.js` 只接线。记录页 4 个 IPC：`template:pending-bills:list / get / export / mark-handled`（`preload.js` 的 `statementPendingBills`）。
+
+## 2. 数据流
+
+1. `buildStatementGenerationConfig`：勾选时下发 `pendingBill`（设置）；用到的特征值并入 `featureFilters`。未勾选不下发，配置戳不变。
+2. `buildMappedRows`：逐行判定状态，写在 `rowMetas[i].pendingBill = { state, identity, … }`（同一源行拆出的多行共用一个对象），`mappedRows.pendingBill = { headers, targets, hasClearRules, templateId }`。`targets` 为来源用到 Pending字段的输出列；指定模板导入的条目不带模板编号，所以 `templateId` 随标记带上。
+3. `buildMappedRowsForFile`：标 `singleDateFilter`（`batchOnly: true` 表示只按本批最晚日期的口径，不走逐文件口径）。
+4. `applyPreGenerationFilters`（main.js，替代原来直接调 `applySingleDateFilter` 的三处）：逐文件口径（若勾选）→ `statementPendingBills.plan`。预检与执行同一口径；执行时在 `applyConfirmedDuplicateRowFilter` 里 `commit`（先写日志、再写记录）。
+5. 处理后的条目去掉 `rowMetas[].pendingBill`，只留 `detailRows.pendingBill = { processed: true }`（条目序列化进会话，不带源行；再调用不会重复处理）。
+6. `withPendingBillRun` 包住两个导入入口的执行：失败时撤回记录，成功时把 `pendingBillLines` 带回界面。执行阶段会复制 `prepared`，所以用共用的容器 `pendingBillRun` 传递，不直接记在 `prepared` 上。
+
+报错明细里的文件名可能就是账号：`persistedDetailLines` 是写进日志与报错文件的版本，只写文件序号与行号。
+
+去掉的旧日期沿用 `singleDateFilter.droppedRows` → `singleDateDroppedDays`，余额续算、提示、日志、银行变更拦截都不另写。
+
+## 3. 处理计划
+
+输入：条目（已分配大账号）、分组、记录、`hasBalance`、可选的本批截止日。按生成组（模板 / 渠道）分别处理：
+
+1. 收集全部明细源行；`batchLatest` 取可读准的最晚日期或截止日。
+2. 旧日期去除（闭包：同账户同日有一行去不掉则整天保留）。Billflow 里去完没有明细时改用文件最晚日期再算一次。
+3. `isLive(账户, 日期)`：该账户在本批出现，且当天有保留的行，或日期在本批范围内且（等于 `batchLatest` 或余额管理没有当天余额）。
+4. 按 模板 + 识别值 + 账户 + 币种 归组，取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
+5. 已冲销的记录：原账单日重做时输出存下的原账单，冲销日重做时带上存下的反向明细；一行拆成多个账户时逐行判断，不给没有重做的账户留下残缺的一天。
+6. 每一行去向都有说明（`notices`）：`omitted` 为本该输出却没有输出；`already-billed`、`merged`、`reversal-deferred` 只说明，不改记录。
+
+## 4. 表结构
+
+`statement_pending_bills`：`template_id`、`identity_key`、`identity_label`、`merchant_id`、`currency`（前两项与后两项唯一索引）、`bill_date`、`credit_amount`、`debit_amount`、`status`（`open` / `resolved`）、`resolution`（`cleared` / `reversed` / `excluded` / `handled` / `void`）、`review_reason`、`billed`、`pending_state_text`、`final_state_text`、`pending_source_json`、`final_source_json`、`output_rows_json`、`final_batch_date`（记下终态时本批的最晚日期，用来识别之后又导入的更早下载的文件）、`reversal_date`、`reversal_rows_json`、`template_name`、`batch_id`、`recorded_at`、`resolved_at`、`updated_at`。
+
+写入在一个事务里完成并返回撤回函数（写入前的整行）；撤回同样在一个事务里。
+
+## 5. Billflow
+
+- `exchange-protocol.js`：`buildOkResult({ status })` 允许 `ok` / `warning`。
+- `statement-pipeline.js`：`generateDetail` 返回 `pendingBills: { automation: { status, message }, logLines, rollback }`；任务失败时与余额一起撤回。
+- `job-runner.js`：账本记 `resultStatus`，补写与重投沿用；账本自身的 `status` 仍为 `ok`。
+
+## 6. 兼容与回滚
+
+- 旧库启动时加列、建表，幂等。退回旧版本：新列与新表被忽略，勾选的映射行不影响旧版生成。
+- 模板包 v18 由旧版整包拒绝。
+
+## 7. 测试
+
+- 单测：`tests/unit/backend/file-service/pending-bill.test.js`、`pending-bill-plan.test.js`、`tests/unit/main-process/statement-pending-bill.test.js`、`tests/unit/backend/database/statement-pending-bill-repository.test.js`，Billflow 回执相关用例。
+- 集成：`scripts/integration/statement-pending-bill.js`；扩充 `billflow-automation.js`。
+- 界面：lifecycle 夹具与开发版实测。

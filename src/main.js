@@ -322,6 +322,10 @@ const { formatSharedOutputName, normalizeLocations: normalizeSharedLocations } =
 const { createBundleSharedLocationPlan } = require('./main-process/template-bundle-shared-locations');
 const { createStatementAccountCheck, describeAccountLocationProblem } = require('./main-process/statement-account-check');
 const { restoreSplitEntries, splitEntriesByLocation } = require('./main-process/statement-location-split');
+const {
+  buildPendingBillConfig, createStatementPendingBills, isPendingBillEnabled, planIdentityUpdates
+} = require('./main-process/statement-pending-bill');
+const { createStatementPendingBillRecords } = require('./main-process/statement-pending-bill-records');
 const { buildAccountMappingByBankId, resolveClearingAccountByCurrency } = require('./backend/file-service/account-mapping-lookup');
 // v3.2.21：渠道余额方式不同时按明细导出的口径识别收支都为空或 0 的行
 const { isDetailExportAmountRow, isZeroOrBlankAmount } = require('./backend/file-service/normalizers');
@@ -632,6 +636,11 @@ const {
   findDuplicateKeeperReplacementConflicts,
   scanDuplicateSourceRows,
   dropSingleDateRows,
+  hasPendingBill,
+  PENDING_BILL_LABEL,
+  collectPendingBillFeatureIds,
+  normalizePendingBillConfig,
+  validatePendingBillConfig,
   hasSingleDateFilter,
   scanSingleDateRows,
   getFeatureFilterRef,
@@ -1578,6 +1587,10 @@ const BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION = '是';
 //   生成前核对每行币种在所分配账号维护的币种里。开关存为映射行，没有规则。
 const ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD = '币种取自账单内容';
 const ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION = '是';
+// v3.2.35：个性化映射设置「存在Pending账单」（spec changes/v3.2.35/feat/statement-pending-bill/spec.md）：明细带过渡态 / 终态时，
+//   过渡态照常出账并记录，之后变成取消类终态时生成反向明细。开关存为映射行，设置存 templates.pending_bill_config_json。
+const PENDING_BILL_MAPPING_FIELD = '存在Pending账单';
+const PENDING_BILL_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1630,7 +1643,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   未勾选时按上面的规则写 v5～v15。
 // v3.2.31：模板或渠道勾选「不同地区共用该模板」，或账户映射按币种维护时写 v17，v3.2.30 及更早版本整包拒绝（旧版会丢掉共用
 //   地区、全部按模板自己的地区出账，也会把同一账户号的多行映射当成重复）；都未用到时按上面的规则写 v5～v16。
-const SUPPORTED_BUNDLE_VERSION = 17;
+// v3.2.35：有模板勾选「存在Pending账单」或存有它的设置时写 v18，v3.2.34 及更早版本整包拒绝（旧版不认识这一映射行，会丢掉勾选，
+//   之后取消的账单不再冲销）；未用到时按上面的规则写 v5～v17。
+const SUPPORTED_BUNDLE_VERSION = 18;
+const PENDING_BILL_BUNDLE_VERSION = 18;
 const SHARED_LOCATION_BUNDLE_VERSION = 17;
 const BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION = 16;
 const ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION = 16;
@@ -1670,7 +1686,8 @@ const ADVANCED_MAPPING_FIELDS = [
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
-  ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD
+  ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+  PENDING_BILL_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1697,6 +1714,8 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+  PENDING_BILL_MAPPING_FIELD,
+  PENDING_BILL_ENABLED_OPTION,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
   BILL_SPLIT_MERGE_ENABLED_OPTION,
   REUSE_MODULE_MAPPING_FIELD,
@@ -4167,6 +4186,8 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (nextRows.crossSheetBackfillSource) filteredRows.crossSheetBackfillSource = nextRows.crossSheetBackfillSource;
     // v3.2.26：「单一日期文件过滤原始账单」的开启标记，分配大账号之后才去掉旧日期明细
     if (nextRows.singleDateFilter) filteredRows.singleDateFilter = nextRows.singleDateFilter;
+    // v3.2.35：「存在Pending账单」的映射信息，分配大账号之后才处理
+    if (nextRows.pendingBill) filteredRows.pendingBill = nextRows.pendingBill;
 
     return {
       filePath: entry.filePath,
@@ -4708,6 +4729,10 @@ function buildTemplateLibraryPayload(selection = null) {
 function resolveTemplateBundleVersion(templates, channels = []) {
   const entries = Array.isArray(templates) ? templates : [];
   // v3.2.31：不同地区共用模板、按币种维护的账户映射（v17，模板与渠道上都可能有）
+  // v3.2.35：存在Pending账单（v18，开关是映射行，设置在条目 pendingBillConfig）
+  if (entries.some((entry) => isPendingBillEnabled(entry && entry.mappings) || normalizePendingBillConfig(entry && entry.pendingBillConfig))) {
+    return PENDING_BILL_BUNDLE_VERSION;
+  }
   const usesBillCurrency = (rows) => (Array.isArray(rows) ? rows : []).some((row) => normalizeCell(row && row.billCurrency) !== '');
   if ([...entries, ...channels].some((item) => Boolean(item && (
     (Array.isArray(item.sharedLocations) && item.sharedLocations.length)
@@ -4984,6 +5009,8 @@ function readTemplateBundleFile(filePath) {
     preprocessSingleDateFilter: item.preprocessSingleDateFilter === true,
     // 跨 Sheet 回填（v10）：原始账单预处理「跨 Sheet 回填」规则（只规范化；开关在 mappings 中，生成前再校验）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(item.crossSheetBackfillRule),
+    // v3.2.35（v18）：「存在Pending账单」的设置（只规范化；开关在 mappings 中，生成前再校验）
+    pendingBillConfig: normalizePendingBillConfig(item.pendingBillConfig),
     // v3.2.15（v5）：所属渠道；v≤4 的主/子模板字段只用于导入时转为渠道。
     channelName: bundleVersion >= 5 ? (normalizeCell(item.channelName) || null) : null,
     // v3.2.31（v17）：不属于渠道的模板共用的地区；包里没有带时不加这个字段，导入时保留本机已勾选的
@@ -6439,7 +6466,9 @@ function buildTemplateSummary(template) {
     // v3.2.26：单一日期文件过滤原始账单，供【规则设置】回显
     preprocessSingleDateFilter: template.preprocessSingleDateFilter === true,
     // v3.2.21：原始账单预处理「跨 Sheet 回填」规则，供【规则设置】回显（未设置为 null）
-    crossSheetBackfillRule: normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)
+    crossSheetBackfillRule: normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule),
+    // v3.2.35：「存在Pending账单」的设置，供【设置】回显（未设置为 null）
+    pendingBillConfig: normalizePendingBillConfig(template.pendingBillConfig)
   };
 }
 
@@ -10299,7 +10328,7 @@ function validateFeatureFiltersPayload(rawList, template) {
   const referencedIds = database.listTemplateFeatureFilterReferences(template.id, FEATURE_FILTER_MAPPING_FIELD, {
     logicValueMappingValue: LOGIC_VALUE_MAPPING_FIELD,
     parseCandidateRef: parseLogicValueFeatureFilterRef
-  }).map((reference) => reference.ref).filter(Boolean);
+  }).map((reference) => reference.ref).filter(Boolean).concat(collectPendingBillFeatureIds(template.pendingBillConfig));
   // 未改动的已有特征值不按当前表头校验（模板【更新】后可逐个修复），新增与改动的照常校验
   const featureFilters = normalizeFeatureFilterList(rawList, {
     headers: template.headers, knownIds, preserved: existing, reservedIds: referencedIds
@@ -10323,6 +10352,8 @@ function validateFeatureFiltersPayload(rawList, template) {
           return reference.scope === 'split' ? `${label}（拆分/合并映射）` : label;
         })
         .filter((label, index, labels) => labels.indexOf(label) === index);
+      // v3.2.35：「存在Pending账单」的识别字段与判定规则里选用的特征值同样算引用（保留的设置，不论是否勾选）
+      if (collectPendingBillFeatureIds(template.pendingBillConfig).includes(id)) fields.push(`个性化映射设置「${PENDING_BILL_LABEL}」`);
       if (fields.length) {
         throw new FileValidationError(
           'FILE_READ',
@@ -10614,6 +10645,16 @@ function validateTemplateConfiguration({
         mappedField: normalizedSourceField === ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION
           ? ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION
           : '',
+        mappedFields: []
+      });
+      return;
+    }
+
+    // v3.2.35：存在Pending账单（只有勾选状态，不引用源字段；设置另存）
+    if (targetField === PENDING_BILL_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === PENDING_BILL_ENABLED_OPTION ? PENDING_BILL_ENABLED_OPTION : '',
         mappedFields: []
       });
       return;
@@ -10962,7 +11003,8 @@ function validateTemplateConfiguration({
     // v3.2.19：原始账单预处理「重复账单过滤」
     usesDuplicateRowFilter: isDuplicateRowFilterEnabled(cleanedMappings),
     // v3.2.21：原始账单预处理「跨 Sheet 回填」
-    usesCrossSheetBackfill: isCrossSheetBackfillEnabled(cleanedMappings)
+    usesCrossSheetBackfill: isCrossSheetBackfillEnabled(cleanedMappings),
+    usesPendingBill: isPendingBillEnabled(cleanedMappings)
   };
 }
 
@@ -12151,6 +12193,26 @@ function registerTemplateHandlers() {
         validateCrossSheetBackfillRule(template.crossSheetBackfillRule, template.headers, crossSheetBackfillOptions);
       }
 
+      // v3.2.35：「存在Pending账单」的设置同口径：勾选时须设置完整、字段在模板表头中，且 Balance 选「通过发生额计算」；
+      //   未勾选时只规范化保存（保留草稿）。改了识别字段时重算已有记录的识别值，算不出或重复则不保存。
+      if (templateConfiguration.usesPendingBill && !templateConfiguration.mappings.some((mapping) => (
+        mapping.templateField === 'Balance' && normalizeCell(mapping.mappedField) === BALANCE_CALCULATED_OPTION
+      ))) {
+        throw new FileValidationError('PENDING_BILL_CONFIG_INVALID', `勾选「${PENDING_BILL_LABEL}」时，Balance 须选「${BALANCE_CALCULATED_OPTION}」`);
+      }
+      const pendingBillOptions = { headers: template.headers, featureFilters: template.featureFilters };
+      let pendingBillConfig = null;
+      if (payload.pendingBillConfig && typeof payload.pendingBillConfig === 'object') {
+        pendingBillConfig = templateConfiguration.usesPendingBill
+          ? validatePendingBillConfig(payload.pendingBillConfig, pendingBillOptions)
+          : (normalizePendingBillConfig(payload.pendingBillConfig) || {});
+      } else if (templateConfiguration.usesPendingBill) {
+        validatePendingBillConfig(template.pendingBillConfig, pendingBillOptions);
+      }
+      const pendingBillIdentityUpdates = planPendingBillIdentityUpdates(
+        template, pendingBillConfig || template.pendingBillConfig, template.featureFilters
+      );
+
       // v1.5.3 R2 round 3 (Codex Finding 5)：透传 preserveOwn
       // 默认 false（向后兼容旧行为：DELETE all + INSERT all，caller 接管 own 全集）
       // 仅当前端显式传 preserveOwn=true（即维护大账号没被打开过 → bigAccountsLoadedWithOwn=false → currentBigAccounts 是 client-only）才走 DELETE-client-only 保留 own 路径
@@ -12173,6 +12235,8 @@ function registerTemplateHandlers() {
           preprocessRowFilterRules,
           crossSheetBackfillRule,
           preprocessSingleDateFilter,
+          pendingBillConfig,
+          pendingBillIdentityUpdates,
           templateType: savedTemplateType,
           balanceCheckField: savedBalanceCheckField,
           // v3.2.31：取银行账户信息表的模板不改动库里原来维护的大账号；「不同地区共用该模板」的地区随映射【保存】提交，未传时不变
@@ -12712,6 +12776,7 @@ function registerTemplateHandlers() {
           // v3.2.21：包内映射引用的 id 不分配给未带 id 的特征值（引用了包内不存在的特征值时照常按「特征值不存在」拒绝）
           const bundleFeatureFilters = normalizeFeatureFilterList(entry.featureFilters || [], {
             reservedIds: collectReferencedFeatureFilterIds(entry.mappings, entry.billSplitMappings)
+              .concat(collectPendingBillFeatureIds(entry.pendingBillConfig))
           });
           // v3.2.24：余额账单模板只导入四个字段的映射，并按保存时的同一规则校验
           const isBalanceEntry = entry.templateType === TEMPLATE_TYPES.balance;
@@ -12789,7 +12854,10 @@ function registerTemplateHandlers() {
               // v3.2.26：覆盖导入以包为准，包内没有勾选时清掉
               preprocessSingleDateFilter: entry.preprocessSingleDateFilter === true,
               // v3.2.21：包内没有回填规则时清空（覆盖导入以包为准）
-              crossSheetBackfillRule: entry.crossSheetBackfillRule || {}
+              crossSheetBackfillRule: entry.crossSheetBackfillRule || {},
+              // v3.2.35：同样以包为准；覆盖已有模板时已有记录按包里的识别字段重算
+              pendingBillConfig: entry.pendingBillConfig || {},
+              pendingBillIdentityUpdates: planPendingBillIdentityUpdates(template, entry.pendingBillConfig, bundleFeatureFilters)
             }
           );
 
@@ -13122,6 +13190,28 @@ function registerTemplateHandlers() {
 
   // v3.2.18 映射关系管理【特征值管理】：保存、删除特征值即时落库（spec D7）。整表替换；
   //   已保存的主映射 / 拆分映射仍在使用的特征值不能被删掉（spec D5）。
+  // v3.2.35 个性化映射设置「存在Pending账单」【Pending账单记录】
+  const pendingBillRecords = createStatementPendingBillRecords({
+    getRepository: () => database.statementPendingBills(),
+    getTemplateName: (templateId) => {
+      const template = database.getTemplate(templateId);
+      return template ? template.name : '';
+    },
+    async pickSavePath(defaultPath) {
+      const choice = await dialog.showSaveDialog(mainWindow, {
+        title: '导出Pending账单记录', defaultPath, filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+      });
+      return choice.canceled ? '' : choice.filePath || '';
+    },
+    sanitizeFileName,
+    writeWorkbookRows,
+    appendActivityLogEntry
+  });
+  ipcMain.handle('template:pending-bills:list', (_event, payload) => pendingBillRecords.list(payload || {}));
+  ipcMain.handle('template:pending-bills:get', (_event, payload) => pendingBillRecords.get(payload || {}));
+  supportIpcHandle('template:pending-bills:export', '导出Pending账单记录', (_event, payload) => pendingBillRecords.exportRecords(payload || {}));
+  supportIpcHandle('template:pending-bills:mark-handled', '标记Pending账单已处理', (_event, payload) => pendingBillRecords.markHandled(payload || {}));
+
   supportIpcHandle('template:save-feature-filters', '保存特征值', (_event, payload = {}) => {
     const templateId = Number(payload?.templateId);
     let template = null;
@@ -13136,7 +13226,9 @@ function registerTemplateHandlers() {
         });
       }
       const featureFilters = validateFeatureFiltersPayload(payload.featureFilters, template);
-      database.saveTemplateFeatureFilters(templateId, featureFilters);
+      database.saveTemplateFeatureFilters(templateId, featureFilters, {
+        pendingBillIdentityUpdates: planPendingBillIdentityUpdates(template, template.pendingBillConfig, featureFilters)
+      });
       syncTemplateLibraryFile();
       return { status: 'success', message: '特征值已保存', featureFilters };
     } catch (error) {
@@ -14118,6 +14210,7 @@ function buildStatementGenerationConfig({
       ? template.preprocessRowFilterRules
       : [],
     crossSheetBackfillRule: template ? template.crossSheetBackfillRule || null : null,
+    pendingBillConfig: template ? template.pendingBillConfig || null : null,
     featureFilters: template && Array.isArray(template.featureFilters) ? template.featureFilters : []
   });
   const preprocessRowFilterRules = buildPreprocessRowFilterRules(template, selectedMappings);
@@ -14133,7 +14226,10 @@ function buildStatementGenerationConfig({
       .map((mapping) => normalizeCell(mapping && mapping.englishCode).toUpperCase())
       .filter(Boolean);
   }
-  const featureFilters = resolveStatementFeatureFilters(template, mappingByTargetField, billSplitMergeConfig);
+  const pendingBillConfig = buildPendingBillConfig(template, selectedMappings, {
+    balanceCalculated: mappingByTargetField.Balance === BALANCE_CALCULATED_OPTION
+  });
+  const featureFilters = resolveStatementFeatureFilters(template, mappingByTargetField, billSplitMergeConfig, pendingBillConfig);
   const currencyBigAccountMapping = isCurrencyOnlyTemplate
     ? buildCurrencyBigAccountMappingConfig(template, outputName)
     : null;
@@ -14180,6 +14276,8 @@ function buildStatementGenerationConfig({
     ...(isBidirectionalAccountMatchEnabled(selectedMappings) ? { bidirectionalAccountMatchEnabled: true } : {}),
     // 「币种取自账单内容」：只在勾选时下发，未勾选时生成配置与此前逐字相同
     ...(rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {}),
+    // v3.2.35：「存在Pending账单」的设置——只在勾选时下发
+    ...(pendingBillConfig ? { pendingBillConfig } : {}),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -14235,7 +14333,8 @@ function buildCrossSheetBackfillRule(template, selectedMappings) {
 // 所选特征值须存在且有效，否则拒绝生成；与 buildMappedRows 的启用口径一致。
 // v3.2.18：返回用到的特征值 { [id]: { id, name, ...rule } }，未用到时为 {}。
 // v3.2.19：根据字段值过滤账单时未命中的行走主映射，主映射与拆分映射的引用都计入。
-function resolveStatementFeatureFilters(template, mappingByTargetField, billSplitMergeConfig) {
+// v3.2.35：「存在Pending账单」的识别字段与判定规则里的特征值同样计入。
+function resolveStatementFeatureFilters(template, mappingByTargetField, billSplitMergeConfig, pendingBillConfig = null) {
   const splitMappingsEffective = Boolean(billSplitMergeConfig
     && billSplitMergeConfig.enabled
     && billSplitMergeConfig.reuseModuleMapping === false);
@@ -14267,6 +14366,7 @@ function resolveStatementFeatureFilters(template, mappingByTargetField, billSpli
       });
     });
   });
+  collectPendingBillFeatureIds(pendingBillConfig).forEach((ref) => refs.push({ templateField: `「${PENDING_BILL_LABEL}」`, ref }));
   return resolveUsedFeatureFilters(template && template.featureFilters, refs, { headers: template && template.headers });
 }
 
@@ -14542,13 +14642,14 @@ function buildAmountSplitByFieldConfig(template, selectedMappings) {
 
 // 本模板、或本批里同渠道的其他模板用了「单一日期文件过滤原始账单」：同组的文件会被用来判断“那天已经做过”，账户也要核对原文
 function isSingleDateFilterUsedInGroup(config, batchTemplateIds = []) {
-  if (config.singleDateFilterEnabled) return true;
+  if (config.singleDateFilterEnabled || config.pendingBillConfig) return true;
   const groupKey = resolveGenerationGroupKey(config.template);
   return Array.from(new Set(batchTemplateIds.map((id) => Number(id || 0)))).some((id) => {
     const template = id > 0 ? database.getTemplate(id) : null;
-    if (!template || template.preprocessSingleDateFilter !== true || resolveGenerationGroupKey(template) !== groupKey) return false;
+    if (!template || (template.preprocessSingleDateFilter !== true && !template.pendingBillConfig)
+      || resolveGenerationGroupKey(template) !== groupKey) return false;
     const payload = database.getTemplateMappings(id);
-    return isSingleDateFilterActive(template, payload && payload.mappings);
+    return isSingleDateFilterActive(template, payload && payload.mappings) || isPendingBillEnabled(payload && payload.mappings);
   });
 }
 
@@ -14586,6 +14687,7 @@ function buildMappedRowsForFile({
     crossSheetBackfillCurrencyCodes: config.crossSheetBackfillCurrencyCodes || null,
     duplicateRowKeys: Boolean(config.duplicateRowFilterEnabled),
     singleDateFilter: () => isSingleDateFilterUsedInGroup(config, batchTemplateIds),
+    pendingBillConfig: config.pendingBillConfig || null,
     dateParseOrder: config.dateParseOrder,
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
@@ -14615,6 +14717,11 @@ function buildMappedRowsForFile({
     //   不出余额的模板不查余额管理，只看同批文件（spec §3.1）
     mappedRows.singleDateFilter = {
       bankName: splitTemplateName(config.outputName).bankName, usesBalance: Boolean(config.balanceRequested), droppedRows: []
+    };
+  } else if (config.pendingBillConfig) {
+    // v3.2.35：「存在Pending账单」去掉的旧日期记在同一处，余额续算、提示与日志共用；batchOnly 不走逐文件的口径
+    mappedRows.singleDateFilter = {
+      bankName: splitTemplateName(config.outputName).bankName, usesBalance: true, batchOnly: true, droppedRows: []
     };
   }
   const contentRecognitionBasis = finalizeBigAccountRecognitionBasis(
@@ -15112,6 +15219,59 @@ function applySingleDateFilter(entries) {
   return dropSingleDateRows(entries, scan);
 }
 
+// v3.2.35：「存在Pending账单」的编排见 src/main-process/statement-pending-bill.js
+const statementPendingBills = createStatementPendingBills({
+  getRepository: () => database.statementPendingBills(),
+  getTemplateName: (templateId) => {
+    const template = database.getTemplate(templateId);
+    return template ? template.name : '';
+  },
+  createBalanceLookup: () => createBalanceDayLookup(ensureStorageRoot()),
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry),
+  randomUUID
+});
+
+function planPendingBillIdentityUpdates(template, config, featureFilters) {
+  return planIdentityUpdates({
+    records: database.statementPendingBills().listByTemplates([template.id]), config, featureFilters
+  });
+}
+
+// 查重之前的处理：先按「单一日期文件过滤原始账单」去掉旧日期明细，再处理「存在Pending账单」。只算不写，预检与执行同一口径。
+//   返回 { entries, pendingPlan }；没有开启时 entries 原样返回、pendingPlan 为 null。
+function applyPreGenerationFilters(sourceEntries, { batchEndDate = '' } = {}) {
+  const filtered = applySingleDateFilter(sourceEntries);
+  if (!hasPendingBill(sourceEntries)) return { entries: filtered, pendingPlan: null };
+  const withScope = (entries) => scopeDuplicateEntries(entries).map((entry) => (entry ? { ...entry, scope: entry.duplicateScope } : entry));
+  const planned = statementPendingBills.plan(withScope(sourceEntries), withScope(filtered), { batchEndDate });
+  return {
+    entries: planned.entries.map((entry) => {
+      if (!entry) return entry;
+      const { scope: _scope, duplicateScope: _duplicateScope, ...rest } = entry;
+      return rest;
+    }),
+    pendingPlan: planned.plan
+  };
+}
+
+const PENDING_BILL_LOG_FAILED_MESSAGE = `「${PENDING_BILL_LABEL}」的处理记录无法写入日志，未生成账单；请检查「文档/网银账单生成小助手/logs」能否写入后重新导入`;
+
+// 导入入口的执行函数：生成失败（抛错或返回错误结果）时撤回本次写入的「Pending账单记录」，成功时把处理说明带给界面
+//   pendingBillRun 是共用的容器：执行阶段会复制 prepared（见 bindStatementImportPreparedToFileEvidence），直接记在 prepared 上会丢
+function withPendingBillRun(execute) {
+  return async function executeWithPendingBills(event, prepared, ...rest) {
+    const holder = { run: null };
+    if (prepared) prepared.pendingBillRun = holder;
+    let result = null;
+    try {
+      result = await execute(event, prepared, ...rest);
+    } finally {
+      statementPendingBills.settle(holder.run, result);
+    }
+    return result;
+  };
+}
+
 // 去掉了明细的模板编号（各文件用哪个模板写在逐行记录里）
 function singleDateTemplateIds(filteredEntries, template = null) {
   return Array.from(new Set(filteredEntries
@@ -15126,7 +15286,9 @@ function singleDateTemplateIds(filteredEntries, template = null) {
 function logSingleDateFilter(filteredEntries, { template = null, ...options } = {}) {
   return appendActivityLogEntry({
     level: 'info',
-    message: '生成账单前去除旧日期明细（单一日期文件过滤原始账单），是否生成以随后的导入记录为准',
+    // v3.2.35：处理过「存在Pending账单」的条目，旧日期可能由它去掉
+    message: `生成账单前去除旧日期明细（单一日期文件过滤原始账单${filteredEntries.some((entry) => entry && entry.detailRows && entry.detailRows.pendingBill)
+      ? `、${PENDING_BILL_LABEL}` : ''}），是否生成以随后的导入记录为准`,
     details: [
       `模板编号：${singleDateTemplateIds(filteredEntries, template)}`,
       `去除行数：${statementGenerationHelpers.countSingleDateDroppedRows(filteredEntries)}`,
@@ -15150,7 +15312,14 @@ function logAutomationNegativeAmountConversions(fileEntries) {
 }
 
 function previewDuplicateRows(sourceEntries, prepared, templateName) {
-  const entries = applySingleDateFilter(sourceEntries);
+  let entries;
+  try {
+    ({ entries } = applyPreGenerationFilters(sourceEntries));
+  } catch (error) {
+    // 「存在Pending账单」有无法认定的账单：预检不拦截，执行时按同一口径拒绝并给出行号
+    if (error instanceof FileValidationError && String(error.code || '').startsWith('PENDING_BILL_')) return null;
+    throw error;
+  }
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'preview', templateName });
   if (outcome.status !== 'pause') return null;
   prepared.pendingDuplicateReview = {
@@ -15258,18 +15427,24 @@ const IMPORT_CONFIG_CHANGED_MESSAGE = '导入期间模板、渠道或账户映�
 
 // 执行阶段：有重复账单时须已确认（摘要一致），返回删除后的条目；否则返回 { result } 拒绝生成。
 //   v3.2.26：查重之前先去掉旧日期明细（与预检同一口径）。
+//   v3.2.35：随后处理「存在Pending账单」，记录在日志之后写入，生成失败时由 withPendingBillRun 撤回。
 function applyConfirmedDuplicateRowFilter(sourceEntries, prepared, templateName, template = null) {
-  const entries = applySingleDateFilter(sourceEntries);
+  const { entries, pendingPlan } = applyPreGenerationFilters(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'execute', templateName });
   if (outcome.status === 'stale') return { result: outcome.result };
-  if (entries !== sourceEntries && !logSingleDateFilter(entries, { template })) {
+  const rejectUnlogged = (message, errorCode) => {
     // 还没有开始生成：会话、导出与补录入口都没变，界面只提示。导入开始时清掉的上一批补录状态放回去
     if (prepared && typeof prepared.restorePendingManualBalance === 'function') prepared.restorePendingManualBalance();
-    return {
-      result: Object.assign(createPreflightErrorResult({
-        message: SINGLE_DATE_LOG_FAILED_MESSAGE, errorCode: 'SINGLE_DATE_LOG_FAILED'
-      }), { preservesSession: true })
-    };
+    return { result: Object.assign(createPreflightErrorResult({ message, errorCode }), { preservesSession: true }) };
+  };
+  if (entries !== sourceEntries && statementGenerationHelpers.countSingleDateDroppedRows(entries)
+    && !logSingleDateFilter(entries, { template })) {
+    return rejectUnlogged(SINGLE_DATE_LOG_FAILED_MESSAGE, 'SINGLE_DATE_LOG_FAILED');
+  }
+  if (pendingPlan) {
+    const run = statementPendingBills.commit(pendingPlan);
+    if (!run) return rejectUnlogged(PENDING_BILL_LOG_FAILED_MESSAGE, 'PENDING_BILL_LOG_FAILED');
+    prepared.pendingBillRun.run = run;
   }
   return { entries: unscopeDuplicateEntries(outcome.entries) };
 }
@@ -19373,9 +19548,11 @@ function resolveAutomationRecognizedBigAccounts(prepared) {
 //   预检发现的重复账单按模板的「重复账单过滤」规则自动去重（等同界面上点【确认】，spec D6）。
 //   splitByChannel（v3.2.31）：不合并，按渠道返回各组明细 details: [{ filePath, fileName, channel }]。
 //   onSingleDateFiltered（v3.2.26）：去掉旧日期明细、还没有生成时调用，任务之后失败也能把去掉了什么写进任务记录。
-function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, splitByChannel = false, onSingleDateFiltered = null }) {
+//   batchEndDate（v3.2.35）：任务结束日，「存在Pending账单」据此判断旧日期与冲销日。返回的 pendingBills 供任务定回执状态与失败时撤回记录。
+function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, splitByChannel = false, onSingleDateFiltered = null, batchEndDate = '' }) {
   const plan = prepared.statementImportPlan;
-  return archiveOperationContext.run(
+  let pendingBills = null;
+  const generate = () => archiveOperationContext.run(
     { dialogSelections: [], batchContext: null, phase: 'prepare' },
     () => withStatementAutomationRunContext({ outputRoot }, () => {
       // v3.2.25：按文件名 / Sheet 名识别出大账号的任务没有人工确认，开始生成时同样记入日志（spec D4）
@@ -19389,23 +19566,30 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
       const sourceEntries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
       // v3.2.26：开启「单一日期文件过滤原始账单」时，是否“做过”按撤回上次投递之后的余额判断（预检在撤回之前），
       //   查重也按去掉旧日期明细后的条目重新扫描，不用预检的结果（spec §3.5）
-      const usesSingleDateFilter = hasSingleDateFilter(sourceEntries);
-      let entries = applySingleDateFilter(sourceEntries);
+      //   v3.2.35：「存在Pending账单」同样按撤回之后的余额处理
+      const usesPreGenerationFilter = hasSingleDateFilter(sourceEntries) || hasPendingBill(sourceEntries);
+      const filtered = applyPreGenerationFilters(sourceEntries, { batchEndDate });
+      let { entries } = filtered;
+      const dropsOldDays = entries !== sourceEntries && statementGenerationHelpers.countSingleDateDroppedRows(entries) > 0;
       // 先交给任务记录，再写活动日志：活动日志写不进而失败时，任务记录里仍有去掉了什么
-      if (entries !== sourceEntries && typeof onSingleDateFiltered === 'function') {
+      if (dropsOldDays && typeof onSingleDateFiltered === 'function') {
         onSingleDateFiltered({
           droppedRowCount: statementGenerationHelpers.countSingleDateDroppedRows(entries),
           templateIds: singleDateTemplateIds(entries),
           lines: buildSingleDateLogLines(entries, { fileLabel: '明细文件' })
         });
       }
-      if (entries !== sourceEntries && !logSingleDateFilter(entries, { fileLabel: '明细文件' })) {
+      if (dropsOldDays && !logSingleDateFilter(entries, { fileLabel: '明细文件' })) {
         throw new FileValidationError(
           'SINGLE_DATE_LOG_FAILED',
           '去除旧日期明细的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
         );
       }
-      if (usesSingleDateFilter) {
+      if (filtered.pendingPlan) {
+        pendingBills = statementPendingBills.commit(filtered.pendingPlan, { fileLabel: '明细文件', automation: true });
+        if (!pendingBills) throw new FileValidationError('PENDING_BILL_LOG_FAILED', PENDING_BILL_LOG_FAILED_MESSAGE);
+      }
+      if (usesPreGenerationFilter) {
         prepared.pendingDuplicateReview = null;
         if (hasDuplicateRowKeys(entries)) previewDuplicateRows(entries, prepared, '按文件名映射模板');
       }
@@ -19451,7 +19635,8 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
             ? generated.warnings.filter((warning) => !(warning && warning.withoutTransactions))
             : generated.warnings,
           detailBillDates: generated.detailBillDates,
-          duplicate
+          duplicate,
+          pendingBills
         };
       }
       if (generated.detailPaths.length === 1) {
@@ -19463,9 +19648,15 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
         outputJournal.write(filePath, () => mergeGeneratedXlsxFiles(generated.detailPaths, filePath));
         detail = { filePath, fileName };
       }
-      return { detail, warnings: generated.warnings, detailBillDates: generated.detailBillDates, duplicate };
+      return { detail, warnings: generated.warnings, detailBillDates: generated.detailBillDates, duplicate, pendingBills };
     })
   );
+  try {
+    return generate();
+  } catch (error) {
+    if (pendingBills) pendingBills.rollback();
+    throw error;
+  }
 }
 
 const automationStatementRuntime = Object.freeze({
@@ -20234,6 +20425,7 @@ function buildTemplateFieldReferenceInput(templateConfig) {
     crossSheetBackfillRule: templateConfig && templateConfig.template
       ? templateConfig.template.crossSheetBackfillRule || null
       : null,
+    pendingBillConfig: templateConfig && templateConfig.template ? templateConfig.template.pendingBillConfig || null : null,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（失效时只提示，不拦截生成）
     balanceCheckField: normalizeCell(templateConfig && templateConfig.template && templateConfig.template.balanceCheckField),
     featureFilters: templateConfig && templateConfig.template && Array.isArray(templateConfig.template.featureFilters)
@@ -20497,6 +20689,7 @@ function executeFilenameMappingImportPlan(plan, prepared = null) {
   let finalEntries = null;
   //   v3.2.26：开启「单一日期文件过滤原始账单」时同样先重建，在最终条目上去掉旧日期明细。
   if (hasDuplicateRowKeys(plan.trimmedProvisionalEntries) || hasSingleDateFilter(plan.trimmedProvisionalEntries)
+    || hasPendingBill(plan.trimmedProvisionalEntries)
     || (prepared && prepared.duplicateReviewConfirmation)) {
     const reviewed = applyConfirmedDuplicateRowFilter(
       resolveFilenameMappingFinalEntries(plan),
@@ -21810,7 +22003,8 @@ function registerFileHandlers() {
       //   预检有重复先暂停，执行时按确认摘要去重。未勾选时不改变原路径。
       //   v3.2.26：「单一日期文件过滤原始账单」同样要先映射全部文件（判断同批其他文件的日期）。
       if ((isDuplicateRowFilterEnabled(templateConfig.exportMappings)
-        || isSingleDateFilterActive(templateConfig.template, templateConfig.exportMappings)) && !selectionResult.parentProvisionalEntries) {
+        || isSingleDateFilterActive(templateConfig.template, templateConfig.exportMappings)
+        || isPendingBillEnabled(templateConfig.exportMappings)) && !selectionResult.parentProvisionalEntries) {
         try {
           // 预映射放宽了受管大账号的校验；正式生成前按原路径（prepareGeneratedFiles）同一口径校验：
           //   多大账号模板未选定大账号时照常拒绝，不能因勾选查重生成账户为空的明细。
@@ -21970,6 +22164,7 @@ function registerFileHandlers() {
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
           || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+          || String(error.code || '').startsWith('PENDING_BILL_')
           ? createDetailedErrorResult
           : createErrorResult;
         return buildResult({
@@ -22023,6 +22218,7 @@ function registerFileHandlers() {
       && normalizeCell(templateId.duplicateReviewContextId));
     return isContinuation ? markContinuationPrepareRejection(outcome) : outcome;
   };
+  fileImportHandler.execute = withPendingBillRun(fileImportHandler.execute);
   trackedIpcHandle(
     'file:import',
     '生成网银账单',
@@ -22412,6 +22608,7 @@ function registerFileHandlers() {
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
           || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+          || String(error.code || '').startsWith('PENDING_BILL_')
           ? createDetailedErrorResult
           : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
         // v3.2.22 B45（Codex 第七、八轮）：多模板分组生成的错误（还原不完整、导出位置不安全、写出期间被改动等）报错文件名、
@@ -22463,6 +22660,7 @@ function registerFileHandlers() {
     await prepareBigAccountCompletion(event, requestPayload),
     { keepErrorCodes: requestPayload && normalizeCell(requestPayload.duplicateReviewContextId) ? [] : ['BIG_ACCOUNT_SELECTION_INVALID'] }
   );
+  completeBigAccountSelectionHandler.execute = withPendingBillRun(completeBigAccountSelectionHandler.execute);
   businessIpcHandle(
     'file:complete-big-account-selection',
     '生成账单',

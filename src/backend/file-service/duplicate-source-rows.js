@@ -313,6 +313,7 @@ function describeDuplicateKeeperReplacementConflicts(conflicts) {
 
 module.exports = {
   buildSourceRowKey,
+  cloneDetailRowsWith,
   describeDuplicateKeeperReplacementConflicts,
   findDuplicateKeeperReplacementConflicts,
   dropDuplicateSourceRows,

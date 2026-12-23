@@ -31,6 +31,7 @@ const {
   upgradeLegacyFeatureFilter
 } = require('../../../src/backend/file-service');
 const { TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
+const { pendingBillDeps } = require('../../helpers/statement-main-defaults');
 const { matchMerchantIds, resolveRecognizedBigAccount } = require('../../../src/main-process/big-account-recognition');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -61,7 +62,9 @@ const MAIN_DEPS = {
   // v3.2.19：原始账单预处理的过滤规则
   normalizeRowFilterRules,
   // v3.2.21：原始账单预处理的跨 Sheet 回填规则
-  normalizeCrossSheetBackfillRule
+  normalizeCrossSheetBackfillRule,
+  // v3.2.35：「存在Pending账单」的设置
+  ...pendingBillDeps()
 };
 
 function loadMainFunction(name) {
