@@ -2786,6 +2786,8 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
    窗口矮时先压缩表格，仍放不下时正文滚动，底部按钮始终完整 */
 .modal-card.duplicate-rows-review-card { width: min(860px, calc(100vw - 48px)); }
 .duplicate-rows-review-card .dialog-header .icon-close { margin-left: auto; }
+/* 标题 Tips 在原位展开：窗口放大到只剩五百多像素宽时按剩余宽度收窄，否则右侧被卡片裁掉 */
+.duplicate-rows-review-card .title-tips-bubble { max-width: min(320px, calc(100vw - 240px)); }
 .duplicate-rows-review-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; padding: 14px 0 12px; }
 .duplicate-rows-review-body > :not(.table-wrapper) { flex: none; padding: 0 28px; }
 .duplicate-rows-review-card .dialog-header, .duplicate-rows-review-card .dialog-actions { flex: none; }

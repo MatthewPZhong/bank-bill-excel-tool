@@ -4089,7 +4089,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     ]
   };
   // 怎样算重复、【取消】的作用收进标题 Tips；组数、去除行数与【确认】的后果随数据变化且影响明细和余额，常驻页面
-  const REVIEW_TIPS = '所有字段的值都相同，且账户号、账期相同的账单行，算作一组重复。点击【取消】返回主页面，不生成账单。';
+  const REVIEW_TIPS = '同一模板或同一渠道内，整行内容完全相同，且账户号、币种、账期也相同的明细行，算作一组重复。点击【取消】返回主页面，不生成账单。';
   async function openReview(review = REVIEW, layoutOptions = null) {
     await setup(layoutOptions);
     await js(`cfg.api.files.importFile=payload=>cfg.invoke('importFile',[payload],{status:'success',message:'明细账单可导出；已去除重复账单行 2 行'});
@@ -4100,7 +4100,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('重复账单提醒：按组列出文件、行号、账户号、账期与保留/去除；【确认】按导入通道续跑，【取消】清除待确认不生成', async () => {
     await openReview();
-    assert.deepEqual(await titleTips('.duplicate-rows-review-rule'), { title: '重复账单提醒', hidden: false, mark: 'Tips', bubble: REVIEW_TIPS, bodyHint: false });
+    // bodyHint：正文除摘要与表格外没有别的说明块（规则说明只在 Tips 里）
+    assert.deepEqual(await titleTips('.duplicate-rows-review-body > :not(.duplicate-rows-review-summary):not(.table-wrapper)'), { title: '重复账单提醒', hidden: false, mark: 'Tips', bubble: REVIEW_TIPS, bodyHint: false });
     assert.deepEqual(await js(`({rows:[...cfg.review.querySelectorAll('tbody tr')].map(row=>[...row.cells].map(cell=>cell.textContent.trim())),
       actions:[...cfg.review.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim()),
       summary:cfg.review.querySelector('.duplicate-rows-review-summary').textContent})`), {
@@ -4242,39 +4243,60 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await layout.evidence(`duplicate-rows-review-${theme}`, { geometry });
   });
 
+  // 等弹窗动画结束、当前字体加载完再量
+  const settleReview = async (font) => {
+    if (font === 'windows') await layout.useWindowsFont();
+    await js('new Promise(resolve=>setTimeout(resolve,400)).then(()=>document.fonts.ready).then(()=>void 0)'); await layout.settle();
+  };
   for (const [name, width, height, zoom] of [['default', 1240, 860, 1], ['minimum', 1080, 760, 1], ['minimum-zoomed', 1080, 760, 1.5]]) {
-    await test(`重复账单提醒布局（${name}）：超出显示上限时说明与清单和标题左对齐、右侧留边，按钮完整可见，表格仍可查看`, async () => {
+    await test(`重复账单提醒布局（${name}）：超出显示上限时说明与清单和标题左对齐、右侧留边，表格与清单都能滚到最后一行，按钮始终完整可点`, async () => {
       const groups = Array.from({ length: 30 }, (_value, index) => ({ seq: index + 1, accountLabel: '6222000000000001（USD）', billDate: '2026-11-01',
         rows: [{ fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 2 + index, kept: true }, { fileName: 'SCB-GB-11月（副本）.xlsx', sourceRowNumber: 2 + index, kept: false }] }));
       const review = { ...REVIEW, groups, totalGroups: 1234, totalRowCount: 6912, droppedRowCount: 5678, truncated: true,
         dropPlanLines: Array.from({ length: 12 }, (_value, index) => `第 ${index + 1} 个文件 SCB-GB-11月（副本${index}）.xlsx：第 ${Array.from({ length: 40 }, (_v, row) => 2 + row * 3).join('、')} 行（40 行）`) };
+      // 用真实滚轮滚：overflow 误写成 hidden 时脚本仍能改 scrollTop，用户却滚不动
+      const wheelUntil = async (selector, done, message) => {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          if (await js(done)) return;
+          await layout.wheel(selector);
+          await js('new Promise(resolve=>setTimeout(resolve,40))');
+        }
+        assert.fail(message);
+      };
       for (const font of ['default', 'windows']) {
         await openReview(review, { width, height, theme: 'light', zoom });
-        if (font === 'windows') await layout.useWindowsFont();
-        await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
-        const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),card=cfg.review.querySelector('.modal-card'),find=selector=>card.querySelector(selector);
-          const lines=element=>{const range=document.createRange();range.selectNodeContents(element);return [...range.getClientRects()].filter(box=>box.width>1);};
-          const title=lines(find('.dialog-title'))[0].left,right=rect(card).right-24,body=rect(find('.dialog-body')),wrapper=rect(find('.duplicate-rows-review-table-wrapper'));
-          const misplaced=['.duplicate-rows-review-summary','.duplicate-rows-review-truncated','.duplicate-rows-review-drop-plan'].filter(selector=>lines(find(selector)).some(box=>box.left<title-1||box.right>right));
-          const summary=lines(find('.duplicate-rows-review-summary'));
-          return {misplaced,summaryLines:new Set(summary.map(box=>Math.round(box.bottom))).size,
-            summaryClearOfHeader:summary[0].top-rect(find('.dialog-header')).bottom>=8,
-            buttonsVisible:[...card.querySelectorAll('.dialog-actions button')].every(button=>rect(button).bottom<=rect(card).bottom-8),
-            cardInViewport:rect(card).top>=0&&rect(card).bottom<=innerHeight,tableUsable:Math.min(wrapper.bottom,body.bottom)-wrapper.top>=100,
-            tableInset:find('.duplicate-rows-review-table-wrapper').scrollWidth<=find('.duplicate-rows-review-table-wrapper').clientWidth};})()`);
+        await settleReview(font);
+        await js(`cfg.rect=element=>element.getBoundingClientRect();cfg.card=cfg.review.querySelector('.modal-card');cfg.find=selector=>cfg.card.querySelector(selector);
+          cfg.body=cfg.find('.duplicate-rows-review-body');cfg.table=cfg.find('.duplicate-rows-review-table-wrapper');cfg.plan=cfg.find('.duplicate-rows-review-drop-plan');
+          cfg.within=(inner,outer)=>cfg.rect(inner).top>=cfg.rect(outer).top-1&&cfg.rect(inner).bottom<=cfg.rect(outer).bottom+1;
+          cfg.buttonsUsable=()=>[...cfg.card.querySelectorAll('.dialog-actions button')].map(button=>{const box=cfg.rect(button),card=cfg.rect(cfg.card),x=(box.left+box.right)/2;
+            return box.width>20&&box.height>20&&box.left>=card.left&&box.right<=card.right&&box.bottom<=card.bottom-8&&card.bottom<=innerHeight&&card.right<=innerWidth
+              &&[box.top+3,box.bottom-3].every(y=>button.contains(document.elementFromPoint(x,y)));});void 0;`);
+        const geometry = await js(`(()=>{const {rect,card,find,body,table,plan}=cfg;
+          const text=element=>{const range=document.createRange();range.selectNodeContents(element);const boxes=[...range.getClientRects()].filter(box=>box.width>1);
+            return {left:Math.min(...boxes.map(box=>box.left)),right:Math.max(...boxes.map(box=>box.right)),top:Math.min(...boxes.map(box=>box.top)),bottom:Math.max(...boxes.map(box=>box.bottom))};};
+          const title=text(find('.dialog-title').firstChild).left,summary=find('.duplicate-rows-review-summary'),truncated=find('.duplicate-rows-review-truncated');
+          return {misplaced:[summary,truncated,...plan.children].filter(element=>{const box=text(element);return Math.abs(box.left-title)>1||box.right>rect(card).right-24;}).map(element=>element.className||element.textContent.slice(0,8)),
+            summaryClear:text(summary).top-rect(find('.dialog-header')).bottom>=8&&text(summary).bottom<=text(truncated).top,
+            bodyOverflows:body.scrollHeight>body.clientHeight+1,tableUsable:Math.min(rect(table).bottom,rect(body).bottom)-rect(table).top>=100,
+            tableFitsWidth:table.scrollWidth<=table.clientWidth,buttons:cfg.buttonsUsable()};})()`);
         await layout.evidence(`duplicate-rows-review-truncated-${name}-${font}`, { geometry });
-        assert.deepEqual(geometry, { misplaced: [], summaryLines: zoom === 1 ? 1 : 2, summaryClearOfHeader: true, buttonsVisible: true, cardInViewport: true, tableUsable: true, tableInset: true }, font);
+        assert.deepEqual(geometry, { misplaced: [], summaryClear: true, bodyOverflows: zoom > 1, tableUsable: true, tableFitsWidth: true, buttons: [true, true] }, font);
+        await wheelUntil('.duplicate-rows-review-summary', 'cfg.body.scrollTop+cfg.body.clientHeight>=cfg.body.scrollHeight-1', `${font}：正文滚不到底`);
+        await wheelUntil('.duplicate-rows-review-table-wrapper', `cfg.within(cfg.table.querySelector('tbody tr:last-child'),cfg.table)`, `${font}：表格滚不到最后一行`);
+        await wheelUntil('.duplicate-rows-review-drop-plan', 'cfg.within(cfg.plan.lastElementChild,cfg.plan)', `${font}：清单滚不到最后一行`);
+        assert.deepEqual(await js('({planInBody:cfg.within(cfg.plan,cfg.body),buttons:cfg.buttonsUsable()})'), { planInBody: true, buttons: [true, true] }, `${font}：滚到底后`);
       }
     });
   }
 
-  await test('重复账单提醒：真实悬停标题 Tips 时说明完整显示，不被卡片裁切', async () => {
+  await test('重复账单提醒：真实悬停标题 Tips 时说明完整显示，最小窗口放大到 200% 也不被卡片裁切', async () => {
     const tipsCheck = require('../tips-check')({ js, assert, layout });
-    for (const theme of ['light', 'dark']) {
-      await openReview({ ...REVIEW, groups: REVIEW.groups.slice(0, 1), totalGroups: 1, droppedRowCount: 1 }, { width: 1080, height: 760, theme, zoom: 1 });
-      await layout.useWindowsFont();
-      await js('new Promise(resolve=>setTimeout(resolve,400))');
-      await tipsCheck.checkTitleTips('cfg.review', '重复账单提醒', REVIEW_TIPS, { evidence: `duplicate-rows-review-tips-${theme}` });
+    // 放大到 200% 时真实页面自带纵向滚动条，弹窗可用宽度再少十几像素：夹具页面没有滚动条，窗口按此收窄
+    for (const [theme, zoom, width] of [['light', 1, 1080], ['dark', 1, 1080], ['light', 1.5, 1080], ['light', 2, 1060]]) for (const font of ['default', 'windows']) {
+      await openReview({ ...REVIEW, groups: REVIEW.groups.slice(0, 1), totalGroups: 1, droppedRowCount: 1 }, { width, height: 760, theme, zoom, productionMinimum: false });
+      await settleReview(font);
+      await tipsCheck.checkTitleTips('cfg.review', '重复账单提醒', REVIEW_TIPS, { evidence: `duplicate-rows-review-tips-${theme}-${zoom * 100}-${font}` });
     }
   });
 

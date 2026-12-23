@@ -2571,7 +2571,7 @@
       }).join('');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">重复账单提醒${titleTipsHtml('所有字段的值都相同，且账户号、账期相同的账单行，算作一组重复。点击【取消】返回主页面，不生成账单。')}</div>
+          <div class="dialog-title">重复账单提醒${titleTipsHtml('同一模板或同一渠道内，整行内容完全相同，且账户号、币种、账期也相同的明细行，算作一组重复。点击【取消】返回主页面，不生成账单。')}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="dialog-body duplicate-rows-review-body">
