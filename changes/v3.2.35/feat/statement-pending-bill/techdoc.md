@@ -27,7 +27,9 @@
 5. 处理后的条目去掉 `rowMetas[].pendingBill`，只留 `detailRows.pendingBill = { processed: true, batch, decided, keptInFilePaths? }`（条目序列化进会话，不带源行；再调用不会重复处理）。
    - `keptInFilePaths`：须与本文件一起覆盖的其他文件（含同一笔、带上存下的明细、写同一账户同一天），接入既有的覆盖冲突检查，提示里补「或一起生成了含Pending账单的同一天明细」。没有勾选的条目原样返回、记不了关联，所以记在勾选了的文件上（检查是双向的）。
    - 输出行与追加行带 `pendingBillToken = [uid, original / reversal, 账户, 币种]`；`decided` 列出本批重做了哪些 token，含因取消、作废而没有输出的（这些另记在 `withdrawn`）。`mergeMappedDetailRows` 对每个 token 只取最后一个 `decided` 含它的批次。`uid` 是记录的固定编号，改识别字段后不变。
-   - 覆盖旧记录时 `removeStatementSessionEntriesByFilePath` 先按被移除条目的 `withdrawn` 去掉更早导入里的同一 token，否则移除后没有条目再写明它已取消。按地区拆开前 `splitEntriesByLocation` 先在整组里去掉已被取代的行（`dropSupersededPendingBillRows`），会话仍保存原条目。
+   - 覆盖旧记录时 `removeStatementSessionEntriesByFilePath` 先调 `settlePendingBillRowsBeforeRemoval`：被移除的条目是最后一次重做某个 token 的，`withdrawn` 的在更早导入里标 `pendingBillWithdrawn`（隐藏、不删，之后重做又计入时仍要换到这里）；照常写出的，把它的行换到其余条目里最后一个持有同一 token 的条目，并从那之后、不同批次的 `decided` 里去掉该 token，否则同批无关文件的 `decided` 会继续压住它。原条目不改，返回新条目。
+   - `getStatementSessionEntries(session, 'all')` 先在整个会话里去掉已被取代的行（`dropSupersededPendingBillRows`），再由调用方分组；行全部去掉的条目标 `pendingBillEmptied`，`groupStatementEntriesForGeneration` 据此略过一行不剩的组。按地区拆开前 `splitEntriesByLocation` 同样先在整组里去掉。会话仍保存原条目。
+   - `plan` 应用计划后调 `assertDuplicateRowsConsistent`（写记录之前，界面与 Billflow 共用）：与「重复账单过滤」用同一个 `scanDuplicateSourceRows` 查重，同一重复组里勾选了本功能的有两行以上、其中有带 token 的即拒绝。
 6. `withPendingBillRun` 包住两个导入入口的执行：失败时撤回记录，成功时把 `pendingBillLines` 带回界面。执行阶段会复制 `prepared`，所以用共用的容器 `pendingBillRun` 传递，不直接记在 `prepared` 上。
 
 报错明细里的文件名可能就是账号：`persistedDetailLines` 是写进日志与报错文件的版本，只写文件序号与行号。
@@ -40,8 +42,8 @@
 
 1. 收集全部明细源行；`batchLatest` 取可读准的最晚日期或截止日。
 2. 旧日期去除（闭包：同账户同日有一行去不掉则整天保留）。Billflow 里去完没有明细时改用文件最晚日期再算一次。
-3. “重新生成的日期”`liveDays` 按最终输出反推：先假定留下的行所在日期都会重新生成，算完去掉实际没有明细写出的日期再算，直到不变（只减不增）。`isLive(账户, 日期)`：当天有明细写出；或该账户在本批出现、日期在本批范围内且余额管理没有当天余额。
-4. 按 模板 + 识别值 + 账户 + 币种 归组：账户与币种取标 `lead` 的行（不拆分、或它拆到别的地区时取第一条输出行），所以金额归零不会换组。账户、币种或日期不全的行最后处理，与同一账户的记录、同批过渡态 / 取消类的组比对。每组取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
+3. “重新生成的日期”`liveDays` 按最终输出反推：先假定留下的行所在日期都会重新生成，算完去掉实际没有明细写出的日期再算，直到不变（只减不增）。由存下的内容代替的行按实际写出的 账户 + 日期 记在 `represented`，不按整行算。`isLive(账户, 日期)`：当天有明细写出；或该账户在本批出现、日期在本批范围内且余额管理没有当天余额。
+4. 按 模板 + 识别值 + 账户 + 币种 归组：账户与币种取标 `lead` 的行（不拆分、或它拆到别的地区时取第一条输出行），所以金额归零不会换组。账户、币种或日期不全的行最后处理，与同一账户的记录、同批过渡态 / 取消类的组比对（`createHostIndex` 按 识别值 → 账户 查找，不逐个扫描）。每组取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
 5. 已冲销的记录：原账单日重做时输出存下的原账单，冲销日重做时带上存下的反向明细；一行拆成多个账户时逐行判断，不给没有重做的账户留下残缺的一天。`siblingTemplateIds` 给出同一渠道里没有参与本批的子模板，它们的记录走同一套规则（重放已冲销的、作废重做后已不含的）。`reversal_alone_json` 记冲销日只有反向明细的 账户 + 币种，重新导入同一份文件时据此再带上；带上后那天算重新生成。
    `isRedone(账户, 日期)` 决定未冲销的记录要不要按当前文件重推：有明细写出、要带上反向明细，或没有余额且（文件里有那天的明细，或 Billflow 任务范围内 `isWithdrawn`）。`isLive` 只用于已冲销记录的重放。作废（`voidRedoneRecords`）与 `decided` 用同一个 `isRedone`。
    已取消勾选、有文件参与本批的子模板不当作缺席；要重放它已冲销的记录，或它未消除的记录所在日期 `isRedone` 时抛 `PENDING_BILL_TEMPLATE_DISABLED`；它的编号仍进 `templateIds`，供回执统计未消除的记录。金额用 `exactAmountOf` 按 12 位小数比较，不经浮点。

@@ -30,8 +30,9 @@ function localTimeText(value) {
 
 function describeRecord(record) {
   if (record.status === RECORD_STATUS.open) {
-    return record.reviewReason
-      ? { stateKey: 'review', stateText: '需核对', note: REVIEW_TEXT[record.reviewReason] || '与记录不一致' }
+    if (record.reviewReason) return { stateKey: 'review', stateText: '需核对', note: REVIEW_TEXT[record.reviewReason] || '与记录不一致' };
+    return record.finalStateText
+      ? { stateKey: 'open', stateText: '等待冲销', note: '已变为取消类终态，等之后的账单再生成反向明细' }
       : { stateKey: 'open', stateText: '等待终态', note: '' };
   }
   return {

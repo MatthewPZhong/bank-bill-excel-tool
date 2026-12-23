@@ -184,7 +184,8 @@ function collectPendingBillTargets({ config, lookups = [], extraSources = [], fe
 
 // 生成前编译一次。sourceIndexByField：源表头 → 列下标；featureFilters 为本次启用的特征值。字段不在源文件表头中时拒绝生成。
 //   返回 { classify(row, featureValues, { originals, isUnreadable }) }，结果 { state, matched, parts, unverified, stateText }：
-//   matched 多于一项即命中多类规则（由处理计划拒绝）；parts 为识别字段各部分的原文；unverified 为识别值无法核对原值。
+//   matched 多于一项即命中多类规则（由处理计划拒绝）；parts 为识别字段各部分的原文；unverified 为识别值无法核对原值；
+//   identityMissed 为识别字段里有内容、却一部分都没取到（如不足部分值的起始位）。
 //   判定规则与「过滤账单」一样按读到的值比较；识别值取单元格原文 originals（文本型工作簿的 00123 会被读成数字 123），
 //   isUnreadable(列下标) 为原文无法核对的列
 function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilters = [] }) {
@@ -223,12 +224,15 @@ function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilter
       ? featureValues.get(column.id)
       : extractFeatureValue(row[column.sourceIndex], column.rule)));
     const matched = groups.filter((group) => matchesRowFilterRules(cells, group.rules)).map((group) => group.key);
+    const parts = identity.map(({ sourceIndex, column }) => (
+      normalizeCell(column ? extractFeatureValue(originals[sourceIndex], column.rule) : originals[sourceIndex])
+    ));
+    const identityMissed = parts.every((part) => part === '') && identity.some(({ sourceIndex }) => normalizeCell(originals[sourceIndex]) !== '');
     return {
       state: matched.length === 1 ? matched[0] : '',
       matched,
-      parts: identity.map(({ sourceIndex, column }) => (
-        normalizeCell(column ? extractFeatureValue(originals[sourceIndex], column.rule) : originals[sourceIndex])
-      )),
+      parts,
+      ...(identityMissed ? { identityMissed } : {}),
       unverified: identity.some(({ sourceIndex }) => isUnreadable(sourceIndex) || isUnverifiedLongNumber(originals[sourceIndex])),
       stateText: Array.from(new Set(stateIndexes.map((index) => normalizeCell(cells[index])).filter(Boolean))).join(' / ')
     };

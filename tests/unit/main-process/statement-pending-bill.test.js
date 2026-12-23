@@ -8,7 +8,7 @@ const {
   buildAutomationSummary, buildLogLines, buildNoticeLines, buildPendingBillConfig, createStatementPendingBills, isPendingBillEnabled, planIdentityUpdates
 } = require('../../../src/main-process/statement-pending-bill');
 const { EXPORT_HEADERS, createStatementPendingBillRecords } = require('../../../src/main-process/statement-pending-bill-records');
-const { mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
+const { getStatementSessionEntries, mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
 const { buildLogicValueFeatureCandidate } = require('../../../src/backend/file-service/logic-value');
 const { splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
 
@@ -210,6 +210,7 @@ function createRecords({ logged = true, savePath = '/out/a.xlsx', stored = [] } 
 test('记录页查询：缺少模板时报错；日期不合法时不过滤；状态与说明随记录给出', () => {
   const { service, calls } = createRecords({ stored: [{}, { reviewReason: 'amount-mismatch' }, { status: 'resolved', resolution: 'reversed', reversalDate: '2026-12-20' }] });
   assert.equal(service.list({}).status, 'error');
+  assert.equal(createRecords({ stored: [{ finalStateText: 'cancel' }] }).service.list({ templateId: 3 }).rows[0].note, '已变为取消类终态，等之后的账单再生成反向明细');
   const page = service.list({ templateId: 3, date: '不是日期', query: ' TX ' });
   assert.deepEqual([calls[0][1].date, calls[0][1].query, calls[0][1].status], ['', 'TX', 'open']);
   assert.deepEqual(page.rows.map((row) => [row.stateText, row.note]), [
@@ -393,4 +394,34 @@ test('不同地区共用模板【导出全部】：取消那一笔的导入在�
   assert.equal(groups[0].entries[0].splitSource, first);
   assert.equal(first.detailRows.length, 3);
   assert.deepEqual(groups[0].entries[0].detailRows.rowMetas.map((meta) => meta.sourceRowNumber), [3]);
+});
+
+test('【导出全部】取会话条目时先去掉已被取代的行：之后子模板移出渠道、分到别的组也不会再带出；最近一次导入的取法不变', () => {
+  const entryOf = (id, rows, pendingBill) => ({
+    id, filePath: `/${id}.xlsx`,
+    detailRows: Object.assign([['BillDate', 'Credit Amount'], ...rows.map(([credit]) => ['2026-12-18', credit])], {
+      rowMetas: rows.map(([, token], index) => ({ sourceRowNumber: index + 2, ...(token ? { pendingBillToken: token } : {}) })),
+      pendingBill: { processed: true, ...pendingBill }
+    })
+  });
+  const session = {
+    fileEntries: [
+      entryOf('甲', [['100', 'X'], ['2']], { batch: '一', decided: ['X'] }), entryOf('丙', [['100', 'X']], { batch: '一', decided: ['X'] }), entryOf('乙', [['5']], { batch: '二', decided: ['X'] })
+    ],
+    batches: [{ id: 'b1', entryIds: ['甲'] }],
+    currentBatchId: 'b1'
+  };
+  const credits = (scope) => getStatementSessionEntries(session, scope).map((entry) => entry.detailRows.slice(1).map((row) => row[1]));
+  assert.deepEqual(credits('all'), [['2'], [], ['5']]);
+  assert.deepEqual(getStatementSessionEntries(session, 'all').map((entry) => Boolean(entry.detailRows.pendingBillEmptied)), [false, true, false]);
+  assert.deepEqual([credits('current'), session.fileEntries[0].detailRows.length], [[['100', '2']], 3]);
+});
+
+test('处理时一并核对「重复账单过滤」会去掉的行：原始内容相同、识别值不同的两笔拒绝，不写记录', () => {
+  const { service } = createChannelService([], []);
+  const entry = pendingEntry([['2026-12-20', 'X', '3', 'pending'], ['2026-12-20', 'Y', '3', 'pending']], { filePath: '/a.xlsx', templateId: 1, scope: 'template:1' });
+  entry.detailRows.rowMetas.forEach((meta) => { meta.sourceRowKey = 'K'; });
+  assert.throws(() => service.plan([entry], [entry]), (error) => (
+    error.code === 'PENDING_BILL_ROWS_INVALID' && /第 2、3 行：原始内容与另一行完全相同.*关闭「重复账单过滤」/.test(error.detailLines.join())
+  ));
 });

@@ -71,6 +71,48 @@ test('按重复表头分段：只有状态行的分段也要分配账户；没�
   assert.deepEqual(blocksOf(rows, { enabled: false }), [[1, 1, 1]]);
   assert.deepEqual(blocksOf([['', '', 'cancel'], ['5', 'P1', 'paid']]), [[1, 1, 1]]);
   assert.deepEqual(blocksOf([['', '期初', ''], ['5', 'P1', 'paid']]), [[1, 1, 1]]);
+  // 识别字段有内容、却取不到识别值的留下，由处理计划拒绝；没有账单日期的是说明行
+  const missed = (billDate) => {
+    const item = entry('/a.xlsx', [['', '', 'cancel'], ['5', 'P1', 'paid']], { headerBreaks: [3], rowNumbers: [2, 4] });
+    item.detailRows.rowMetas[0].pendingBill.identityMissed = true;
+    item.detailRows[1][0] = billDate;
+    return deps.identifyAccountBlocks(item.detailRows).map((block) => block.startIndex);
+  };
+  assert.deepEqual([missed('2026-12-18'), missed('')], [[0, 1], [1]]);
+});
+
+test('重复表头上方识别账号：上一段金额清空的取消行仍算上一段，其中的对方账号不作下一段的候选', () => {
+  const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
+  const { buildExpectedHeaderCandidates } = require('../../../src/backend/file-service');
+  const { isZeroOrBlankAmount } = require('../../../src/backend/file-service/normalizers');
+  Object.assign(deps, { matchMerchantIds, buildExpectedHeaderCandidates, isZeroOrBlankAmount });
+  ['findHeaderRowNumbersInRawRows', 'buildBigAccountRecognitionBasis', 'finalizeBigAccountRecognitionBasis'].forEach((name) => { deps[name] = load(name); });
+  const headers = ['日期', '流水号', '收入', '对方账号', '状态'];
+  const candidates = (detailRows) => deps.finalizeBigAccountRecognitionBasis(deps.buildBigAccountRecognitionBasis({
+    rawRows: [['ACCA'], headers, ['2026-12-18', 'P1', '5', '', 'paid'], ['2026-12-18', 'X', '', 'ACCC', 'cancel'], ['BANKB'], headers, ['2026-12-18', 'Y', '', '', 'cancel']],
+    expectedSourceHeaders: headers,
+    accountMappingByBankId: { BANKB: { clearingAccountId: 'ACCB' } },
+    bidirectionalSubstring: true
+  }), detailRows);
+  const detail = (options) => entry('/a.xlsx', [['5', 'P1', 'paid'], ['', 'X', 'cancel'], ['', 'Y', 'cancel']], { headerBreaks: [6], rowNumbers: [3, 4, 7], ...options }).detailRows;
+  const basis = candidates(detail());
+  assert.deepEqual(basis.headerWindows.map((item) => item.candidateRows.flat().filter(Boolean)), [['ACCA'], ['BANKB']]);
+  // 没有勾选的模板：没有金额的行照旧不算交易
+  assert.deepEqual(candidates(detail({ enabled: false })).headerWindows[1].candidateRows.flat().includes('ACCC'), true);
+});
+
+test('【导出全部】分组：一组的行都已被之后的导入取代时略过；全部都没有时照旧交给生成报错', () => {
+  deps.resolveGenerationGroupKey = require('../../../src/main-process/statement-channel-identity').resolveGenerationGroupKey;
+  deps.getTemplateMappingConfig = (id) => ({ template: { id }, exportMappings: [], exportTargetFields: [] });
+  const group = load('groupStatementEntriesForGeneration');
+  const templateIds = (list) => group(list).map((item) => item.templateIds.join());
+  const emptied = (templateId) => ({ matchedTemplateId: templateId, detailRows: Object.assign([HEADER.slice()], { rowMetas: [], pendingBillEmptied: true }) });
+  const headerOnly = (templateId) => ({ matchedTemplateId: templateId, detailRows: Object.assign([HEADER.slice()], { rowMetas: [] }) });
+  const normal = (templateId) => ({ ...entry('/乙.xlsx', [['5', 'P1', 'paid']]), matchedTemplateId: templateId });
+  assert.deepEqual(templateIds([emptied(1), normal(2)]), ['2']);
+  assert.deepEqual(templateIds([emptied(1), normal(1), normal(2)]), ['1', '2']);
+  assert.deepEqual(templateIds([headerOnly(1), normal(2)]), ['1', '2']);
+  assert.deepEqual(templateIds([emptied(1), emptied(2)]), ['1', '2']);
 });
 
 test('Billflow 合并交付：只有取消类账单而清空的组不参与生成；另有交易被跨 Sheet 回填跳过的组留下，按回填的口径整批失败', () => {

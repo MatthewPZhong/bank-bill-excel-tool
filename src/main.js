@@ -3263,11 +3263,15 @@ function identifyAccountBlocks(detailRows, options = {}) {
     return credit !== '' || debit !== '';
   }
 
-  // v3.2.35「存在Pending账单」：状态在判定规则里、有识别值的行，收支为空（如取消后金额清空）也要留下并随本段分配账户，
-  //   否则同批另一份文件里同一笔的过渡态会照常出账。没有勾选的模板没有这项标记，裁剪不变
+  // v3.2.35「存在Pending账单」：有账单日期、状态在判定规则里、识别字段有内容的行，收支为空（如取消后金额清空）也要留下并随本段
+  //   分配账户，否则同批另一份文件里同一笔的过渡态会照常出账。没有勾选的模板没有这项标记，裁剪不变。
+  //   同一判断另见 finalizeBigAccountRecognitionBasis
+  const billDateIndex = headerRow.indexOf('BillDate');
   function isPendingBillRow(index) {
     const mark = rowMetas[index] && rowMetas[index].pendingBill;
-    return Boolean(mark && Array.isArray(mark.matched) && mark.matched.length && Array.isArray(mark.parts) && mark.parts.some((part) => part !== ''));
+    return Boolean(mark && Array.isArray(mark.matched) && mark.matched.length && Array.isArray(mark.parts)
+      && (mark.parts.some((part) => part !== '') || mark.identityMissed)
+      && (billDateIndex < 0 || normalizeCell(dataRows[index][billDateIndex]) !== ''));
   }
 
   function trimBlock(startIndex, endIndex) {
@@ -3647,6 +3651,14 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
   const billDateColumn = detailHeader.indexOf('BillDate');
   const hasMappedAmount = (dataRow) => Array.isArray(dataRow)
     && !amountColumns.every((column) => isZeroOrBlankAmount(dataRow[column]));
+  // v3.2.35「存在Pending账单」：取消后金额清空或归零的行由 identifyAccountBlocks 留在上一段（同一判断），同样是上一段的交易：
+  //   它及其之前的行不作下一段的账号候选，其中的对方账号不会被认作下一段的账号
+  const isPendingBillRow = (index) => {
+    const mark = rowMetas[index] && rowMetas[index].pendingBill;
+    return Boolean(mark && Array.isArray(mark.matched) && mark.matched.length && Array.isArray(mark.parts)
+      && (mark.parts.some((part) => part !== '') || mark.identityMissed)
+      && (billDateColumn < 0 || normalizeCell(mappedRows[index + 1][billDateColumn]) !== ''));
+  };
   const amountSourceRows = new Set();
   mappedRows.slice(1).forEach((dataRow, index) => {
     const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
@@ -3658,8 +3670,10 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
     if (!previousBlock || previousBlock.startIndex > previousBlock.endIndex) return 0;
     for (let index = previousBlock.endIndex; index >= previousBlock.startIndex; index -= 1) {
       const dataRow = mappedRows[index + 1];
-      if (!hasMappedAmount(dataRow)) continue;
-      if (billDateColumn >= 0 && normalizeCell(dataRow[billDateColumn]) === '') continue;
+      if (!isPendingBillRow(index)) {
+        if (!hasMappedAmount(dataRow)) continue;
+        if (billDateColumn >= 0 && normalizeCell(dataRow[billDateColumn]) === '') continue;
+      }
       const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
       return Number.isInteger(sourceRow) && sourceRow > 0 ? sourceRow : 0;
     }
@@ -15897,6 +15911,11 @@ function groupStatementEntriesForGeneration(entries, { byLocation = false } = {}
     group.entries.push(entry);
     if (!group.templateIds.includes(templateId)) group.templateIds.push(templateId);
   }
+  // v3.2.35「存在Pending账单」：一组的行都已被之后的导入取代时不再生成，否则【导出全部】会因这组没有账单日期整体失败
+  const isEmptied = ({ entries: items }) => items.some((entry) => entry && entry.detailRows && entry.detailRows.pendingBillEmptied)
+    && items.every((entry) => entry && Array.isArray(entry.detailRows) && entry.detailRows.length <= 1);
+  const emptiedKeys = Array.from(groups.values()).filter(isEmptied).map((group) => group.key);
+  if (emptiedKeys.length < groups.size) emptiedKeys.forEach((key) => groups.delete(key));
   // 各组共用一份枚举值，不为每组重新读取枚举工作簿
   const enumCache = {};
   return Array.from(groups.values()).map((group) => {

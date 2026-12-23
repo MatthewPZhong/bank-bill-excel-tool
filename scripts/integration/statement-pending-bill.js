@@ -196,6 +196,14 @@ function parent() {
     seed('亥');
     step('t1', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'pending')])]);
     step('t2', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'cancel'), row(D1, 'A6', 5, '', 'paid')])], { exportAll: true });
+    // 金额更正后，写着更正金额的文件被同名的新文件覆盖，随后冲销：【导出全部】里原账单仍是更正后的金额
+    define('柳');
+    seed('柳');
+    const correctedFile = writeSource('柳', [row(D1, 'A5', 120, '', 'pending')]);
+    step('s1', '柳', [writeSource('柳', [row(D1, 'A5', 100, '', 'pending')])]);
+    step('s2', '柳', [correctedFile]);
+    step('s3', '柳', [correctedFile], { overwriteWith: writeSource('柳', day2) });
+    step('s4', '柳', [writeSource('柳', [row(D1, 'A5', 120, '', 'cancel'), ...day3])], { exportAll: true });
 
     // 拆分账单（美元本金 + 欧元手续费）：本金归零后重做当天，之后被取消
     define('房', { extra: [map('是否拆分/合并明细账单', '是')] });
@@ -474,6 +482,8 @@ function parent() {
     equal([of('f3').result.status, of('f3').result.errorCode, records('f3', '己')], ['error', 'PENDING_BILL_ROWS_INVALID', records('f2', '己')], '③ 识别字段是公式：不生成，记录不动');
     check(/第 2 行：识别字段的值是公式/.test(JSON.stringify(of('f3').result.detailLines)), '③ 识别字段是公式：给出行号', of('f3').result.detailLines);
     equal([of('t2').exportAll, detail('t2-all').map((item) => [item.id, item.credit]), seeds('t2', '亥').slice(-1)], ['success', [['A6', 5]], [[D1, 1005]]], '③ 重做同一天时已取消：【导出全部】与余额都不含这一笔');
+    equal([of('s4').exportAll, detail('s4-all').map((item) => [item.id, item.credit, item.debit]), seeds('s4', '柳').slice(-1)],
+      ['success', [['A5', 120, 0], ['B1', 40, 0], ['C1', 60, 0], ['C2', 0, 5], ['A5', 0, 120]], [[D3, 1095]]], '③ 更正金额的文件被覆盖后再冲销：【导出全部】的原账单与反向明细金额相同');
 
     const splitRows = (id) => (detail(id) || []).map((item) => [item.id, item.currency, item.credit, item.debit].join(' ')).sort();
     equal([splitRows('v1'), records('v1', '房').length], [['A5 EUR 0 2', 'A5 USD 100 0', 'A6 USD 10 0'], 1], '③ 拆分账单：两行都出账，只记一条记录');
@@ -666,6 +676,8 @@ function child() {
         })()`);
         for (const step of plan.steps) {
           openPaths = step.files;
+          // 下载时沿用同一个文件名：内容换掉，路径不变（重复文件的确认框默认选【覆盖旧记录】）
+          if (step.overwriteWith) fs.copyFileSync(step.overwriteWith, step.files[0]);
           if (step.dropSeeds && step.dropSeeds.length) {
             const seedPath = path.join(storageRoot, 'balance-seeds', `${step.watch[0].bankName}.json`);
             writeFileSync(seedPath, JSON.stringify(JSON.parse(fs.readFileSync(seedPath, 'utf8')).filter((item) => !step.dropSeeds.includes(item.billDate))));

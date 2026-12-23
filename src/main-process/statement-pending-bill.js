@@ -9,7 +9,7 @@ const {
   resolveIdentityPartsFromSource, validatePendingBillConfig
 } = require('../backend/file-service/pending-bill');
 const {
-  RECORD_STATUS, applyPendingBillPlan, findEmptiedScopes, hasPendingBill, planPendingBills, resolvePendingBillTemplateId
+  RECORD_STATUS, applyPendingBillPlan, assertDuplicateRowsConsistent, findEmptiedScopes, hasPendingBill, planPendingBills, resolvePendingBillTemplateId
 } = require('../backend/file-service/pending-bill-plan');
 const { formatLoggedCurrency, maskAccountNumber } = require('./statement-duplicate-review');
 
@@ -250,6 +250,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
       batchEndDate
     });
     const nextEntries = applyPendingBillPlan(keptEntries, result);
+    assertDuplicateRowsConsistent(nextEntries);
     const emptied = findEmptiedScopes(entries, nextEntries);
     const scopeCount = new Set(entries.map((entry) => String(entry && entry.scope || ''))).size;
     if (emptied.length && !(batchEndDate && emptied.length < scopeCount)) {

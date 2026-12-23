@@ -140,6 +140,8 @@ test('「取筛选字段的部分值作为特征值」作识别字段与判定�
   assert.deepEqual(result({ 摘要: 'CXL-TX5', 状态: 'ST CNCL' }), ['reverse', ['TX5'], 'CNCL']);
   assert.deepEqual(result({ 摘要: ' FIN-TX5 ', 状态: 'ST PAID' }), ['clear', ['TX5'], 'PAID']);
   assert.equal(buildPendingBillIdentityKey(result({ 摘要: 'PND-', 状态: 'ST PEND' })[1]), '');
+  // 有内容却没取到，与整格为空分开标出
+  assert.deepEqual(['PND-', '', 'PND-TX5'].map((text) => classify(rowOf({ 摘要: text, 状态: 'ST PEND' })).identityMissed), [true, undefined, undefined]);
   assert.deepEqual(resolveIdentityPartsFromSource({ 摘要: 'PND-TX5' }, byPartial, featureFilters), ['TX5']);
   // 截取的位置不同也算同一个源字段，仍不能同时作识别字段与判定条件
   invalid({ ...byPartial, identityFields: [numberRef] }, /用到同一个源字段「状态」/, {
