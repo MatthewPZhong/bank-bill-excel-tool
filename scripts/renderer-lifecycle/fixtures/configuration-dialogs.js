@@ -73,7 +73,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.rules=[{targetField:'Credit Amount',conditionField:'Currency',conditionValue:'C',mappedField:'Amount',rowIndex:0},{targetField:'Debit Amount',conditionField:'Currency',conditionValue:'D',mappedField:'Amount',rowIndex:1}];
       cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates,channelsApi:{list:()=>Promise.resolve(cfg.channels||null)}});
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
+      cfg.logs=[];cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:entry=>{cfg.logs.push(entry);},
         scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
         appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'取清结算系统银行账户信息表',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
       cfg.openMapping=()=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A')})).handle;
@@ -2493,6 +2493,69 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('[cfg.ff().partialRow.hidden,cfg.ff().conditions.some(el=>el.hidden),cfg.ff().length.value,cfg.ff().prefix.value,cfg.ff().digits.checked]'), [true, false, '10', '2', true]);
     await js('cfg.ff().save.click();'); await tick();
     assert.deepEqual(await js('cfg.featureSaves()[2].featureFilters[1]'), { id: '2', name: '尾号', sourceField: '附言', separator: 'slash', length: 10, letterPrefixCount: 2, digitsOnly: true, sample: 'FT24123456' });
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('特征值管理：分隔符切到部分值再切回（或反向）后，已隐藏的输入不算改动：没填的新增区与未改的特征值【保存】只关闭，结果不确定时按原列表提交', async () => {
+    const PARTIAL = { id: '2', name: '尾号', sourceField: '附言', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'FT24123456', partialStart: 3 };
+    const open = async (list) => {
+      await setup();
+      await openFeatureMapping(list ? `,featureFilters:${JSON.stringify(list)}` : '');
+      await js(`cfg.sep=value=>{const s=cfg.ff().separator;s.value=value;s.dispatchEvent(new Event('change'));};cfg.manage().click();`); await tick();
+    };
+    const closedWith = async (saves, message) => {
+      await js('cfg.ff().save.click();'); await tick();
+      assert.deepEqual(await js('[cfg.top()===cfg.overlay,cfg.featureSaves().length]'), [true, saves], message);
+    };
+    await open();
+    await js(`cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(0, '自动显示的新增区：切走再切回等于没填');
+    // 停在部分值上就是改动，照常校验
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请输入特征值名/);
+
+    await open([SERIAL, PARTIAL]);
+    await js(`cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(0, '拆分特征值：残留的起始位不算改动');
+    await js(`cfg.manage().click();cfg.pickFeature('2');cfg.sep('slash');cfg.type(cfg.ff().length,'9');cfg.type(cfg.ff().prefix,'1');cfg.ff().digits.checked=true;cfg.sep('partial');`);
+    await closedWith(0, '部分值特征值：残留的三项条件不算改动');
+    // 当前模式用得到的控件改了照常写库
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.sep('space');cfg.type(cfg.ff().length,'');`);
+    await closedWith(1, '来回切换后改了长度');
+    assert.deepEqual(await js('cfg.featureSaves()[0].featureFilters'), [{ ...SERIAL, length: null }, PARTIAL]);
+
+    // 结果不确定：列表为空时提交空列表；引用已删除列、样例含换行的特征值原样提交
+    await open();
+    await js(`cfg.ff().name.value='发票号';cfg.ff().source.value='附言';cfg.type(cfg.ff().sample,'INV001');
+      cfg.next.featureSave={status:'error',message:'同步模板库文件失败（测试）'};cfg.ff().save.click();`); await tick();
+    await js('cfg.host.closeTop();cfg.ff().cancel.click();'); await tick();
+    await js(`cfg.manage().click();cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(2, '列表为空');
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), []);
+    const STALE = { ...SERIAL, sourceField: '流水列', length: 11, digitsOnly: false, sample: 'FT2412\n3456' };
+    await open([STALE, PARTIAL]);
+    await js(`cfg.pickFeature('2');cfg.ff().del.click();`); await tick();
+    await js(`cfg.next.featureSave={status:'error',message:'删除特征值失败（测试）'};cfg.top().querySelector('[data-action="confirm"]').click();`); await tick();
+    await js('cfg.host.closeTop();');
+    await js(`cfg.top().querySelector('[data-action="cancel"]').click();`); await tick();
+    await js(`cfg.pickFeature('1');cfg.sep('partial');cfg.type(cfg.ff().start,'3');cfg.sep('space');`);
+    await closedWith(2, '已删除的筛选字段');
+    assert.deepEqual(await js('cfg.featureSaves()[1].featureFilters'), [STALE, PARTIAL]);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('特征值管理：校验提示显示输入的样例，活动日志只记固定文案', async () => {
+    await setup();
+    await openFeatureMapping();
+    await js(`cfg.manage().click();cfg.ff().name.value='卡号样例';cfg.ff().source.value='附言';cfg.ff().separator.value='partial';cfg.ff().separator.dispatchEvent(new Event('change'));
+      cfg.type(cfg.ff().sample,'6222020200112233');cfg.type(cfg.ff().start,'20');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /输入特征值「6222020200112233」不足 20 位，取不到特征值/);
+    await js('cfg.host.closeTop();');
+    // 拆分模式的样例校验同样不把样例写进日志
+    await js(`cfg.ff().separator.value='space';cfg.ff().separator.dispatchEvent(new Event('change'));cfg.type(cfg.ff().sample,'6222020200112233');cfg.type(cfg.ff().length,'5');cfg.ff().save.click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /6222020200112233/);
+    assert.deepEqual(await js('cfg.logs.map(entry=>[entry.message,entry.details])'), Array(2).fill(['特征值管理：特征值设置未通过校验，未写库', []]));
+    assert.equal(await js('cfg.featureSaves().length'), 0);
     assert.deepEqual(await js('cfg.errors'), []);
   });
 

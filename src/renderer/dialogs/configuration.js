@@ -1630,6 +1630,8 @@
     // v3.2.35：部分值模式——不拆段，从左往右第 partialStart 位取到末尾；只有该模式的特征值带 partialStart。
     const FEATURE_FILTER_PARTIAL_SEPARATOR = 'partial';
     const FEATURE_FILTER_PARTIAL_START_MAX = 200;
+    // 校验提示含用户输入的样例（可能是真实流水号、卡号），活动日志只记这句固定文案
+    const FEATURE_FILTER_INVALID_LOG = '特征值管理：特征值设置未通过校验，未写库';
     const FEATURE_FILTER_SEPARATOR_OPTIONS = [
       { value: '', label: '不拆分（整格匹配）' },
       { value: 'space', label: '空格' },
@@ -2058,9 +2060,11 @@
 
       // v3.2.22：正在修改的已有特征值，设置区与回显时的快照一致（如打开后默认选中即点【保存】）视为未改动。
       //   按控件值比较：单行输入框会去掉模板包带入的换行、无法回显的值显示为空，与库中原文比较会误判为改动。
+      //   v3.2.35：只比较当前分隔符用得到的控件，切换分隔符后已隐藏的输入不算改动。
       function isDraftUnchanged(draft) {
         if (!formSnapshot) return false;
-        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+        const unused = draft.separator === FEATURE_FILTER_PARTIAL_SEPARATOR ? ['length', 'letterPrefixCount', 'digitsOnly'] : ['partialStart'];
+        return Object.keys(formSnapshot).every((key) => unused.includes(key) || formSnapshot[key] === draft[key]);
       }
 
       applyDefaultSelection();
@@ -2179,7 +2183,8 @@
           const others = currentList.filter((item) => String(item.id) !== editingId);
           const { errors, rule } = validateFeatureFilterDraft(draft, headers, others);
           if (errors.length) {
-            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'), { onConfirm: null }));
+            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'),
+              { onConfirm: null, logMessage: FEATURE_FILTER_INVALID_LOG }));
             return;
           }
           nextList = editingId

@@ -796,6 +796,7 @@
 ### B250（P3 · 已知问题）网银账单「特征值管理」等弹窗的校验提示含用户输入的样例，经 `createAlertDialog` 默认写进活动日志
 
 - **来源**：v3.2.28 `feat/refund-feature-value-match` Codex 第 3 轮审查（P2，针对退款回填「匹配特征值管理」，本次已改为只记固定文案）。同样的写法在 `src/renderer/dialogs/configuration.js` 既有：特征值校验（约 1747 行起拼入「输入特征值「X」…」）经约 2073 行 `createAlertDialog(errors…)` 提示，`createAlertDialog` 未传 `logMessage` 时把界面文案原样写入 error 日志；同文件其余 `errors.join` 提示（约 4913、6462、6956、7182 行）待逐个核对是否含用户输入。不是本次引入
+- **进展**：2026-12-22 `feat/feature-value-partial` 已把「特征值管理」的校验提示改为只记固定文案并补日志用例；其余 `errors.join` 提示仍待逐个核对
 - **影响**：用户在样例里粘贴真实交易参考号、卡号时，即使校验失败、最终取消保存，样例也已写进 `logs/{YYYY-MM}/{MM-DD}/error.log`
 - **关闭条件**：逐个核对 `configuration.js` 等处含用户输入的提示，改为传固定 `logMessage`（`createAlertDialog` 已支持）；补日志内容用例
 - **目标版本**：未定

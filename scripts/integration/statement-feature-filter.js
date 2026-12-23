@@ -14,7 +14,8 @@
 //   ⑦ BillDate 取该值时，所选特征值源列里的“合计”标签仍按合计行跳过，合计金额不作为交易导出（资金红线回归）
 //   ⑧ v3.2.22 新增分隔符 - _ $：保存 → 读回保留键名 → 生成按所选分隔符取值 → 回读导出明细
 //   ⑨ v3.2.35 部分值（从左往右第 N 位取到末尾）：保存 → 读回带起始位 → 直接映射、逻辑取值候补、拆分映射按位截取；
-//      不足 N 位留空并提示（逻辑取值取下一个候补）；回读导出明细；模板包导出再导入一致，起始位无效的包被拒；其他特征值不带起始位
+//      不足 N 位留空并提示（逻辑取值取下一个候补）；回读导出明细；其他特征值不带起始位；
+//      模板包经真实的 template:import-bundle 处理器导入：特征值与生成结果一致，起始位无效的模板跳过、不改动同名模板，其余照常导入
 //   UI 由 renderer lifecycle 覆盖；本脚本验证数据与文件在整条链路上的结果。
 //
 // 用法：node scripts/integration/statement-feature-filter.js
@@ -140,7 +141,8 @@ const CONSTANTS = loadMainConstants([
   'BILL_SPLIT_ROW_FILTER_MAPPING_FIELD', 'BILL_SPLIT_ROW_FILTER_ENABLED_OPTION',
   'PREPROCESS_ROW_FILTER_MAPPING_FIELD', 'PREPROCESS_ROW_FILTER_ENABLED_OPTION', 'DUPLICATE_ROW_FILTER_MAPPING_FIELD',
   'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION', 'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION', 'BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD', 'BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION', 'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
-  'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION', 'BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION', 'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS'
+  'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION', 'BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION', 'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS',
+  'TEMPLATE_DATE_FORMAT_LABELS'
 ]);
 const FEATURE = CONSTANTS.FEATURE_FILTER_MAPPING_FIELD;
 
@@ -209,7 +211,10 @@ function createMain(database, constantOverrides = {}) {
     // v3.2.16 同轮合入的「原始账单仅有币种无账户号」：校验、生成配置与模板包版本会引用
     'validateCurrencyBigAccountConfiguration',
     'buildCurrencyBigAccountMappingConfig',
-    'isCurrencyOnlyMerchantMapping'
+    'isCurrencyOnlyMerchantMapping',
+    // 导入处理器（loadBundleImporter）用到的 main.js 函数
+    'collectReferencedFeatureFilterIds', 'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes', 'findConflictingTemplateByHeaders',
+    'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig', 'buildCompatibleBigAccounts', 'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'extractFixedMappingValue'
   ], {
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
@@ -263,6 +268,50 @@ function createMain(database, constantOverrides = {}) {
     formatBalanceGapLine: () => '',
     normalizeBundleAccountMappings: () => []
   });
+}
+
+// main.js 中真实的 template:import-bundle 处理器：库、规整与校验用真实实现；文件对话框、模板库文件、渠道还原与活动日志用桩
+function loadBundleImporter(database, main, bundlePath) {
+  const start = MAIN_SOURCE.indexOf("  trackedIpcHandle('template:import-bundle'");
+  const end = MAIN_SOURCE.indexOf("  ipcMain.handle('template:get-amount-split-rules'", start);
+  if (start < 0 || end <= start) throw new Error('main.js 片段边界缺失：template:import-bundle');
+  const activity = [];
+  let contract = null;
+  const toErrorResult = (options) => ({ status: 'error', message: options.message, cause: options.originalError && options.originalError.message });
+  const scope = {
+    ...CONSTANTS,
+    ...TEMPLATE_TYPE_DEPS,
+    ...main,
+    createBundleSharedLocationPlan: require('../../src/main-process/template-bundle-shared-locations').createBundleSharedLocationPlan,
+    database,
+    normalizeCell,
+    normalizeFeatureFilterList,
+    FileValidationError,
+    trackedIpcHandle: (_channel, _moduleKey, _functionKey, handler) => { contract = handler; },
+    getEnumConfig: () => ({ filePath: 'COMMON枚举.xlsx' }),
+    loadEnumValues: () => ENUM_VALUES.slice(),
+    createErrorResult: toErrorResult,
+    createPreflightErrorResult: toErrorResult,
+    syncTemplateLibraryFile: () => {},
+    clearLastErrorReport: () => {},
+    appendActivityLogEntry: (entry) => activity.push(entry),
+    showImportOpenDialog: async () => ({ canceled: false, filePaths: [bundlePath] }),
+    createPreviewSourceFreshnessGuard: () => () => {},
+    dialog: { showMessageBox: async () => ({ response: 1 }) },
+    mainWindow: null,
+    ensureStorageRoot: () => '',
+    restoreBundleFollowUpRounds: () => ({ channelRestore: { assignments: [], channels: [] }, restoreResult: { channelCount: 0, conflictCount: 0 } })
+  };
+  Function(...Object.keys(scope), MAIN_SOURCE.slice(start, end))(...Object.values(scope));
+  return {
+    activity,
+    async run() {
+      const prepared = await contract.prepare();
+      if (!prepared.proceed) return prepared.result;
+      prepared.beforeStart();
+      return contract.execute(null, prepared, { fileEvidence: { filePlan: prepared.filePlan } });
+    }
+  };
 }
 
 // overrides 的值：字符串为映射值；{ feature: id } 表示选「字段筛选特征值」并选该特征值（id 为 '' 表示未选）。
@@ -744,7 +793,7 @@ function verifyNewSeparators(dir, { database, main }) {
 }
 
 // ⑨ v3.2.35 部分值：直接映射、逻辑取值候补、拆分映射、模板包
-function verifyPartialValue(dir, { database, main }) {
+async function verifyPartialValue(dir, { database, main }) {
   const LOGIC = CONSTANTS.LOGIC_VALUE_MAPPING_FIELD;
   const template = database.upsertTemplate({ name: 'BANKG-部分值', sourceFileName: 'g.xlsx', headers: HEADERS });
   const saved = saveFeatureFilters(main, database, template.id, [
@@ -787,25 +836,34 @@ function verifyPartialValue(dir, { database, main }) {
   const exported = readSheet(outputPath);
   assertEq(exported.rows.map((row) => [row[exported.header.indexOf('Remark')], row[exported.header.indexOf('Reference')]]), expected, '⑨ 回读导出明细');
 
-  // 模板包：导出 → 读包 → 按包内容规整后一致；手改起始位的包，该模板被拒
+  // 模板包：导出 → 经正式处理器导入新库。包里另有起始位缺失的一条（目标库已有同名模板）与排在它后面的一条正常模板
   const entry = database.listTemplateBundleEntries().find((item) => item.name === template.name);
   const bundlePath = path.join(dir, 'bundle-g.json');
-  fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
-  const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
-  assertEq(normalizeFeatureFilterList(readEntry.featureFilters), saved, '⑨ 模板包导出再导入：特征值一致');
+  fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [
+    entry,
+    { ...entry, templateKey: 'partial-broken', name: 'BANKG-起始位缺失', headers: [...HEADERS, '备注'], featureFilters: entry.featureFilters.map((item) => (item.id === '1' ? { ...item, partialStart: null } : item)) },
+    { ...entry, templateKey: 'partial-after', name: 'BANKG-排在后面', headers: [...HEADERS, '其他列'] }
+  ] }), 'utf8');
   const target = openDatabase(path.join(dir, 'import-g.sqlite'));
   const targetMain = createMain(target);
-  const imported = target.upsertTemplate({ templateKey: readEntry.templateKey, name: readEntry.name, sourceFileName: readEntry.sourceFileName, headers: readEntry.headers });
-  const validated = targetMain.validateTemplateConfiguration({
-    template: imported,
-    mappings: targetMain.normalizeMappingRows({ template: imported, mappings: readEntry.mappings, enumValues: ENUM_VALUES }),
-    enumValues: ENUM_VALUES,
-    featureFilters: normalizeFeatureFilterList(readEntry.featureFilters)
-  });
-  target.saveMappings(imported.id, validated.mappings, [], [], undefined, [], { preserveOwn: false, featureFilters: normalizeFeatureFilterList(readEntry.featureFilters) });
-  assertEq(pickColumns(generate(targetMain, target, imported.id, sourcePath), ['Remark', 'Reference']), [...expected, ['', 'ACC1']], '⑨ 导入新库后生成结果一致');
-  assertThrows(() => normalizeFeatureFilterList(readEntry.featureFilters.map((item) => (item.id === '1' ? { ...item, partialStart: null } : item))),
-    /特征值「尾号」：请填写选取的起始位/, '⑨ 包内缺少起始位：该模板不导入');
+  const kept = target.upsertTemplate({ templateKey: 'partial-broken', name: 'BANKG-起始位缺失', sourceFileName: 'kept.xlsx', headers: [...HEADERS, '备注'] });
+  saveFeatureFilters(targetMain, target, kept.id, [{ name: '原有流水号', ...SERIAL_RULE }]);
+  const keptMappings = targetMain.validateTemplateConfiguration({
+    template: kept, mappings: mappingsFor({ Reference: '附言' }), enumValues: ENUM_VALUES, featureFilters: target.getTemplate(kept.id).featureFilters
+  }).mappings;
+  target.saveMappings(kept.id, keptMappings, [], [], undefined, null, {});
+  const readKept = () => ({ template: target.getTemplate(kept.id), mappings: target.getTemplateMappings(kept.id) });
+  const keptBefore = readKept();
+  const importer = loadBundleImporter(target, targetMain, bundlePath);
+  assertEq(await importer.run(), { status: 'success', message: '模板文件导入成功：新增2，更新0，跳过1' }, '⑨ 正式导入：只跳过起始位缺失的模板');
+  const imported = target.getTemplateByKey(entry.templateKey);
+  assertEq(imported && target.getTemplate(imported.id).featureFilters, saved, '⑨ 导入后特征值一致（起始位仍为数值）');
+  assertEq(imported && pickColumns(generate(targetMain, target, imported.id, sourcePath), ['Remark', 'Reference']), [...expected, ['', 'ACC1']], '⑨ 导入新库后生成结果一致');
+  const after = target.getTemplateByKey('partial-after');
+  assertEq(after && target.getTemplate(after.id).featureFilters, saved, '⑨ 排在后面的正常模板照常导入');
+  assertEq(readKept(), keptBefore, '⑨ 跳过的模板：目标库同名模板的表头、特征值与映射不变');
+  assertEq(importer.activity.filter((item) => item.message === '模板包导入时跳过模板').map((item) => item.details),
+    [['模板名：BANKG-起始位缺失', '原因：特征值「尾号」：请填写选取的起始位']], '⑨ 跳过原因写进活动日志');
 
   // 拆分/合并「不复用」：拆分映射选用部分值
   const split = database.upsertTemplate({ name: 'BANKH-部分值拆分', sourceFileName: 'h.xlsx', headers: HEADERS });
@@ -846,7 +904,7 @@ async function run() {
     verifyBillSplitNotReuse(dir, context);
     verifySummaryRowWithFeatureBillDate(dir, context);
     verifyNewSeparators(dir, context);
-    verifyPartialValue(dir, context);
+    await verifyPartialValue(dir, context);
   } finally {
     openedDatabases.splice(0).forEach((database) => {
       try { database.close(); } catch (error) { console.error('关闭测试主库失败', error); }

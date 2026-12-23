@@ -2113,7 +2113,7 @@
     }
 
     // v3.2.28「匹配特征值管理」：结构同网银账单「特征值管理」（configuration.js createFeatureFilterManagerDialog）；
-    //   分隔符多「取筛选字段的部分值作为特征值」——选中后分隔符下方出现起始位行，隐藏三项条件（D3）。【保存】与确认删除即落库。
+    //   分隔符选「取筛选字段的部分值作为特征值」后，下方出现起始位行，隐藏三项条件（D3；v3.2.35 起网银账单也有这一项）。【保存】与确认删除即落库。
     function createRefundFeatureValueManagerDialog(options) {
       const { getConfig } = options;
       const overlay = createOverlay();
@@ -2315,9 +2315,11 @@
         showForm(currentList[0]);
       }
 
+      // 只比较当前分隔符用得到的控件，切换分隔符后已隐藏的输入不算改动（同网银账单，v3.2.35）
       function isDraftUnchanged(draft) {
         if (!formSnapshot) return false;
-        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+        const unused = draft.separator === REFUND_FEATURE_PARTIAL_SEPARATOR ? ['length', 'letterPrefixCount', 'digitsOnly'] : ['partialStart'];
+        return Object.keys(formSnapshot).every((key) => unused.includes(key) || formSnapshot[key] === draft[key]);
       }
 
       // 写库失败后以重读到的库中列表为准：正在修改的特征值已不在库中时回到默认选中，否则只刷新下拉、保留设置区草稿；
@@ -2416,6 +2418,8 @@
             message: `确定删除特征值「${escapeHtml(targetName)}」？`,
             confirmText: '确定删除',
             cancelText: '取消',
+            // 删除已落库但回包失败、重读后已没有特征值：取消确认框即回到新增，光标不留在【删除】
+            onCancel: () => { if (isAddingFirst()) nameInput.focus(); },
             onConfirm: async () => {
               if (writeBlocked) {
                 alertOn(confirmation, REFUND_FEATURE_UNCERTAIN_MESSAGE);
