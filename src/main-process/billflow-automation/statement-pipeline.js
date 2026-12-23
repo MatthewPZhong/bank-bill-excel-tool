@@ -1054,6 +1054,7 @@ function createStatementPipeline({
           outputJournal: journal,
           outputRoot,
           splitByChannel,
+          batchStartDate: request.startDate,
           batchEndDate: request.endDate,
           onSingleDateFiltered: ({ droppedRowCount, templateIds, lines }) => {
             auditNotes.push(`旧日期明细已自动去除：${droppedRowCount} 行，模板编号：${templateIds}`);

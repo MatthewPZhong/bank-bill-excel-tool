@@ -220,7 +220,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
   // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope。
   //   处理后一行不剩的生成组：界面导入拒绝；Billflow（有 batchEndDate）只要别的组还有交易就照常继续，
   //   emptiedFileIndexes 给出这些组的文件，由调用方按无交易处理
-  function plan(entries, keptEntries, { batchEndDate = '' } = {}) {
+  function plan(entries, keptEntries, { batchStartDate = '', batchEndDate = '' } = {}) {
     if (!hasPendingBill(entries)) return null;
     const repository = getRepository();
     // 同一渠道的账单一起生成：没有参与本批的子模板，它的记录也要一起判断
@@ -237,6 +237,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
       records: repository.listByTemplates(templateIds),
       siblingTemplateIds,
       hasBalance: createBalanceLookup(),
+      batchStartDate,
       batchEndDate
     });
     const nextEntries = applyPendingBillPlan(keptEntries, result);

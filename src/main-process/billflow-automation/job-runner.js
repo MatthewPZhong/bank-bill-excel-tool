@@ -384,7 +384,7 @@ function createJobRunner({
             .forEach((note) => {
               // 没有人确认就去掉的交易必须留有记录，写不进就不交付（由管线整体还原余额）
               if (log.append({ ...context, level: 'info', event: '处理说明', details: [note] }) === false) {
-                throw new AutomationTaskError('SINGLE_DATE_LOG_FAILED', '去除旧日期明细或「存在Pending账单」的处理记录写不进自动化日志，没有交付；请检查日志能否写入后重新投递');
+                throw new AutomationTaskError('SINGLE_DATE_LOG_FAILED', `${note.startsWith('存在Pending账单') ? '「存在Pending账单」的处理记录' : '去除旧日期明细的记录'}写不进自动化日志，没有交付；请检查日志能否写入后重新投递`);
               }
             });
           delivered = exchangeIo.writeOutputs(root, folderName, outputs);

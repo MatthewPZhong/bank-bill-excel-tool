@@ -89,12 +89,22 @@ function amountOf(value) {
   return Number.isFinite(number) ? number : text;
 }
 
-function sameAmount(left, right) {
-  const a = amountOf(left);
-  const b = amountOf(right);
-  // 按明细输出支持的 12 位小数比较，不留容差
-  return typeof a === 'number' && typeof b === 'number' ? Number(a.toFixed(12)) === Number(b.toFixed(12)) : a === b;
+// 按明细输出支持的 12 位小数取值，不经浮点（有效数字超过 15 位的金额转成数字会丢掉末位）
+function exactAmountOf(value) {
+  const text = normalizeCell(value).replace(/,/g, '');
+  if (text === '') return '0';
+  const matched = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(text);
+  if (!matched) {
+    const number = Number(text);
+    return Number.isFinite(number) && Math.abs(number) < 1e21 ? exactAmountOf(number.toFixed(12)) : text;
+  }
+  const fraction = (matched[3] || '').padEnd(13, '0');
+  const scaled = BigInt(matched[2] + fraction.slice(0, 12)) + BigInt(fraction[12] >= '5' ? 1 : 0);
+  return String(matched[1] === '-' ? -scaled : scaled);
 }
+
+// 不留容差
+const sameAmount = (left, right) => exactAmountOf(left) === exactAmountOf(right);
 
 // 一行里收支金额的合计（记录列表展示用；拆分出的多行相加）
 function sumAmounts(rows, field) {
@@ -152,8 +162,8 @@ function ruleLabels(keys) {
   return keys.map((key) => `「${(PENDING_BILL_RULE_GROUPS.find((group) => group.key === key) || {}).label || key}」`).join('、');
 }
 
-// 一个文件里会写进明细的源行（items），带判定结果与各输出行；emptyItems 为没有发生额、不进明细，但状态要参与比对的行：
-//   变成终态的（渠道取消后把金额改成 0），以及命中多类规则的
+// 一个文件里会写进明细的源行（items），带判定结果与各输出行；emptyItems 为没有发生额、不进明细，但状态或金额要参与比对的行：
+//   变成终态的（渠道取消后把金额改成 0）、仍为过渡态的，以及命中多类规则的
 function collectFileItems(entry) {
   const detailRows = entry && entry.detailRows;
   if (!Array.isArray(detailRows)) return { items: [], emptyItems: [] };
@@ -188,7 +198,7 @@ function collectFileItems(entry) {
   });
   const listed = new Set(items.map((item) => item.sourceRowNumber));
   const emptyItems = Array.from(extras)
-    .filter(([sourceRowNumber, { mark }]) => mark && (FINAL_STATES.has(mark.state) || mark.matched.length > 1) && !listed.has(sourceRowNumber))
+    .filter(([sourceRowNumber, { mark }]) => mark && mark.matched.length > 0 && !listed.has(sourceRowNumber))
     .map(([sourceRowNumber, { mark, firstIndex }]) => {
       const row = rowToObject(header, detailRows[firstIndex]);
       return {
@@ -228,10 +238,11 @@ function createRefusals() {
 }
 
 const REFUSAL_TEXT = Object.freeze({
-  incomplete: '过渡态或终态的账单缺少账单日期、账户号，或收支同时有值',
+  incomplete: '过渡态或终态的账单缺少账单日期、账户号或币种，或收支同时有值',
   emptyIdentity: '识别字段的值为空，请改用需要拼接字段或其他字段',
   unverifiedIdentity: '识别字段的值是公式、错误值，或超出可精确读取的位数，无法核对原值，请把该列改成文本后重新导出账单',
   unverifiedAccount: '账户号、币种或账单日期读出来与原文不同，或无法核对原文（如 00123 读成 123），无法认定是哪一笔，请把这些列改成文本后重新导出账单',
+  ambiguousRecord: '识别字段的值对应到多笔账单，拆分出的账户或币种又与它们不完全相同，无法认定是哪一笔，请改用需要拼接字段或其他字段',
   duplicateIdentity: '识别字段的值在同一文件内重复，请改用需要拼接字段或其他字段',
   finalConflict: '同一笔账单在几份文件里的终态不同，请只导入最新下载的账单',
   amountConflict: '识别字段的值相同的账单在几份文件里的收支金额不同，请只导入最新下载的账单；确实不是同一笔时改用需要拼接字段或其他字段',
@@ -243,9 +254,9 @@ const REFUSAL_TEXT = Object.freeze({
 // records：参与生成组的全部模板的已有记录（见 statement-pending-bill-repository.js）。
 // siblingTemplateIds：scope → 同一渠道的子模板编号，没有参与本批的也按同一套规则判断它们的记录。
 // hasBalance({ bankName, merchantId, currency, billDate })：余额管理里已有当天余额（自动结转不算）。
-// batchEndDate：Billflow 任务结束日；界面导入不传，取本批最晚的账单日期。
+// batchStartDate、batchEndDate：Billflow 任务的起止日；界面导入不传，按本批账单的最早、最晚日期。
 function planPendingBills({
-  entries, keptEntries = entries, records = [], siblingTemplateIds = new Map(), hasBalance, batchEndDate = '', createUid = randomUUID
+  entries, keptEntries = entries, records = [], siblingTemplateIds = new Map(), hasBalance, batchStartDate = '', batchEndDate = '', createUid = randomUUID
 }) {
   const list = Array.isArray(entries) ? entries : [];
   const plan = {
@@ -279,7 +290,7 @@ function planPendingBills({
   scopes.forEach((fileIndexes, scope) => {
     if (!fileIndexes.some((fileIndex) => pendingInfoOf(list[fileIndex]))) return;
     const files = fileIndexes.map((fileIndex) => buildFile({ list, keptEntries, fileIndex }));
-    const input = { files, recordsByTemplate, siblings: siblingTemplateIds.get(scope) || [], hasBalance, batchEndDate, createUid };
+    const input = { files, recordsByTemplate, siblings: siblingTemplateIds.get(scope) || [], hasBalance, batchStartDate, batchEndDate, createUid };
     let outcome = planScope(input);
     // Billflow：去掉旧日期后什么都不剩时保留文件里最晚的一天，避免把“没有新交易”判成明细为空（spec §5）
     if (batchEndDate && outcome.refusals.isEmpty() && !outcome.keptRowCount && !outcome.appended.length
@@ -335,13 +346,13 @@ function buildFile({ list, keptEntries, fileIndex }) {
 
 const daysOf = (item) => item.outputs.map((output) => dayKeyOf(output.accountKey, output.billDate));
 
-function planScope({ files, recordsByTemplate, siblings, hasBalance, batchEndDate, createUid, oldBefore = '' }) {
+function planScope({ files, recordsByTemplate, siblings, hasBalance, batchStartDate, batchEndDate, createUid, oldBefore = '' }) {
   // 账号、日期读不准的行不作为“最晚一天”与旧日期的依据，状态照常判断（见 planTemplate）
   const dates = files.flatMap((file) => file.items
     .filter((item) => !item.unverified)
     .flatMap((item) => item.outputs.map((output) => output.billDate)));
   const fileLatest = dates.reduce((max, date) => (date > max ? date : max), '');
-  const batchMin = dates.reduce((min, date) => (min === '' || date < min ? date : min), '');
+  const batchMin = dates.reduce((min, date) => (min === '' || date < min ? date : min), batchStartDate);
   const batchLatest = batchEndDate || fileLatest;
   // 早于它的日期才可能是“做过的旧日期”
   const oldLimit = oldBefore || batchLatest;
@@ -396,8 +407,10 @@ function planScope({ files, recordsByTemplate, siblings, hasBalance, batchEndDat
     templates.get(file.templateId).push(file);
   });
   // 没有参与本批的子模板没有文件；它带上的行写进本批的文件
-  siblings.map(Number).filter((templateId) => templateId && !templates.has(templateId)).forEach((templateId) => templates.set(templateId, []));
   const homeFiles = files.filter((file) => file.info);
+  const disabledTemplateIds = new Set(files.filter((file) => !file.info).map((file) => file.templateId));
+  siblings.map(Number).filter((templateId) => templateId && !templates.has(templateId) && !disabledTemplateIds.has(templateId))
+    .forEach((templateId) => templates.set(templateId, []));
 
   // ===== 重新生成的日期：先假定留下的行所在的日期都会重新生成，算完后去掉实际没有明细写出的日期再算，直到不再变化 =====
   //   （日期只减不增：去掉一天只会让记录改按“已在此前出账”处理，不会多输出行）
@@ -417,6 +430,9 @@ function planScope({ files, recordsByTemplate, siblings, hasBalance, batchEndDat
     planned.forEach(replayReversedRecords);
     planned.forEach(voidRedoneRecords);
     if (!outcome.refusals.isEmpty()) return { ...outcome, keptRowCount: 0 };
+    // 已取消勾选、但有文件参与本批的子模板：文件里的行原样输出，无法判断它已冲销的那一笔是否重复
+    const disabled = Array.from(disabledTemplateIds).flatMap((templateId) => recordsByTemplate.get(templateId) || [])
+      .filter((record) => findReplayDays([{ homeFiles, records: [record], context }]).size);
     const removed = new Set(outcome.dropped.map((row) => itemKeyOf(row.fileIndex, row.sourceRowNumber)));
     const written = new Set();
     let keptRowCount = 0;
@@ -427,22 +443,33 @@ function planScope({ files, recordsByTemplate, siblings, hasBalance, batchEndDat
     }));
     const next = new Set(Array.from(liveDays).filter((day) => written.has(day)));
     if (next.size === liveDays.size) {
-      describeBatch({ planned, outcome, context, daysByFile: new Map(files.map((file) => [file.fileIndex, new Set(file.items
+      describeBatch({ planned, outcome, context, bankName: homeFiles[0].bankName, daysByFile: new Map(files.map((file) => [file.fileIndex, new Set(file.items
         .filter((item) => item.kept && !removed.has(itemKeyOf(file.fileIndex, item.sourceRowNumber))).flatMap(daysOf))])) });
+      if (disabled.length) throwDisabledTemplates(disabled);
       return { ...outcome, keptRowCount };
     }
     liveDays = next;
   }
 }
 
+function throwDisabledTemplates(records) {
+  const linesOf = (describe) => Array.from(new Set(records.map((record) => `${describe(record)}，账单日期 ${record.billDate}，冲销日 ${record.reversalDate}`)))
+    .slice(0, REFUSAL_ROW_LIMIT);
+  throw Object.assign(new FileValidationError(
+    'PENDING_BILL_TEMPLATE_DISABLED',
+    '同一渠道里有子模板已取消勾选「存在Pending账单」，而本次要重新生成的日期里有它已生成反向明细的账单，无法判断是否重复计入，未生成账单。请重新勾选后再导入',
+    { detailLines: linesOf((record) => `子模板「${record.templateName || record.templateId}」`) }
+  ), { persistedDetailLines: linesOf((record) => `模板编号 ${record.templateId}`) });
+}
+
 // 本批重做了哪些笔的哪一部分（decided），以及哪些文件须一起覆盖（related）。daysByFile：各文件写出明细的 账户 + 日期
-function describeBatch({ planned, outcome, context, daysByFile }) {
+function describeBatch({ planned, outcome, context, bankName, daysByFile }) {
   const decided = new Set();
   const decide = (record) => {
     // 改成不计入（取消、作废）的，之前写出的一律不再取
     const withdrawn = !record.billed && !record.reversalDate;
     const add = (rows, kind, billDate) => rows.forEach((row) => {
-      if (withdrawn || context.isRewritten(...accountOfRow(row), billDate)) decided.add(tokenOf(uidOf(record), kind, ...accountOfRow(row)));
+      if (withdrawn || context.isRewritten(...accountOfRow(row), billDate) || context.isRedone(bankName, ...accountOfRow(row), billDate)) decided.add(tokenOf(uidOf(record), kind, ...accountOfRow(row)));
     });
     add(record.outputRows, 'original', record.billDate);
     if (record.reversalDate) add(record.reversalRows, 'reversal', record.reversalDate);
@@ -451,13 +478,22 @@ function describeBatch({ planned, outcome, context, daysByFile }) {
   planned.forEach(({ records }) => records.filter((record) => record.billed).forEach(decide));
   outcome.mutations.forEach(decide);
   outcome.decided = Array.from(decided);
-  // 存下的原账单 / 反向明细只写进其中一份文件：与含这一笔、以及写同一账户同一天的其他文件须一起覆盖
+  // 有已计入记录的那一天由几份文件一起写出，或存下的原账单 / 反向明细只写进其中一份：须一起覆盖。
+  //   只覆盖一份时，那天会按只剩这一份重做，另一份里的这一笔会被当成已不在账单里而作废
+  const relate = (fileIndex, others) => others.forEach((other) => outcome.related.push([fileIndex, other]));
+  const filesOn = (row, billDate) => {
+    const day = dayKeyOf(accountKeyOf(...accountOfRow(row)), billDate);
+    return Array.from(daysByFile).filter(([, days]) => days.has(day)).map(([fileIndex]) => fileIndex);
+  };
+  planned.flatMap(({ records }) => records.filter((record) => !outcome.mutations.has(recordKeyOf(record)))).concat(...outcome.mutations.values())
+    .filter((record) => record.billed)
+    .forEach((record) => record.outputRows.forEach((row) => {
+      const [first, ...others] = filesOn(row, record.billDate);
+      relate(first, others);
+    }));
   outcome.appended.forEach(({ fileIndex, rows, observedFiles }) => {
-    observedFiles.forEach((other) => outcome.related.push([fileIndex, other]));
-    rows.forEach((row) => {
-      const day = dayKeyOf(accountKeyOf(...accountOfRow(row)), normalizeCell(row.BillDate));
-      daysByFile.forEach((days, other) => { if (days.has(day)) outcome.related.push([fileIndex, other]); });
-    });
+    relate(fileIndex, observedFiles);
+    rows.forEach((row) => relate(fileIndex, filesOn(row, normalizeCell(row.BillDate))));
   });
 }
 
@@ -465,6 +501,8 @@ function createDayContext({ keptDays, liveDays, presentAccounts, isDone, batchMi
   const inRange = (billDate) => Boolean(billDate) && (billDate === batchLatest || (batchMin !== '' && billDate >= batchMin && billDate <= batchLatest));
   const isWritten = (merchantId, currency, billDate) => liveDays.has(dayKeyOf(accountKeyOf(merchantId, currency), billDate));
   const isPresent = (merchantId, currency) => presentAccounts.has(accountKeyOf(merchantId, currency));
+  // Billflow：任务范围内没有余额的日期，是没有做成或重投时已撤回的，账里什么都没有，与账户在不在这次的文件里无关
+  const isWithdrawn = (bankName, merchantId, currency, billDate) => Boolean(batchEndDate) && inRange(billDate) && !isDone(bankName, merchantId, currency, billDate);
   return {
     batchLatest,
     batchEndDate,
@@ -477,15 +515,16 @@ function createDayContext({ keptDays, liveDays, presentAccounts, isDone, batchMi
     // 那天的明细由本批写出（含只由存下的原账单 / 反向明细写出的）
     isRewritten: (merchantId, currency, billDate) => isWritten(merchantId, currency, billDate)
       || outcome.appendedDays.has(dayKeyOf(accountKeyOf(merchantId, currency), billDate)),
-    // 那天整天重做：有明细写出，或要带上存下的原账单 / 反向明细；或还没有余额，而文件里有那天的明细（取消的一笔去掉后可能一行不剩），或 Billflow 重投时已撤回上次写入的余额。
+    // 那天整天重做：有明细写出，或要带上存下的原账单 / 反向明细；或还没有余额，而文件里有那天的明细（取消的一笔去掉后可能一行不剩）；或 Billflow 重投已撤回。
     //   界面导入时余额不在、文件里又没有那天的明细，可能是人工删除的，不算重做
     isRedone: (bankName, merchantId, currency, billDate) => isWritten(merchantId, currency, billDate)
       || outcome.replayDays.has(dayKeyOf(accountKeyOf(merchantId, currency), billDate))
-      || (!isDone(bankName, merchantId, currency, billDate) && (keptDays.has(dayKeyOf(accountKeyOf(merchantId, currency), billDate))
-        || (Boolean(batchEndDate) && isPresent(merchantId, currency) && inRange(billDate)))),
+      || (keptDays.has(dayKeyOf(accountKeyOf(merchantId, currency), billDate)) && !isDone(bankName, merchantId, currency, billDate))
+      || isWithdrawn(bankName, merchantId, currency, billDate),
     // 那天会重新生成：有明细写出；或在本批日期范围内、还没有余额（之前没有做成，或已被撤回）
     isLive: (bankName, merchantId, currency, billDate) => isWritten(merchantId, currency, billDate)
       || (isPresent(merchantId, currency) && inRange(billDate) && !isDone(bankName, merchantId, currency, billDate))
+      || isWithdrawn(bankName, merchantId, currency, billDate)
   };
 }
 
@@ -509,8 +548,8 @@ function resolveTemplate({ templateId, files, homeFiles, records, outcome, conte
       return;
     }
     const identityKey = buildPendingBillIdentityKey(mark.parts);
-    if (!item.empty && (item.untouchable || !item.outputs.length)) {
-      // 缺账户就不知道是哪个账户的记录：识别值与已有记录相同的一律拒绝
+    if (!item.empty && (item.untouchable || !item.outputs.length || item.outputs.some((output) => !output.currency))) {
+      // 缺账户或币种就不知道是哪一条记录：识别值与已有记录相同的一律拒绝
       if (tracked || (identityKey && records.some((record) => record.identityKey === identityKey && record.resolution !== RESOLUTIONS.void))) {
         refusals.add(file, item.sourceRowNumber, REFUSAL_TEXT.incomplete);
       }
@@ -527,6 +566,7 @@ function resolveTemplate({ templateId, files, homeFiles, records, outcome, conte
     group.observations.push({ file, item, mark });
     if (tracked) group.tracked = true;
   }));
+  mergeSplitGroups(groups, records, refusals);
 
   const resolutions = new Map();
   const resolvedItems = new Set();
@@ -553,6 +593,46 @@ function resolveTemplate({ templateId, files, homeFiles, records, outcome, conte
   return { groups, resolutions };
 }
 
+// 拆成多个账户 / 币种的一笔按第一行的账户与币种归组。第一行归零后不再输出，归组会落到剩下的那一行上，对不上原来的记录或同批另一份文件里的同一笔：
+//   识别值相同、又有相同的账户与币种时并到一起，由后面的比对拦下。同一文件里的两行本来就是两笔，不合并
+function mergeSplitGroups(groups, records, refusals) {
+  const byIdentity = new Map();
+  const bucketOf = (identityKey) => {
+    if (!byIdentity.has(identityKey)) byIdentity.set(identityKey, { keys: [], records: [] });
+    return byIdentity.get(identityKey);
+  };
+  groups.forEach((group) => bucketOf(group.identityKey).keys.push(group.key));
+  records.filter((record) => record.resolution !== RESOLUTIONS.void && byIdentity.has(record.identityKey))
+    .forEach((record) => bucketOf(record.identityKey).records.push(record));
+  byIdentity.forEach(({ keys, records: recorded }) => {
+    if (keys.length + recorded.length < 2) return;
+    const recordOf = (key) => recorded.find((record) => recordKeyOf(record) === key);
+    keys.filter((key) => !recordOf(key)).forEach((key) => {
+      const group = groups.get(key);
+      const accounts = new Set(group.observations.flatMap(({ item }) => item.outputs.map((output) => output.accountKey)));
+      const files = new Set(group.observations.map(({ file }) => file));
+      const hosts = Array.from(new Set(keys.concat(recorded.map(recordKeyOf)))).filter((other) => {
+        if (other === key || !(groups.has(other) || recordOf(other))) return false;
+        const { observations = [] } = groups.get(other) || {};
+        if (observations.some(({ file }) => files.has(file))) return false;
+        const record = recordOf(other);
+        return observations.some(({ item }) => item.outputs.some((output) => accounts.has(output.accountKey)))
+          || Boolean(record && record.outputRows.some((row) => accounts.has(accountKeyOf(...accountOfRow(row)))));
+      });
+      if (!hosts.length) return;
+      if (hosts.length > 1) {
+        if (group.tracked || recorded.length) group.observations.forEach(({ file, item }) => refusals.add(file, item.sourceRowNumber, REFUSAL_TEXT.ambiguousRecord));
+        return;
+      }
+      const [hostKey] = hosts;
+      const { merchantId, currency } = groups.get(hostKey) || recordOf(hostKey);
+      const { observations = [], tracked = false } = groups.get(hostKey) || {};
+      groups.delete(key);
+      groups.set(hostKey, { ...group, key: hostKey, merchantId, currency, observations: observations.concat(group.observations), tracked: tracked || group.tracked });
+    });
+  });
+}
+
 // 账单日整天重做、文件里没有这一笔（或金额已是 0）：那天的明细已不含它，记录作废
 function voidRedoneRecords({ homeFiles, records, resolved: { groups, resolutions }, outcome, context }) {
   const { bankName } = homeFiles[0];
@@ -562,10 +642,10 @@ function voidRedoneRecords({ homeFiles, records, resolved: { groups, resolutions
     const resolution = resolutions.get(key);
     if (resolution && !resolution.current.item.empty) return;
     const { merchantId, currency, billDate } = record;
-    // 各账户那天都不再有这一笔：有明细写出，或余额已撤回（Billflow 换内容重投时，上次写入的余额已撤回）
-    const isRewritten = (row) => context.isRewritten(...accountOfRow(row), billDate);
-    const goneRows = record.outputRows.filter((row) => isRewritten(row) || !context.isDone(bankName, ...accountOfRow(row), billDate));
-    const redone = record.outputRows.some(isRewritten) || (Boolean(context.batchEndDate) && context.inRange(billDate));
+    // 各账户那天都不再有这一笔：那天整天重做，或余额已不在
+    const isRedone = (row) => context.isRedone(bankName, ...accountOfRow(row), billDate) || context.isRewritten(...accountOfRow(row), billDate);
+    const goneRows = record.outputRows.filter((row) => isRedone(row) || !context.isDone(bankName, ...accountOfRow(row), billDate));
+    const redone = record.outputRows.some(isRedone);
     if (redone && goneRows.length && goneRows.length < record.outputRows.length) {
       // 一行拆成多个账户 / 币种，只有一部分账户那天重新生成：另一部分还留在原来的余额里，照存下的原账单带上，提示人工核对
       const { fileIndex } = homeFileOf(homeFiles, accountKeyOf(merchantId, currency));
@@ -616,7 +696,7 @@ function pickCurrent(group, record, refusals) {
   }
   const finals = new Set(observations.map(({ mark }) => mark.state).filter((state) => FINAL_STATES.has(state)));
   if (finals.size > 1) return refuse(observations, REFUSAL_TEXT.finalConflict);
-  // 几行的金额必须相同（含金额是 0 的终态）：否则不能确定是同一笔，也不能凭其中一行冲销
+  // 几行的金额必须相同（含金额是 0 的）：否则不能确定是同一笔，也不能凭其中一行冲销
   const [first] = observations.filter(({ item }) => !item.empty);
   if (first && observations.some((other) => other !== first && compareOutputRows(first.item.outputRows(), other.item.outputRows()))) {
     return refuse(observations, REFUSAL_TEXT.amountConflict);
@@ -686,7 +766,7 @@ function replayReversedRecords({ homeFiles: files, records, resolved: { resoluti
   });
 }
 
-// 已变成终态但没有发生额（渠道取消后把金额改成 0）：与记录的金额对不上，提示人工核对
+// 文件里这一笔没有发生额（如渠道取消后把金额改成 0）：与记录的金额对不上，提示人工核对
 function reviewEmptied(record, observation, { outcome, batchLatest }) {
   // 已消除的只看又被取消的；更早下载的旧账单、已标记处理的不看
   const clearedAgain = record.resolution === RESOLUTIONS.cleared && observation.mark.state === 'reverse'
@@ -698,9 +778,11 @@ function reviewEmptied(record, observation, { outcome, batchLatest }) {
     status: RECORD_STATUS.open,
     resolution: '',
     reviewReason: clearedAgain ? REVIEW_REASONS.clearedThenReversed : reviewReason,
-    finalStateText: observation.mark.stateText,
-    finalSource: rowToObject(observation.file.info.headers, observation.mark.source, observation.mark.unreadable),
-    finalBatchDate: batchLatest
+    ...(FINAL_STATES.has(observation.mark.state) ? {
+      finalStateText: observation.mark.stateText,
+      finalSource: rowToObject(observation.file.info.headers, observation.mark.source, observation.mark.unreadable),
+      finalBatchDate: batchLatest
+    } : {})
   };
   outcome.mutations.set(recordKeyOf(record), next);
   outcome.notices.push(noticeOf(next, 'review', observation));
@@ -851,6 +933,14 @@ function resolveGroup({ group, record: stored, current, state }, context) {
       } else if (group.tracked) {
         outputOnce();
         if (state === 'pending') save(openRecord(), 'recorded');
+        else {
+          // 同批另一份文件里还是过渡态：同样留底，之后重做或又被取消时才认得出是同一笔
+          const { file, mark } = group.observations.find((observation) => observation.mark.state === 'pending');
+          save({
+            ...openRecord({ pendingStateText: mark.stateText, pendingSource: rowToObject(file.info.headers, mark.source, mark.unreadable) }),
+            ...finalFields(), status: RECORD_STATUS.resolved, resolution: RESOLUTIONS.cleared
+          });
+        }
       }
       return;
     }

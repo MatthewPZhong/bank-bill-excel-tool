@@ -275,10 +275,13 @@ function parent() {
     // 一个任务带两个渠道，其中一个只有首次就取消的账单
     define('角', { channel: true });
     seed('角');
+    define('氐', { channel: true });
+    seed('氐');
     define('亢', { channel: true });
     seed('亢', D0, 1000, OTHER);
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'THREE', ownerKind: 'channel', ownerId: templates['酉'].channelId },
+      { institutionCode: 'FIVE', ownerKind: 'channel', ownerId: templates['氐'].channelId },
       { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['角'].channelId },
       { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['亢'].channelId },
       { institutionCode: 'ONE', ownerKind: 'channel', ownerId: templates['午'].channelId },
@@ -303,7 +306,7 @@ function parent() {
         expectedFiles: 2, startDate, endDate, createdAt: '2026-12-23T01:00:00.000Z',
         files
       }, null, 2));
-      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉', FOUR: '角' }[institutionCode]], ...extra });
+      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉', FOUR: '角', FIVE: '氐' }[institutionCode]], ...extra });
     }
     const folderOf = (date, code, seq) => `${date}_${code}_cccccc${seq}_090000`;
     const F1 = folderOf(D1, 'ONE', '01');
@@ -331,6 +334,10 @@ function parent() {
     deliver('r1', F6, 'THREE', D1, D1, [[writeSource('酉', day1('pending')), 5], other(D1, 'G1', 9)]);
     deliver('r2', F7, 'THREE', D2, D2, [[writeSource('酉', [...day1('cancel'), ...day2]), 6], other(D2, 'H1', 3)]);
     deliver('r2changed', F7, 'THREE', D2, D2, [other(D2, 'H2', 4)]);
+    // 更正重投：任务首日的过渡态账单改到了次日、变成 paid。首日余额已撤回，这一笔要在次日计入
+    const F10 = folderOf(D2, 'FIVE', '10');
+    deliver('u1', F10, 'FIVE', D1, D2, writeSource('氐', [row(D1, 'A5', 100, '', 'pending'), row(D2, 'B1', 5, '', 'paid')]), 2);
+    deliver('u2', F10, 'FIVE', D1, D2, writeSource('氐', [row(D2, 'A5', 100, '', 'paid'), row(D2, 'B1', 5, '', 'paid')]), 2);
     // 合并交付、分渠道交付各一次：取消的那个渠道不拦下另一个渠道
     const twoChannels = (date, id) => [
       [writeSource('角', [row(date, `${id}X`, 22, '', 'cancel')]), 1],
@@ -490,6 +497,8 @@ function parent() {
     equal([task('r2').result.status, task('r2').result.files[0].rows, task('r2').state.seeds.slice(-2)], ['ok', 3, [[D1, 1176], [D2, 1212]]], '⑧ 渠道：两个子模板一起生成，反向明细计入余额');
     equal([task('r2changed').result.status, task('r2changed').result.files[0].rows, task('r2changed').state.seeds.slice(-1)], ['ok', 2, [[D2, 1173]]],
       '⑧ 渠道：重做时缺出过反向明细的子模板，反向明细照样带上');
+    equal([task('u1').result.status, task('u2').result.status, task('u2').result.files[0].rows, task('u2').state.seeds.slice(-1), task('u2').state.records.map((item) => item.resolution)],
+      ['warning', 'ok', 2, [[D2, 1105]], ['cleared']], '⑧ 更正重投、首日的一笔改到次日：次日计入，余额不少记');
     equal(['s1', 's2'].map((id) => [task(id).result.status, (task(id).result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows)]), [['ok', [1]], ['ok', [1]]],
       `⑧ 两个渠道、其中一个只有首次取消的账单：合并交付与分渠道交付都照常成功：${JSON.stringify([task('s1').result, task('s2').result])}`);
     check(/1 笔取消类账单未计入账单/.test(task('s1').result.message) && task('s2').state.records.length === 2, '⑧ 两个渠道：取消的一笔留底并在 message 里说明', [task('s1').result.message, task('s2').state.records]);

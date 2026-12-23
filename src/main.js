@@ -15254,11 +15254,11 @@ function planPendingBillIdentityUpdates(template, config, featureFilters) {
 
 // 查重之前的处理：先按「单一日期文件过滤原始账单」去掉旧日期明细，再处理「存在Pending账单」。只算不写，预检与执行同一口径。
 //   返回 { entries, pendingPlan }；没有开启时 entries 原样返回、pendingPlan 为 null。
-function applyPreGenerationFilters(sourceEntries, { batchEndDate = '' } = {}) {
+function applyPreGenerationFilters(sourceEntries, { batchStartDate = '', batchEndDate = '' } = {}) {
   const filtered = applySingleDateFilter(sourceEntries);
   if (!hasPendingBill(sourceEntries)) return { entries: filtered, pendingPlan: null };
   const withScope = (entries) => scopeDuplicateEntries(entries).map((entry) => (entry ? { ...entry, scope: entry.duplicateScope } : entry));
-  const planned = statementPendingBills.plan(withScope(sourceEntries), withScope(filtered), { batchEndDate });
+  const planned = statementPendingBills.plan(withScope(sourceEntries), withScope(filtered), { batchStartDate, batchEndDate });
   return {
     entries: planned.entries.map((entry) => {
       if (!entry) return entry;
@@ -19563,8 +19563,8 @@ function resolveAutomationRecognizedBigAccounts(prepared) {
 //   预检发现的重复账单按模板的「重复账单过滤」规则自动去重（等同界面上点【确认】，spec D6）。
 //   splitByChannel（v3.2.31）：不合并，按渠道返回各组明细 details: [{ filePath, fileName, channel }]。
 //   onSingleDateFiltered（v3.2.26）：去掉旧日期明细、还没有生成时调用，任务之后失败也能把去掉了什么写进任务记录。
-//   batchEndDate（v3.2.35）：任务结束日，「存在Pending账单」据此判断旧日期与冲销日。返回的 pendingBills 供任务定回执状态与失败时撤回记录。
-function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, splitByChannel = false, onSingleDateFiltered = null, batchEndDate = '' }) {
+//   batchStartDate、batchEndDate（v3.2.35）：任务起止日，「存在Pending账单」据此判断旧日期、重做的范围与冲销日。返回的 pendingBills 供任务定回执状态与失败时撤回记录。
+function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, splitByChannel = false, onSingleDateFiltered = null, batchStartDate = '', batchEndDate = '' }) {
   const plan = prepared.statementImportPlan;
   let pendingBills = null;
   const generate = () => archiveOperationContext.run(
@@ -19583,7 +19583,7 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
       //   查重也按去掉旧日期明细后的条目重新扫描，不用预检的结果（spec §3.5）
       //   v3.2.35：「存在Pending账单」同样按撤回之后的余额处理
       const usesPreGenerationFilter = hasSingleDateFilter(sourceEntries) || hasPendingBill(sourceEntries);
-      const filtered = applyPreGenerationFilters(sourceEntries, { batchEndDate });
+      const filtered = applyPreGenerationFilters(sourceEntries, { batchStartDate, batchEndDate });
       let { entries } = filtered;
       const dropsOldDays = entries !== sourceEntries && statementGenerationHelpers.countSingleDateDroppedRows(entries) > 0;
       // 先交给任务记录，再写活动日志：活动日志写不进而失败时，任务记录里仍有去掉了什么

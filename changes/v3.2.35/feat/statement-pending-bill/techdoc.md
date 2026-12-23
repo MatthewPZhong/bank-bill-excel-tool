@@ -35,14 +35,15 @@
 
 ## 3. 处理计划
 
-输入：条目（已分配大账号）、分组、记录、`hasBalance`、可选的本批截止日。按生成组（模板 / 渠道）分别处理：
+输入：条目（已分配大账号）、分组、记录、`hasBalance`、可选的任务起止日。按生成组（模板 / 渠道）分别处理：
 
 1. 收集全部明细源行；`batchLatest` 取可读准的最晚日期或截止日。
 2. 旧日期去除（闭包：同账户同日有一行去不掉则整天保留）。Billflow 里去完没有明细时改用文件最晚日期再算一次。
 3. “重新生成的日期”`liveDays` 按最终输出反推：先假定留下的行所在日期都会重新生成，算完去掉实际没有明细写出的日期再算，直到不变（只减不增）。`isLive(账户, 日期)`：当天有明细写出；或该账户在本批出现、日期在本批范围内且余额管理没有当天余额。
-4. 按 模板 + 识别值 + 账户 + 币种 归组，取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
+4. 按 模板 + 识别值 + 账户 + 币种 归组（拆分账单首行归零后由 `mergeSplitGroups` 并回原来那一笔），取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
 5. 已冲销的记录：原账单日重做时输出存下的原账单，冲销日重做时带上存下的反向明细；一行拆成多个账户时逐行判断，不给没有重做的账户留下残缺的一天。`siblingTemplateIds` 给出同一渠道里没有参与本批的子模板，它们的记录走同一套规则（重放已冲销的、作废重做后已不含的）。`reversal_alone_json` 记冲销日只有反向明细的 账户 + 币种，重新导入同一份文件时据此再带上；带上后那天算重新生成。
-   `isRedone(账户, 日期)` 决定未冲销的记录要不要按当前文件重推：有明细写出、要带上反向明细，或没有余额且（文件里有那天的明细，或 Billflow 任务范围内）。`isLive` 只用于已冲销记录的重放。
+   `isRedone(账户, 日期)` 决定未冲销的记录要不要按当前文件重推：有明细写出、要带上反向明细，或没有余额且（文件里有那天的明细，或 Billflow 任务范围内 `isWithdrawn`）。`isLive` 只用于已冲销记录的重放。作废（`voidRedoneRecords`）与 `decided` 用同一个 `isRedone`。
+   已取消勾选、有文件参与本批的子模板不当作缺席；要重放它已冲销的记录时抛 `PENDING_BILL_TEMPLATE_DISABLED`。金额用 `exactAmountOf` 按 12 位小数比较，不经浮点。
 6. 每一行去向都有说明（`notices`）：`omitted` 为本该输出却没有输出；`already-billed`、`merged`、`reversal-deferred`、`handled-billed` 只说明，不改记录。去掉而没有逐笔说明的行记在 `traces`，只写日志。
 
 ## 4. 表结构
@@ -55,7 +56,7 @@
 
 - `exchange-protocol.js`：`buildOkResult({ status })` 允许 `ok` / `warning`。
 - `statement-pipeline.js`：`generateDetail` 返回 `pendingBills: { automation: { status, message }, logLines, rollback }`；任务失败时与余额一起撤回。
-- `generateAutomationStatementFiles` 传 `batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileIndexes` 给出，合并交付时先去掉这些文件再生成，分渠道交付由 `skipsEmptyGroups` 跳过。
+- `generateAutomationStatementFiles` 传 `batchStartDate`、`batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileIndexes` 给出，合并交付时先去掉这些文件再生成，分渠道交付由 `skipsEmptyGroups` 跳过。
 - `job-runner.js`：账本记 `resultStatus`，补写与重投沿用；账本自身的 `status` 仍为 `ok`。
 
 ## 6. 兼容与回滚

@@ -893,10 +893,11 @@ function buildMappedRows({
     const markAt = (index) => (marks ? marks.get(sourceColumnOffset + index) : null);
     const isUnreadable = (index) => {
       if (!accountSourceMarks) {
-        // 原生工作簿：公式存的结果可能没有随引用的单元格更新，不当成原值；="…" 这种写死的文本除外
+        // 原生工作簿：公式存的结果可能没有随引用的单元格更新，不当成原值；="…" 这种写死的文本、且与存的结果相同的除外
         const mark = markAt(index);
-        return Boolean(mark) && (mark.excelError !== undefined || mark.unknownValue !== undefined
-          || (mark.unknownFormula !== undefined && !/^"(?:[^"]|"")*"$/.test(mark.unknownFormula)));
+        if (!mark) return false;
+        const isConstant = () => mark.unknownFormula === `"${String(row[index] ?? '').replace(/"/g, '""')}"`;
+        return mark.excelError !== undefined || mark.unknownValue !== undefined || (mark.unknownFormula !== undefined && !isConstant());
       }
       if (rowMark && rowMark.unknownValue !== undefined) return true;
       const mark = markAt(index);
@@ -3139,10 +3140,9 @@ function buildMappedRows({
       if (!compiledBillSplitRowFilter) {
         countAmountSplitHits();
       }
-      // 取消后金额归零的拆分账单一行都不输出：留一条没有发生额的行，状态仍要与已有记录比对（写明细时跳过）
+      // 金额全部归零的拆分账单一行都不输出：留一条没有发生额的行，状态与金额仍要与已有记录、同批另一份文件比对（写明细时跳过）
       //   命中多类规则的同样留下，由处理计划拒绝
-      if (!merged.length && pendingBillMark
-        && (pendingBillMark.state === 'clear' || pendingBillMark.state === 'reverse' || pendingBillMark.matched.length > 1)) {
+      if (!merged.length && pendingBillMark && pendingBillMark.matched.length > 0) {
         const emptyRow = billSplitBaseRow.slice();
         ['Credit Amount', 'Debit Amount'].map((field) => orderedTargetFields.indexOf(field)).filter((index) => index >= 0)
           .forEach((index) => { emptyRow[index] = ''; });

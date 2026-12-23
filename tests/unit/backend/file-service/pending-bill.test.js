@@ -208,7 +208,7 @@ test('原生 .xlsx：识别字段是公式或错误值时标为无法核对，�
   const row = (id, note = '货款') => ['2026-12-18', 'A1', 'USD', 100, '', id, 'pending', note];
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([HEADERS, row('TX1', { t: 's', v: '货款', f: 'A2' }),
-    row({ t: 's', v: 'TX2', f: 'H2' }), row({ t: 's', v: 'TX3', f: '"TX3"' }), row({ t: 'e', v: 42 })]), 'Sheet1');
+    row({ t: 's', v: 'TX2', f: 'H2' }), row({ t: 's', v: 'TX3', f: '"TX3"' }), row({ t: 'e', v: 42 }), row({ t: 's', v: 'TX1', f: '"TX5"' })]), 'Sheet1');
   XLSX.writeFile(workbook, inputFilePath);
   const map = (pendingBillConfig) => buildMappedRows({
     inputFilePath,
@@ -219,7 +219,8 @@ test('原生 .xlsx：识别字段是公式或错误值时标为无法核对，�
   const mapped = map(normalizePendingBillConfig(config()));
   assert.deepEqual(mapped.rowMetas.map(({ pendingBill }) => [pendingBill.parts[0], pendingBill.unverified, pendingBill.unreadable]).slice(0, 3),
     [['TX1', false, [7]], ['TX2', true, [5]], ['TX3', false, []]]);
-  assert.equal(mapped.rowMetas[3].pendingBill.unverified, true);
+  // 错误值；写死的文本与存的结果不同（结果没有随公式更新）
+  assert.deepEqual([3, 4].map((index) => mapped.rowMetas[index].pendingBill.unverified), [true, true]);
   assert.deepEqual(mapped.map((item) => Array.from(item)), map(null).map((item) => Array.from(item)));
 });
 
@@ -247,7 +248,9 @@ test('拆分账单：各输出行分别记自己取自 Pending字段的列；取
   assert.deepEqual(mapped[3].slice(1, 5), ['A1', 'USD', '', '']);
 });
 
-test('拆分账单：金额全部归零、状态又命中多类规则时同样留下，由处理计划拒绝', (t) => {
+test('拆分账单：金额全部归零、仍为过渡态的同样留下参与比对；状态命中多类规则的由处理计划拒绝', (t) => {
+  const zero = mapFile(t, [['2026-12-18', 'A1', 'USD', '0', '0', 'TX2', 'pending', '货款']], { overrides: { billSplitMerge: SPLIT } });
+  assert.deepEqual(zero.rowMetas.map((meta) => meta.pendingBill.state), ['pending']);
   const rules = config().rules;
   const both = config({ rules: { ...rules, clear: rules.reverse } });
   const mapped = mapFile(t, [
