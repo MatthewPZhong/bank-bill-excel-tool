@@ -217,15 +217,18 @@ function planIdentityUpdates({ records, config, featureFilters = [] }) {
 
 // listSiblingTemplateIds(templateId)：同一渠道的全部子模板编号；不属于渠道的返回空
 function createStatementPendingBills({ getRepository, getTemplateName, listSiblingTemplateIds, createBalanceLookup, appendActivityLogEntry, randomUUID }) {
-  // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope
+  // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope。
+  //   处理后一行不剩的生成组：界面导入拒绝；Billflow（有 batchEndDate）只要别的组还有交易就照常继续，
+  //   emptiedFileIndexes 给出这些组的文件，由调用方按无交易处理
   function plan(entries, keptEntries, { batchEndDate = '' } = {}) {
     if (!hasPendingBill(entries)) return null;
     const repository = getRepository();
-    // 同一渠道的账单一起生成：没有参与本批的子模板，它已生成的反向明细在重做冲销日时也要带上
+    // 同一渠道的账单一起生成：没有参与本批的子模板，它的记录也要一起判断
     const siblingTemplateIds = new Map();
     entries.forEach((entry) => {
       const scope = String(entry && entry.scope !== undefined ? entry.scope : '');
-      siblingTemplateIds.set(scope, (siblingTemplateIds.get(scope) || []).concat(listSiblingTemplateIds(resolvePendingBillTemplateId(entry))));
+      siblingTemplateIds.set(scope, Array.from(new Set((siblingTemplateIds.get(scope) || [])
+        .concat(listSiblingTemplateIds(resolvePendingBillTemplateId(entry))))));
     });
     const templateIds = entries.map(resolvePendingBillTemplateId).concat(...siblingTemplateIds.values());
     const result = planPendingBills({
@@ -238,14 +241,15 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
     });
     const nextEntries = applyPendingBillPlan(keptEntries, result);
     const emptied = findEmptiedScopes(entries, nextEntries);
-    if (emptied.length) {
+    const scopeCount = new Set(entries.map((entry) => String(entry && entry.scope || ''))).size;
+    if (emptied.length && !(batchEndDate && emptied.length < scopeCount)) {
       throw Object.assign(new FileValidationError(
         'PENDING_BILL_NO_ROWS',
         `处理「${PENDING_BILL_LABEL}」后没有需要生成的账单：文件里只有做过的旧日期账单或未计入的取消类账单，未生成账单`,
         { detailLines: [`文件：${emptied.flatMap((item) => item.fileNames).join('、')}`, ...buildNoticeLines(result)] }
       ), { persistedDetailLines: buildLogLines(result) });
     }
-    return { entries: nextEntries, plan: result };
+    return { entries: nextEntries, plan: { ...result, emptiedFileIndexes: emptied.flatMap((item) => item.fileIndexes) } };
   }
 
   // 生成之前：先写日志（写不进时返回 null，调用方不生成），再写记录。返回撤回函数与提示

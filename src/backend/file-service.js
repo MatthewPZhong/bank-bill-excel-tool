@@ -410,6 +410,8 @@ function buildMappedRows({
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
       ...(rawSourceTextField ? { includeHeaderRows: true } : {}),
       ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
+      // v3.2.35「存在Pending账单」：原生工作簿的公式、错误值标记，用来核对识别字段的原值（见 classifyPendingBillRow）
+      ...(pendingBillConfig ? { includeCellMarks: true } : {}),
       // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）、文本型工作簿的单元格原文与数值的显示文本，
       //   见下方 collectBalanceStatementUnreadableFields；只有这类单元格的行不按空行略过（keepCellMarkedRows）。
       //   余额账单只读第一个工作表，其余工作表不解析（onlyTargetSheet）
@@ -886,11 +888,16 @@ function buildMappedRows({
   };
   // 识别值与存下的原始明细取单元格原文；原文无法核对的列不存进明细（之后改识别字段时据此拒绝重算）
   function classifyPendingBillRow(row, sourceRowNumber) {
-    const marks = (accountSourceMarks && accountSourceMarks.get(sourceRowNumber)) || null;
+    const marks = ((accountSourceMarks || sourceCellMarks) && (accountSourceMarks || sourceCellMarks).get(sourceRowNumber)) || null;
     const rowMark = marks && marks.get(-1);
     const markAt = (index) => (marks ? marks.get(sourceColumnOffset + index) : null);
     const isUnreadable = (index) => {
-      if (!accountSourceMarks) return false;
+      if (!accountSourceMarks) {
+        // 原生工作簿：公式存的结果可能没有随引用的单元格更新，不当成原值；="…" 这种写死的文本除外
+        const mark = markAt(index);
+        return Boolean(mark) && (mark.excelError !== undefined || mark.unknownValue !== undefined
+          || (mark.unknownFormula !== undefined && !/^"(?:[^"]|"")*"$/.test(mark.unknownFormula)));
+      }
       if (rowMark && rowMark.unknownValue !== undefined) return true;
       const mark = markAt(index);
       if (mark && typeof mark.sourceText === 'string') return mark.sourceText.includes('\uFFFD');
@@ -907,7 +914,7 @@ function buildMappedRows({
     return {
       ...pendingBillClassifier.classify(row, extractRowFeatureValues(row), { originals, isUnreadable }),
       source: originals,
-      unreadable: accountSourceMarks ? sourceHeaders.map((_header, index) => index).filter(isUnreadable) : []
+      unreadable: marks || accountSourceMarks ? sourceHeaders.map((_header, index) => index).filter(isUnreadable) : []
     };
   }
 
@@ -3133,7 +3140,9 @@ function buildMappedRows({
         countAmountSplitHits();
       }
       // 取消后金额归零的拆分账单一行都不输出：留一条没有发生额的行，状态仍要与已有记录比对（写明细时跳过）
-      if (!merged.length && pendingBillMark && (pendingBillMark.state === 'clear' || pendingBillMark.state === 'reverse')) {
+      //   命中多类规则的同样留下，由处理计划拒绝
+      if (!merged.length && pendingBillMark
+        && (pendingBillMark.state === 'clear' || pendingBillMark.state === 'reverse' || pendingBillMark.matched.length > 1)) {
         const emptyRow = billSplitBaseRow.slice();
         ['Credit Amount', 'Debit Amount'].map((field) => orderedTargetFields.indexOf(field)).filter((index) => index >= 0)
           .forEach((index) => { emptyRow[index] = ''; });

@@ -7,8 +7,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const XLSX = require('xlsx');
 
 const { buildMappedRows } = require('../../../../src/backend/file-service');
+const { planPendingBills } = require('../../../../src/backend/file-service/pending-bill-plan');
 const { buildFeatureFilterToken } = require('../../../../src/backend/file-service/feature-filter');
 const { buildLogicValueFeatureCandidate, buildLogicValueToken } = require('../../../../src/backend/file-service/logic-value');
 const {
@@ -199,6 +201,28 @@ test('文本型 .xls：识别值与存下的明细取单元格原文，00123 与
   assert.deepEqual(byFeature.rowMetas[0].pendingBill.parts, ['00123']);
 });
 
+test('原生 .xlsx：识别字段是公式或错误值时标为无法核对，这些列不存进明细；="…" 写死的文本照常；映射结果不变', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-bill-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const inputFilePath = path.join(directory, 'a.xlsx');
+  const row = (id, note = '货款') => ['2026-12-18', 'A1', 'USD', 100, '', id, 'pending', note];
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([HEADERS, row('TX1', { t: 's', v: '货款', f: 'A2' }),
+    row({ t: 's', v: 'TX2', f: 'H2' }), row({ t: 's', v: 'TX3', f: '"TX3"' }), row({ t: 'e', v: 42 })]), 'Sheet1');
+  XLSX.writeFile(workbook, inputFilePath);
+  const map = (pendingBillConfig) => buildMappedRows({
+    inputFilePath,
+    orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Transaction Description'],
+    mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种', 'Credit Amount': '收入', 'Transaction Description': '摘要' },
+    expectedSourceHeaders: HEADERS, singleDateFilter: () => true, pendingBillConfig
+  });
+  const mapped = map(normalizePendingBillConfig(config()));
+  assert.deepEqual(mapped.rowMetas.map(({ pendingBill }) => [pendingBill.parts[0], pendingBill.unverified, pendingBill.unreadable]).slice(0, 3),
+    [['TX1', false, [7]], ['TX2', true, [5]], ['TX3', false, []]]);
+  assert.equal(mapped.rowMetas[3].pendingBill.unverified, true);
+  assert.deepEqual(mapped.map((item) => Array.from(item)), map(null).map((item) => Array.from(item)));
+});
+
 test('重算识别值：存下的明细里超出可精确读取位数的数字、当时原文无法核对而没有存下的列都算不出', () => {
   assert.equal(resolveIdentityPartsFromSource({ 编号: 9007199254740992 }, { identityFields: ['编号'] }), null);
   assert.deepEqual(resolveIdentityPartsFromSource({ 编号: 9007199254740991 }, { identityFields: ['编号'] }), ['9007199254740991']);
@@ -221,4 +245,16 @@ test('拆分账单：各输出行分别记自己取自 Pending字段的列；取
   assert.deepEqual(mapped.rowMetas.map((meta) => [meta.sourceRowNumber, meta.pendingBill.state, meta.pendingBill.targets]),
     [[2, 'pending', []], [2, 'pending', ['Transaction Description']], [3, 'reverse', []]]);
   assert.deepEqual(mapped[3].slice(1, 5), ['A1', 'USD', '', '']);
+});
+
+test('拆分账单：金额全部归零、状态又命中多类规则时同样留下，由处理计划拒绝', (t) => {
+  const rules = config().rules;
+  const both = config({ rules: { ...rules, clear: rules.reverse } });
+  const mapped = mapFile(t, [
+    ['2026-12-18', 'A1', 'USD', '0', '0', 'TX2', 'cancel', '货款'], ['2026-12-18', 'A1', 'USD', '5', '0', 'TX3', 'paid', '货款']
+  ], { config: both, overrides: { billSplitMerge: SPLIT } });
+  assert.deepEqual(mapped.rowMetas.map((meta) => [meta.sourceRowNumber, meta.pendingBill.matched]), [[2, ['clear', 'reverse']], [3, []]]);
+  assert.throws(() => planPendingBills({ entries: [{ filePath: '/a.csv', detailRows: Object.assign(mapped, {
+    singleDateFilter: { bankName: 'B', usesBalance: true, batchOnly: true, droppedRows: [] }
+  }) }], hasBalance: () => false }), (error) => /第 2 行：同时命中/.test(error.detailLines.join()));
 });

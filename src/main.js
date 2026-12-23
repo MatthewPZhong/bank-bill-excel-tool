@@ -19624,8 +19624,10 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
           dropPlanLines: buildDuplicateDropPlanSummary(scan, { includeFileName: false })
         };
       }
+      // v3.2.35：「存在Pending账单」处理后没有交易的生成组（只有未计入的取消类账单），合并交付时不参与生成；分渠道交付时按没有交易的渠道处理
+      const emptiedFileIndexes = new Set(filtered.pendingPlan && !splitByChannel ? filtered.pendingPlan.emptiedFileIndexes : []);
       const generated = generateMultiTemplateGroupFiles({
-        fileEntries: entries,
+        fileEntries: entries.filter((_entry, index) => !emptiedFileIndexes.has(index)),
         fallbackTemplateConfig: plan.syntheticTemplateConfig,
         selectedBigAccount: plan.selectedBigAccount,
         reuseMappedRows: true,

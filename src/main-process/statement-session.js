@@ -217,18 +217,17 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const mergedRows = [Array.isArray(nonEmptyRows[0][0]) ? nonEmptyRows[0][0].slice() : []];
   const mergedRowMetas = [];
   const mergedIssues = [];
-  // v3.2.35「存在Pending账单」：分几次导入重做同一天时，记录里的原账单 / 反向明细会各带一次；合并时同一笔只计最后一次导入的
-  const pendingBillKeyOf = (meta) => (meta && meta.pendingBillRecordKey
-    ? JSON.stringify([meta.pendingBillRecordKey, meta.pendingBillRecord === 'reversal']) : '');
-  const lastEntryByPendingBill = new Map();
-  nonEmptyRows.forEach((rows, entryIndex) => (Array.isArray(rows.rowMetas) ? rows.rowMetas : []).forEach((meta) => {
-    if (pendingBillKeyOf(meta)) lastEntryByPendingBill.set(pendingBillKeyOf(meta), entryIndex);
-  }));
+  // v3.2.35「存在Pending账单」：分几次导入重做同一天时，同一笔（原账单、反向明细按账户与币种分开）以最后一次重做它的导入为准，
+  //   那次没有输出（已取消、已作废）的也不再取之前的。decided、pendingBillToken 见 pending-bill-plan.js
+  const lastBatchByToken = new Map();
+  nonEmptyRows.forEach(({ pendingBill }) => ((pendingBill && pendingBill.decided) || [])
+    .forEach((token) => lastBatchByToken.set(token, pendingBill.batch)));
 
-  nonEmptyRows.forEach((rows, entryIndex) => {
+  nonEmptyRows.forEach((rows) => {
     const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
-    const isRepeated = (meta) => lastEntryByPendingBill.size > 0 && Boolean(pendingBillKeyOf(meta))
-      && lastEntryByPendingBill.get(pendingBillKeyOf(meta)) !== entryIndex;
+    const batch = rows.pendingBill && rows.pendingBill.batch;
+    const isRepeated = (meta) => Boolean(meta && meta.pendingBillToken) && lastBatchByToken.has(meta.pendingBillToken)
+      && lastBatchByToken.get(meta.pendingBillToken) !== batch;
     rows.slice(1).forEach((row, index) => {
       if (isRepeated(metas[index])) return;
       mergedRows.push(Array.isArray(row) ? row.slice() : row);

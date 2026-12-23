@@ -212,16 +212,85 @@ test('笔数很多时：日志逐笔都写，弹窗先列需核对与未计入�
   assert.match(moved[0], /记录已消除；已在 2026-12-18 的账单计入，文件里的这一行不重复出账$/);
 });
 
-test('分几次导入重做同一天：记录里的原账单、反向明细合并时同一笔只计最后一次导入的，普通行照常全部保留', () => {
-  const entry = (rows, metas) => Object.assign([['BillDate', 'Remark'], ...rows], { rowMetas: metas });
-  const original = { pendingBillRecord: 'original', pendingBillRecordKey: 'K1' };
+test('分几次导入重做同一天：同一笔以最后一次重做的为准，那次没有输出的也不再取之前的；普通行照常全部保留', () => {
+  const entry = (batch, decided, rows) => Object.assign([['BillDate', 'Remark'], ...rows.map(([text]) => ['2026-12-20', text])], {
+    rowMetas: rows.map(([, token], index) => ({ sourceRowNumber: index + 2, ...(token ? { pendingBillToken: token } : {}) })),
+    pendingBill: { processed: true, batch, decided }
+  });
   const merged = mergeMappedDetailRows([
-    entry([['2026-12-20', '普通 1'], ['2026-12-20', '反向 旧'], ['2026-12-18', '原账单 旧']],
-      [{ sourceRowNumber: 2 }, { pendingBillRecord: 'reversal', pendingBillRecordKey: 'K1' }, original]),
-    entry([['2026-12-20', '普通 1'], ['2026-12-20', '反向 新'], ['2026-12-18', '原账单 1'], ['2026-12-18', '原账单 2']],
-      [{ sourceRowNumber: 2 }, { pendingBillRecord: 'reversal', pendingBillRecordKey: 'K1' }, { sourceRowNumber: 3, pendingBillRecordKey: 'K1' }, original])
+    entry('一', ['K1', 'K2', 'K3'], [['普通 1'], ['反向 旧', 'K1'], ['原账单 旧', 'K2'], ['另一币种', 'K3']]),
+    entry('二', ['K1', 'K2'], [['普通 1'], ['反向 新', 'K1']]),
+    entry('二', ['K1', 'K2'], [['反向 同批另一份', 'K1']])
   ]);
-  assert.deepEqual(merged.slice(1).map((row) => row[1]), ['普通 1', '普通 1', '反向 新', '原账单 1', '原账单 2']);
-  assert.equal(merged.rowMetas.length, merged.length - 1);
-  assert.deepEqual(merged.rowMetas.map((meta) => meta.sourceRowNumber || 0), [2, 2, 0, 3, 0]);
+  assert.deepEqual(merged.slice(1).map((row) => row[1]), ['普通 1', '另一币种', '普通 1', '反向 新', '反向 同批另一份']);
+  assert.deepEqual(merged.rowMetas.map((meta) => meta.sourceRowNumber), [2, 5, 2, 3, 2]);
+});
+
+// 经服务层：条目带生成组，渠道子模板由 listSiblingTemplateIds 给出
+const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Status'];
+function pendingEntry(rows, { filePath, templateId, scope }) {
+  const states = { pending: 'pending', cancel: 'reverse', paid: 'clear' };
+  const detailRows = [HEADER.slice(), ...rows.map(([date, , credit, status]) => [date, ACCOUNT, 'USD', credit, '', status])];
+  detailRows.rowMetas = rows.map(([, id, , status], index) => ({
+    sourceRowNumber: index + 2,
+    pendingBill: { state: states[status], matched: [states[status]], parts: [id], unverified: false, stateText: status, source: [id], targets: ['Status'] }
+  }));
+  detailRows.pendingBill = { headers: ['流水号'], templateId };
+  detailRows.singleDateFilter = { bankName: 'B', usesBalance: true, batchOnly: true, droppedRows: [] };
+  return { filePath, scope, detailRows };
+}
+function createChannelService(records, siblings) {
+  const listed = [];
+  const repository = {
+    listByTemplates: (ids) => { const unique = new Set(ids.map(Number)); return records.filter((item) => unique.has(item.templateId)); },
+    listOpen: (ids) => { listed.push(ids.slice().sort()); return records.filter((item) => ids.includes(item.templateId) && item.status === 'open'); },
+    saveBatch: () => [{ id: 1 }],
+    restore: () => {}
+  };
+  return {
+    listed,
+    service: createStatementPendingBills({
+      getRepository: () => repository, getTemplateName: () => 'DEMO', listSiblingTemplateIds: () => siblings, createBalanceLookup: () => () => true,
+      appendActivityLogEntry: () => true, randomUUID: () => 'batch'
+    })
+  };
+}
+const outputRow = (date, credit, debit) => ({ BillDate: date, MerchantId: ACCOUNT, Currency: 'USD', 'Credit Amount': credit, 'Debit Amount': debit, Status: 'x' });
+const storedRecord = (overrides) => ({
+  id: 1, uid: 'u1', templateId: 1, identityKey: '["X"]', identityLabel: 'X', merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-18', creditAmount: '100', debitAmount: '',
+  status: 'open', resolution: '', reviewReason: '', billed: true, outputRows: [outputRow('2026-12-18', '100', '')], reversalDate: '', reversalRows: [], reversalAlone: [],
+  finalBatchDate: '', ...overrides
+});
+
+test('同一渠道一次导入同一子模板的两份文件：没有参与的子模板的反向明细只带上一次', () => {
+  const reversed = storedRecord({ status: 'resolved', resolution: 'reversed', reversalDate: '2026-12-20', reversalRows: [outputRow('2026-12-20', '', '100')] });
+  const { service } = createChannelService([reversed], [1, 2]);
+  const entries = ['/a.xlsx', '/b.xlsx'].map((filePath, index) => pendingEntry([['2026-12-20', `P${index}`, '3', 'paid']], { filePath, templateId: 2, scope: 'channel:9' }));
+  const { entries: next, plan } = service.plan(entries, entries);
+  assert.deepEqual(next.flatMap((entry) => entry.detailRows.slice(1)).map((row) => [row[3], row[4]]), [['3', ''], ['', '100'], ['3', '']]);
+  assert.deepEqual(plan.notices.map((item) => item.kind), ['reversal-repeated']);
+});
+
+test('Billflow 回执按整个渠道查未消除的记录：本批没有参与的子模板有 pending 时同样为 warning', () => {
+  const { service, listed } = createChannelService([storedRecord({})], [1, 2]);
+  const entries = [pendingEntry([['2026-12-20', 'P1', '3', 'paid']], { filePath: '/b.xlsx', templateId: 2, scope: 'channel:9' })];
+  const run = service.commit(service.plan(entries, entries, { batchEndDate: '2026-12-20' }).plan, { automation: true });
+  assert.deepEqual([listed, run.automation.status], [[[1, 2]], 'warning']);
+  assert.match(run.automation.message, /1 笔仍为过渡态（账单日期 2026-12-18）/);
+});
+
+test('Billflow 任务里一个生成组只有首次取消的账单：别的组有交易时照常继续并给出这些文件；全部都没有交易、或界面导入时仍拒绝', () => {
+  const empty = pendingEntry([['2026-12-20', 'X', '22', 'cancel']], { filePath: '/a.xlsx', templateId: 1, scope: 'template:1' });
+  const normal = pendingEntry([['2026-12-20', 'P', '5', 'paid']], { filePath: '/b.xlsx', templateId: 2, scope: 'template:2' });
+  const options = { batchEndDate: '2026-12-20' };
+  // 冲销日没有余额：首次取消只留底
+  const fresh = createStatementPendingBills({
+    getRepository: () => ({ listByTemplates: () => [] }), getTemplateName: () => '', listSiblingTemplateIds: () => [], createBalanceLookup: () => () => false,
+    appendActivityLogEntry: () => true, randomUUID: () => 'batch'
+  });
+  const { plan, entries } = fresh.plan([empty, normal], [empty, normal], options);
+  assert.deepEqual([plan.emptiedFileIndexes, plan.notices.map((item) => item.kind), entries.map((entry) => entry.detailRows.length - 1)], [[0], ['excluded'], [0, 1]]);
+  const rejected = (run) => assert.throws(run, (error) => error.code === 'PENDING_BILL_NO_ROWS');
+  rejected(() => fresh.plan([empty], [empty], options));
+  rejected(() => fresh.plan([empty, normal], [empty, normal]));
 });

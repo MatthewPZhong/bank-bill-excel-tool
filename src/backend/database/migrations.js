@@ -4176,7 +4176,8 @@ function ensureStatementPendingBillSupport(db) {
       output_rows_json TEXT NOT NULL,
       reversal_date TEXT NOT NULL,
       reversal_rows_json TEXT NOT NULL,
-      reversal_alone INTEGER NOT NULL DEFAULT 0 CHECK (reversal_alone IN (0, 1)),
+      reversal_alone_json TEXT NOT NULL DEFAULT '',
+      record_uid TEXT NOT NULL DEFAULT '',
       batch_id TEXT NOT NULL,
       recorded_at TEXT NOT NULL,
       resolved_at TEXT NOT NULL,
@@ -4186,6 +4187,9 @@ function ensureStatementPendingBillSupport(db) {
     CREATE INDEX IF NOT EXISTS idx_statement_pending_bills_status
       ON statement_pending_bills (template_id, status, bill_date);
   `);
+  // 开发期间先建过表的库补列
+  ['reversal_alone_json', 'record_uid'].filter((column) => !hasColumn(db, 'statement_pending_bills', column))
+    .forEach((column) => db.exec(`ALTER TABLE statement_pending_bills ADD COLUMN ${column} TEXT NOT NULL DEFAULT '';`));
 }
 
 module.exports = {

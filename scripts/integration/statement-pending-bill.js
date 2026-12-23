@@ -188,6 +188,13 @@ function parent() {
     step('g1', '庚', [writeSource('庚', [row(D1, 'A1', 1, '', 'pending'), row(D1, 'A1', 2, '', 'pending'), row(D1, '', 3, '', 'pending')])]);
     // 不在规则里的状态按普通账单处理并提示
     step('g2', '庚', [writeSource('庚', [row(D1, 'A1', 1, '', 'hold'), row(D1, 'A2', 2, '', 'paid')])]);
+    // 识别字段是公式：存的结果不一定是当前的值，不据此认定是哪一笔
+    step('f3', '己', [writeSource('己', [row(D1, { t: 's', v: 'A5', f: 'I2' }, 7, '', 'cancel'), ...day2])]);
+    // 同一会话里换了文件重做同一天、这一笔已取消：【导出全部】不再带出之前导入的那一行
+    define('亥');
+    seed('亥');
+    step('t1', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'pending')])]);
+    step('t2', '亥', [writeSource('亥', [row(D1, 'A5', 7, '', 'cancel'), row(D1, 'A6', 5, '', 'paid')])], { exportAll: true });
 
     // ④ 特征值：状态列是「ST PEND」这类文本，Pending字段与输出列都用特征值；识别字段用拼接
     define('辛', {
@@ -265,8 +272,15 @@ function parent() {
     define('酉', { channel: true });
     seed('酉');
     define('戌', { channel: templates['酉'].channelId });
+    // 一个任务带两个渠道，其中一个只有首次就取消的账单
+    define('角', { channel: true });
+    seed('角');
+    define('亢', { channel: true });
+    seed('亢', D0, 1000, OTHER);
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'THREE', ownerKind: 'channel', ownerId: templates['酉'].channelId },
+      { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['角'].channelId },
+      { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['亢'].channelId },
       { institutionCode: 'ONE', ownerKind: 'channel', ownerId: templates['午'].channelId },
       { institutionCode: 'TWO', ownerKind: 'channel', ownerId: templates['未'].channelId }
     ]);
@@ -275,7 +289,7 @@ function parent() {
 
     const deliveries = [];
     // source：[文件, 行数] 的数组，或一个文件加行数
-    function deliver(id, folder, institutionCode, startDate, endDate, source, rowCount) {
+    function deliver(id, folder, institutionCode, startDate, endDate, source, rowCount, extra = {}) {
       const directory = path.join(temp, 'deliveries', id);
       fs.mkdirSync(directory, { recursive: true });
       const files = (Array.isArray(source) ? source : [[source, rowCount]]).map(([filePath, rows], index) => {
@@ -289,7 +303,7 @@ function parent() {
         expectedFiles: 2, startDate, endDate, createdAt: '2026-12-23T01:00:00.000Z',
         files
       }, null, 2));
-      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉' }[institutionCode]] });
+      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉', FOUR: '角' }[institutionCode]], ...extra });
     }
     const folderOf = (date, code, seq) => `${date}_${code}_cccccc${seq}_090000`;
     const F1 = folderOf(D1, 'ONE', '01');
@@ -317,6 +331,13 @@ function parent() {
     deliver('r1', F6, 'THREE', D1, D1, [[writeSource('酉', day1('pending')), 5], other(D1, 'G1', 9)]);
     deliver('r2', F7, 'THREE', D2, D2, [[writeSource('酉', [...day1('cancel'), ...day2]), 6], other(D2, 'H1', 3)]);
     deliver('r2changed', F7, 'THREE', D2, D2, [other(D2, 'H2', 4)]);
+    // 合并交付、分渠道交付各一次：取消的那个渠道不拦下另一个渠道
+    const twoChannels = (date, id) => [
+      [writeSource('角', [row(date, `${id}X`, 22, '', 'cancel')]), 1],
+      [writeSource('亢', [row(date, `${id}Y`, 5, '', 'paid', { account: OTHER })]), 1]
+    ];
+    deliver('s1', folderOf(D1, 'FOUR', '08'), 'FOUR', D1, D1, twoChannels(D1, 'S1'));
+    deliver('s2', folderOf(D2, 'FOUR', '09'), 'FOUR', D2, D2, twoChannels(D2, 'S2'), 0, { splitByChannel: true });
 
     const bundlePath = path.join(temp, 'bundle.json');
     const recordsPath = path.join(temp, 'records.xlsx');
@@ -403,6 +424,10 @@ function parent() {
     equal([of('g2').result.status, amounts('g2').length], ['success', 2], '③ 状态不在规则里：按普通账单处理');
     check((of('g2').result.pendingBillLines || []).some((text) => /1 行的状态不在判定规则里/.test(text)), '③ 状态不在规则里：提示行数', of('g2').result.pendingBillLines);
 
+    equal([of('f3').result.status, of('f3').result.errorCode, records('f3', '己')], ['error', 'PENDING_BILL_ROWS_INVALID', records('f2', '己')], '③ 识别字段是公式：不生成，记录不动');
+    check(/第 2 行：识别字段的值是公式/.test(JSON.stringify(of('f3').result.detailLines)), '③ 识别字段是公式：给出行号', of('f3').result.detailLines);
+    equal([of('t2').exportAll, detail('t2-all').map((item) => [item.id, item.credit]), seeds('t2', '亥').slice(-1)], ['success', [['A6', 5]], [[D1, 1005]]], '③ 重做同一天时已取消：【导出全部】与余额都不含这一笔');
+
     // ④
     const featureReversal = detail('h2').find((item) => item.id === 'A5');
     equal([featureReversal.credit, featureReversal.debit, featureReversal.state, featureReversal.text, featureReversal.feature, featureReversal.ref],
@@ -465,6 +490,9 @@ function parent() {
     equal([task('r2').result.status, task('r2').result.files[0].rows, task('r2').state.seeds.slice(-2)], ['ok', 3, [[D1, 1176], [D2, 1212]]], '⑧ 渠道：两个子模板一起生成，反向明细计入余额');
     equal([task('r2changed').result.status, task('r2changed').result.files[0].rows, task('r2changed').state.seeds.slice(-1)], ['ok', 2, [[D2, 1173]]],
       '⑧ 渠道：重做时缺出过反向明细的子模板，反向明细照样带上');
+    equal(['s1', 's2'].map((id) => [task(id).result.status, (task(id).result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows)]), [['ok', [1]], ['ok', [1]]],
+      `⑧ 两个渠道、其中一个只有首次取消的账单：合并交付与分渠道交付都照常成功：${JSON.stringify([task('s1').result, task('s2').result])}`);
+    check(/1 笔取消类账单未计入账单/.test(task('s1').result.message) && task('s2').state.records.length === 2, '⑧ 两个渠道：取消的一笔留底并在 message 里说明', [task('s1').result.message, task('s2').state.records]);
     const messages = Object.values(result.tasks).filter((item) => item.result.status !== 'error').map((item) => item.result.message);
     equal(messages.filter((text) => /1234|5678|A5/.test(text)), [], '⑧ 回执说明不写账号与识别值');
 
@@ -591,6 +619,10 @@ function child() {
           };
           savePath = path.join(plan.exported, `${step.id}.xlsx`);
           if (result.status === 'success') await call('files.exportDetail', 'current');
+          if (step.exportAll) {
+            savePath = path.join(plan.exported, `${step.id}-all.xlsx`);
+            state.imports[step.id].exportAll = (await call('files.exportDetail', 'all')).status;
+          }
         }
 
         const save = (templateId, mappings, extra) => call('templates.saveMappings', { templateId, mappings, bigAccounts: [], ...extra });
@@ -661,6 +693,7 @@ function child() {
 
         await call('automation.setEnabled', true);
         for (const delivery of plan.deliveries) {
+          if (delivery.splitByChannel) await call('automation.setSplitByChannel', true);
           const inbox = path.join(plan.exchange, 'inbox', delivery.folder);
           const resultPath = outboxPath(delivery.folder, 'result.json');
           const previous = fs.existsSync(resultPath) ? fs.statSync(resultPath).mtimeMs : 0;

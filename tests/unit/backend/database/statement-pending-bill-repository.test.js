@@ -47,6 +47,20 @@ test('迁移幂等：重复执行不报错、不丢数据；模板设置缺省�
   assert.equal(appDb.getTemplate(template.id).pendingBillConfig, null);
 });
 
+test('开发期间先建过表的库：补上后加的列，已有记录照常读写', (t) => {
+  const appDb = open(t);
+  const repository = appDb.statementPendingBills();
+  repository.saveBatch([record('X')]);
+  ['reversal_alone_json', 'record_uid'].forEach((column) => appDb.db.exec(`ALTER TABLE statement_pending_bills DROP COLUMN ${column}`));
+  assert.throws(() => repository.listAll(), /no such column/);
+  appDb.ensureStatementPendingBillSupport();
+  appDb.ensureStatementPendingBillSupport();
+  const [saved] = repository.listByTemplates([1]);
+  assert.deepEqual([saved.uid, saved.reversalAlone], ['', []]);
+  repository.saveBatch([{ ...saved, uid: 'u1', reversalAlone: ['["ACC1","USD"]'] }]);
+  assert.deepEqual(repository.listByTemplates([1]).map((item) => [item.uid, item.reversalAlone]), [['u1', ['["ACC1","USD"]']]]);
+});
+
 test('写入与读回：快照、布尔值与空值都还原；同一笔（模板 + 识别值 + 账户 + 币种）只能有一条', (t) => {
   const repository = open(t).statementPendingBills();
   const [{ id }] = repository.saveBatch([record('X')], { batchId: 'b1', now: '2026-12-18T01:00:00.000Z' });
