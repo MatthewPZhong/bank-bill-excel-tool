@@ -65,3 +65,6 @@ release 集成审查：`codex exec -s read-only`，对照 `v3.2.34`。用户先�
 | --- | --- | --- |
 | `3f9e6d49`（第 4 轮修复） | lint、架构检查、smoke、单测 4 片（11715 通过、0 失败、3 跳过）、界面夹具、集成 `statement-pending-bill` 102/102、随机模拟 36 万次 | 全部通过 |
 | `3f9e6d49` | `npm run test:integration`（12-23 17:35 前后，PST） | 2 个脚本失败，其余通过。`toolbox-biff8-admission` 因本机空闲内存低于安全余量停止（B267）；`toolbox-large-split-multi-sheet` 内存增量在预算边上（B364）。两个单独重跑都时过时不过；后者用 `v3.2.34` 原代码跑 6 次也有 4 次失败，相关代码本版没有改动 |
+| `d9e1068d`（升版与发布文档） | `npm run release-check`（12-23 18:24–18:43 PST） | lint、架构检查、smoke、单测 11718 项（通过 11715、失败 0、跳过 3）通过；集成只有 `toolbox-biff8-admission`、`toolbox-rows-csv-admission` 因本机空闲内存低于安全余量停止（B267），`toolbox-large-split-multi-sheet` 这次通过 |
+| PR 首轮 Windows CI（`d9e1068d`，run 51491141579） | 单测 5/6 失败 4 条、集成 1/2 失败 1 个，其余通过 | 都是测试脚本的问题，业务代码没有改动。单测：`pending-bill-plan.test.js` 造的条目直接写 `/b.xlsx`，而软件的会话条目与覆盖比对都用 `path.resolve` 之后的路径，Windows 上带盘符、对不上；真实应用脚本 `statement-pending-bill` 在同一轮 Windows CI 上 102/102 通过。集成：`renderer-lifecycle` 跑到第 783 条（共 806 条）时达到 300 秒总时限，上一版在 CI 上已用 273 秒 |
+| 修复后（测试与记录） | 单测文件在普通路径与模拟 Windows 路径下各跑一遍；界面夹具总时限放宽到 600 秒 | 各 119/119；模拟时修复前正好复现 CI 的 4 条失败 |

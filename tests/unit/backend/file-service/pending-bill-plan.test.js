@@ -558,7 +558,7 @@ test('同批几份文件去掉过同一笔：条目记下相互关系，只覆�
     file([bill(D1, 'X', '100', '', 'pending'), paid(D1, 'Q', '3')], { filePath: '/b.xlsx' })
   ]);
   for (const replaced of ['/a.xlsx', '/b.xlsx']) {
-    assert.deepEqual(findDuplicateKeeperReplacementConflicts(entries, [replaced]).map((item) => item.filePaths), [['/a.xlsx', '/b.xlsx']]);
+    assert.deepEqual(findDuplicateKeeperReplacementConflicts(entries, [replaced]).map((item) => item.filePaths), [['/a.xlsx', '/b.xlsx'].map((item) => path.resolve(item))]);
   }
   assert.deepEqual(findDuplicateKeeperReplacementConflicts(entries, ['/a.xlsx', '/b.xlsx']), []);
 });
