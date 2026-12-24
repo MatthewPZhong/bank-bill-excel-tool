@@ -1072,10 +1072,8 @@ function resolveGroup({ group, record: stored, current, state }, context) {
       }
       return;
     }
-    if (state === 'clear' && group.tracked) saveCleared();
-    if (state === 'pending' || state === 'reverse') {
-      review(openRecord(state === 'reverse' ? pendingFields() : {}), REVIEW_REASONS.notRecorded);
-    }
+    // 那天已做过、没有记录：不论现在是哪种状态，都无法确认当时是否已计入
+    if (group.tracked && state) review(openRecord(state === 'pending' ? {} : pendingFields()), REVIEW_REASONS.notRecorded);
     return;
   }
 
@@ -1218,7 +1216,8 @@ function resolveGroup({ group, record: stored, current, state }, context) {
     return;
   }
   if (MANUAL_REASONS.includes(record.reviewReason)) {
-    if (state === 'clear' && !mismatch) {
+    // 无法确认当时是否已计入的一笔，变成仅消除的终态也不自动消除：可能一直少这一笔，提示到标记已处理或重做那天为止
+    if (state === 'clear' && !mismatch && !isUnconfirmed(record)) {
       save({ ...record, ...finalFields(), status: RECORD_STATUS.resolved, resolution: RESOLUTIONS.cleared, reviewReason: '' }, 'cleared', { omitted: true });
     } else if (state) review(record, record.reviewReason, { omitted: true });
     else note(record, 'review', { omitted: true });

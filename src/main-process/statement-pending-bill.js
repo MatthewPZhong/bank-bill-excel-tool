@@ -17,7 +17,7 @@ const PENDING_BILL_ENABLED_OPTION = '是';
 const NOTICE_LINE_LIMIT = 30;
 
 const REVIEW_TEXT = Object.freeze({
-  'not-recorded': '该日期的账单已做过，但没有这一笔的记录，无法确认是否已计入',
+  'not-recorded': '该日期的账单已做过，但没有这一笔的记录，无法确认是否已计入（已计入的请标记已处理，没有计入的请重做那天的账单）',
   'amount-mismatch': '收支金额、账户或币种与记录不一致',
   'split-mismatch': '拆分出的行数与记录不一致',
   'cleared-then-reversed': '已消除后又变为取消类终态',

@@ -1020,13 +1020,13 @@ test('首次同批一份是发生额 0 的过渡态、另一份是有金额的�
   assert.equal(createWorld().importFiles([file([zero, paid(D1, 'X', '100')])]).plan.mutations.length, 0);
 });
 
-test('同批既有过渡态又有仅消除终态、都在做过的旧日期：同样留底，之后换了日期不重复计入', () => {
+test('同批既有过渡态又有仅消除终态、都在做过的旧日期：同样留底并提示核对，之后换了日期不重复计入', () => {
   const world = createWorld();
   world.importFiles([file([paid(D1, 'X', '100')])]);
   world.importFiles([
     file([bill(D1, 'X', '100', '', 'pending'), paid(D2, 'P')], { filePath: '/a.xlsx' }), file([paid(D1, 'X', '100'), paid(D2, 'Q')], { filePath: '/b.xlsx' })
   ]);
-  assert.deepEqual([world.stateOf('X'), world.records[0].pendingStateText], [[['resolved', 'cleared', '', '']], 'pending']);
+  assert.deepEqual([world.stateOf('X'), world.records[0].pendingStateText, world.records[0].finalStateText], [[['open', '', 'not-recorded', '']], 'pending', 'paid']);
   assert.deepEqual(world.importFiles([file([paid(D3, 'X', '100'), paid(D3, 'P3')])]).rows.map((row) => row[1]), ['P3']);
 });
 
@@ -1565,4 +1565,30 @@ test('金额不一致转为核对的一笔，之后金额对上、等着冲销�
   world.importFiles(cancelled('99'));
   assert.deepEqual(world.stateOf('X'), [['open', '', 'amount-mismatch', '']]);
   assert.deepEqual([world.importFiles(cancelled('100')).kinds, world.stateOf('X'), world.records[0].finalBatchDate], [['reversal-deferred'], [['open', '', '', '']], D1]);
+});
+
+test('无法确认当时是否已计入的一笔变成仅消除的终态：每次导入都提示，不自动消除；标记已处理或整天重做后才停', () => {
+  const unconfirmed = () => {
+    const world = createWorld();
+    world.done.add(`A1|USD|${D1}`);
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending'), paid(D2, 'P2')])]);
+    [D3, D4].forEach((date) => {
+      const next = world.importFiles([file([paid(D1, 'X', '100'), paid(date, 'P')])]);
+      assert.deepEqual([next.rows.map((row) => row[1]), next.kinds, world.stateOf('X')], [['P'], ['review'], [['open', '', 'not-recorded', '']]]);
+    });
+    assert.equal(world.records[0].finalStateText, 'paid');
+    return world;
+  };
+  // 已计入：标记已处理后不再提示
+  const handled = unconfirmed();
+  handled.updateRecord('X', { status: 'resolved', resolution: 'handled' });
+  assert.deepEqual([handled.importFiles([file([paid(D1, 'X', '100'), paid(D5, 'P5')])]).kinds, handled.stateOf('X')[0].slice(0, 2)], [[], ['resolved', 'handled']]);
+  // 没有计入：整天重做后按当前文件计入
+  const redone = unconfirmed();
+  const day = redone.importFiles([file([paid(D1, 'X', '100'), paid(D1, 'P1')])]);
+  assert.deepEqual([day.rows.map((row) => row[1]), redone.stateOf('X')], [['X', 'P1'], [['resolved', 'cleared', '', '']]]);
+  // 那天做过、文件里只有仅消除终态的：和普通账单一样，不建记录
+  const ordinary = createWorld();
+  ordinary.done.add(`A1|USD|${D1}`);
+  assert.equal(ordinary.importFiles([file([paid(D1, 'X', '100'), paid(D2, 'P2')])]).plan.mutations.length, 0);
 });

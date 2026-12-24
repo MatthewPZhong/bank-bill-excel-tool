@@ -392,6 +392,10 @@ function parent() {
     const F10 = folderOf(D2, 'FIVE', '10');
     deliver('u1', F10, 'FIVE', D1, D2, writeSource('氐', [row(D1, 'A5', 100, '', 'pending'), row(D2, 'B1', 5, '', 'paid')]), 2);
     deliver('u2', F10, 'FIVE', D1, D2, writeSource('氐', [row(D2, 'A5', 100, '', 'paid'), row(D2, 'B1', 5, '', 'paid')]), 2);
+    // 做过的日期里新冒出一笔过渡态，之后变成 paid：一直提示，不自动消除
+    const late = (status) => row(D2, 'N5', 9, '', status);
+    deliver('w1', folderOf(D3, 'FIVE', '14'), 'FIVE', D3, D3, writeSource('氐', [late('pending'), row(D3, 'B2', 3, '', 'paid')]), 2);
+    deliver('w2', folderOf(D4, 'FIVE', '15'), 'FIVE', D4, D4, writeSource('氐', [late('paid'), row(D4, 'B3', 4, '', 'paid')]), 2);
     // 三个开关同时勾选、同一账户先后下载两次（第二次多一笔欧元）：生成前的过滤只做一次，查重时不再按旧日期去掉明细
     const euro = (id, credit) => row(D2, id, credit, '', 'paid').map((value, index) => (index === 3 ? 'EUR' : value));
     const earlier = [row(D1, 'A5', 100, '', 'pending'), row(D1, 'Y1', 20, '', 'paid'), row(D2, 'S5', 30, '', 'pending'), euro('R1', 5)];
@@ -589,6 +593,9 @@ function parent() {
       '⑧ 渠道：重做时缺出过反向明细的子模板，反向明细照样带上');
     equal([task('u1').result.status, task('u2').result.status, task('u2').result.files[0].rows, task('u2').state.seeds.slice(-1), task('u2').state.records.map((item) => item.resolution)],
       ['warning', 'ok', 2, [[D2, 1105]], ['cleared']], '⑧ 更正重投、首日的一笔改到次日：次日计入，余额不少记');
+    equal(['w1', 'w2'].map((id) => [task(id).result.status, task(id).result.files[0].rows, task(id).state.seeds.slice(-1)[0], task(id).state.records.slice(-1).map((item) => [item.status, item.review_reason])[0]]),
+      [['warning', 1, [D3, 1108], ['open', 'not-recorded']], ['warning', 1, [D4, 1112], ['open', 'not-recorded']]], '⑧ 无法确认是否已计入的一笔变成 paid：不出账、不自动消除，回执仍是 warning');
+    check(/已计入的请标记已处理，没有计入的请重做那天的账单/.test(task('w2').result.message) && task('w2').result.message.includes(D2), '⑧ 无法确认是否已计入：回执写明日期与处理办法', task('w2').result.message);
     equal(['s1', 's2'].map((id) => [task(id).result.status, (task(id).result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows)]), [['ok', [1]], ['ok', [1]]],
       `⑧ 两个渠道、其中一个只有首次取消的账单：合并交付与分渠道交付都照常成功：${JSON.stringify([task('s1').result, task('s2').result])}`);
     check(/1 笔取消类账单未计入账单/.test(task('s1').result.message) && task('s2').state.records.length === 2, '⑧ 两个渠道：取消的一笔留底并在 message 里说明', [task('s1').result.message, task('s2').state.records]);
