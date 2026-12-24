@@ -15378,10 +15378,12 @@ function logAutomationNegativeAmountConversions(fileEntries) {
   });
 }
 
-function previewDuplicateRows(sourceEntries, prepared, templateName) {
-  let entries;
+// filtered（v3.2.35）：条目已按生成前的口径处理过，直接查重。再处理一次会出错：同一笔已从其中一份文件去掉，那份文件的最晚日期
+//   可能变早，「单一日期文件过滤」会把它当成那一天的完整账单，反而去掉另一份文件里应当计入的明细
+function previewDuplicateRows(sourceEntries, prepared, templateName, { filtered = false } = {}) {
+  let entries = sourceEntries;
   try {
-    ({ entries } = applyPreGenerationFilters(sourceEntries));
+    if (!filtered) ({ entries } = applyPreGenerationFilters(sourceEntries));
   } catch (error) {
     // 「存在Pending账单」有无法认定的账单：预检不拦截，执行时按同一口径拒绝并给出行号
     if (error instanceof FileValidationError && String(error.code || '').startsWith('PENDING_BILL_')) return null;
@@ -15495,8 +15497,9 @@ const IMPORT_CONFIG_CHANGED_MESSAGE = '导入期间模板、渠道或账户映�
 // 执行阶段：有重复账单时须已确认（摘要一致），返回删除后的条目；否则返回 { result } 拒绝生成。
 //   v3.2.26：查重之前先去掉旧日期明细（与预检同一口径）。
 //   v3.2.35：随后处理「存在Pending账单」，记录在日志之后写入，生成失败时由 withPendingBillRun 撤回。
-function applyConfirmedDuplicateRowFilter(sourceEntries, prepared, templateName, template = null) {
-  const { entries, pendingPlan } = applyPreGenerationFilters(sourceEntries);
+//   filtered：条目已处理过，只去重（见 previewDuplicateRows）。
+function applyConfirmedDuplicateRowFilter(sourceEntries, prepared, templateName, template = null, { filtered = false } = {}) {
+  const { entries, pendingPlan } = filtered ? { entries: sourceEntries, pendingPlan: null } : applyPreGenerationFilters(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'execute', templateName });
   if (outcome.status === 'stale') return { result: outcome.result };
   const rejectUnlogged = (message, errorCode) => {
@@ -15911,9 +15914,10 @@ function groupStatementEntriesForGeneration(entries, { byLocation = false } = {}
     group.entries.push(entry);
     if (!group.templateIds.includes(templateId)) group.templateIds.push(templateId);
   }
-  // v3.2.35「存在Pending账单」：一组的行都已被之后的导入取代时不再生成，否则【导出全部】会因这组没有账单日期整体失败
-  const isEmptied = ({ entries: items }) => items.some((entry) => entry && entry.detailRows && entry.detailRows.pendingBillEmptied)
-    && items.every((entry) => entry && Array.isArray(entry.detailRows) && entry.detailRows.length <= 1);
+  // v3.2.35「存在Pending账单」：一组的交易都已被之后的导入取代时不再生成，否则【导出全部】会因这组没有账单日期整体失败。
+  //   可能还剩期初余额这类没有发生额的说明行
+  const isEmptied = ({ entries: items }) => items.some((entry) => entry && entry.detailRows && entry.detailRows.pendingBillReplaced)
+    && items.every((entry) => entry && Array.isArray(entry.detailRows) && !hasDetailExportRow(entry.detailRows, { includeBothAmounts: true }));
   const emptiedKeys = Array.from(groups.values()).filter(isEmptied).map((group) => group.key);
   if (emptiedKeys.length < groups.size) emptiedKeys.forEach((key) => groups.delete(key));
   // 各组共用一份枚举值，不为每组重新读取枚举工作簿
@@ -16750,7 +16754,9 @@ function generateMultiTemplateGroupFiles({
   //   纳入同一批）。传入时本函数不提交、不回滚、不改界面会话，直接返回本次生成的结果。
   externalOutputJournal = null,
   // v3.2.31 分渠道交付：没有一行明细的组（收支全为 0 的拆分 / 合并账单等）在别的组有明细时跳过、只留提示，不让整批失败
-  skipsEmptyGroups = false
+  skipsEmptyGroups = false,
+  // v3.2.35「存在Pending账单」处理后没有交易的组的条目（见 listPendingEmptiedFileIndexes）
+  emptiedEntries = null
 }) {
   // v3.2.31：有模板勾选了「不同地区共用该模板」时，账号确定后才分得出地区：所选大账号先整批注入
   if (selectedBigAccount && !entriesResolved && entriesShareLocations(fileEntries)) {
@@ -16880,7 +16886,9 @@ function generateMultiTemplateGroupFiles({
         issueLineBudget
       });
       // 交易全部被跨 Sheet 回填跳过的组不算没有明细：照常进入下面的核对，整批失败
-      if (skipsEmptyGroups && groupPreparedBatch.detailRows.length <= 1 && !isAllTransactionsSkippedByBackfill(effectiveEntries)) {
+      //   「存在Pending账单」处理后没有交易的组可能还剩期初余额这类说明行，同样算没有明细
+      const isEmptied = emptiedEntries && groupEntries.every((entry) => emptiedEntries.has(entry.splitSource || entry));
+      if (skipsEmptyGroups && (groupPreparedBatch.detailRows.length <= 1 || isEmptied) && !isAllTransactionsSkippedByBackfill(effectiveEntries)) {
         emptyGroupPlans.push({ groupConfig, groupPreparedBatch });
         continue;
       }
@@ -19663,13 +19671,13 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
       }
       if (usesPreGenerationFilter) {
         prepared.pendingDuplicateReview = null;
-        if (hasDuplicateRowKeys(entries)) previewDuplicateRows(entries, prepared, '按文件名映射模板');
+        if (hasDuplicateRowKeys(entries)) previewDuplicateRows(entries, prepared, '按文件名映射模板', { filtered: true });
       }
       let duplicate = null;
       if (prepared.pendingDuplicateReview) {
         const { scan } = prepared.pendingDuplicateReview;
         prepared.duplicateReviewConfirmation = { digest: scan.digest };
-        const reviewed = applyConfirmedDuplicateRowFilter(entries, prepared, '按文件名映射模板');
+        const reviewed = applyConfirmedDuplicateRowFilter(entries, prepared, '按文件名映射模板', null, { filtered: true });
         if (reviewed.result) {
           throw new FileValidationError('DUPLICATE_ROWS_REVIEW_STALE', '重复账单在预检后发生变化，请重新投递');
         }
@@ -19682,9 +19690,10 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
         };
       }
       // v3.2.35：「存在Pending账单」处理后没有交易的生成组，合并交付时不参与生成；分渠道交付时按没有交易的渠道处理
-      const emptiedFileIndexes = splitByChannel ? new Set() : listPendingEmptiedFileIndexes(filtered.pendingPlan, entries);
+      const emptiedFileIndexes = listPendingEmptiedFileIndexes(filtered.pendingPlan, entries);
       const generated = generateMultiTemplateGroupFiles({
-        fileEntries: entries.filter((_entry, index) => !emptiedFileIndexes.has(index)),
+        fileEntries: splitByChannel ? entries : entries.filter((_entry, index) => !emptiedFileIndexes.has(index)),
+        emptiedEntries: new Set(entries.filter((_entry, index) => emptiedFileIndexes.has(index))),
         fallbackTemplateConfig: plan.syntheticTemplateConfig,
         selectedBigAccount: plan.selectedBigAccount,
         reuseMappedRows: true,

@@ -31,7 +31,8 @@ function localTimeText(value) {
 function describeRecord(record) {
   if (record.status === RECORD_STATUS.open) {
     if (record.reviewReason) return { stateKey: 'review', stateText: '需核对', note: REVIEW_TEXT[record.reviewReason] || '与记录不一致' };
-    return record.finalStateText
+    // 终态的状态文字可以是空的（规则选「空值」），按是否已记下终态判断
+    return record.finalBatchDate
       ? { stateKey: 'open', stateText: '等待冲销', note: '已变为取消类终态，等之后的账单再生成反向明细' }
       : { stateKey: 'open', stateText: '等待终态', note: '' };
   }

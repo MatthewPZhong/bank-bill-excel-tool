@@ -210,7 +210,7 @@ function createRecords({ logged = true, savePath = '/out/a.xlsx', stored = [] } 
 test('记录页查询：缺少模板时报错；日期不合法时不过滤；状态与说明随记录给出', () => {
   const { service, calls } = createRecords({ stored: [{}, { reviewReason: 'amount-mismatch' }, { status: 'resolved', resolution: 'reversed', reversalDate: '2026-12-20' }] });
   assert.equal(service.list({}).status, 'error');
-  assert.equal(createRecords({ stored: [{ finalStateText: 'cancel' }] }).service.list({ templateId: 3 }).rows[0].note, '已变为取消类终态，等之后的账单再生成反向明细');
+  assert.equal(createRecords({ stored: [{ finalStateText: '', finalBatchDate: '2026-12-19' }] }).service.list({ templateId: 3 }).rows[0].note, '已变为取消类终态，等之后的账单再生成反向明细');
   const page = service.list({ templateId: 3, date: '不是日期', query: ' TX ' });
   assert.deepEqual([calls[0][1].date, calls[0][1].query, calls[0][1].status], ['', 'TX', 'open']);
   assert.deepEqual(page.rows.map((row) => [row.stateText, row.note]), [
@@ -413,7 +413,7 @@ test('【导出全部】取会话条目时先去掉已被取代的行：之后�
   };
   const credits = (scope) => getStatementSessionEntries(session, scope).map((entry) => entry.detailRows.slice(1).map((row) => row[1]));
   assert.deepEqual(credits('all'), [['2'], [], ['5']]);
-  assert.deepEqual(getStatementSessionEntries(session, 'all').map((entry) => Boolean(entry.detailRows.pendingBillEmptied)), [false, true, false]);
+  assert.deepEqual(getStatementSessionEntries(session, 'all').map((entry) => Boolean(entry.detailRows.pendingBillReplaced)), [true, true, false]);
   assert.deepEqual([credits('current'), session.fileEntries[0].detailRows.length], [[['100', '2']], 3]);
 });
 

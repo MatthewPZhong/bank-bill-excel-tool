@@ -23,7 +23,7 @@
 1. `buildStatementGenerationConfig`：勾选时下发 `pendingBill`（设置）；用到的特征值并入 `featureFilters`。未勾选不下发，配置戳不变。
 2. `buildMappedRows`：逐行判定状态，写在 `rowMetas[i].pendingBill = { state, parts, unverified, source, unreadable, targets, … }`，`mappedRows.pendingBill = { headers, templateId }`。勾选时主读取带 `includeCellMarks`，识别字段是公式（写死的文本除外）、错误值的标 `unverified`。`targets` 为来源用到 Pending字段的输出列，主映射、拆分行、费用账单行各算一份；`source` 为单元格原文（文本型工作簿取逐格标记里的 `sourceText`），`unreadable` 为原文无法核对、不存进记录的列；拆分账单里属于拆分设置第一行（含与它合并的行）的输出行标 `lead`，它没有金额、不输出时补一条占位行（全部归零的只在状态命中规则时补；`placeholder`，账户与币种同它有金额时一样取值），只供认定是哪一笔，处理计划写回时去掉；还有其他行输出时占位行的收入写 `0`，避免按表头分段认账号时被当成段尾空行裁掉；拆地区（`statement-location-split.js`）按占位行自己的账户归地区，那个地区在文件里没有交易时不带上；指定模板导入的条目不带模板编号，所以 `templateId` 随标记带上。
 3. `buildMappedRowsForFile`：标 `singleDateFilter`（`batchOnly: true` 表示只按本批最晚日期的口径，不走逐文件口径）。
-4. `applyPreGenerationFilters`（main.js，替代原来直接调 `applySingleDateFilter` 的三处）：逐文件口径（若勾选）→ `statementPendingBills.plan`。预检与执行同一口径；执行时在 `applyConfirmedDuplicateRowFilter` 里 `commit`（先写日志、再写记录）。
+4. `applyPreGenerationFilters`（main.js，替代原来直接调 `applySingleDateFilter` 的三处）：逐文件口径（若勾选）→ `statementPendingBills.plan`。预检与执行同一口径；执行时在 `applyConfirmedDuplicateRowFilter` 里 `commit`（先写日志、再写记录）。Billflow 撤回余额后只调一次，之后的 `previewDuplicateRows`、`applyConfirmedDuplicateRowFilter` 传 `filtered: true`：再过滤一次时，同一笔已从其中一份文件去掉，那份文件的最晚日期变早，会被当成那天的完整账单。
 5. 处理后的条目去掉 `rowMetas[].pendingBill`，只留 `detailRows.pendingBill = { processed: true, batch, decided, keptInFilePaths? }`（条目序列化进会话，不带源行；再调用不会重复处理）。
    - `keptInFilePaths`：须与本文件一起覆盖的其他文件（含同一笔、带上存下的明细、写同一账户同一天），接入既有的覆盖冲突检查，提示里补「或一起生成了含Pending账单的同一天明细」。没有勾选的条目原样返回、记不了关联，所以记在勾选了的文件上（检查是双向的）。
    - 输出行与追加行带 `pendingBillToken = [uid, original / reversal, 账户, 币种]`；`decided` 列出本批重做了哪些 token，含因取消、作废而没有输出的（这些另记在 `withdrawn`）。`mergeMappedDetailRows` 对每个 token 只取最后一个 `decided` 含它的批次。`uid` 是记录的固定编号，改识别字段后不变。
@@ -42,7 +42,7 @@
 
 1. 收集全部明细源行；`batchLatest` 取可读准的最晚日期或截止日。
 2. 旧日期去除（闭包：同账户同日有一行去不掉则整天保留）。Billflow 里去完没有明细时改用文件最晚日期再算一次。
-3. “重新生成的日期”`liveDays` 按最终输出反推：先假定留下的行所在日期都会重新生成，算完去掉实际没有明细写出的日期再算，直到不变（只减不增）。由存下的内容代替的行按实际写出的 账户 + 日期 记在 `represented`，不按整行算。`isLive(账户, 日期)`：当天有明细写出；或该账户在本批出现、日期在本批范围内且余额管理没有当天余额。
+3. “重新生成的日期”`liveDays` 按最终输出反推：先假定留下的行所在日期都会重新生成，算完去掉实际没有明细写出的日期再算，直到不变（只减不增）。由存下的内容代替的行按实际写出的 账户 + 日期 记在 `represented`，不按整行算；“文件里有那天的明细”`keptDays` 同样只算实际写出的部分。做过的旧日期只剩被代替的行时，不能单凭它算作重新生成（否则同一份文件导入两次结果不同）。`isLive(账户, 日期)`：当天有明细写出；或该账户在本批出现、日期在本批范围内且余额管理没有当天余额。
 4. 按 模板 + 识别值 + 账户 + 币种 归组：账户与币种取标 `lead` 的行（不拆分、或它拆到别的地区时取第一条输出行），所以金额归零不会换组。账户、币种或日期不全的行最后处理，与同一账户的记录、同批过渡态 / 取消类的组比对（`createHostIndex` 按 识别值 → 账户 查找，不逐个扫描）。每组取一条有代表性的行（终态优先），与记录比对，得到每个源行的 保留 / 去掉 / 替换，以及记录的变更与反向明细。
 5. 已冲销的记录：原账单日重做时输出存下的原账单，冲销日重做时带上存下的反向明细；一行拆成多个账户时逐行判断，不给没有重做的账户留下残缺的一天。`siblingTemplateIds` 给出同一渠道里没有参与本批的子模板，它们的记录走同一套规则（重放已冲销的、作废重做后已不含的）。`reversal_alone_json` 记冲销日只有反向明细的 账户 + 币种，重新导入同一份文件时据此再带上；带上后那天算重新生成。
    `isRedone(账户, 日期)` 决定未冲销的记录要不要按当前文件重推：有明细写出、要带上反向明细，或没有余额且（文件里有那天的明细，或 Billflow 任务范围内 `isWithdrawn`）。`isLive` 只用于已冲销记录的重放。作废（`voidRedoneRecords`）与 `decided` 用同一个 `isRedone`。
@@ -59,7 +59,7 @@
 
 - `exchange-protocol.js`：`buildOkResult({ status })` 允许 `ok` / `warning`。
 - `statement-pipeline.js`：`generateDetail` 返回 `pendingBills: { automation: { status, message }, logLines, rollback }`；任务失败时与余额一起撤回。
-- `generateAutomationStatementFiles` 传 `batchStartDate`、`batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileGroups`（逐组的文件下标）给出，合并交付时先去掉这些文件再生成；交易另有被跨 Sheet 回填跳过的组不去掉（`listPendingEmptiedFileIndexes`），由生成阶段按回填的口径整批失败；分渠道交付由 `skipsEmptyGroups` 跳过。
+- `generateAutomationStatementFiles` 传 `batchStartDate`、`batchEndDate`；处理后没有明细的生成组由 `plan.emptiedFileGroups`（逐组的文件下标）给出，合并交付时先去掉这些文件再生成；交易另有被跨 Sheet 回填跳过的组不去掉（`listPendingEmptiedFileIndexes`），由生成阶段按回填的口径整批失败；分渠道交付把这些条目传给 `generateMultiTemplateGroupFiles` 的 `emptiedEntries`，由 `skipsEmptyGroups` 跳过（不能只看物理行数，可能还剩期初余额说明行）。
 - `job-runner.js`：账本记 `resultStatus`，补写与重投沿用；账本自身的 `status` 仍为 `ok`。
 
 ## 6. 兼容与回滚

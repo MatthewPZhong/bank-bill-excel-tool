@@ -106,10 +106,13 @@ test('【导出全部】分组：一组的行都已被之后的导入取代时�
   deps.getTemplateMappingConfig = (id) => ({ template: { id }, exportMappings: [], exportTargetFields: [] });
   const group = load('groupStatementEntriesForGeneration');
   const templateIds = (list) => group(list).map((item) => item.templateIds.join());
-  const emptied = (templateId) => ({ matchedTemplateId: templateId, detailRows: Object.assign([HEADER.slice()], { rowMetas: [], pendingBillEmptied: true }) });
+  const emptied = (templateId, rows = []) => ({ matchedTemplateId: templateId, detailRows: Object.assign([HEADER.slice(), ...rows], { rowMetas: [], pendingBillReplaced: true }) });
   const headerOnly = (templateId) => ({ matchedTemplateId: templateId, detailRows: Object.assign([HEADER.slice()], { rowMetas: [] }) });
   const normal = (templateId) => ({ ...entry('/乙.xlsx', [['5', 'P1', 'paid']]), matchedTemplateId: templateId });
   assert.deepEqual(templateIds([emptied(1), normal(2)]), ['2']);
+  // 还剩期初余额说明行的同样略过；还有交易、或收支同时有值（留给生成报错）的不略过
+  const rowOf = (credit, debit) => [['', 'A1', 'USD', credit, debit]];
+  assert.deepEqual([rowOf('0', ''), rowOf('5', ''), rowOf('5', '5')].map((rows) => templateIds([emptied(1, rows), normal(2)])), [['2'], ['1', '2'], ['1', '2']]);
   assert.deepEqual(templateIds([emptied(1), normal(1), normal(2)]), ['1', '2']);
   assert.deepEqual(templateIds([headerOnly(1), normal(2)]), ['1', '2']);
   assert.deepEqual(templateIds([emptied(1), emptied(2)]), ['1', '2']);

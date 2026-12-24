@@ -322,8 +322,8 @@ function dropDetailRowsWhere(entries, isDropped) {
     if (!metas.some((meta) => isDropped(rows, meta))) return entry;
     const detailRows = cloneDetailRowsWith(rows, rows.filter((_row, index) => index === 0 || !isDropped(rows, metas[index - 1])));
     detailRows.rowMetas = metas.filter((meta) => !isDropped(rows, meta));
-    // 整份文件的行都已被之后的导入取代：生成分组时据此略过一行不剩的组
-    if (detailRows.length === 1) detailRows.pendingBillEmptied = true;
+    // 有行已被之后的导入取代：生成分组时据此略过没有交易的组
+    detailRows.pendingBillReplaced = true;
     return { ...entry, detailRows };
   });
 }

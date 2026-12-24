@@ -104,20 +104,21 @@ function parent() {
 
   let database = null;
   const templates = {};
-  function define(key, { config = CONFIG, bigAccounts = [], channel = false, featureFilters = null, ...mappingOptions } = {}) {
+  function define(key, { config = CONFIG, bigAccounts = [], channel = false, featureFilters = null, singleDate = false, ...mappingOptions } = {}) {
     const name = `${key}行-GB`;
     const template = database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: headersOf(key) });
     if (featureFilters) database.saveTemplateFeatureFilters(template.id, featureFilters);
     const saved = database.saveMappings(template.id, mappingsOf(mappingOptions), bigAccounts, [], undefined, null, {
       pendingBillConfig: config,
+      ...(singleDate ? { preprocessSingleDateFilter: true } : {}),
       // channel：true 新建渠道，编号为加入已有渠道
       ...(channel ? { channelAssignment: channel === true ? { mode: 'create' } : { mode: 'join', channelId: channel } } : {})
     });
     templates[key] = { id: template.id, name, bankName: `${key}行`, channelId: channel ? saved.channelAssignment.channelId : null };
   }
-  function seed(key, billDate = D0, endBalance = 1000, account = ACCOUNT) {
+  function seed(key, billDate = D0, endBalance = 1000, account = ACCOUNT, currency = 'USD') {
     upsertBalanceSeedRecord(storageRoot, {
-      templateName: `${key}行-GB`, merchantId: account, currency: 'USD', billDate, endBalance, generationMethod: '人工录入', overwrite: true
+      templateName: `${key}行-GB`, merchantId: account, currency, billDate, endBalance, generationMethod: '人工录入', overwrite: true
     });
   }
   const steps = [];
@@ -327,9 +328,14 @@ function parent() {
     seed('氐');
     define('亢', { channel: true });
     seed('亢', D0, 1000, OTHER);
+    // 同时勾选「单一日期文件过滤原始账单」「重复账单过滤」
+    define('箕', { channel: true, singleDate: true, duplicate: '是', extra: [map('过滤账单', '是')] });
+    seed('箕');
+    seed('箕', D0, 500, ACCOUNT, 'EUR');
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'THREE', ownerKind: 'channel', ownerId: templates['酉'].channelId },
       { institutionCode: 'FIVE', ownerKind: 'channel', ownerId: templates['氐'].channelId },
+      { institutionCode: 'SIX', ownerKind: 'channel', ownerId: templates['箕'].channelId },
       { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['角'].channelId },
       { institutionCode: 'FOUR', ownerKind: 'channel', ownerId: templates['亢'].channelId },
       { institutionCode: 'ONE', ownerKind: 'channel', ownerId: templates['午'].channelId },
@@ -354,7 +360,7 @@ function parent() {
         expectedFiles: 2, startDate, endDate, createdAt: '2026-12-23T01:00:00.000Z',
         files
       }, null, 2));
-      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉', FOUR: '角', FIVE: '氐' }[institutionCode]], ...extra });
+      deliveries.push({ id, folder, directory, watch: templates[{ ONE: '午', TWO: '未', THREE: '酉', FOUR: '角', FIVE: '氐', SIX: '箕' }[institutionCode]], ...extra });
     }
     const folderOf = (date, code, seq) => `${date}_${code}_cccccc${seq}_090000`;
     const F1 = folderOf(D1, 'ONE', '01');
@@ -386,6 +392,11 @@ function parent() {
     const F10 = folderOf(D2, 'FIVE', '10');
     deliver('u1', F10, 'FIVE', D1, D2, writeSource('氐', [row(D1, 'A5', 100, '', 'pending'), row(D2, 'B1', 5, '', 'paid')]), 2);
     deliver('u2', F10, 'FIVE', D1, D2, writeSource('氐', [row(D2, 'A5', 100, '', 'paid'), row(D2, 'B1', 5, '', 'paid')]), 2);
+    // 三个开关同时勾选、同一账户先后下载两次（第二次多一笔欧元）：生成前的过滤只做一次，查重时不再按旧日期去掉明细
+    const euro = (id, credit) => row(D2, id, credit, '', 'paid').map((value, index) => (index === 3 ? 'EUR' : value));
+    const earlier = [row(D1, 'A5', 100, '', 'pending'), row(D1, 'Y1', 20, '', 'paid'), row(D2, 'S5', 30, '', 'pending'), euro('R1', 5)];
+    deliver('v1', folderOf(D2, 'SIX', '11'), 'SIX', D1, D2, [[writeSource('箕', earlier), 4], [writeSource('箕', [...earlier, euro('T1', 7)]), 5]]);
+    deliver('v2', folderOf(D3, 'SIX', '12'), 'SIX', D3, D3, writeSource('箕', [row(D1, 'A5', 100, '', 'cancel'), ...earlier.slice(1), ...day3]), 6);
     // 合并交付、分渠道交付各一次：取消的那个渠道不拦下另一个渠道
     const twoChannels = (date, id) => [
       [writeSource('角', [row(date, `${id}X`, 22, '', 'cancel')]), 1],
@@ -393,6 +404,11 @@ function parent() {
     ];
     deliver('s1', folderOf(D1, 'FOUR', '08'), 'FOUR', D1, D1, twoChannels(D1, 'S1'));
     deliver('s2', folderOf(D2, 'FOUR', '09'), 'FOUR', D2, D2, twoChannels(D2, 'S2'), 0, { splitByChannel: true });
+    // 取消的那个渠道还剩一行没有日期、没有发生额的期初余额说明
+    const [[, cancelledCount], normalChannel] = twoChannels(D3, 'S3');
+    deliver('s3', folderOf(D3, 'FOUR', '13'), 'FOUR', D3, D3, [
+      [writeSource('角', [row('', '', 0, '', '', { note: '期初余额' }), row(D3, 'S3X', 22, '', 'cancel')]), cancelledCount + 1], normalChannel
+    ], 0, { splitByChannel: true });
 
     const bundlePath = path.join(temp, 'bundle.json');
     const recordsPath = path.join(temp, 'records.xlsx');
@@ -576,6 +592,13 @@ function parent() {
     equal(['s1', 's2'].map((id) => [task(id).result.status, (task(id).result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows)]), [['ok', [1]], ['ok', [1]]],
       `⑧ 两个渠道、其中一个只有首次取消的账单：合并交付与分渠道交付都照常成功：${JSON.stringify([task('s1').result, task('s2').result])}`);
     check(/1 笔取消类账单未计入账单/.test(task('s1').result.message) && task('s2').state.records.length === 2, '⑧ 两个渠道：取消的一笔留底并在 message 里说明', [task('s1').result.message, task('s2').state.records]);
+    equal([task('s3').result.status, (task('s3').result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows), task('s3').state.records.length], ['ok', [1], 3],
+      `⑧ 分渠道交付：取消的渠道只剩期初余额说明行，同样按没有交易处理：${JSON.stringify(task('s3').result)}`);
+    equal([task('v1').result.status, task('v1').result.files[0].rows, task('v1').state.seeds.map(String).sort(), task('v1').state.records.map((item) => [item.status, item.bill_date])],
+      ['warning', 5, [`${D0},1000`, `${D0},500`, `${D1},1120`, `${D1},500`, `${D2},1150`, `${D2},512`].sort(), [['open', D1], ['open', D2]]],
+      '⑧ 三个开关同时勾选、两份账单重叠：每笔只计入一次，首日的过渡态账单不会在查重时被当成旧日期去掉');
+    equal([task('v2').result.status, task('v2').state.seeds.filter(([date]) => date === D3).map(String).sort(), task('v2').state.records.map((item) => [item.resolution, item.reversal_date])],
+      ['warning', [`${D3},1105`, `${D3},512`], [['reversed', D3], ['', '']]], '⑧ 三个开关同时勾选：次日取消时反向明细与首日计入的金额相抵');
     const messages = Object.values(result.tasks).filter((item) => item.result.status !== 'error').map((item) => item.result.message);
     equal(messages.filter((text) => /1234|5678|A5/.test(text)), [], '⑧ 回执说明不写账号与识别值');
 
