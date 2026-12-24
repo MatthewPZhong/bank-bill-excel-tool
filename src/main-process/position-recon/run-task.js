@@ -14,6 +14,7 @@ const {
 const { parseAdjustments, checkWriteoffTypes, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
 const { rebuildResultTables } = require('../../backend/position-recon/result-tables');
 const { describeReadFailure, cellProblem, hasContent, mergedCellsProblem } = require('./import-task');
+const { sha256File, stageOriginal } = require('./originals');
 const {
   DDL, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
 } = require('../../backend/position-recon/files');
@@ -170,8 +171,10 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
 // 复制当前结果、整体替换上一次回导的调整，并按调整重算最终销账行与匹配表状态（仍为未确认）。
 // 已登记的运行结果文件不改动：由服务在主库事务里切换到新文件后再删旧文件，中途失败时原结果与原调整原样保留。
 // writeoff_rows 的自动结果不动，待确认表照旧导出。
-async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkCancel }) {
+// keepOriginals：把这份文件原样存进 staging（见 originals.js），返回的 originals 是 [{ name, sha256, sizeBytes, rows }]；不存时为空数组。
+async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOriginals = false }, { checkCancel }) {
   const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
+  const sha256 = keepOriginals ? await sha256File(filePath, checkCancel) : '';
   const rows = [];
   const structural = [];
   let runMark = '';
@@ -265,6 +268,12 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
   } finally {
     current.close();
   }
+  const originals = [];
+  if (keepOriginals) {
+    const staged = await stageOriginal(filePath, { stagingDir, expected: sha256, checkCancel });
+    if (!staged) return { status: 'rejected', errorCount: 1, errors: [{ row: null, message: '文件在导入过程中被修改，请确认后重新导入' }] };
+    originals.push({ name: path.basename(filePath), ...staged, rows: parsed.adjustments.length });
+  }
   checkCancel();
   // 在副本上改（staging 内）：中途失败整个副本丢弃，原结果不受影响。
   const db = copyForRewrite(runPath, resultPath);
@@ -280,7 +289,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
   }
   fsyncFile(resultPath);
   checkCancel();
-  return { status: 'success', summary: { ...summarizeAdjustments(outcomes, parsed.adjustments), source }, stats };
+  return { status: 'success', summary: { ...summarizeAdjustments(outcomes, parsed.adjustments), source }, stats, originals };
 }
 
 // 结果确认：复制运行结果为批次文件（staging 内），按调整重算最终销账行与匹配表状态，写入批次号。

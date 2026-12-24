@@ -196,7 +196,7 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   assert.equal(fs.readdirSync(path.join(root, 'batches')).length, 1);
   // 主库只有目录行，没有批量数据表。
   assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'position_recon_%' ORDER BY name").all()
-    .map((row) => row.name), ['position_recon_batches', 'position_recon_inputs', 'position_recon_runs', 'position_recon_versions']);
+    .map((row) => row.name), ['position_recon_batches', 'position_recon_inputs', 'position_recon_original_refs', 'position_recon_runs', 'position_recon_versions']);
 
   // 销账表：只含最终销账的行，24 列；只有销账类型、关联ID 被回填。
   const writeoffTarget = service.resolveExport();
@@ -220,7 +220,8 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   assert.deepEqual(column(matching, '对账批次'), Array(5).fill('2026-12v1'));
   assert.deepEqual(column(matching, '销账处理状态'), ['已销账', '已销账', '已销账', '已销账', '未处理']);
   assert.deepEqual(column(matching, '销账命中类型'), ['精准命中', '精准命中', '模糊命中', null, null]);
-  assert.deepEqual(column(matching, '结果确认状态'), ['已确认', '已确认', '已确认', '已确认', '未确认']);
+  // 整批都已确认：没有销账的 NONE 也是已确认，它的销账处理状态仍是未处理。
+  assert.deepEqual(column(matching, '结果确认状态'), Array(5).fill('已确认'));
   assert.deepEqual(column(matching, '修复状态'), Array(5).fill('未修复'));
   assert.deepEqual(column(matching, '修复后主对账ID'), Array(5).fill('/'));
   assert.deepEqual(column(matching, '匹配命中类型'), Array(5).fill('未命中'));

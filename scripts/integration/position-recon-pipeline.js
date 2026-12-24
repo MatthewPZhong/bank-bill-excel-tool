@@ -3,7 +3,7 @@
 //         通用配置与按换汇渠道的专属配置（关联ID 取订单号、自定义规则、日期差额边界）同时生效；
 //         待确认表四个 sheet、销账表、匹配表用另一套读取器回读，逐格与独立写定的期望一致（只回填销账类型与关联ID，金额保持数值）；
 //         回导调整（新增销账、取消销账）后确认；重启后批次仍在、未登记的数据文件与暂存目录被清理（不是本模块生成的文件保留）；
-//         再次运行并确认得 v2、原批次保留；主库只有目录行、不含订单数据；活动日志不含单号与金额。
+//         再次运行并确认得 v2、原批次保留；原始导入文件随批次保留、换表后仍能逐字节导出，删除批次后没人用的一并删除；主库只有目录行、不含订单数据；活动日志不含单号与金额。
 //
 // 目录表在主库 position_recon_*，输入表、运行结果与批次在 {userData}/run-data/position-recon/ 下各自的 SQLite 文件；全部数据为临时合成数据。
 // 用法：node scripts/integration/position-recon-pipeline.js
@@ -11,6 +11,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -25,7 +26,7 @@ const { createPositionReconService, STAGES } = require('../../src/main-process/p
 
 const ROOT = path.join(__dirname, '..', '..');
 const TEMPLATE_DIR = path.join(ROOT, 'assets', '平盘对账数据处理');
-const TABLES = ['position_recon_batches', 'position_recon_inputs', 'position_recon_runs', 'position_recon_versions'];
+const TABLES = ['position_recon_batches', 'position_recon_inputs', 'position_recon_original_refs', 'position_recon_runs', 'position_recon_versions'];
 
 // 用 SheetJS 回读（与写出所用的 ExcelJS 不是同一套实现）。
 function readBack(filePath) {
@@ -238,7 +239,7 @@ async function run() {
       });
       assert.deepEqual(rows, [[...WRITEOFF_HEADERS], ...expected]);
     }],
-    ['平盘对账单匹配表：所选渠道的对账单行加 8 列，命中并确认的为已销账，未命中的为未处理', async () => {
+    ['平盘对账单匹配表：所选渠道的对账单行加 8 列，命中的为已销账、未命中的为未处理，整批都已确认', async () => {
       assert.equal((await service.exportFile({ targetPath: file('匹配表.xlsx'), mode: 'matching', source: 'batch', batchId: firstBatch.id })).status, 'success');
       const rows = Object.values(readBack(file('匹配表.xlsx')))[0];
       assert.deepEqual(rows[0], [...STATEMENT_HEADERS, ...MATCHING_EXTRA_HEADERS]);
@@ -247,7 +248,7 @@ async function run() {
         ['OJ1', 'JPM-US', '2026-12v1', '已销账', '精准命中', '已确认', '未修复', '/', '未命中', null],
         ['OC1', 'CITI-SG', '2026-12v1', '已销账', '精准命中', '已确认', '未修复', '/', '未命中', null],
         ['OJ3', 'JPM-US', '2026-12v1', '已销账', '模糊命中', '已确认', '未修复', '/', '未命中', null],
-        ['ZZ9', 'JPM-US', '2026-12v1', '未处理', null, '未确认', '未修复', '/', '未命中', null]]);
+        ['ZZ9', 'JPM-US', '2026-12v1', '未处理', null, '已确认', '未修复', '/', '未命中', null]]);
       // 数据管理按渠道筛选。
       const page = service.listRows({ source: 'batch', batchId: firstBatch.id, section: 'writeoff', channel: 'CITI-SG' });
       assert.deepEqual([page.total, page.rows.map((row) => row[0])], [4, ['C1', 'C2', 'C4', 'C5']]);
@@ -281,9 +282,34 @@ async function run() {
       assert.deepEqual(keys(second.batch.id), ['J1', 'J2', 'J3', 'J4', 'C1', 'C2', 'C4', 'C5']);
       assert.equal(list('batches').filter((name) => name.endsWith('.sqlite')).length, 2);
     }],
+    ['原始导入文件：换掉输入表后批次用到的仍在，重启后可逐字节导出；删除批次时只删它独有的，批次号不重复使用', async () => {
+      const sha = (filePath) => createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      const stored = (paths) => [...new Set(paths.map((item) => `${sha(item)}.xlsx`))].sort();
+      const adjust = file('调整.xlsx');
+      // 第一批用了四张表与回导的待确认表，第二批没有调整。
+      assert.deepEqual(list('originals'), stored([...Object.values(inputs), adjust]));
+      const other = await writeSheet(file('对账单-新.xlsx'), 'Sheet1', STATEMENT_HEADERS, STATEMENT_ROWS.slice(0, 2));
+      assert.equal((await service.importFile({ kind: INPUT_KINDS.STATEMENT, filePath: other })).status, 'success');
+      restart();
+      assert.deepEqual(list('originals'), stored([...Object.values(inputs), adjust, other]));
+      const origin = service.listOriginals().files.find((item) => item.fileName === '对账单.xlsx');
+      assert.deepEqual([origin.current, origin.batches], [false, ['2026-12v1', '2026-12v2']]);
+      const exported = await service.exportOriginal({ id: origin.id, targetPath: file('取回的对账单.xlsx') });
+      assert.equal(exported.status, 'success', exported.message);
+      assert.equal(sha(file('取回的对账单.xlsx')), sha(inputs[INPUT_KINDS.STATEMENT]));
+
+      const removed = await service.deleteData({ target: 'batch', batchId: firstBatch.id });
+      assert.equal(removed.status, 'success', removed.message);
+      assert.deepEqual(service.listData().batches.map((batch) => batch.batchNo), ['2026-12v2']);
+      assert.deepEqual(list('originals'), stored([...Object.values(inputs), other]), '调整文件只有第一批用到');
+      assert.equal(list('batches').filter((name) => name.endsWith('.sqlite')).length, 1);
+      // 换回原来的对账单：新的那份没有批次用到，删掉。
+      assert.equal((await service.importFile({ kind: INPUT_KINDS.STATEMENT, filePath: inputs[INPUT_KINDS.STATEMENT] })).status, 'success');
+      assert.deepEqual(list('originals'), stored(Object.values(inputs)));
+    }],
     ['主库只有目录行、不含订单数据；活动日志不含单号、业务主键与金额', async () => {
       const count = (table) => database.db.prepare(`SELECT COUNT(*) AS total FROM ${table}`).get().total;
-      assert.deepEqual(TABLES.map(count), [2, 4, 0, 1]);
+      assert.deepEqual(TABLES.map(count), [1, 4, 8, 0, 1]);
       database.close();
       const bytes = Buffer.concat(fs.readdirSync(userData).filter((name) => name.startsWith('tool-data.sqlite'))
         .map((name) => fs.readFileSync(path.join(userData, name))));

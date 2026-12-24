@@ -4031,6 +4031,8 @@ function ensureBizOpCheckSupport(db) {
 
 // v3.2.34：平盘对账（重做）的目录表。批量数据在 {userData}/run-data/position-recon/ 下各自的 SQLite 文件里
 //   （DDL 见 backend/position-recon/files.js），主库只存：每类输入表当前一份、当前待确认的运行结果、已确认批次与批次序号。
+//   v3.2.36 起另记原始导入文件的归属（position_recon_original_refs，文件在 originals/<sha256>.xlsx）：纯新增，幂等。
+//   owner_id 是归属者的唯一标识：输入表用导入时间，运行结果与批次用各自的数据文件路径；对不上现有的行即为失效引用，启动时清理。
 //   表名、目录名都不与 v3.2.25 及更早的旧平盘重名（旧数据仍由 position-legacy/data-purge.js 在启动时清理）。
 function ensurePositionReconSupport(db) {
   db.exec(`
@@ -4070,6 +4072,18 @@ function ensurePositionReconSupport(db) {
       period TEXT PRIMARY KEY,
       last_version INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS position_recon_original_refs (
+      owner TEXT NOT NULL CHECK (owner IN ('input', 'run', 'batch')),
+      owner_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('assignment', 'repair', 'statement', 'source', 'adjustment')),
+      ordinal INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      row_count INTEGER NOT NULL,
+      imported_at TEXT NOT NULL,
+      PRIMARY KEY (owner, owner_id, kind, ordinal)
+    ) WITHOUT ROWID;
   `);
 }
 

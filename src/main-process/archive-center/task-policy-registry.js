@@ -337,6 +337,22 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'positionRecon:export',
     kind: 'support-action',
     reason: 'user-document-export'
+  }),
+  // v3.2.36：是否存储原始导入文件、删除（批次 / 待确认结果 / 输入表）；导出存下的原始文件为用户另存。
+  Object.freeze({
+    channel: 'positionRecon:import-options:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:data:delete',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:originals:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -588,7 +604,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'positionRecon:assignment:get',
     'positionRecon:config:get',
     'positionRecon:data:list',
-    'positionRecon:data:rows'
+    'positionRecon:data:rows',
+    'positionRecon:originals:list'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',

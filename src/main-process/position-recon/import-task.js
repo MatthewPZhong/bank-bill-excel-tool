@@ -18,6 +18,7 @@ const {
 } = require('../../backend/position-recon/definitions');
 const { rawText, encodeCell, textOf, sameDataValue } = require('../../backend/position-recon/cells');
 const { DDL, SEQ_FILE_STRIDE, seqOf, locateSeq, attachScratch, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
+const { sha256File, stageOriginal } = require('./originals');
 
 const MIB = 1024 * 1024;
 const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192,
@@ -32,11 +33,6 @@ const MAX_FILES = 200;
 function clip(message) {
   const text = String(message);
   return text.length <= MESSAGE_LIMIT ? text : `${Array.from(text).slice(0, MESSAGE_LIMIT).join('')}…`;
-}
-async function sha256File(filePath, checkCancel) {
-  const hash = createHash('sha256');
-  for await (const chunk of fs.createReadStream(filePath, { highWaterMark: MIB })) { checkCancel(); hash.update(chunk); }
-  return hash.digest('hex');
 }
 // names：各文件的名称；不止一个文件时每条说明带上是哪个文件。fileIndex 为 null 表示不针对某个文件。
 // 说明按（文件，行）排列：读表时本来就是这个顺序；查重在全部读完之后才做，补进来的说明按行号归位。
@@ -361,10 +357,11 @@ async function readWorkbook(filePath, { stagingDir, checkCancel, cancelToken }, 
   }
 }
 
-// payload：{ kind, filePaths, stagingDir }（filePaths 的顺序即行的先后；也接受单个 filePath）。
-// 返回 { status: 'success', sha256, files, ... } 或 { status: 'rejected', errorCount, errors: [{ row, message, file? }] }。
+// payload：{ kind, filePaths, stagingDir, keepOriginals }（filePaths 的顺序即行的先后；也接受单个 filePath）。
+// keepOriginals：把各文件原样存进 staging（见 originals.js），返回的 originals 依次是 { name, sha256, sizeBytes, rows }；不存时为空数组。
+// 返回 { status: 'success', sha256, files, originals, ... } 或 { status: 'rejected', errorCount, errors: [{ row, message, file? }] }。
 // sha256：一个文件时是它的摘要；多个文件时是各文件摘要按顺序再取的摘要（换了文件、换了顺序都会变）。
-async function runImport({ kind, filePath, filePaths = [filePath], stagingDir }, { checkCancel }) {
+async function runImport({ kind, filePath, filePaths = [filePath], stagingDir, keepOriginals = false }, { checkCancel }) {
   if (!Object.values(INPUT_KINDS).includes(kind)) throw new TypeError('未知的导入类型');
   if (!Array.isArray(filePaths) || !filePaths.length || filePaths.some((item) => typeof item !== 'string' || !item)) throw new TypeError('没有要导入的文件');
   const names = filePaths.map((item) => path.basename(item));
@@ -379,13 +376,22 @@ async function runImport({ kind, filePath, filePaths = [filePath], stagingDir },
   for (const item of filePaths) digests.push(await sha256File(item, checkCancel));
   const sha256 = digests.length === 1 ? digests[0] : createHash('sha256').update(JSON.stringify(digests)).digest('hex');
   const context = { stagingDir, checkCancel, cancelToken };
+  // 读完一个文件之后：摘要须与开始时相同（读取期间文件被替换时不导入）。要存原始文件时，复制与核对是同一遍读取。
+  const sizes = new Map();
+  const confirmUnchanged = async (item, expected) => {
+    if (!keepOriginals) return await sha256File(item, checkCancel) === expected;
+    const staged = await stageOriginal(item, { stagingDir, expected, checkCancel });
+    if (staged) sizes.set(expected, staged.sizeBytes);
+    return Boolean(staged);
+  };
+  const originalsOf = (files) => (keepOriginals ? files.map((item) => ({ ...item, sizeBytes: sizes.get(item.sha256) })) : []);
 
   if (kind === INPUT_KINDS.ASSIGNMENT) {
     const assignment = await readWorkbook(filePaths[0], context, errors, (scan) => readAssignment(scan, errors));
-    // 摘要与读到的内容须是同一份文件：读取期间文件被替换时不导入。
-    if (!errors.count && await sha256File(filePaths[0], checkCancel) !== sha256) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
+    if (!errors.count && !await confirmUnchanged(filePaths[0], sha256)) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
     if (errors.count) return reject();
-    return { status: 'success', kind, sha256, rowCount: assignment.rows.length, assignment, files: [{ name: names[0], sha256, rows: assignment.rows.length }] };
+    const files = [{ name: names[0], sha256, rows: assignment.rows.length }];
+    return { status: 'success', kind, sha256, rowCount: assignment.rows.length, assignment, files, originals: originalsOf(files) };
   }
 
   const writer = createTableWriter({ kind, stagingDir, checkCancel, fileNames: names }, errors);
@@ -402,12 +408,13 @@ async function runImport({ kind, filePath, filePaths = [filePath], stagingDir },
         continue;
       }
       const rows = await readWorkbook(filePaths[index], context, errors, (scan) => writer.scanFile(scan, index));
-      if (!errors.count && await sha256File(filePaths[index], checkCancel) !== digests[index]) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
+      if (!errors.count && !await confirmUnchanged(filePaths[index], digests[index])) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
       files.push({ name: names[index], sha256: digests[index], rows: rows || 0 });
     }
     result = writer.finish(files);
     if (!result) return reject();
     result.files = files;
+    result.originals = originalsOf(files);
   } finally {
     writer.close();
   }

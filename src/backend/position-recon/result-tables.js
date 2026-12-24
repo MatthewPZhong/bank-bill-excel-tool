@@ -6,7 +6,9 @@
 //                  调整里“两项都填”的行按所填值销账——原本命中的保留原命中类型与配对序号，原本未命中的记为人工调整；
 //                  “两项都空”的行不销账；adjusted 只在结果确实被调整改了（新增、改了销账类型或关联ID）时为 1。
 //   matching_rows  平盘交易对账单每行的状态：按 业务订单号 = 订单号 关联最终销账行；任一行销账即算命中，命中类型精准优先，
-//                  只有人工调整新增的行时命中类型留空。命中：已处理（确认后为已销账）；确认后命中行为已确认，其余未确认。
+//                  只有人工调整新增的行时命中类型留空。命中：已处理（确认后为已销账），未命中：未处理。
+//                  确认状态说的是整批结果有没有确认过，与这一行有没有销账无关：确认前全部未确认，确认后全部已确认
+//                  （v3.2.36 起；此前确认后未销账的行仍为未确认，已有批次文件不改写）。
 // 统计里的 sharedLinkIds：被两行以上（即不止一对）共用的关联ID 个数。关联ID 取订单号而订单号有重复、或人工调整填了已用过的值时会出现，
 //   差错中心会把这些行当成同一组销账，只提示、不拦截。
 // 统计里的 unbalancedLinkIds：人工调整之后，一个关联ID 下只剩一行、或两行不是同一渠道同一订单类型里买卖相反互抵（D7、D8）的个数（调整可以把任意两行填成一组，
@@ -88,10 +90,10 @@ function rebuildResultTables(db, { confirmed }) {
     SELECT s.seq, s.channel,
       CASE WHEN h.order_no IS NULL THEN ? ELSE ? END,
       CASE WHEN h.precise = 1 THEN ? WHEN h.fuzzy = 1 THEN ? ELSE '' END,
-      CASE WHEN h.order_no IS NULL THEN ? ELSE ? END
+      ?
     FROM statement_rows s LEFT JOIN temp.order_hits h ON h.order_no = s.order_no
     ORDER BY s.seq`).run(PROCESS_STATUS.PENDING, confirmed ? PROCESS_STATUS.WRITTEN_OFF : PROCESS_STATUS.PROCESSED,
-    HIT_LABELS[HIT.PRECISE], HIT_LABELS[HIT.FUZZY], CONFIRM_STATUS.UNCONFIRMED, confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED);
+    HIT_LABELS[HIT.PRECISE], HIT_LABELS[HIT.FUZZY], confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED);
   const matching = db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(process_status <> ?), 0) AS hit FROM matching_rows').get(PROCESS_STATUS.PENDING);
   db.exec('DELETE FROM temp.order_hits');
 

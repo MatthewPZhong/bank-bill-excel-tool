@@ -1,6 +1,14 @@
 /* v3.2.34：平盘对账重做 · 平盘订单销账处理。
    弹窗用通用弹窗骨架（.modal-card / .dialog-header / .table-wrapper / .data-table / .dialog-actions），
    观感与业务OP校验、Amazon Inbounds单管理的数据管理一致；这里只放本模块新增的样式，须排在 styles-gemini-extra.css 之后。 */
+
+/* Windows：换用上下边距统一的一组字体（见 fonts.css 末尾），按钮、下拉框、文本框、勾选框旁的文字才都落在控件中线上。
+   字形与全局的 Windows 字体相同；弹窗大标题照旧用比例字体。 */
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board),
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board) :not(.dialog-title, .dialog-title *) {
+  font-family: "Courier New Centered", "Noto Sans SC Centered", "Courier New", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+}
+
 #positionReconciliationStatusBox[data-tone="warning"] {
   color: var(--warning, #8a5a00);
   border-color: rgba(178, 116, 0, 0.42);
@@ -267,6 +275,12 @@ select.position-recon-input.compact {
   text-align: center;
 }
 
+/* 单独一格的勾选框按整格居中，不随文字基线下移。 */
+.position-recon-table-wrap .position-recon-center > input[type="checkbox"] {
+  display: block;
+  margin: 0 auto;
+}
+
 .position-recon-table-wrap .data-table td.position-recon-wrap {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -278,6 +292,27 @@ select.position-recon-input.compact {
 
 .position-recon-summary-table {
   min-width: 560px;
+}
+
+/* 原始文件：文件名、所属表、用于哪些批次都可能很长，三列分着换行 */
+.position-recon-original-table {
+  min-width: 820px;
+}
+
+.position-recon-original-table th:first-child {
+  width: 28%;
+}
+
+.position-recon-original-table th:nth-child(2) {
+  width: 19%;
+}
+
+.position-recon-original-table th:nth-child(3) {
+  width: 25%;
+}
+
+.position-recon-nowrap {
+  white-space: nowrap;
 }
 
 .position-recon-state {

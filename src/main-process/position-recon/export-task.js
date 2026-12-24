@@ -17,14 +17,14 @@ const {
 } = require('../../backend/position-recon/definitions');
 const { outputOf } = require('../../backend/position-recon/cells');
 const { openReadonly, readMeta } = require('../../backend/position-recon/files');
-const { targetIdentity, sameTarget } = require('../biz-op-check/target-identity');
+const { targetIdentity } = require('../biz-op-check/target-identity');
+const { exportError, assertTargetUnchanged, publish } = require('./publish');
 
 const MAX_SHEET_ROWS = 1048575;
 const PART_ROWS = 1000000;
 const HEADER_FONT = Object.freeze({ name: '微软雅黑', bold: true });
 const DEFAULT_WIDTH = 16;
 
-function exportError(code, message) { return Object.assign(new Error(message), { code }); }
 function setText(cell, value) {
   cell.value = encodeExcelStXstring(assertExcelCellTextLength(String(value)));
   cell.numFmt = '@';
@@ -35,32 +35,6 @@ function setStored(cell, stored) {
   if (typeof value === 'string') { setText(cell, value); return; }
   cell.value = value;
   if (numFmt) cell.numFmt = numFmt;
-}
-
-function assertTargetUnchanged(expectedTarget, current) {
-  if (sameTarget(expectedTarget, current)) return;
-  throw exportError('POSITION_RECON_TARGET_CHANGED', current && !expectedTarget
-    ? '选择保存位置之后，那里出现了同名文件；为免覆盖未写入，请重新导出'
-    : '选择保存位置之后，要替换的文件被改动或删除了；为免覆盖未写入，请重新导出');
-}
-async function publish(targetPath, write, expectedTarget) {
-  const tempPath = path.join(path.dirname(targetPath), `.position-recon-${randomUUID()}.tmp`);
-  try {
-    const result = await write(tempPath);
-    const current = targetIdentity(targetPath);
-    assertTargetUnchanged(expectedTarget, current);
-    fs.chmodSync(tempPath, current ? current.mode : (0o666 & ~process.umask()));
-    try { fs.renameSync(tempPath, targetPath); } catch (error) {
-      if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) {
-        throw exportError('POSITION_RECON_TARGET_BUSY', '目标文件正被其他程序打开或没有写入权限，请关闭后重试');
-      }
-      throw error;
-    }
-    return result;
-  } catch (error) {
-    try { fs.rmSync(tempPath, { force: true }); } catch (_cleanupError) { /* 留给系统清理 */ }
-    throw error;
-  }
 }
 
 // 目标位置上的是不是这次写出的那个文件：按改名前记下的设备、文件标识、大小与修改时间认（改名会更新变更时间，不看它）。

@@ -151,19 +151,21 @@ function referenceResultTables(db, { confirmed }) {
     }
   }
   const matching = new Map();
+  // 确认状态按整批算：确认后每一行都是已确认，与有没有销账无关。
+  const confirmStatus = confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED;
   let matchingRows = 0;
   let matchingHit = 0;
   for (const row of db.prepare('SELECT seq, channel, order_no AS orderNo FROM statement_rows ORDER BY seq').iterate()) {
     const hits = row.orderNo ? orderHits.get(row.orderNo) : null;
     matchingRows += 1;
     if (!hits) {
-      matching.set(row.seq, { seq: row.seq, channel: row.channel, processStatus: PROCESS_STATUS.PENDING, hitLabel: '', confirmStatus: CONFIRM_STATUS.UNCONFIRMED });
+      matching.set(row.seq, { seq: row.seq, channel: row.channel, processStatus: PROCESS_STATUS.PENDING, hitLabel: '', confirmStatus });
       continue;
     }
     matchingHit += 1;
     matching.set(row.seq, { seq: row.seq, channel: row.channel, processStatus: confirmed ? PROCESS_STATUS.WRITTEN_OFF : PROCESS_STATUS.PROCESSED,
       hitLabel: hits.precise ? HIT_LABELS[HIT.PRECISE] : hits.fuzzy ? HIT_LABELS[HIT.FUZZY] : '',
-      confirmStatus: confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED });
+      confirmStatus });
   }
   let unbalancedLinkIds = 0;
   if (adjustments.length) {

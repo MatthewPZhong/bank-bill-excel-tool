@@ -247,12 +247,16 @@ contextBridge.exposeInMainWorld('desktopApi', {
     savePeriod: (payload) => ipcRenderer.invoke('positionRecon:period:save', payload),
     getConfig: () => ipcRenderer.invoke('positionRecon:config:get'),
     saveConfig: (payload) => ipcRenderer.invoke('positionRecon:config:save', payload),
+    saveImportOptions: (payload) => ipcRenderer.invoke('positionRecon:import-options:save', payload),
     run: () => ipcRenderer.invoke('positionRecon:run'),
     importAdjustments: () => ipcRenderer.invoke('positionRecon:adjustments:import'),
     confirm: (payload) => ipcRenderer.invoke('positionRecon:confirm', payload),
     exportFile: (payload) => ipcRenderer.invoke('positionRecon:export', payload),
     listData: () => ipcRenderer.invoke('positionRecon:data:list'),
     listRows: (payload) => ipcRenderer.invoke('positionRecon:data:rows', payload),
+    deleteData: (payload) => ipcRenderer.invoke('positionRecon:data:delete', payload),
+    listOriginals: () => ipcRenderer.invoke('positionRecon:originals:list'),
+    exportOriginal: (payload) => ipcRenderer.invoke('positionRecon:originals:export', payload),
     cancel: () => ipcRenderer.invoke('positionRecon:cancel')
   },
   // v3.2.33 表格文件数据处理：流程设置 → 导入文件 → 开始运行；数据管理三栏（执行记录、输入文件、输出文件）。

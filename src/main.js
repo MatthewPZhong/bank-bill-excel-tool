@@ -7371,6 +7371,7 @@ function registerPositionReconHandlers() {
     source: payload && payload.source, batchId: payload && payload.batchId, section: payload && payload.section,
     channel: payload && payload.channel, offset: payload && payload.offset, limit: payload && payload.limit
   }));
+  ipcMain.handle('positionRecon:originals:list', () => getPositionReconService().listOriginals());
   ipcMain.handle('positionRecon:cancel', () => getPositionReconService().cancel());
   supportIpcHandle('positionRecon:import', '导入平盘对账数据', async (event, payload) => {
     const service = getPositionReconService();
@@ -7389,6 +7390,9 @@ function registerPositionReconHandlers() {
   }));
   supportIpcHandle('positionRecon:config:save', '保存平盘订单销账处理配置', (_event, payload) => getPositionReconService().saveConfig({
     config: payload && payload.config
+  }));
+  supportIpcHandle('positionRecon:import-options:save', '保存平盘对账导入设置', (_event, payload) => getPositionReconService().saveImportOptions({
+    keepOriginals: payload && payload.keepOriginals
   }));
   supportIpcHandle('positionRecon:run', '运行平盘订单销账处理', () => getPositionReconService().run());
   supportIpcHandle('positionRecon:adjustments:import', '导入平盘销账调整', async () => {
@@ -7418,6 +7422,24 @@ function registerPositionReconHandlers() {
       source: request.section ? request.source : 'batch', batchId: request.section ? request.batchId : target.batchId,
       channel: request.channel });
   });
+  supportIpcHandle('positionRecon:originals:export', '导出平盘对账原始文件', async (_event, payload) => {
+    const service = getPositionReconService();
+    const id = String(payload && payload.id ? payload.id : '');
+    const target = service.resolveOriginal({ id });
+    if (target.status !== 'success') return target;
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出原始文件',
+      defaultPath: path.join(app.getPath('documents'), target.defaultFileName),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
+    return service.exportOriginal({ id, targetPath: choice.filePath });
+  });
+  // 删除带着界面上那一份的标识（批次 id、运行结果标识、输入表导入时间），已经变了就不删。
+  supportIpcHandle('positionRecon:data:delete', '删除平盘对账数据', (_event, payload) => getPositionReconService().deleteData({
+    target: payload && payload.target, batchId: payload && payload.batchId, revision: payload && payload.revision,
+    kind: payload && payload.kind, importedAt: payload && payload.importedAt
+  }));
 }
 
 let tableFileProcessingService = null;

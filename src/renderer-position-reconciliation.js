@@ -3,12 +3,13 @@
 
   // v3.2.34：平盘对账重做 · 第一阶段「平盘订单销账处理」。主面板五个入口与各弹窗；
   //   校验、配对、读写都在主进程的后台线程（main-process/position-recon/），这里只做交互。
-  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md。功能下拉的其余三项仍提示后续开放。
+  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md；原始文件与删除见 changes/v3.2.36/feat/position-writeoff-feedback/spec.md。
+  //   功能下拉的其余三项仍提示后续开放。
   const OWNER = 'position-reconciliation-process';
   const WRITEOFF_FUNCTION = 'position-order-writeoff';
-  const BUSY_LABELS = Object.freeze({ import: '导入', run: '运行', adjust: '读取调整', confirm: '确认', export: '导出', settings: '保存' });
-  const CONFIG_SECTIONS = Object.freeze({ assignment: '渠道分工', period: '对账账期', writeoff: '平盘订单销账处理' });
-  const DATA_SECTIONS = Object.freeze({ writeoff: '销账数据', matching: '对账单匹配表' });
+  const BUSY_LABELS = Object.freeze({ import: '导入', run: '运行', adjust: '读取调整', confirm: '确认', export: '导出', settings: '保存', delete: '删除' });
+  const CONFIG_SECTIONS = Object.freeze({ assignment: '渠道分工', period: '对账账期', writeoff: '平盘订单销账处理', imports: '导入文件' });
+  const DATA_SECTIONS = Object.freeze({ writeoff: '销账数据', matching: '对账单匹配表', originals: '原始文件' });
   const TABS = Object.freeze({ config: '配置', data: '数据管理' });
   const GENERAL = '';
   const PAGE_SIZE = 200;
@@ -20,6 +21,7 @@
   };
   const FOREIGN_TASK_POLL_MS = 2000;
   const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
+  const KEEP_ORIGINALS_TIPS = '勾选后，导入的四张表与回导的待确认表各存一份原文件，可在「数据管理 → 原始文件」导出。换掉或删除后没有批次用到的会自动删除；取消勾选只影响之后的导入。';
   const LINK_ID_TIP = '两行配成一对后，两行的关联ID 填同一个值：取这一对里先匹配到的那一笔（原表中靠前的一行）的业务主键或订单号。';
 
   function escapeHtml(value) {
@@ -38,6 +40,10 @@
     const date = new Date(iso);
     if (!iso || Number.isNaN(date.getTime())) return String(iso || '');
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  function sizeText(bytes) {
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return bytes < 1024 ** 3 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   }
   const clone = (value) => JSON.parse(JSON.stringify(value));
   // 选项的值要与原文逐字一致：换行写成字符引用，否则 HTML 解析会把 CRLF 归一成 LF，两个不同的渠道名会变成同一个值。
@@ -340,7 +346,7 @@
         if (state.view && state.view.busy) state.view = { ...state.view, busy: null };
         if (live()) applyButtons();
         const fresh = await refreshView();
-        if (live(generation) && !succeeded(fresh) && state.view && ['import', 'settings'].includes(kind) && outcome && succeeded(outcome.result)) {
+        if (live(generation) && !succeeded(fresh) && state.view && ['import', 'settings', 'delete'].includes(kind) && outcome && succeeded(outcome.result)) {
           // 已经写进去了，只是没读到最新状态：换成已知的新设置，阶段算不出来就空着——不能留着已作废的结果和它的提示、入口。
           const { selection = state.view.selection, channels = state.view.channels, period = state.view.period } = outcome.result;
           state.view = { ...state.view, stage: null, run: null, ...(kind === 'settings' ? { selection, channels, period } : {}) };
@@ -359,18 +365,18 @@
       return { text: `${title}：${text}`, tone };
     }
     // 会让未确认结果作废的写入之前调用：先读一次最新状态再判断（手里的状态可能没读到，或已经过时）。
-    // 返回要显示的警告（没有则为空字符串）；读不到状态时提示并返回 null，调用方停下。
-    async function freshDiscardWarning() {
+    // 返回要显示的警告（没有则为空字符串）；读不到状态时提示并返回 null，调用方停下。action：这次要做的事，用在提示里。
+    async function freshDiscardWarning(action = '保存') {
       const generation = renderGeneration;
       const fresh = await refreshView();
       if (!live(generation)) return null;
       if (!succeeded(fresh)) {
-        showMessage('读取状态失败', '读取当前状态失败，无法判断是否有尚未确认的运行结果，本次没有保存。请稍后再试。', { tone: 'error' });
+        showMessage('读取状态失败', `读取当前状态失败，无法判断是否有尚未确认的运行结果，本次没有${action}。请稍后再试。`, { tone: 'error' });
         return null;
       }
       // 后台还在做别的事（例如上一个窗口发起的运行）：做完后结果会变，现在问的不算数。
       if (foreignTask()) {
-        showMessage('请稍候', `正在${BUSY_LABELS[foreignTask()] || '处理'}，完成后再操作。本次没有保存。`, { tone: 'warning' });
+        showMessage('请稍候', `正在${BUSY_LABELS[foreignTask()] || '处理'}，完成后再操作。本次没有${action}。`, { tone: 'warning' });
         return null;
       }
       return stage() === 'pending-confirm' ? '当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。' : '';
@@ -442,6 +448,23 @@
       return confirmDialog({ title: '重新导入', message: `确认重新导入「${item.label}」？`, warning, confirmText: '重新导入', focusCancel: true });
     }
 
+    // 四张输入表各一行；actionHtml(item) 给出「操作」列的内容。导入弹窗与「配置 → 导入文件」共用。
+    const inputTableHtml = `
+          <div class="table-wrapper position-recon-table-wrap">
+            <table class="data-table position-recon-input-table">
+              <thead><tr><th>文件</th><th class="position-recon-center">状态</th><th class="number">行数</th><th>导入时间</th><th>操作</th></tr></thead>
+              <tbody data-role="inputs"></tbody>
+            </table>
+          </div>`;
+    const inputRowsHtml = (actionHtml) => (state.view ? state.view.inputs : []).map((item) => `
+          <tr>
+            <td class="position-recon-wrap"><div>${escapeHtml(item.label)}</div>${item.fileName ? `<div class="position-recon-sub">${escapeHtml(item.fileName)}</div>` : ''}</td>
+            <td class="position-recon-center"><span class="position-recon-state" data-state="${item.imported ? 'done' : 'todo'}">${item.imported ? '已导入' : '未导入'}</span></td>
+            <td class="number">${item.imported ? escapeHtml(item.rowCount) : ''}</td>
+            <td>${item.imported ? escapeHtml(localTime(item.importedAt)) : ''}</td>
+            <td class="position-recon-row-actions">${actionHtml(item)}</td>
+          </tr>`).join('');
+
     function openImportDialog() {
       const modal = mountDialog({
         title: '导入文件',
@@ -451,13 +474,7 @@
         canClose: () => !state.busy,
         contentHtml: `
         <div class="position-recon-dialog-body">
-          <p class="position-recon-note">重新导入会整表替换原有数据。</p>
-          <div class="table-wrapper position-recon-table-wrap">
-            <table class="data-table position-recon-input-table">
-              <thead><tr><th>文件</th><th class="position-recon-center">状态</th><th class="number">行数</th><th>导入时间</th><th>操作</th></tr></thead>
-              <tbody data-role="inputs"></tbody>
-            </table>
-          </div>
+          <p class="position-recon-note">重新导入会整表替换原有数据。</p>${inputTableHtml}
         </div>
         <div class="dialog-actions right">
           <button class="secondary-btn small" type="button" data-action="cancel-import" hidden>取消导入</button>
@@ -471,15 +488,7 @@
       const returnButton = modal.dialog.querySelector('[data-action="return"]');
       const draw = () => {
         if (!modal.handle.isOpen()) return;
-        const inputs = state.view ? state.view.inputs : [];
-        body.innerHTML = inputs.map((item) => `
-          <tr>
-            <td class="position-recon-wrap"><div>${escapeHtml(item.label)}</div>${item.fileName ? `<div class="position-recon-sub">${escapeHtml(item.fileName)}</div>` : ''}</td>
-            <td class="position-recon-center"><span class="position-recon-state" data-state="${item.imported ? 'done' : 'todo'}">${item.imported ? '已导入' : '未导入'}</span></td>
-            <td class="number">${item.imported ? escapeHtml(item.rowCount) : ''}</td>
-            <td>${item.imported ? escapeHtml(localTime(item.importedAt)) : ''}</td>
-            <td class="position-recon-row-actions"><button class="text-action" type="button" data-kind="${escapeHtml(item.kind)}"${state.busy ? ' disabled' : ''}>${item.imported ? '重新导入' : '导入'}</button></td>
-          </tr>`).join('');
+        body.innerHTML = inputRowsHtml((item) => `<button class="text-action" type="button" data-kind="${escapeHtml(item.kind)}"${state.busy ? ' disabled' : ''}>${item.imported ? '重新导入' : '导入'}</button>`);
         cancelButton.hidden = state.busy !== 'import';
         cancelButton.disabled = state.cancelling;
         returnButton.disabled = Boolean(state.busy);
@@ -712,6 +721,25 @@
         if (result && result.status === 'cancelled') return { result, silent: true };
         if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
         return { result, note: failureNote('导出失败', result, '导出未完成') };
+      });
+    }
+
+    function exportOriginal(id) {
+      return runTask('export', async (generation) => {
+        const result = await track(api.exportOriginal({ id }));
+        if (!live(generation)) return { result };
+        if (result && result.status === 'cancelled') return { result, silent: true };
+        if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
+        return { result, note: failureNote('导出失败', result, '导出未完成') };
+      });
+    }
+    // 删除批次、待确认结果或输入表。request 带着界面上那一份的标识，主进程核对不上时不删。
+    function deleteData(request) {
+      return runTask('delete', async (generation) => {
+        const result = await track(api.deleteData(request));
+        if (!live(generation)) return { result };
+        if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
+        return { result, note: failureNote('删除失败', result, '没有删除') };
       });
     }
 
@@ -1225,17 +1253,100 @@
         drawProfile();
       }
 
-      // 数据管理：按账期、批次、换汇渠道查看销账数据与对账单匹配表，【一键导出】导出当前筛选的全部行。
+      // 导入文件：是否存储原始导入文件（单独保存，不影响运行结果），以及四张输入表的删除。
+      async function drawImports(version) {
+        footer.innerHTML = footerHtml('', saveButtonHtml);
+        const fresh = await refreshView();
+        if (!current(version)) return;
+        if (!succeeded(fresh)) { showLoadError(failureText(fresh, '读取失败')); return; }
+        content.innerHTML = `
+          <div class="position-recon-form wide">
+            <label class="position-recon-check"><input type="checkbox" data-field="keep-originals"${state.view.keepOriginals ? ' checked' : ''} /><span>存储原始导入文件${labelTipsHtml(KEEP_ORIGINALS_TIPS)}</span></label>
+            ${inputTableHtml}
+          </div>`;
+        const keep = content.querySelector('[data-field="keep-originals"]');
+        const body = content.querySelector('[data-role="inputs"]');
+        const drawRows = () => {
+          body.innerHTML = inputRowsHtml((item) => (item.imported ? `<button class="text-action danger" type="button" data-delete-kind="${escapeHtml(item.kind)}">删除</button>` : ''));
+        };
+        keep.addEventListener('change', () => setDirty(keep.checked !== state.view.keepOriginals));
+        footer.querySelector('[data-action="save"]').addEventListener('click', () => runManagerAction(async () => {
+          const outcome = await runTask('settings', async () => {
+            const result = await track(api.saveImportOptions({ keepOriginals: keep.checked }));
+            if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
+            return { result, note: failureNote('保存失败', result, '设置未保存') };
+          });
+          if (outcome && succeeded(outcome.result) && current(version)) setDirty(false);
+        }));
+        // 只重画表格：勾选框上没保存的改动留着。
+        body.addEventListener('click', (event) => {
+          const button = event.target.closest('[data-delete-kind]');
+          if (!button) return;
+          runManagerAction(async () => {
+            const warning = await freshDiscardWarning('删除');
+            if (warning === null || !current(version)) return;
+            drawRows();
+            const item = state.view.inputs.find((input) => input.kind === button.dataset.deleteKind);
+            if (!item || !item.imported) return;
+            const agreed = await confirmDialog({ title: '删除导入的文件', message: `确认删除已导入的「${item.label}」？已确认的批次不受影响。`,
+              detailLines: [`${item.fileName}，${item.rowCount} 行，${localTime(item.importedAt)} 导入`],
+              warning: `删除后不能恢复，没有批次用到的原始文件会一起删除。${warning}`, confirmText: '删除', danger: true, focusCancel: true });
+            if (!agreed || !current(version)) return;
+            await deleteData({ target: 'input', kind: item.kind, importedAt: item.importedAt });
+            if (current(version)) drawRows();
+          });
+        });
+        drawRows();
+      }
+
+      // 数据管理 → 原始文件：存下来的原始导入文件，以及当前与各批次用到、但没有存原文件的。
+      async function drawOriginals(version) {
+        footer.innerHTML = footerHtml('<span class="position-recon-count" data-role="count"></span>', '');
+        const listed = await fetchOrError(() => api.listOriginals());
+        if (!current(version)) return;
+        if (!succeeded(listed)) { showLoadError(listed.message); return; }
+        if (!listed.files.length) { content.innerHTML = '<div class="position-recon-empty">还没有导入文件</div>'; return; }
+        // 各项之间可以换行，批次号自己不从中间断开。
+        const usesHtml = (item) => [...(item.current ? ['当前导入'] : []), ...(item.pending ? ['待确认结果'] : []), ...item.batches]
+          .map((text) => `<span class="position-recon-nowrap">${escapeHtml(text)}</span>`).join('、');
+        // 内容相同的只存一份，合计大小按实际存放的算。
+        const stored = new Map(listed.files.filter((item) => item.stored).map((item) => [item.sha256, item.sizeBytes]));
+        footer.querySelector('[data-role="count"]').textContent = stored.size
+          ? `已存储 ${stored.size} 个文件，共 ${sizeText([...stored.values()].reduce((total, size) => total + size, 0))}` : '没有存储原始文件';
+        content.innerHTML = `
+          <div class="table-wrapper position-recon-table-wrap position-recon-data-wrap">
+            <table class="data-table position-recon-original-table">
+              <thead><tr><th>文件名</th><th>所属表</th><th>用于</th><th class="number">大小</th><th>导入时间</th><th>操作</th></tr></thead>
+              <tbody>${listed.files.map((item) => `
+                <tr>
+                  <td class="position-recon-wrap">${escapeHtml(item.fileName || '（没有记录文件名）')}</td>
+                  <td class="position-recon-wrap">${escapeHtml(item.label)}</td>
+                  <td class="position-recon-wrap">${usesHtml(item)}</td>
+                  <td class="number">${item.stored ? sizeText(item.sizeBytes) : ''}</td>
+                  <td>${escapeHtml(localTime(item.importedAt))}</td>
+                  <td class="position-recon-row-actions">${item.stored ? `<button class="text-action" type="button" data-original="${escapeHtml(item.id)}">导出</button>` : '<span class="position-recon-sub">未存储</span>'}</td>
+                </tr>`).join('')}</tbody>
+            </table>
+          </div>`;
+        content.querySelector('tbody').addEventListener('click', (event) => {
+          const button = event.target.closest('[data-original]');
+          if (button) runManagerAction(() => exportOriginal(button.dataset.original));
+        });
+      }
+
+      // 数据管理：按账期、批次、换汇渠道查看销账数据与对账单匹配表，【一键导出】导出当前筛选的全部行，
+      // 【删除】删掉所选的整个批次（或待确认结果），不受换汇渠道筛选影响。
       async function drawData(version) {
         const section = manager.section;
-        footer.innerHTML = footerHtml('<span class="position-recon-count" data-role="count"></span>', '<button class="primary-btn small" type="button" data-action="export" disabled>一键导出</button>');
+        footer.innerHTML = footerHtml('<span class="position-recon-count" data-role="count"></span>', '<button class="danger-btn small" type="button" data-action="delete" disabled>删除</button><button class="primary-btn small" type="button" data-action="export" disabled>一键导出</button>');
         const listed = await fetchOrError(() => api.listData());
         if (!current(version)) return;
         if (!succeeded(listed)) { showLoadError(listed.message); return; }
         const sources = [
-          ...(listed.pending ? [{ key: 'run', source: 'run', label: `${listed.pending.period} 待确认`, period: listed.pending.period, channels: listed.pending.channels }] : []),
+          ...(listed.pending ? [{ key: 'run', source: 'run', label: `${listed.pending.period} 待确认`, period: listed.pending.period, channels: listed.pending.channels,
+            stats: listed.pending.stats, revision: listed.pending.revision }] : []),
           ...listed.batches.map((batch) => ({ key: `batch:${batch.id}`, source: 'batch', batchId: batch.id, label: batch.batchNo, period: batch.period,
-            channels: batch.channels, confirmedAt: batch.confirmedAt }))
+            channels: batch.channels, stats: batch.stats, confirmedAt: batch.confirmedAt }))
         ];
         if (!sources.length) {
           content.innerHTML = '<div class="position-recon-empty">还没有销账数据。运行并确认后，数据按换汇渠道、账期保存在这里。</div>';
@@ -1263,12 +1374,15 @@
         const next = content.querySelector('[data-action="next"]');
         const count = footer.querySelector('[data-role="count"]');
         const exportButton = footer.querySelector('[data-action="export"]');
+        const deleteButton = footer.querySelector('[data-action="delete"]');
         const selected = () => sources.find((item) => item.key === view.key) || null;
         let pageVersion = 0;
         async function loadPage() {
           const target = selected();
           const mine = ++pageVersion;
           exportButton.disabled = true;
+          // 读不出数据的批次也能删。
+          deleteButton.disabled = !target;
           prev.disabled = true;
           next.disabled = true;
           page.textContent = '';
@@ -1316,6 +1430,21 @@
           const target = selected();
           return target ? exportFile({ section, source: target.source, batchId: target.batchId, channel: view.channel }) : null;
         }));
+        deleteButton.addEventListener('click', () => runManagerAction(async () => {
+          const target = selected();
+          if (!target) return;
+          const isRun = target.source === 'run';
+          const agreed = await confirmDialog({ title: isRun ? '删除待确认结果' : '删除批次',
+            message: isRun ? `确认删除账期 ${target.period} 待确认的运行结果？` : `确认删除批次 ${target.label}？`,
+            detailLines: [`${target.channels.length} 个换汇渠道，销账 ${target.stats.writtenOff} 行${target.confirmedAt ? `，${localTime(target.confirmedAt)} 确认` : ''}`,
+              ...(view.channel ? [`删除的是全部换汇渠道的数据，不只是当前筛选的「${view.channel}」`] : [])],
+            warning: isRun ? '销账数据、对账单匹配表与已读入的调整会一起删除，不能恢复，需要重新运行。'
+              : '销账数据、对账单匹配表，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。',
+            confirmText: '删除', danger: true, focusCancel: true });
+          if (!agreed || !current(version)) return;
+          await deleteData(isRun ? { target: 'run', revision: target.revision } : { target: 'batch', batchId: target.batchId });
+          if (current(version)) draw();
+        }));
         drawSources();
         loadPage();
       }
@@ -1336,9 +1465,10 @@
         manager.dirty = false;
         manager.discard = false;
         const done = (() => {
-          if (manager.tab === 'data') return drawData(version);
+          if (manager.tab === 'data') return manager.section === 'originals' ? drawOriginals(version) : drawData(version);
           if (manager.section === 'assignment') return drawAssignment(version);
           if (manager.section === 'period') return drawPeriod();
+          if (manager.section === 'imports') return drawImports(version);
           return drawWriteoff(version);
         })();
         Promise.resolve(done).catch((error) => { if (current(version)) showLoadError(error && error.message ? error.message : String(error)); });

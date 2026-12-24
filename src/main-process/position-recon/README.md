@@ -1,6 +1,6 @@
 # 平盘对账数据处理 · 平盘订单销账处理
 
-v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理 → 资金性质校验 → 对账数据匹配 → 差异确认，后三步尚未开放）。导入四张表，按所选渠道分工筛出差错中心全量表里的待销账行，两两配对并回填销账类型与关联ID，导出待确认表供人工核对，确认后生成批次并导出平盘订单销账表。需求与决策见 [spec](../../../changes/v3.2.34/feat/position-order-writeoff/spec.md)，技术方案见 [TechDoc](../../../changes/v3.2.34/feat/position-order-writeoff/techdoc.md)。
+v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理 → 资金性质校验 → 对账数据匹配 → 差异确认，后三步尚未开放）。导入四张表，按所选渠道分工筛出差错中心全量表里的待销账行，两两配对并回填销账类型与关联ID，导出待确认表供人工核对，确认后生成批次并导出平盘订单销账表。需求与决策见 [spec](../../../changes/v3.2.34/feat/position-order-writeoff/spec.md)，技术方案见 [TechDoc](../../../changes/v3.2.34/feat/position-order-writeoff/techdoc.md)；v3.2.36 起的存储原始文件、删除与整批确认状态见 [spec](../../../changes/v3.2.36/feat/position-writeoff-feedback/spec.md)、[TechDoc](../../../changes/v3.2.36/feat/position-writeoff-feedback/techdoc.md)。
 
 模块 id 仍是 `position-reconciliation-process`。旧平盘后端已在 v3.2.26 清空且不恢复：`position-legacy/data-purge.js` 仍在每次启动清理旧目录 `run-data/position-reconciliation/` 与旧设置键，本模块使用新目录、新设置键、新代码目录，互不相干。不接存档中心、Task Run、恢复参与者；模块仍在 `BACKEND_RESET_MODULE_IDS`（旧存档批次继续隐藏）。
 
@@ -15,11 +15,13 @@ v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理
 | `src/backend/position-recon/adjustments.js` | 「调整销账订单」的解析、校验与摘要 |
 | `src/backend/position-recon/result-tables.js` | 由配对结果与调整重算最终销账行、匹配表行与统计 |
 | `src/backend/position-recon/files.js` | 输入、运行结果、批次 SQLite 文件的 DDL（唯一真相）、打开方式、元数据核对 |
-| `src/backend/database/position-recon-repository.js` | 主库四张目录表的读写；替换、保存、确认各在一个事务内 |
+| `src/backend/database/position-recon-repository.js` | 主库四张目录表与原始文件归属表的读写；替换、保存、确认、删除各在一个事务内 |
 | `import-task.js` / `run-task.js` / `export-task.js` | 后台线程里的导入、运行 / 回导调整 / 确认、写出 |
+| `originals.js` | 后台线程里存原始导入文件（边复制边核对摘要）、导出存下的原始文件 |
+| `publish.js` | 发布导出文件：临时文件 → 核对目标身份 → 改名（导出结果与原始文件共用） |
 | `worker.js` | 后台线程入口：按任务分派，共享内存标记取消 |
 | `service.js` | 编排：阶段判定、同一时间只做一件事、起线程、文件改名与目录表切换、作废规则、启动清理、IPC 返回值 |
-| `src/main.js` `registerPositionReconHandlers` | 14 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/main.js` `registerPositionReconHandlers` | 18 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
 | `src/renderer-position-reconciliation.js`、`src/styles-position-recon.css` | 主面板五个入口与各弹窗（导入文件、选择渠道分工、对账账期设置、结果确认、配置/数据管理） |
 
 ## 存储
@@ -31,11 +33,14 @@ v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理
 | `inputs/<uuid>.sqlite` | 账单修复表、平盘交易对账单、全量表当前各一份（重新导入即替换；一份可由多个 xlsx 文件合成，行号 = 文件序号 × 2097152 + 文件内行号）；整行按存放格式保存，不丢列。对账单另有 `orders`：每个业务订单号最前一行的备注、扩展信息与行数 |
 | `runs/<uuid>.sqlite` | 当前待确认的运行结果，最多一份：所选渠道的全量表行与配对结果、对账单行、最近一次调整、最终销账行、匹配表行 |
 | `batches/<uuid>.sqlite` | 一个已确认批次一个文件，确认时定稿，之后不改 |
+| `originals/<sha256>.xlsx` | 原始导入文件（四张输入表与回导的待确认表），内容相同只存一份。只保留当前输入、待确认结果与已确认批次用到的 |
 | `staging/` | 临时目录（含配对用的中间库 `*.scratch`，用完即删）；每次启动清空 |
 
-主库（`ensurePositionReconSupport`，每次启动幂等执行）只存目录：`position_recon_inputs`（每类一行；分工表很小，解析出的列与取值直接存在 `data_json`）、`position_recon_runs`（固定一行）、`position_recon_batches`、`position_recon_versions`（每个账期的批次序号只增不减）。设置键：`position_recon_assignment_selection_v1`、`position_recon_period_v1`、`position_recon_writeoff_config_v1`。
+主库（`ensurePositionReconSupport`，每次启动幂等执行）只存目录：`position_recon_inputs`（每类一行；分工表很小，解析出的列与取值直接存在 `data_json`）、`position_recon_runs`（固定一行）、`position_recon_batches`、`position_recon_versions`（每个账期的批次序号只增不减，删批次也不回退）、`position_recon_original_refs`（每个原始文件归谁用：当前输入按导入时间，运行结果与批次按数据文件路径）。设置键：`position_recon_assignment_selection_v1`、`position_recon_period_v1`、`position_recon_writeoff_config_v1`、`position_recon_keep_original_v1`（是否存储原始导入文件，没存过按勾选算）。
 
 写入顺序：后台线程写到 `staging/` → 改名到目标目录 → 主库事务内切换 → 提交后删除被替换或作废的旧文件；中途失败删除新文件，旧数据不变。启动时删除没有目录行的 `<uuid>.sqlite`，目录行对应的文件确实不存在时移除该行（输入表丢失同时作废运行结果）；不是本模块生成的文件保留。
+
+原始文件：后台线程校验通过后复制到 `staging/`，服务改名到 `originals/` 后与切换输入表 / 运行结果在同一个主库事务里登记归属；存不下来时整次导入不生效。每次写操作之后与启动时删掉没有归属的原始文件。
 
 ## 口径（资金相关）
 
@@ -54,8 +59,10 @@ v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理
 - **自定义规则的比较**：两边都是币种字段、或两边都是金额字段的「等于」与轧平同一口径（不分大小写、按规范十进制）；其余字段与「包含」按文本比（`match-rules.js` `conditionMode`）。
 - **调整**：只读待确认表的「调整销账订单」sheet，按业务主键认行；两项都填 = 新增或改值，两项都空 = 取消销账。业务主键不在本次参与行内、sheet 内重复、只填一项、销账类型不是该行订单类型可用的（订单类型取原表的；清单同配置页）、整行内容落在第 24 列之后的，整份不采用。原样粘回的行不标“已调整”。「调整销账订单」的业务主键、销账类型、关联ID 三列预设为文本格式。读入即重算，再次回导整份替换。只调整一对中的一行时给出提示，不拦截。 调整另起一份结果文件、在主库事务里切换，失败时原结果与原调整不变；名为「调整销账订单」的工作表不止一个（前后空格不算）时不采用。
 - **销账表**：只含最终销账的行，24 列；除销账类型、关联ID 外逐格等于原表（原本是数值的仍写数值并沿用原格式；超过 15 位有效数字的按文本写出以保住每一位）。
-- **匹配表**：所选渠道的对账单行 + 8 列。按业务订单号 = 订单号关联销账结果：确认前命中为「已处理」，确认后为「已销账」「已确认」并带批次号，未命中为「未处理」；修复、匹配相关四列本阶段填默认值。
+- **匹配表**：所选渠道的对账单行 + 8 列。按业务订单号 = 订单号关联销账结果：确认前命中为「已处理」，确认后为「已销账」并带批次号，未命中为「未处理」；结果确认状态按整批算，确认前全部「未确认」、确认后全部「已确认」（v3.2.36 前确认的批次里未命中行仍为「未确认」，不改写）；修复、匹配相关四列本阶段填默认值。
 - **作废**：导入任一输入表、改分工、账期或配置，未确认的运行结果即作废；已确认批次保留，可在数据管理查看与导出；主面板指向确认时输入与设置和现在完全相同的最近一个批次（`latestBatchFor`），没有则回到可运行。再次运行并确认得到同账期的下一个批次（v2、v3…）。
+- **删除**：可删已确认批次、待确认结果、已导入的输入表（同时作废待确认结果）。请求带着界面上那一份的标识（批次 id、`revision`、导入时间），已经变了就不删；批次号不重复使用；没有别处用到的原始文件一起删。
+- **存储原始文件的勾选**：单独保存，不作废运行结果、不进输入指纹，只影响之后的导入。
 - **导入**：只读第 1 个工作表，其余工作表（含隐藏的）有内容时不导入；读取的工作表里有合并单元格时不导入（回导调整同样）；表头与程序内置表头逐列一致（与随包模板相同；模板页替换模板不改变校验）；表头或单元格含公式、错误值、文字里有大写的 `_XHHHH_` 写法（会被读成另一个字）、全量表业务主键为空或重复时整表不导入，原数据保留。账单修复表可以只有表头，对账单与全量表须有数据行。分工表另要求「换汇渠道」列只有一个、同一渠道只出现一次、整张表没有公式、200 列之外没有内容。
 - **取值**：数值单元格按规范十进制文本比较（`123`、`123.0`、`1.23E2` 相同），文本保留前导零、首尾空白不计；日期类型取所写的年月日，不做时区换算；只有日历日期（格式是日期、数值也落在日期范围内）才按日期处理（1904 工作簿里的金额、时刻、时长不换算）；文本日期可带时间与时区后缀（偏移须成立，至多 ±14:00），取所写的年月日；待销账行里账单日期认不出来的行数记在 `stats.undated` 并在运行结果里说明。分工表、全量表、对账单的换汇渠道同一口径。比较用的文本由实际写出的值推出，导出的文件再读回来仍是同一个文本（`cells.js` `encodeCell`；写出的数值最后由 `roundTripSafe` 核对一次，读回文本不一致的按文本写出）。
 - **设置与确认**：保存分工、账期、配置与作废运行结果在同一个主库事务里；已保存的配置读不出来或结构不完整时不能运行，此前的结果也不能调整或确认；确认时带上确认框里显示的那份结果的标识（`revision`，即结果文件名），不是当前这一份则不确认。
@@ -68,10 +75,10 @@ channel 前缀 `positionRecon:`，preload 命名空间 `window.desktopApi.positi
 
 | 登记 | channel |
 | --- | --- |
-| exclude · read-only-query | `state`、`assignment:get`、`config:get`、`data:list`、`data:rows` |
+| exclude · read-only-query | `state`、`assignment:get`、`config:get`、`data:list`、`data:rows`、`originals:list` |
 | exclude · cancel-active-task | `cancel` |
-| support-action · position-recon-data | `import`、`assignment:save`、`period:save`、`config:save`、`run`、`adjustments:import`、`confirm` |
-| support-action · user-document-export | `export` |
+| support-action · position-recon-data | `import`、`assignment:save`、`period:save`、`config:save`、`run`、`adjustments:import`、`confirm`、`import-options:save`、`data:delete` |
+| support-action · user-document-export | `export`、`originals:export` |
 
 ## 验证入口
 
@@ -79,6 +86,7 @@ channel 前缀 `positionRecon:`，preload 命名空间 `window.desktopApi.positi
 | --- | --- |
 | 配对、配置、单元格、调整、目录仓储 | `node --test tests/unit/backend/position-recon/*.test.js` |
 | 服务编排 | `node --test tests/unit/main-process/position-recon-service.test.js` |
+| 原始文件的存储与清理、删除 | `node --test tests/unit/main-process/position-recon-originals.test.js` |
 | 大数据量的做法：落盘配对与整表生成对照原做法、多文件导入、导出拆分 | `node --test tests/unit/main-process/position-recon-scale.test.js tests/unit/backend/position-recon/pairing-equivalence.test.js` |
 | 主面板接线 | `node --test tests/unit/renderer-position-reconciliation.test.js` |
 | 弹窗与流程（真实 DOM） | `node scripts/test-renderer-lifecycle.js position-recon.js` |
@@ -86,6 +94,6 @@ channel 前缀 `positionRecon:`，preload 命名空间 `window.desktopApi.positi
 | 资金口径冒烟 | `npm run smoke`（`scripts/smoke/position-recon.js`） |
 | 旧数据清理绊线 | `node --test tests/unit/main-process/position-legacy-data-purge.test.js` |
 
-改 `pairing.js`、`match-rules.js`、`result-tables.js`、`run-task.js` 的配对流程、`files.js` 的 DDL 或四张目录表后，至少跑前三行与集成脚本。配对口径变了，对照实现要一起改。
+改 `pairing.js`、`match-rules.js`、`result-tables.js`、`run-task.js` 的配对流程、`files.js` 的 DDL 或目录表后，至少跑前四行与集成脚本。配对口径变了，对照实现要一起改。
 
 本机 `node` 与应用自带的 Node 版本不同（Electron 36 是 Node 22），`node:sqlite` 的行为有差别（如行迭代器取完后再取，Node 22 会从头重新执行查询）。改了读写数据文件的代码后再用应用的运行时跑一遍：`ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron --test tests/unit/backend/position-recon/*.test.js tests/unit/main-process/position-recon-*.test.js`。

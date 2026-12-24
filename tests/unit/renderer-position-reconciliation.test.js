@@ -144,8 +144,8 @@ test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段
     assert.match(renderer, /createPositionReconciliationUI\(\{\s*api: window\.desktopApi\.positionRecon,\s*panel: elements\.positionReconciliationModulePanel,\s*modalHost\s*\}\)/);
     const namespace = preload.slice(preload.indexOf('positionRecon: {'));
     const methods = [...namespace.slice(0, namespace.indexOf('\n  }')).matchAll(/^\s{4}(\w+):/gm)].map((match) => match[1]);
-    assert.deepEqual(methods.sort(), ['cancel', 'confirm', 'exportFile', 'getAssignment', 'getConfig', 'getState', 'importAdjustments', 'importFile',
-      'listData', 'listRows', 'run', 'saveAssignment', 'saveConfig', 'savePeriod']);
+    assert.deepEqual(methods.sort(), ['cancel', 'confirm', 'deleteData', 'exportFile', 'exportOriginal', 'getAssignment', 'getConfig', 'getState', 'importAdjustments', 'importFile',
+      'listData', 'listOriginals', 'listRows', 'run', 'saveAssignment', 'saveConfig', 'saveImportOptions', 'savePeriod']);
     // 渲染文件只用传入的 api，不直接碰 desktopApi；用到的方法都在上面的清单里。
     assert.doesNotMatch(positionRenderer, /desktopApi/);
     const used = new Set([...positionRenderer.matchAll(/\bapi\.(\w+)\(/g)].map((match) => match[1]));
