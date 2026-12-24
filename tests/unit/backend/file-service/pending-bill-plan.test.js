@@ -4,6 +4,7 @@
 //   用内存里的余额与记录逐次导入，核对输出的明细、记录与提示。真实流程（余额、日志、回执）见 scripts/integration/statement-pending-bill.js。
 
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const test = require('node:test');
 
 const {
@@ -47,7 +48,8 @@ function file(bills, { filePath = '/a.xlsx', templateId = 1, scope = 'template:1
     detailRows.pendingBill = { headers: SOURCE_HEADERS, templateId };
     detailRows.singleDateFilter = { bankName, usesBalance: true, batchOnly: true, droppedRows: [] };
   }
-  return { filePath, scope, detailRows };
+  // 与会话条目一致先解析路径（statement-session.js buildStatementFileEntry）：Windows 上 /b.xlsx 会带上盘符，覆盖时按解析后的路径比对
+  return { filePath: path.resolve(filePath), scope, detailRows };
 }
 
 // 模拟连续导入：记录按唯一键落库，输出涉及的日期记为已有余额
