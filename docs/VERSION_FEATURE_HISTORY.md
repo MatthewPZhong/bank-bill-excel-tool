@@ -8,9 +8,9 @@
 - **Billflow 回执**：`status` 新增 `warning`，产物、`files` 与 `DONE` 不变，失败仍是 `error`。
 - **特征值「部分值」**（[spec](../changes/v3.2.35/feat/feature-value-partial/spec.md) D1–D3）：存 `separator: 'partial'` 与 `partialStart`，按码点计位。网银与线下调拨共用弹窗；退款回填原有同名选项不变，平盘只统一名称。模板包与调拨单配置文件的版本号不升。
 - **重复账单提醒**：正文补左右内边距，规则说明收进标题 Tips，窗口矮时先压缩表格、再滚动正文。只改界面。
-- **测试**：新增集成脚本 `statement-pending-bill`（真实应用，102 条）；另用随机模拟对照存在Pending账单的余额，最终代码 36 万次没有发现问题。
+- **测试**：新增集成脚本 `statement-pending-bill`（真实应用，103 条）；另用随机模拟对照存在Pending账单的余额，最终代码 36 万次没有发现问题。
 
-审查：三条分支合入前各自做过 Codex 审查；release 集成后 4 轮，P1 依次为 5、7、2、2 条，都已修复，没有修的 P2、P3 登记 B360、B362、B363。
+审查：三条分支合入前各自做过 Codex 审查；release 集成后 4 轮，P1 依次为 5、7、2、2 条，都已修复；发布 PR 的自动审查另有 2 条 P1，也已修复。没有修的 P2、P3 登记 B360、B362、B363。
 
 已知限制与顺延：见 `changes/v3.2.35/release.md`「遗留项处置」。
 

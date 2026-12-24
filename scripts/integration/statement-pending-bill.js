@@ -305,6 +305,13 @@ function parent() {
       step(`${id}2`, key, [writeSource(key, [row(D1, 'A5', 100, '', 'cancel'), row(D2, 'B1', 20, '', 'paid')])]);
     });
 
+    // 返回核查后换一个文件名重做同一天并确认替换：仍是同一笔，【导出全部】不重复
+    define('宿');
+    seed('宿');
+    seed('宿', D1);
+    step('redo1', '宿', [writeSource('宿', [row(D1, 'A5', 100, '', 'pending')])], { balance: 'dismiss' });
+    step('redo2', '宿', [writeSource('宿', [row(D1, 'A5', 100, '', 'pending')])], { balance: 'replace', exportAll: true });
+
     // ⑥ 失败撤回
     define('卯');
     seed('卯');
@@ -560,6 +567,9 @@ function parent() {
       ['manual-balance-required', 'warning', [[D1, 1100]], [['open', '']]], '⑤ 确认替换：余额写入后保存记录');
     equal([amounts('swap2'), seeds('swap2', '室').slice(-1), records('swap2', '室').map((item) => [item.status, item.resolution])],
       [[['A5', 0, 100], ['B1', 20, 0]], [[D2, 1020]], [['resolved', 'reversed']]], '⑤ 确认替换后继续导入：照常冲销');
+
+    equal([records('redo1', '宿'), detail('redo2-all').map((item) => [item.id, item.credit]), seeds('redo2', '宿').slice(-1), records('redo2', '宿').map((item) => [item.identity_label, item.status])],
+      [[], [['A5', 100]], [[D1, 1100]], [['A5', 'open']]], '⑤ 返回核查后换文件名重做：【导出全部】只有一笔');
 
     // ⑥
     const before = [seeds('m1', '卯'), records('m1', '卯')];

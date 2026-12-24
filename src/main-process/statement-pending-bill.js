@@ -9,7 +9,7 @@ const {
   resolveIdentityPartsFromSource, validatePendingBillConfig
 } = require('../backend/file-service/pending-bill');
 const {
-  RECORD_STATUS, applyPendingBillPlan, assertDuplicateRowsConsistent, findEmptiedScopes, hasPendingBill, planPendingBills, resolvePendingBillTemplateId
+  RECORD_STATUS, applyPendingBillPlan, assertDuplicateRowsConsistent, findEmptiedScopes, hasPendingBill, planPendingBills, recordKeyOf, resolvePendingBillTemplateId
 } = require('../backend/file-service/pending-bill-plan');
 const { toDateLabel } = require('../backend/file-service/single-date-filter');
 const { formatLoggedCurrency, maskAccountNumber } = require('./statement-duplicate-review');
@@ -52,7 +52,7 @@ const UNMATCHED_REASONS = new Set(['state-unmatched', 'cleared-state-unmatched']
 // 已变为取消类终态、等之后的账单再冲销（终态的状态文字可以是空的，按是否已记下终态判断）
 const isAwaitingReversal = (record) => !record.reviewReason && Boolean(record.finalBatchDate);
 
-const balanceDayKey = (merchantId, currency, billDate) => JSON.stringify([normalizeCell(merchantId), normalizeCell(currency), billDate]);
+const balanceDayKey = (bankName, merchantId, currency, billDate) => JSON.stringify([normalizeCell(bankName), normalizeCell(merchantId), normalizeCell(currency), billDate]);
 
 // 明细里各 账户 + 日期，日期按自然日
 function collectBalanceDays(detailRows) {
@@ -68,8 +68,8 @@ function collectBalanceDays(detailRows) {
 }
 
 // 一条记录写进了哪些 账户 + 日期 的账单
-function daysOfRecord(record) {
-  const daysOf = (rows, billDate) => (billDate && Array.isArray(rows) ? rows : []).map((row) => balanceDayKey(row.MerchantId, row.Currency, billDate));
+function daysOfRecord(record, bankName) {
+  const daysOf = (rows, billDate) => (billDate && Array.isArray(rows) ? rows : []).map((row) => balanceDayKey(bankName, row.MerchantId, row.Currency, billDate));
   return record ? daysOf(record.outputRows, record.billDate).concat(daysOf(record.reversalRows, record.reversalDate)) : [];
 }
 
@@ -256,6 +256,9 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
   //   importDays：正在进行的界面导入里各天的余额写没写；held：先撤回、等余额写入的变更 [{ record, before, days }]
   let importDays = null;
   let held = [];
+  // 新记录的识别号：记录撤回后，会话里已有的明细仍带着它。之后又出现同一笔时沿用，【导出全部】才认得出是同一笔
+  const uidByKey = new Map();
+  const createUid = (record) => (record && uidByKey.get(recordKeyOf(record))) || randomUUID();
 
   function startImport() {
     importDays = { written: new Set(), kept: new Set(), all: new Set() };
@@ -265,7 +268,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
   function noteBalance({ bankName, detailRows, written }) {
     if (!importDays && !held.length) return;
     const days = collectBalanceDays(detailRows);
-    const keyOf = ({ merchantId, currency, billDate }) => balanceDayKey(merchantId, currency, billDate);
+    const keyOf = ({ merchantId, currency, billDate }) => balanceDayKey(bankName, merchantId, currency, billDate);
     if (!importDays) {
       // 补录、确认之后的重新生成，或【导出全部】
       if (written) release(new Set(days.map(keyOf)));
@@ -287,9 +290,12 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
   }
 
   // 撤回这次写入的记录里、余额没有写入的那几天的变更，返回笔数
-  function hold({ mutations, before }, keptDays) {
+  function hold({ mutations, before, bankNames }, keptDays) {
     const items = mutations.map((record, index) => ({ record, before: before[index] }))
-      .map((item) => ({ ...item, days: new Set(daysOfRecord(item.record).concat(daysOfRecord(item.before.record)).filter((day) => keptDays.has(day))) }))
+      .map((item) => {
+        const bankName = bankNames.get(Number(item.record.templateId));
+        return { ...item, days: new Set(daysOfRecord(item.record, bankName).concat(daysOfRecord(item.before.record, bankName)).filter((day) => keptDays.has(day))) };
+      })
       .filter((item) => item.days.size);
     if (!items.length) return 0;
     getRepository().restore(items.map((item) => item.before));
@@ -357,7 +363,8 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
       siblingTemplateIds,
       hasBalance: createBalanceLookup(),
       batchStartDate,
-      batchEndDate
+      batchEndDate,
+      createUid
     });
     const nextEntries = applyPendingBillPlan(keptEntries, result);
     assertDuplicateRowsConsistent(nextEntries);
@@ -375,7 +382,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
 
   // 生成之前：先写日志（写不进时返回 null，调用方不生成），再写记录。返回撤回函数与提示
   function commit(result, { fileLabel, automation = false } = {}) {
-    const { notices, mutations, templateIds } = result;
+    const { notices, mutations, templateIds, bankNames } = result;
     const summary = summarizeNotices(notices);
     if (notices.length || result.unmatched.length || result.traces.length) {
       const logged = appendActivityLogEntry({
@@ -388,6 +395,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
     const repository = getRepository();
     const saved = mutations.map((record) => ({ ...record, templateName: getTemplateName(record.templateId) || record.templateName || '' }));
     const before = saved.length ? repository.saveBatch(saved, { batchId: randomUUID() }) : [];
+    saved.filter((record) => !record.id && record.uid).forEach((record) => uidByKey.set(recordKeyOf(record), record.uid));
     // 本次没有生成成功：撤回这次写入的记录。撤回失败不掩盖原错误，下次导入会按账单重新推导
     const rollback = () => {
       if (!before.length) return;
@@ -408,7 +416,7 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
         automation: buildAutomationSummary({ notices, outstanding: repository.listOpen(templateIds), unmatched: result.unmatched }),
         logLines: buildLogLines(result, { fileLabel }),
         rollback,
-        hold: (keptDays) => hold({ mutations: saved, before }, keptDays)
+        hold: (keptDays) => hold({ mutations: saved, before, bankNames }, keptDays)
       };
     } catch (error) {
       // 记录已写入、调用方还没有拿到撤回函数

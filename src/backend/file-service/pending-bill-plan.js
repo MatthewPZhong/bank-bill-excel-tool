@@ -309,7 +309,9 @@ function planPendingBills({
     notices: [],
     traces: [],
     unmatched: [],
-    templateIds: []
+    templateIds: [],
+    // 模板编号 → 余额所属的银行（余额管理按银行分开存）
+    bankNames: new Map()
   };
   const scopes = new Map();
   list.forEach((entry, fileIndex) => {
@@ -352,6 +354,8 @@ function planPendingBills({
     pushAll(plan.notices, outcome.notices);
     pushAll(plan.unmatched, outcome.unmatched);
     pushAll(plan.templateIds, outcome.templateIds);
+    const { bankName } = files.find((file) => file.info);
+    outcome.templateIds.forEach((templateId) => plan.bankNames.set(templateId, bankName));
     // 去掉的行在上面的说明里没有逐行提到的，补进日志
     const noticed = new Set(outcome.notices.map((notice) => itemKeyOf(notice.fileIndex, notice.sourceRowNumber)));
     pushAll(plan.traces, outcome.dropped.filter((row) => !noticed.has(itemKeyOf(row.fileIndex, row.sourceRowNumber))));
@@ -976,7 +980,8 @@ function resolveGroup({ group, record: stored, current, state }, context) {
     if (kind) note(changes, kind, options);
   };
   const base = record || stored || {
-    id: null, uid: createUid(), templateId, identityKey: group.identityKey, merchantId: group.merchantId, currency: group.currency
+    id: null, uid: createUid({ templateId, identityKey: group.identityKey, merchantId: group.merchantId, currency: group.currency }),
+    templateId, identityKey: group.identityKey, merchantId: group.merchantId, currency: group.currency
   };
   const identity = { identityLabel: buildPendingBillIdentityLabel(group.parts) };
   const currentOutput = () => ({

@@ -31,7 +31,7 @@
    - `getStatementSessionEntries(session, 'all')` 先在整个会话里去掉已被取代的行（`dropSupersededPendingBillRows`），再由调用方分组；行全部去掉的条目标 `pendingBillEmptied`，`groupStatementEntriesForGeneration` 据此略过一行不剩的组。按地区拆开前 `splitEntriesByLocation` 同样先在整组里去掉。会话仍保存原条目。
    - `plan` 应用计划后调 `assertDuplicateRowsConsistent`（写记录之前，界面与 Billflow 共用）：与「重复账单过滤」用同一个 `scanDuplicateSourceRows` 查重，同一重复组里勾选了本功能的有两行以上、其中有带 token 的即拒绝。
 6. `withPendingBillRun` 包住两个导入入口的执行：失败时撤回记录，成功时把 `pendingBillLines` 带回界面。执行阶段会复制 `prepared`，所以用共用的容器 `pendingBillRun` 传递，不直接记在 `prepared` 上。
-7. 余额是否写入（spec §3.7）：`generateStatementFiles` 末尾的 `afterStatementFilesGenerated` 逐组调 `notePendingBillBalance` → `noteBalance`。导入期间（`startImport` 到 `settle`）记下没写入、但余额管理里已有余额的 账户 + 日期，`settle` 时 `hold` 只撤回涉及这些天的变更；不在导入期间的写入（补录、确认后重算、【导出全部】，都不整批回滚）触发 `release` 补存，期间变过的记录（`updatedAt`、`batchId` 与撤回后不同，或同一笔已有新记录）不动。
+7. 余额是否写入（spec §3.7）：`generateStatementFiles` 末尾的 `afterStatementFilesGenerated` 逐组调 `notePendingBillBalance` → `noteBalance`。导入期间（`startImport` 到 `settle`）记下没写入、但余额管理里已有余额的 银行 + 账户 + 日期，`settle` 时 `hold` 只撤回涉及这些天的变更；不在导入期间的写入（补录、确认后重算、【导出全部】，都不整批回滚）触发 `release` 补存，期间变过的记录（`updatedAt`、`batchId` 与撤回后不同，或同一笔已有新记录）不动。计划带上各模板的银行（`bankNames`），与 `noteBalance` 都取输出名称的银行段。新记录的 `uid` 记在内存里，撤回后又出现同一笔时沿用：会话里的明细靠它认出是同一笔。
 
 报错明细里的文件名可能就是账号：`persistedDetailLines` 是写进日志与报错文件的版本，只写文件序号与行号。
 

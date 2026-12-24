@@ -291,7 +291,7 @@ test('分几次导入重做同一天：同一笔以最后一次重做的为准�
 
 // 经服务层：条目带生成组，渠道子模板由 listSiblingTemplateIds 给出
 const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Status'];
-function pendingEntry(rows, { filePath, templateId, scope }) {
+function pendingEntry(rows, { filePath, templateId, scope, bankName = 'B' }) {
   const states = { pending: 'pending', cancel: 'reverse', paid: 'clear' };
   const detailRows = [HEADER.slice(), ...rows.map(([date, , credit, status]) => [date, ACCOUNT, 'USD', credit, '', status])];
   detailRows.rowMetas = rows.map(([, id, , status], index) => ({
@@ -299,7 +299,7 @@ function pendingEntry(rows, { filePath, templateId, scope }) {
     pendingBill: { state: states[status], matched: [states[status]], parts: [id], unverified: false, stateText: status, source: [id], targets: ['Status'] }
   }));
   detailRows.pendingBill = { headers: ['流水号'], templateId };
-  detailRows.singleDateFilter = { bankName: 'B', usesBalance: true, batchOnly: true, droppedRows: [] };
+  detailRows.singleDateFilter = { bankName, usesBalance: true, batchOnly: true, droppedRows: [] };
   return { filePath, scope, detailRows };
 }
 function createChannelService(records, siblings) {
@@ -431,30 +431,36 @@ test('处理时一并核对「重复账单过滤」会去掉的行：原始内�
   ));
 });
 
-// 真实的记录库；balances 为余额管理里的 日期
+// 真实的记录库；balances 为余额管理里的 银行@日期
 function createHeldWorld() {
   const db = new DatabaseSync(':memory:');
   ensureStatementPendingBillSupport(db);
   const repository = createStatementPendingBillRepository(db);
-  const balances = new Set(['2026-12-18']);
+  const balances = new Set(['测试银行@2026-12-18', '另一家银行@2026-12-18']);
   const service = createStatementPendingBills({
     getRepository: () => repository, getTemplateName: () => 'DEMO', listSiblingTemplateIds: () => [],
-    createBalanceLookup: () => ({ billDate }) => balances.has(billDate), appendActivityLogEntry: () => true, randomUUID
+    createBalanceLookup: () => ({ bankName, billDate }) => balances.has(`${bankName}@${billDate}`), appendActivityLogEntry: () => true, randomUUID
   });
-  // written：余额有没有写进去
-  const importRows = (rows, { written = true, status = written ? 'success' : 'manual-balance-required' } = {}) => {
-    const entries = [pendingEntry(rows, { filePath: '/a.xlsx', templateId: 1, scope: 'template:1' })];
+  // groups：一次导入里的各个生成组 [{ rows, written, templateId, bankName, filePath }]；written：余额有没有写进去
+  const importGroups = (groups, { status = groups.every((group) => group.written !== false) ? 'success' : 'manual-balance-required' } = {}) => {
+    const items = groups.map((group) => ({ written: true, templateId: 1, bankName: '测试银行', filePath: '/a.xlsx', ...group }));
+    const entries = items.map((item) => pendingEntry(item.rows, { ...item, scope: `template:${item.templateId}` }));
     service.startImport();
     const planned = service.plan(entries, entries);
     const run = service.commit(planned.plan);
-    service.noteBalance({ bankName: '测试银行', detailRows: planned.entries[0].detailRows, written });
-    if (written) rows.forEach(([date]) => balances.add(date));
-    const result = service.settle(run, { status, message: '' });
-    return { result, detailRows: planned.entries[0].detailRows, output: planned.entries[0].detailRows.slice(1).map((row) => [row[0], row[3], row[4]]) };
+    items.forEach(({ rows, bankName, written }, index) => {
+      service.noteBalance({ bankName, detailRows: planned.entries[index].detailRows, written });
+      if (written) rows.forEach(([date]) => balances.add(`${bankName}@${date}`));
+    });
+    return { result: service.settle(run, { status, message: '' }), detailRows: planned.entries.map((entry) => entry.detailRows) };
   };
-  const confirm = (detailRows) => service.noteBalance({ bankName: '测试银行', detailRows, written: true });
+  const importRows = (rows, options = {}) => {
+    const { result, detailRows: [detailRows] } = importGroups([{ rows, ...options }]);
+    return { result, detailRows, output: detailRows.slice(1).map((row) => [row[0], row[3], row[4]]) };
+  };
+  const confirm = (detailRows, bankName = '测试银行') => service.noteBalance({ bankName, detailRows, written: true });
   const records = () => repository.listAll().map((item) => [item.identityLabel, item.status, item.resolution, item.reviewReason, item.reversalDate]);
-  return { importRows, confirm, records };
+  return { importGroups, importRows, confirm, records };
 }
 const [HELD_1, HELD_2] = [['2026-12-18', 'X', '100', 'pending'], [['2026-12-18', 'X', '100', 'cancel'], ['2026-12-19', 'Y', '20', 'paid']]];
 
@@ -500,4 +506,36 @@ test('那天原来没有余额、或同批别的日期已写入：照常保存�
   again.importRows([['2026-12-18', 'Z', '1', 'paid']]);
   again.confirm(first.detailRows);
   assert.deepEqual(again.records(), []);
+});
+
+test('暂缓后换一个文件名重做同一天：仍认得是同一笔，【导出全部】只带出最后一次的；已取消的不再带出', () => {
+  const exported = (imports) => mergeMappedDetailRows(imports.map((item) => item.detailRows)).slice(1).map((row) => [row[0], row[3], row[5]]);
+  const world = createHeldWorld();
+  const imports = [world.importRows([HELD_1], { written: false }), world.importRows([HELD_1], { written: false, filePath: '/b.xlsx' })];
+  assert.deepEqual([exported(imports), world.records()], [[['2026-12-18', '100', 'pending']], []]);
+  imports.push(world.importRows([HELD_1], { filePath: '/c.xlsx' }));
+  assert.deepEqual([exported(imports), world.records()], [[['2026-12-18', '100', 'pending']], [['X', 'open', '', '', '']]]);
+  const cancelled = createHeldWorld();
+  const redone = [cancelled.importRows([HELD_1], { written: false }),
+    cancelled.importRows([['2026-12-18', 'X', '100', 'cancel'], ['2026-12-18', 'Z', '1', 'paid']], { filePath: '/b.xlsx' })];
+  assert.deepEqual(exported(redone), [['2026-12-18', '1', 'paid']]);
+});
+
+test('两家银行的账户号、币种、日期都相同：余额各算各的，一家写入不影响另一家暂缓的记录', () => {
+  const other = { templateId: 2, bankName: '另一家银行', filePath: '/b.xlsx' };
+  // 先后导入：另一家的余额写入、或另一家重新导入同一天，都不动这一家暂缓的
+  const world = createHeldWorld();
+  const first = world.importRows([HELD_1], { written: false });
+  world.confirm(first.detailRows, '另一家银行');
+  assert.deepEqual(world.records(), []);
+  world.importRows([['2026-12-18', 'Z', '1', 'paid']], other);
+  world.confirm(first.detailRows);
+  assert.deepEqual(world.records(), [['X', 'open', '', '', '']]);
+  // 同一次导入：只有另一家写入了余额，这一家的仍先不保存，写入后再补存
+  const together = createHeldWorld();
+  const batch = together.importGroups([{ rows: [HELD_1], written: false }, { rows: [['2026-12-18', 'W', '9', 'pending']], ...other }]);
+  assert.match(batch.result.message, /1 笔的记录等余额写入后再保存/);
+  assert.deepEqual(together.records(), [['W', 'open', '', '', '']]);
+  together.confirm(batch.detailRows[0]);
+  assert.deepEqual(together.records().map(([label]) => label).sort(), ['W', 'X']);
 });
