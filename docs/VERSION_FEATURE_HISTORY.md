@@ -1,5 +1,19 @@
 # 版本功能变更清单
 
+## v3.2.35（2026-12-23）
+
+本轮包含 3 个分支，均以 `v3.2.34` 标签（`64fb02ca`）为基线。release 先合入 `origin/main` 的 `5a18e4a7`（v3.2.34 发布记录，`595f17bb`），再依次 `--no-ff` 合入：`feat/feature-value-partial`（`58518b67` → `5f2ec2a4`）、`fix/duplicate-review-layout`（`fa9a45f0` → `79c8c2ba`）、`feat/statement-pending-bill`（`e9fcc5cd` → `76256feb`）。集成审查的修复为 `946cc43a`（第 1 轮）、`53e4b711`（第 2 轮）、`fa3d2140`（第 3 轮）、`3f9e6d49`（第 4 轮），另按用户决定改口径 `da6c7341`（B359）。spec 见 `changes/v3.2.35/feat/<分支>/spec.md`。
+
+- **存在Pending账单**（[spec](../changes/v3.2.35/feat/statement-pending-bill/spec.md) D1–D9，[TechDoc](../changes/v3.2.35/feat/statement-pending-bill/techdoc.md)）：同一笔按「模板 + 识别值 + 账户 + 币种」认定。`src/backend/file-service/pending-bill-plan.js` 逐笔决定出账、消除、冲销或须核对，`src/main-process/statement-pending-bill.js` 负责保存、撤回与提示；记录存主库，留底过渡态与终态两份原始明细。整批生成失败时记录一并撤回；余额还没有写入的那几天先不保存，写入后补存。
+- **Billflow 回执**：`status` 新增 `warning`，产物、`files` 与 `DONE` 不变，失败仍是 `error`。
+- **特征值「部分值」**（[spec](../changes/v3.2.35/feat/feature-value-partial/spec.md) D1–D3）：存 `separator: 'partial'` 与 `partialStart`，按码点计位。网银与线下调拨共用弹窗；退款回填原有同名选项不变，平盘只统一名称。模板包与调拨单配置文件的版本号不升。
+- **重复账单提醒**：正文补左右内边距，规则说明收进标题 Tips，窗口矮时先压缩表格、再滚动正文。只改界面。
+- **测试**：新增集成脚本 `statement-pending-bill`（真实应用，102 条）；另用随机模拟对照存在Pending账单的余额，最终代码 36 万次没有发现问题。
+
+审查：三条分支合入前各自做过 Codex 审查；release 集成后 4 轮，P1 依次为 5、7、2、2 条，都已修复，没有修的 P2、P3 登记 B360、B362、B363。
+
+已知限制与顺延：见 `changes/v3.2.35/release.md`「遗留项处置」。
+
 ## v3.2.34（2026-12-22）
 
 本轮包含 5 个分支，均以 `v3.2.33` 标签（`367b66e8`）为基线。release 先合入 `origin/main` 的 `c2f37d7b`（v3.2.33 发布记录，`d4ecef8d`），再依次 `--no-ff` 合入：`feat/position-order-writeoff`（`92732904` → `a254ca94`）、`feat/offline-allocation-strategy`（`2d2e4a29` → `506a801c`）、`claude/nostalgic-khorana-1a5e7e`（`4d707314` → `201ca746`）、`feat/unified-tips`（`ac49932c` → `96597eb6`）、`feat/unified-select`（`c4099bba` → `d7489b1d`）。集成审查的修复为 `e95e5bc0`、`4dccda17`、`a3dc6238`（第 1 轮），`faf30b3d`、`da9e392c`、`271f1a0b`（第 2 轮），`95e5bb5b`、`b6180fe1`（第 3 轮）。spec 见 `changes/v3.2.34/`。
