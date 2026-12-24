@@ -18,6 +18,8 @@ const { normalizeFeeAmountFormula } = require('../file-service/bill-split-fee-fo
 const { normalizeFeeFieldMappings } = require('../file-service/bill-split-fee-field-mappings');
 const { normalizeBillSplitRowFilterRules } = require('../file-service/bill-split-row-filter');
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
+const { normalizePendingBillConfig } = require('../file-service/pending-bill');
+const { writePendingBillIdentities } = require('./statement-pending-bill-repository');
 const {
   hasCrossSheetBackfillSettings,
   normalizeCrossSheetBackfillRule
@@ -55,6 +57,7 @@ function listTemplates(db) {
       t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
       t.preprocess_single_date_filter AS preprocessSingleDateFilter,
+      t.pending_bill_config_json AS pendingBillConfigJson,
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -103,6 +106,7 @@ function getTemplate(db, templateId) {
         t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
         t.preprocess_single_date_filter AS preprocessSingleDateFilter,
+        t.pending_bill_config_json AS pendingBillConfigJson,
         (
           SELECT COUNT(1)
           FROM template_mappings m
@@ -213,6 +217,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare("UPDATE templates SET cross_sheet_backfill_rule_json = '' WHERE id = ?").run(existing.id);
       // v3.2.26：「单一日期文件过滤原始账单」与过滤规则一起清掉（「过滤账单」开关随映射清空）
       db.prepare('UPDATE templates SET preprocess_single_date_filter = 0 WHERE id = ?').run(existing.id);
+      // v3.2.35：「存在Pending账单」的设置同样引用旧表头，一并清空（已有记录保留）
+      db.prepare("UPDATE templates SET pending_bill_config_json = '' WHERE id = ?").run(existing.id);
       // v3.2.27：「Balance（余额校验）」取的列同样引用旧表头，一并清空
       db.prepare("UPDATE templates SET balance_check_field = '' WHERE id = ?").run(existing.id);
       db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(existing.id);
@@ -511,6 +517,15 @@ function writeTemplateSingleDateFilter(db, templateId, enabled) {
   db.prepare('UPDATE templates SET preprocess_single_date_filter = ? WHERE id = ?').run(enabled ? 1 : 0, templateId);
 }
 
+// v3.2.35：写入「存在Pending账单」的设置；调用方须在事务内调用。对象时整体替换（没有任何设置时清空），null / undefined 不动。
+function writeTemplatePendingBillConfig(db, templateId, config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return;
+  }
+  const normalized = normalizePendingBillConfig(config);
+  db.prepare('UPDATE templates SET pending_bill_config_json = ? WHERE id = ?').run(normalized ? JSON.stringify(normalized) : '', templateId);
+}
+
 // v3.2.18：已保存的主映射与拆分映射中选「字段筛选特征值」的行及其所选特征值 id（ref 未选为 ''）。
 // v3.2.21：传入 logicValueMappingValue 与 parseCandidateRef 时，「逻辑取值」候补里的特征值也返回（role: 'logic-value'）；
 //   parseCandidateRef(候补) 返回特征值 id，不是特征值候补时返回 null。
@@ -540,11 +555,12 @@ function listTemplateFeatureFilterReferences(db, templateId, featureFilterMappin
 }
 
 // v3.2.18：【特征值管理】保存或删除后整体替换特征值列表（立即落库）；调用方已校验列表与引用。
-function saveTemplateFeatureFilters(db, templateId, featureFilters) {
+function saveTemplateFeatureFilters(db, templateId, featureFilters, { pendingBillIdentityUpdates = [] } = {}) {
   const now = new Date().toISOString();
   db.exec('BEGIN');
   try {
     writeTemplateFeatureFilters(db, templateId, Array.isArray(featureFilters) ? featureFilters : []);
+    writePendingBillIdentities(db, pendingBillIdentityUpdates);
     db.prepare('UPDATE templates SET updated_at = ? WHERE id = ?').run(now, templateId);
     db.exec('COMMIT');
   } catch (error) {
@@ -577,6 +593,9 @@ function saveMappings(
     preprocessRowFilterRules = null,
     crossSheetBackfillRule = null,
     preprocessSingleDateFilter = null,
+    // v3.2.35：「存在Pending账单」的设置，以及改识别字段后各记录的新识别值（同一事务写入）
+    pendingBillConfig = null,
+    pendingBillIdentityUpdates = [],
     templateType = undefined,
     // v3.2.31：「不同地区共用该模板」的地区（写到归属变更后的输出归属）；未传（undefined）时保持原值
     sharedLocations = undefined,
@@ -742,6 +761,9 @@ function saveMappings(
     writeTemplateCrossSheetBackfillRule(db, templateId, crossSheetBackfillRule);
     // v3.2.26：「单一日期文件过滤原始账单」同样随映射【保存】落库；未传（null）时保持原值。
     writeTemplateSingleDateFilter(db, templateId, preprocessSingleDateFilter);
+    // v3.2.35：「存在Pending账单」的设置同样随映射【保存】落库；未传（null）时保持原值。
+    writeTemplatePendingBillConfig(db, templateId, pendingBillConfig);
+    writePendingBillIdentities(db, pendingBillIdentityUpdates);
 
     if (dateFormat) {
       db.prepare('UPDATE templates SET updated_at = ?, date_format = ? WHERE id = ?').run(now, dateFormat, templateId);
@@ -1390,6 +1412,8 @@ function listTemplateBundleEntries(db) {
       preprocessRowFilterRules: normalizeRowFilterRules(template.preprocessRowFilterRules),
       // v3.2.26（bundle v13）：「单一日期文件过滤原始账单」；未勾选时不带，包内容与旧版一致
       ...(template.preprocessSingleDateFilter ? { preprocessSingleDateFilter: true } : {}),
+      // v3.2.35（bundle v18）：「存在Pending账单」的设置；没有设置时不带，包内容与旧版一致。记录不随包导出
+      ...(template.pendingBillConfig ? { pendingBillConfig: template.pendingBillConfig } : {}),
       // 跨 Sheet 回填（bundle v10）：原始账单预处理「跨 Sheet 回填」规则；开关是映射行，已在 mappings 中
       crossSheetBackfillRule: hasCrossSheetBackfillSettings(template.crossSheetBackfillRule)
         ? normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)

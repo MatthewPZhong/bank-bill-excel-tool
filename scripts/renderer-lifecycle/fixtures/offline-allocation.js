@@ -454,11 +454,38 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  // v3.2.35：与网银账单共用「特征值管理」
+  await test('线下调拨单：没有特征值时【管理】打开即为新增；可选「取筛选字段的部分值作为特征值」，保存时带起始位', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      oa.$('[data-template-action="edit"]').click(); await oa.settle();
+      oa.$('[data-role="feature-filter-setting"] button').click(); await oa.settle();
+      const q = (selector) => oa.top().querySelector('.feature-filter-card ' + selector);
+      const set = (selector, value, type) => { q(selector).value = value; q(selector).dispatchEvent(new Event(type, { bubbles: true })); };
+      out.opened = { hidden: q('.feature-filter-body').hidden, separator: q('.feature-filter-separator').value, focused: document.activeElement === q('.feature-filter-name'),
+        sources: [...q('.feature-filter-source').options].map((option) => option.value), last: q('.feature-filter-separator').lastElementChild.textContent };
+      set('.feature-filter-name', '尾号', 'input'); set('.feature-filter-source', 'Narrative', 'change'); set('.feature-filter-separator', 'partial', 'change');
+      set('.feature-filter-sample', 'TT-00123', 'input'); set('.refund-fv-partial-start', '4', 'input');
+      out.preview = q('[data-role="partial-preview"]').textContent;
+      q('[data-action="save"]').click(); await oa.settle();
+      out.saved = oa.last('saveFeatureFilters');
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.opened, { hidden: false, separator: 'space', focused: true, sources: ['', 'Date', 'Amount', 'Narrative', '固定值'], last: '取筛选字段的部分值作为特征值' });
+    assert.equal(result.preview, '00123');
+    assert.deepEqual(result.saved, { templateId: 1, featureFilters: [
+      { name: '尾号', sourceField: 'Narrative', separator: 'partial', length: null, letterPrefixCount: null, digitsOnly: false, sample: 'TT-00123', partialStart: 4 }] });
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('线下调拨单：特征值已保存、关闭映射关系管理后读不到最新列表：模板管理停在重试，不留着旧的特征值再改再存', async () => {
     await setup();
     const result = await js(`(async () => {
       const failed = { status: 'failed', message: 'disk I/O error' };
-      const rule = (length) => ({ id: '1', name: '账号', sourceField: 'Narrative', separator: '', partialStart: null, length, letterPrefixCount: null, digitsOnly: true, sample: '' });
+      const rule = (length) => ({ id: '1', name: '账号', sourceField: 'Narrative', separator: '', length, letterPrefixCount: null, digitsOnly: true, sample: '' });
       oa.templates[0].featureFilters = [rule(2)];
       const out = {};
       oa.controller.commands.manageTemplates(); await oa.settle();

@@ -181,6 +181,9 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'template-resources:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.18【导入模板】：选文件识别新模板的只读预检与取消命名时丢弃
   { batchPolicy: 'exclude', channel: 'template:discard-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.35「存在Pending账单」的记录查询
+  { batchPolicy: 'exclude', channel: 'template:pending-bills:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'template:pending-bills:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template:preview-header-update', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'toolbox:split:cancel-read', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
@@ -210,6 +213,9 @@ const newSupportActions = [
   { channel: 'template:update-headers', kind: 'support-action', reason: 'statement-template' },
   // v3.2.18 映射关系管理【特征值管理】：保存 / 删除模板特征值
   { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' },
+  // v3.2.35「存在Pending账单」的记录：导出为用户另存；标记已处理仅主库写入
+  { channel: 'template:pending-bills:export', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'template:pending-bills:mark-handled', kind: 'support-action', reason: 'statement-pending-bill' },
   // v3.2.26 Amazon Inbounds单管理：原始表入库、制单、删除原始表、回导关联表（主库写入、无文件）；三类用户另存导出
   { channel: 'amazonInbounds:import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:run', kind: 'support-action', reason: 'amazon-inbounds-data' },
@@ -373,7 +379,8 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   assert.equal(activeBaselinePolicies.length, 167);
   // v3.2.33 线下调拨单制作新增 11 个 exclude 通道（236 → 247）。
   // v3.2.34 平盘订单销账处理新增 6 个 exclude 通道（247 → 253）。
-  assert.equal(policies.length, 253);
+  // v3.2.35「存在Pending账单」的记录查询新增 2 个 exclude 通道（253 → 255）。
+  assert.equal(policies.length, 255);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

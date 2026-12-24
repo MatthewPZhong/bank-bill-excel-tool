@@ -46,6 +46,16 @@ function institutionKey(value) {
   return String(value === null || value === undefined ? '' : value).trim().toUpperCase();
 }
 
+// 本机报错文件的明细：错误另给落盘用的脱敏明细时取它（见 main.js createErrorResult）
+function reportLinesOf(error) {
+  if (Array.isArray(error.persistedDetailLines)) return error.persistedDetailLines;
+  return Array.isArray(error.detailLines) ? error.detailLines : [];
+}
+
+function resultStatusOf(pendingBills) {
+  return pendingBills && pendingBills.automation.status === 'warning' ? 'warning' : 'ok';
+}
+
 function ownerKeyOf(kind, id) {
   return `${kind}:${Number(id)}`;
 }
@@ -937,9 +947,9 @@ function createStatementPipeline({
   }
 
   // 执行一个任务。stagedFiles：已复制到暂存目录并核对过的输入文件。
-  //   deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes })：把产物写进 outbox 并把可恢复的任务状态记下来
+  //   deliver(outputs, { seedMarks, seedRestores, resultMessage, resultStatus, auditNotes })：把产物写进 outbox 并把可恢复的任务状态记下来
   //   （在提交前调用，失败则整体回滚）。previousSeedMarks / previousSeedRestores：同一任务上一次成功投递留下的标记与
-  //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage }；失败抛 AutomationTaskError。
+  //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage, resultStatus }；失败抛 AutomationTaskError。
   //   splitByChannel（v3.2.31，「单批次多渠道分开导出明细/余额账单」）：每个渠道各交付一份明细（有交易时）与一份余额，产物带 channel。
   async function runTask({
     request, stagedFiles, stagingDirectory, deliver, splitByChannel = false,
@@ -1017,6 +1027,8 @@ function createStatementPipeline({
     let seedMarks = [];
     let seedRestores = [];
     let resultMessage = '';
+    // v3.2.35：「存在Pending账单」处理后的回执状态、说明与撤回函数（见 statement-pending-bill.js commit）
+    let pendingBills = null;
     let acceptedBalances = [];
     try {
       const { revoked, restored } = revokePreviousSeeds({
@@ -1042,6 +1054,8 @@ function createStatementPipeline({
           outputJournal: journal,
           outputRoot,
           splitByChannel,
+          batchStartDate: request.startDate,
+          batchEndDate: request.endDate,
           onSingleDateFiltered: ({ droppedRowCount, templateIds, lines }) => {
             auditNotes.push(`旧日期明细已自动去除：${droppedRowCount} 行，模板编号：${templateIds}`);
             lines.forEach((line) => auditNotes.push(`去除旧日期明细 · ${line}`));
@@ -1049,6 +1063,8 @@ function createStatementPipeline({
             lines.forEach((line) => attemptNotes.push(`去除旧日期明细（没有交付） · ${line}`));
           }
         });
+        pendingBills = generated.pendingBills || null;
+        if (pendingBills) pendingBills.logLines.forEach((line) => auditNotes.push(`存在Pending账单 · ${line}`));
         const blockingWarning = findBlockingBalanceWarning(generated.warnings, request)
           || findBlockingImportWarning(generated.warnings);
         if (blockingWarning) throw blockingWarning;
@@ -1253,8 +1269,10 @@ function createStatementPipeline({
         }
       }
 
-      outputs = deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes });
+      if (pendingBills) resultMessage = [pendingBills.automation.message, resultMessage].filter(Boolean).join('；');
+      outputs = deliver(outputs, { seedMarks, seedRestores, resultMessage, resultStatus: resultStatusOf(pendingBills), auditNotes });
     } catch (error) {
+      if (pendingBills) pendingBills.rollback();
       const { error: failure, outcome } = journal.failBatch(error);
       if (!outcome.restored) {
         throw withAttemptNotes(new AutomationTaskError(
@@ -1262,7 +1280,7 @@ function createStatementPipeline({
           '处理失败，且部分余额文件未能自动还原；自动化已停用，请在本机按自动化日志里的恢复清单处理后重新启用',
           {
             fatal: true,
-            detailLines: [String(failure.message || ''), ...(Array.isArray(failure.detailLines) ? failure.detailLines : [])],
+            detailLines: [String(failure.message || ''), ...reportLinesOf(failure)],
             logLines: [mask(failure.message || '')]
           }
         ));
@@ -1272,7 +1290,7 @@ function createStatementPipeline({
         // 读取银行余额账单时抛出的错误带着从文件里读到的账号（新账号还不在余额管理里）：并入已知账号，一次完成脱敏
         addKnownAccounts(error.balanceCheckAccountValues);
         throw withAttemptNotes(new AutomationTaskError(normalizeCell(error.code) || 'AUTOMATION_GENERATE_FAILED', mask(error.message), {
-          detailLines: [String(error.message || ''), ...(Array.isArray(error.detailLines) ? error.detailLines : [])]
+          detailLines: [String(error.message || ''), ...reportLinesOf(error)]
         }));
       }
       throw withAttemptNotes(error);
@@ -1286,7 +1304,7 @@ function createStatementPipeline({
       // 余额文件已是最终内容；提交只清理批次备份，清理失败不影响结果
       notes.push('写出记录的临时备份未能清理');
     }
-    return { outputs, notes, seedMarks, seedRestores, resultMessage };
+    return { outputs, notes, seedMarks, seedRestores, resultMessage, resultStatus: resultStatusOf(pendingBills) };
   }
 
   return Object.freeze({ runTask });

@@ -569,6 +569,31 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       assert.deepEqual(await js('statementFixture.alerts'), [text], extra);
     }
   });
+  // v3.2.35「存在Pending账单」：逐笔处理结果当场弹窗；与去掉的旧日期明细各弹一次；点状态框可再看
+  await test('导入处理了 Pending 账单：弹窗逐笔列出，点状态框再看；离页期间返回的回到页面时弹出；被拒绝时列出行号', async () => {
+    const lines = "['2026-12-18，账户：A1（USD），识别值：TX1，收入 100，已变为「cancel」，已生成反向明细，计入 2026-12-20']";
+    const text = '「存在Pending账单」的处理结果，请核对：\n2026-12-18，账户：A1（USD），识别值：TX1，收入 100，已变为「cancel」，已生成反向明细，计入 2026-12-20';
+    const success = `{status:'success',message:'明细账单可导出；Pending账单：已生成反向明细 1 笔',detailReady:true,balanceReady:true,pendingBillLines:${lines}}`;
+    await setup();
+    await js(`statementFixture.next.import=${success};statementFixture.controller.commands.importFile()`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text]);
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text, text]);
+    await js(`statementFixture.next.import={...${success},singleDateDroppedLines:['a.xlsx 第 2 行']};statementFixture.controller.commands.importFile()`); await tick();
+    assert.deepEqual(await js('[statementFixture.alerts.length,statementFixture.alerts.at(-2).includes("a.xlsx 第 2 行"),statementFixture.alerts.at(-1)]'), [4, true, text]);
+
+    await setup();
+    await js(`statementFixture.pending=statementFixture.defer();statementFixture.next.import=statementFixture.pending;
+      statementFixture.controller.commands.importFile();statementFixture.controller.leave();`);
+    await js(`statementFixture.pending.resolve(${success});`); await tick();
+    assert.equal(await js('statementFixture.alerts.length'), 0);
+    await js(`statementFixture.controller.enter();`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text]);
+
+    await setup();
+    await js(`statementFixture.next.import={status:'error',message:'识别字段重复',errorCode:'PENDING_BILL_ROWS_INVALID',detailLines:['a.xlsx 第 3 行：识别字段为空']};statementFixture.controller.commands.importFile()`); await tick();
+    assert.match(await js('statementFixture.alerts.join()'), /第 3 行/);
+  });
   await test('导入双击只有一个IPC，离页期间不渲染；重进消费真实在途结果且不新增sessionStatus', async () => {
     await setup();
     await js(`statementFixture.pending=statementFixture.defer();statementFixture.next.import=statementFixture.pending;document.getElementById('importFileBtn').click();document.getElementById('importFileBtn').click();statementFixture.controller.leave();`);

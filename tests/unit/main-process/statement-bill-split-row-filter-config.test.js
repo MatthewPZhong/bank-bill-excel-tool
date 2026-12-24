@@ -31,6 +31,7 @@ const {
   LOGIC_VALUE_MIN_FIELDS
 } = require('../../../src/backend/file-service');
 const { normalizeMaintainedBigAccounts } = require('../../../src/main-process/big-account-recognition');
+const { pendingBillDeps } = require('../../helpers/statement-main-defaults');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
@@ -89,6 +90,7 @@ const fns = loadMainFunctions([
   LOGIC_VALUE_MIN_FIELDS,
   validateRowFilterRules,
   ...CONSTANTS,
+  ...pendingBillDeps(),
   FIXED_FIELD_VALUE_PREFIX,
   MERCHANT_ID_CURRENCY_ONLY_MARKER,
   buildFeatureFilterToken,

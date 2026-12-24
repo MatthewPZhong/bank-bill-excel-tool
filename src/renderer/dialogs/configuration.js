@@ -3,7 +3,7 @@
   function buildBalanceSeedConfirmationRequest(contextId) { return { contextId, confirmOverwrite: true }; }
   function createConfigurationDialogs({ services, api, modalBridge, ui, constants }) {
     const { BALANCE_DISABLED_OPTION, BALANCE_CALCULATED_OPTION, MERCHANT_ID_SELF_INPUT_OPTION, MERCHANT_ID_CURRENCY_ONLY_OPTION = '原始账单仅有币种无账户号', ADVANCED_MAPPING_FIELDS, CONCAT_FIELDS_MAPPING_FIELD, FEATURE_FILTER_MAPPING_FIELD = '字段筛选特征值', LOGIC_VALUE_MAPPING_FIELD = '逻辑取值', AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD, AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION } = constants;
-    const { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert, setStatus, applyStatementResult, applyManualBalancePromptStatus } = ui;
+    const { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert, setStatus, applyStatementResult, applyManualBalancePromptStatus, createPendingBillSettingsDialog, createPendingBillRecordsDialog } = ui;
     const { openModal, closeModal, pushModal, replaceModal, registerModal, returnToModal } = modalBridge;
     const refreshTemplates = services.refreshTemplates;
     const REGEX_LITERAL_PATTERN_RENDERER = /^\/(.+)\/([gimsu]*)$/;
@@ -1627,6 +1627,11 @@
     // ==================== v3.2.16「字段筛选特征值」/ v3.2.18 多特征值 ====================
     // 匹配与名称口径与 src/backend/file-service/feature-filter.js 一致（后端为准，保存时再次校验）。
     // v3.2.18：模板可有多个特征值 [{ id, name, ...rule }]；映射行 mappedFields[0] 为所选特征值 id。
+    // v3.2.35：部分值模式——不拆段，从左往右第 partialStart 位取到末尾；只有该模式的特征值带 partialStart。
+    const FEATURE_FILTER_PARTIAL_SEPARATOR = 'partial';
+    const FEATURE_FILTER_PARTIAL_START_MAX = 200;
+    // 校验提示含用户输入的样例（可能是真实流水号、卡号），活动日志只记这句固定文案
+    const FEATURE_FILTER_INVALID_LOG = '特征值管理：特征值设置未通过校验，未写库';
     const FEATURE_FILTER_SEPARATOR_OPTIONS = [
       { value: '', label: '不拆分（整格匹配）' },
       { value: 'space', label: '空格' },
@@ -1637,7 +1642,8 @@
       // v3.2.22：新增 - _ $
       { value: 'hyphen', label: '-' },
       { value: 'underscore', label: '_' },
-      { value: 'dollar', label: '$' }
+      { value: 'dollar', label: '$' },
+      { value: FEATURE_FILTER_PARTIAL_SEPARATOR, label: '取筛选字段的部分值作为特征值' }
     ];
     const FEATURE_FILTER_MAX_LENGTH = 200;
     const FEATURE_FILTER_NAME_MAX_LENGTH = 30;
@@ -1685,6 +1691,26 @@
       return true;
     }
 
+    // 部分值：去首尾空格后从左往右第 start 位（含，按字符计）取到末尾，再去首尾空格。
+    function sliceFeatureFilterPartial(text, start) {
+      return Array.from(String(text ?? '').trim()).slice(start - 1).join('').trim();
+    }
+
+    // 起始位：界面为文本、库中为数字，都须为 1–200 的整数；无效时记错误并返回 null。
+    function parseFeatureFilterPartialStart(rawValue, errors = []) {
+      const text = String(rawValue ?? '').trim();
+      if (text === '') {
+        errors.push('请填写选取的起始位');
+        return null;
+      }
+      const start = /^\d+$/.test(text) ? Number(text) : NaN;
+      if (!Number.isInteger(start) || start < 1 || start > FEATURE_FILTER_PARTIAL_START_MAX) {
+        errors.push(`起始位须为 1–${FEATURE_FILTER_PARTIAL_START_MAX} 的整数`);
+        return null;
+      }
+      return start;
+    }
+
     // 输入特征值（样例）后推导：长度、开头连续英文位数、其余是否全为数字。
     function deriveFeatureFilterFromSample(sample) {
       const chars = Array.from(String(sample ?? '').trim());
@@ -1701,6 +1727,9 @@
 
     function describeFeatureFilter(rule) {
       if (!rule) return '尚未选择特征值';
+      if (rule.separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+        return `筛选字段：${rule.sourceField}；取第 ${rule.partialStart} 位开始往后的值`;
+      }
       const separator = FEATURE_FILTER_SEPARATOR_OPTIONS.find((option) => option.value === rule.separator);
       const parts = [`筛选字段：${rule.sourceField}`, `分隔符：${separator ? separator.label : '不拆分'}`];
       if (rule.length !== null && rule.length !== undefined) parts.push(`长度 ${rule.length}`);
@@ -1745,6 +1774,18 @@
         errors.push(`筛选字段不存在：${sourceField}`);
       }
       const separator = String(draft.separator || '');
+      if (separator === FEATURE_FILTER_PARTIAL_SEPARATOR) {
+        // 只按位置截取，三项条件不存；输入特征值只用于预览，填了须不少于起始位
+        const partialStart = parseFeatureFilterPartialStart(draft.partialStart, errors);
+        const sample = String(draft.sample || '').trim();
+        if (!errors.length && sample && Array.from(sample).length < partialStart) {
+          errors.push(`输入特征值「${sample}」不足 ${partialStart} 位，取不到特征值`);
+        }
+        return {
+          errors: nameErrors.concat(errors),
+          rule: { name, sourceField, separator, length: null, letterPrefixCount: null, digitsOnly: false, sample, partialStart }
+        };
+      }
       const length = parseFeatureFilterCount(draft.length, '特征长度', errors);
       const letterPrefixCount = parseFeatureFilterCount(draft.letterPrefixCount, '前几位英文', errors, { allowZero: true });
       const digitsOnly = draft.digitsOnly === true;
@@ -1830,6 +1871,20 @@
       return usage;
     }
 
+    // v3.2.35：「存在Pending账单」的识别字段与判定规则用到的特征值（含未勾选时保留的草稿，与主进程的占用检查一致）
+    function collectPendingBillFeatureUsage(config, usage = new Map()) {
+      if (!config) return usage;
+      const conditions = Object.values(config.rules || {}).flat().flatMap((rule) => rule.conditions || []);
+      const refs = (config.identityFields || []).concat(conditions.map((item) => item.field), conditions
+        .filter((item) => ROW_FILTER_FIELD_COMPARE_OP_SET.has(item.op)).map((item) => item.value));
+      const label = '存在Pending账单';
+      refs.map(parseLogicValueFeatureCandidate).filter(Boolean).forEach((id) => {
+        const labels = usage.get(id) || [];
+        if (!labels.includes(label)) usage.set(id, labels.concat(label));
+      });
+      return usage;
+    }
+
     // v3.2.18「特征值管理」（原「筛选特征值」）：新增、选中修改、删除特征值；【保存】与确认删除立即写入模板（spec D7）。
     //   getUsage()：各弹窗草稿中选用各特征值的字段；onChange(list)：保存或删除成功后回传最新列表；onClose()：弹窗关闭。
     //   saveFeatureFilters：写入接口，默认写网银账单模板；线下调拨单制作传入自己的接口。
@@ -1844,6 +1899,7 @@
       let currentList = cloneFeatureFilters(featureFilters);
       // null：设置区隐藏；''：新增；其他：正在修改的特征值 id
       let editingId = null;
+      const isAddingFirst = () => editingId === '' && !currentList.length;
       const sourceOptions = ['<option value=""></option>']
         .concat((headers || [])
           .filter((header) => String(header ?? '').trim() !== '')
@@ -1855,7 +1911,7 @@
 
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">特征值管理${titleTipsHtml(`每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段，筛不出时留空。选择「${FEATURE_FILTER_MAPPING_FIELD}」的字段在「选择特征值」中选用；保存与删除立即生效。`)}</div>
+          <div class="dialog-title">特征值管理${titleTipsHtml(`每个特征值是一套筛选条件：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时留空。选择「${FEATURE_FILTER_MAPPING_FIELD}」的字段在「选择特征值」中选用；保存与删除立即生效。`)}</div>
           <div class="feature-filter-toolbar">
             <button class="secondary-btn small" type="button" data-action="add">新增</button>
             <label class="feature-filter-toolbar-label" for="feature-filter-pick">特征值</label>
@@ -1865,21 +1921,28 @@
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="feature-filter-body" hidden>
-          <div class="feature-filter-grid">
+          <div class="feature-filter-grid refund-fv-grid">
             <label class="feature-filter-label" for="feature-filter-name">特征值名</label>
             <input id="feature-filter-name" class="mapping-text-input feature-filter-name" type="text" maxlength="${FEATURE_FILTER_NAME_MAX_LENGTH}" placeholder="如 流水号" spellcheck="false" />
             <label class="feature-filter-label" for="feature-filter-source">筛选字段</label>
             <select id="feature-filter-source" class="mapping-select feature-filter-source">${sourceOptions}</select>
             <label class="feature-filter-label" for="feature-filter-sample">输入特征值</label>
-            <input id="feature-filter-sample" class="mapping-text-input feature-filter-sample" type="text" placeholder="如 FT24123456，输入后自动填写下面的条件" spellcheck="false" />
+            <input id="feature-filter-sample" class="mapping-text-input feature-filter-sample" type="text" spellcheck="false" />
             <label class="feature-filter-label" for="feature-filter-separator">分隔符</label>
             <select id="feature-filter-separator" class="mapping-select feature-filter-separator">${separatorOptions}</select>
-            <label class="feature-filter-label" for="feature-filter-length">特征长度</label>
-            <input id="feature-filter-length" class="mapping-text-input feature-filter-length" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
-            <label class="feature-filter-label" for="feature-filter-prefix">前几位是英文字母</label>
-            <input id="feature-filter-prefix" class="mapping-text-input feature-filter-prefix" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
-            <span class="feature-filter-label">纯数字</span>
-            <label class="feature-filter-check">
+            <div class="refund-fv-partial-row" data-role="partial-row" hidden>
+              <span class="refund-fv-partial-text">选取从左往右数第</span>
+              <input id="feature-filter-partial-start" class="mapping-text-input refund-fv-partial-start" type="text" inputmode="numeric" aria-label="选取的起始位" spellcheck="false" />
+              <span class="refund-fv-partial-text">位开始往后的值作为特征值</span>
+              <span class="refund-fv-partial-text refund-fv-partial-sample-label">选取特征值样例</span>
+              <span class="refund-fv-partial-preview" data-role="partial-preview"></span>
+            </div>
+            <label class="feature-filter-label" data-role="condition" for="feature-filter-length">特征长度</label>
+            <input id="feature-filter-length" class="mapping-text-input feature-filter-length" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <label class="feature-filter-label" data-role="condition" for="feature-filter-prefix">前几位是英文字母</label>
+            <input id="feature-filter-prefix" class="mapping-text-input feature-filter-prefix" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <span class="feature-filter-label" data-role="condition">纯数字</span>
+            <label class="feature-filter-check" data-role="condition">
               <input class="feature-filter-digits" type="checkbox" />
               <span class="feature-filter-digits-label"></span>
             </label>
@@ -1887,7 +1950,7 @@
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="save">保存</button>
-          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">返回</button>
         </div>
       `;
 
@@ -1901,7 +1964,36 @@
       const digitsInput = dialog.querySelector('.feature-filter-digits');
       const digitsLabel = dialog.querySelector('.feature-filter-digits-label');
       const sampleInput = dialog.querySelector('.feature-filter-sample');
+      const partialRow = dialog.querySelector('[data-role="partial-row"]');
+      const partialStartInput = dialog.querySelector('.refund-fv-partial-start');
+      const partialPreview = dialog.querySelector('[data-role="partial-preview"]');
+      const conditionNodes = Array.from(dialog.querySelectorAll('[data-role="condition"]'));
       const writeScope = createDialogWriteScope(overlay, dialog);
+      // v3.2.35：没有特征值时打开即为新增，光标落在「特征值名」；已有特征值时按默认规则落焦
+      registerModal(overlay, { initialFocus: () => (isAddingFirst() ? nameInput : null) });
+
+      function isPartialMode() {
+        return separatorSelect.value === FEATURE_FILTER_PARTIAL_SEPARATOR;
+      }
+
+      // 「选取特征值样例」右侧：样例与起始位都有效时显示截取结果，取不到时显示「（取不到值）」
+      function syncPartialPreview() {
+        const sample = String(sampleInput.value || '').trim();
+        const start = parseFeatureFilterPartialStart(partialStartInput.value);
+        const text = sample && start !== null ? (sliceFeatureFilterPartial(sample, start) || '（取不到值）') : '';
+        partialPreview.textContent = text;
+        partialPreview.title = text;
+      }
+
+      function syncSeparatorMode() {
+        const partial = isPartialMode();
+        partialRow.hidden = !partial;
+        conditionNodes.forEach((node) => { node.hidden = partial; });
+        sampleInput.placeholder = partial
+          ? '如 FT24123456，用于预览选取结果'
+          : '如 FT24123456，输入后自动填写下面的条件';
+        syncPartialPreview();
+      }
 
       function syncDigitsLabel() {
         const prefixText = String(prefixInput.value || '').trim();
@@ -1911,6 +2003,7 @@
       }
 
       // v3.2.22：设置区控件的当前值（原样，不做规范化）；回显已有特征值后记为快照，用来判断用户是否改动
+      //   v3.2.35：没有特征值时自动显示的新增区同样记快照，什么都没填时【保存】只关闭；点【新增】打开的不记，照常校验
       let formSnapshot = null;
       // v3.2.22：任一次保存或删除失败后，库中结果不确定（如已写库、同步模板库文件失败），之后的【保存】一律提交，
       //   不再按快照跳过（切换特征值再选回会重建快照，不能靠作废快照）。失败后关闭再从同一主弹窗重开时由主弹窗带入；
@@ -1928,7 +2021,8 @@
           length: lengthInput.value,
           letterPrefixCount: prefixInput.value,
           digitsOnly: digitsInput.checked,
-          sample: sampleInput.value
+          sample: sampleInput.value,
+          partialStart: partialStartInput.value
         };
       }
 
@@ -1946,7 +2040,9 @@
         prefixInput.value = item && item.letterPrefixCount ? String(item.letterPrefixCount) : '';
         digitsInput.checked = Boolean(item && item.digitsOnly);
         sampleInput.value = item ? String(item.sample || '') : '';
+        partialStartInput.value = item ? String(item.partialStart ?? '') : '';
         syncDigitsLabel();
+        syncSeparatorMode();
         body.hidden = false;
         formSnapshot = item ? readDraft() : null;
       }
@@ -1961,12 +2057,15 @@
         renderFeatureFilterOptions(pickSelect, currentList, selectedId);
       }
 
-      // v3.2.22：特征值下拉默认空白；已有特征值时默认选中最早新增的一个并回显（列表即新增顺序：新增追加在末尾，保存保序）
+      // v3.2.22：已有特征值时默认选中最早新增的一个并回显（列表即新增顺序：新增追加在末尾，保存保序）
+      // v3.2.35：没有特征值时（打开时，或删掉最后一个后）直接显示新增区，不用再点【新增】
       function applyDefaultSelection() {
         const first = currentList[0] || null;
         renderPick(first ? first.id : '');
         if (!first) {
-          hideForm();
+          editingId = '';
+          showForm(null);
+          formSnapshot = readDraft();
           return;
         }
         editingId = String(first.id);
@@ -1975,13 +2074,14 @@
 
       // v3.2.22：正在修改的已有特征值，设置区与回显时的快照一致（如打开后默认选中即点【保存】）视为未改动。
       //   按控件值比较：单行输入框会去掉模板包带入的换行、无法回显的值显示为空，与库中原文比较会误判为改动。
+      //   v3.2.35：只比较当前分隔符用得到的控件，切换分隔符后已隐藏的输入不算改动。
       function isDraftUnchanged(draft) {
         if (!formSnapshot) return false;
-        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+        const unused = draft.separator === FEATURE_FILTER_PARTIAL_SEPARATOR ? ['length', 'letterPrefixCount', 'digitsOnly'] : ['partialStart'];
+        return Object.keys(formSnapshot).every((key) => unused.includes(key) || formSnapshot[key] === draft[key]);
       }
 
       applyDefaultSelection();
-      syncDigitsLabel();
 
       pickSelect.addEventListener('change', () => {
         const item = findFeatureFilterById(currentList, pickSelect.value);
@@ -2002,7 +2102,14 @@
       });
 
       prefixInput.addEventListener('input', syncDigitsLabel);
+      separatorSelect.addEventListener('change', syncSeparatorMode);
+      partialStartInput.addEventListener('input', syncPartialPreview);
       sampleInput.addEventListener('input', () => {
+        // 部分值模式下输入特征值只用于预览，不反推条件
+        if (isPartialMode()) {
+          syncPartialPreview();
+          return;
+        }
         const derived = deriveFeatureFilterFromSample(sampleInput.value);
         if (!derived) return;
         lengthInput.value = String(derived.length);
@@ -2054,6 +2161,7 @@
               currentList = cloneFeatureFilters(result.featureFilters);
               resultUncertain = false;
               applyDefaultSelection();
+              if (isAddingFirst()) nameInput.focus();
               if (typeof onChange === 'function') onChange(cloneFeatureFilters(currentList));
             }
           });
@@ -2070,9 +2178,9 @@
       dialog.querySelector('.icon-close').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
-        // 空选（设置区隐藏）或已有特征值未改动：结果确定时直接关闭、不写库
+        // 空选（设置区隐藏）、已有特征值未改动或自动显示的新增区没填任何内容：结果确定时直接关闭、不写库
         const draft = editingId === null ? null : readDraft();
-        const unchanged = editingId === null || (Boolean(editingId) && isDraftUnchanged(draft));
+        const unchanged = editingId === null || isDraftUnchanged(draft);
         if (unchanged && !resultUncertain) {
           closeManager('submitted');
           return;
@@ -2089,7 +2197,8 @@
           const others = currentList.filter((item) => String(item.id) !== editingId);
           const { errors, rule } = validateFeatureFilterDraft(draft, headers, others);
           if (errors.length) {
-            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'), { onConfirm: null }));
+            pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'),
+              { onConfirm: null, logMessage: FEATURE_FILTER_INVALID_LOG }));
             return;
           }
           nextList = editingId
@@ -2571,11 +2680,11 @@
       }).join('');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">重复账单提醒</div>
+          <div class="dialog-title">重复账单提醒${titleTipsHtml('同一模板或同一渠道内，整行内容完全相同，且账户号、币种、账期也相同的明细行，算作一组重复。点击【取消】返回主页面，不生成账单。')}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="dialog-body duplicate-rows-review-body">
-          <p class="duplicate-rows-review-summary">以下账单行所有字段的值都相同，且账户号、账期相同，共 ${totalGroups} 组。点击【确认】后每组只保留第一行（标为「保留」），其余 ${droppedRowCount} 行不参与生成原始账单加工表与网银账单；点击【取消】返回主页面，不生成账单。</p>
+          <p class="duplicate-rows-review-summary">共 ${totalGroups} 组重复。点击【确认】后每组只保留第一行，其余 ${droppedRowCount} 行不参与生成原始账单加工表与网银账单。</p>
           ${result.truncated ? `<p class="duplicate-rows-review-truncated">仅列出前 ${displayedRowCount} 行，共 ${totalGroups} 组 ${totalRowCount} 行；全部去除的行号见表格下方清单。</p>` : ''}
           <div class="table-wrapper duplicate-rows-review-table-wrapper">
             <table class="data-table duplicate-rows-review-table">
@@ -5201,6 +5310,8 @@
       const BIDIRECTIONAL_ACCOUNT_MATCH_FIELD = '采用双向子串识别账户号';
       // 「个性化映射设置 → 币种取自账单内容」只有勾选框，带 Tips（与 main.js ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD 一致）
       const ROW_CURRENCY_FROM_CONTENT_FIELD = '币种取自账单内容';
+      // v3.2.35：「个性化映射设置 → 存在Pending账单」（与 main.js PENDING_BILL_MAPPING_FIELD 一致），勾选后显示【设置】【Pending账单记录】
+      const PENDING_BILL_FIELD = '存在Pending账单';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
       const FEATURE_FILTER_SETTING_LABEL = '特征值设置';
       const preprocessFields = Array.isArray(payload.preprocessFields) && payload.preprocessFields.length
@@ -5250,6 +5361,8 @@
       let currentBillSplitRowFilterRules = cloneRowFilterRules(payload.billSplitMeta && payload.billSplitMeta.rowFilterRules);
       // v3.2.19：原始账单预处理「过滤账单」的过滤规则（【规则设置】带回的草稿，点【保存】时随映射保存）
       let currentPreprocessRowFilterRules = cloneRowFilterRules(payload.template && payload.template.preprocessRowFilterRules);
+      // v3.2.35：「存在Pending账单」的设置，随映射【保存】提交；未勾选时保留草稿
+      let currentPendingBillConfig = payload.pendingBillConfig || (payload.template && payload.template.pendingBillConfig) || null;
       // v3.2.26：「单一日期文件过滤原始账单」（【规则设置】带回的草稿，点【保存】时随映射保存）
       let currentPreprocessSingleDateFilter = Boolean(payload.template && payload.template.preprocessSingleDateFilter === true);
       // v3.2.21：原始账单预处理「跨 Sheet 回填」规则（【规则设置】带回的草稿，点【保存】时随映射保存；未设置为 null）
@@ -5507,9 +5620,11 @@
       // v3.2.28（spec §4.4）：「个性化映射设置」各行按名称字数从少到多自上而下排列（每个字符算 1 个字，英文字母、符号也算；
       //   字数相同保持原先后）。「存在特殊日期格式」「特征值设置」不是映射字段，用占位参与排序；整组放在第一个高级字段的位置。
       //   载荷里没有高级字段（旧载荷）时原样返回：不渲染这一组、日期行和「特征值设置」（同此前）。
-      //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在这一组的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
+      //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在勾选行的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
+      //   v3.2.35：三个下拉框行（按正负号拆分的发生额、根据发生额做映射的户名 / 账户号）固定在它下方，相对顺序不变。
       const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
       const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
+      const PERSONALIZED_SELECT_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
       function orderPersonalizedMappingFields(targetFields) {
         const isAdvanced = (field) => advancedMappingFields.includes(field);
         const firstIndex = targetFields.findIndex(isAdvanced);
@@ -5522,9 +5637,10 @@
             items.push({ key: PERSONALIZED_FEATURE_SETTING_ITEM, label: FEATURE_FILTER_SETTING_LABEL });
           }
         });
-        const pinnedLast = items.filter((item) => item.key === BIDIRECTIONAL_ACCOUNT_MATCH_FIELD).map((item) => item.key);
+        const pinnedFields = [BIDIRECTIONAL_ACCOUNT_MATCH_FIELD, ...PERSONALIZED_SELECT_FIELDS];
+        const pinnedLast = pinnedFields.filter((field) => items.some((item) => item.key === field));
         const ordered = items
-          .filter((item) => item.key !== BIDIRECTIONAL_ACCOUNT_MATCH_FIELD)
+          .filter((item) => !pinnedFields.includes(item.key))
           .map((item, index) => ({ key: item.key, index, length: Array.from(item.label).length }))
           .sort((left, right) => left.length - right.length || left.index - right.index)
           .map((item) => item.key)
@@ -5600,6 +5716,21 @@
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === PENDING_BILL_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: '',
+            buttonClass: 'pending-bill-settings-btn',
+            buttonLabel: '设置',
+            showButtonWhenChecked: true,
+            onButtonClick: () => openPendingBillSettings(),
+            extraButton: { buttonClass: 'pending-bill-records-btn', buttonLabel: 'Pending账单记录', onButtonClick: () => openPendingBillRecords() }
           });
           return;
         }
@@ -5942,10 +6073,12 @@
       //   v3.2.21：mappingRow = false 的行（如「日期格式」）不是映射行：不写 data-template-field、不进 rowByField，
       //   collectMappingDraftFromTable 不收集，取值由调用方自行保存。
       //   v3.2.28：tips 非空时文字右上角加 Tips（浮动说明，见 bindFloatingTips）。
+      //   v3.2.35：extraButton 为第二个按钮，与第一个同时显示、隐藏。
       function renderMappingToggleRow(fieldName, {
         label, tips = '', checked, checkedValue, uncheckedValue, buttonClass, buttonLabel, showButtonWhenChecked, onToggle, onButtonClick,
-        mappingRow = true
+        extraButton = null, mappingRow = true
       }) {
+        const buttons = buttonLabel ? [{ buttonClass, buttonLabel, onButtonClick }].concat(extraButton || []) : [];
         const row = document.createElement('tr');
         if (mappingRow) row.dataset.templateField = fieldName;
         // v3.2.21：勾选行固定为显示按钮时的行高（mapping-toggle-row），勾选前后不跳动
@@ -5960,20 +6093,21 @@
           </td>
           <td>
             <div class="mapping-field-editor">
-              ${buttonLabel ? `<button class="secondary-btn small ${buttonClass}" type="button">${escapeHtml(buttonLabel)}</button>` : ''}
+              ${buttons.map((item) => `<button class="secondary-btn small ${item.buttonClass}" type="button">${escapeHtml(item.buttonLabel)}</button>`).join('')}
             </div>
           </td>
         `;
         const checkbox = row.querySelector('.mapping-toggle-checkbox');
-        const button = buttonLabel ? row.querySelector(`.${buttonClass}`) : null;
         checkbox.checked = checked;
-        const syncButton = () => { if (button) button.hidden = checkbox.checked !== showButtonWhenChecked; };
+        const syncButton = () => buttons.forEach((item) => {
+          row.querySelector(`.${item.buttonClass}`).hidden = checkbox.checked !== showButtonWhenChecked;
+        });
         syncButton();
         checkbox.addEventListener('change', () => {
           syncButton();
           if (typeof onToggle === 'function') onToggle(checkbox.checked);
         });
-        if (button) button.addEventListener('click', onButtonClick);
+        buttons.forEach((item) => row.querySelector(`.${item.buttonClass}`).addEventListener('click', item.onButtonClick));
         if (mappingRow) rowByField.set(fieldName, row);
         tbody.appendChild(row);
         return row;
@@ -6255,6 +6389,25 @@
         }));
       }
 
+      // v3.2.35 存在Pending账单（弹窗见 dialogs/pending-bill.js）
+      function openPendingBillSettings() {
+        pushModal(overlay, () => createPendingBillSettingsDialog({
+          headers: payload.template.headers || [],
+          featureFilters: currentFeatureFilters,
+          initialConfig: currentPendingBillConfig,
+          kit: pendingBillKit,
+          onDone: (nextConfig) => {
+            currentPendingBillConfig = nextConfig;
+            returnToModal(overlay);
+          },
+          onCancel: () => returnToModal(overlay)
+        }));
+      }
+
+      function openPendingBillRecords() {
+        pushModal(overlay, () => createPendingBillRecordsDialog({ templateId: payload.template.id, onClose: () => returnToModal(overlay) }));
+      }
+
       function openPreprocessRowFilterDialog() {
         const entryButton = rowByField.get(PREPROCESS_ROW_FILTER_FIELD)?.querySelector('.preprocess-row-filter-btn');
         if (entryButton?.disabled || entryButton?.hidden) return;
@@ -6392,11 +6545,11 @@
           headers: payload.template.headers || [],
           featureFilters: currentFeatureFilters,
           resultUncertain: featureFilterResultUncertain,
-          getUsage: () => collectFeatureFilterUsage(
+          getUsage: () => collectPendingBillFeatureUsage(currentPendingBillConfig, collectFeatureFilterUsage(
             currentBillSplitMappings,
             FEATURE_FILTER_SPLIT_USAGE_SUFFIX,
             collectFeatureFilterUsage(collectMappingDraftFromTable(tbody))
-          ),
+          )),
           onResultUncertain: () => {
             featureFilterResultUncertain = true;
           },
@@ -6651,6 +6804,7 @@
             billSplitRowFilterRules: cloneRowFilterRules(currentBillSplitRowFilterRules),
             preprocessRowFilterRules: cloneRowFilterRules(currentPreprocessRowFilterRules),
             preprocessSingleDateFilter: currentPreprocessSingleDateFilter,
+            ...(rowByField.has(PENDING_BILL_FIELD) ? { pendingBillConfig: currentPendingBillConfig || {} } : {}),
             // v3.2.21：模板日期格式（没有渲染「日期格式」行时不提交，保持原值）
             ...(dateFormatRow ? { dateFormat: currentDateFormat } : {}),
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
@@ -7647,64 +7801,40 @@
       return { rules, errors };
     }
 
-    // v3.2.21：title / label / addLabel / missingMessage 供「跨 Sheet 回填 → 待回填行条件」复用本编辑器
-    function createRowFilterRulesDialog({
-      headers = [], initialRules = [], tooltip = '', title = '过滤规则设置', label = '过滤规则',
-      addLabel = '+ 新增过滤规则', missingMessage = '请至少设置一条过滤规则', singleDateFilter = null, onDone, onCancel
-    }) {
-      const overlay = createOverlay();
-      const dialog = document.createElement('div');
-      dialog.className = 'modal-card scenario-config-card row-filter-rules-card';
+    // v3.2.35：规则组编辑器（字段 / 运算 / 值，组内全部满足、任一组满足）；过滤规则设置与「Pending账单设置」共用。
+    //   featureFilters 非空时字段下拉含特征值（写法同逻辑取值的特征值候补）。
+    function createRowFilterRuleEditor({ container, headers = [], featureFilters = [], initialRules = [] }) {
       const headerList = Array.isArray(headers) ? headers.map((header) => String(header ?? '')) : [];
-      const headerSet = new Set(headerList);
+      const featureRefs = (featureFilters || []).map((item) => buildLogicValueFeatureCandidate(item.id));
+      const knownFields = new Set(headerList.concat(featureRefs));
       const groups = cloneRowFilterRules(initialRules);
       if (!groups.length) groups.push({ seq: 1, conditions: [createBlankRowFilterCondition()] });
 
-      dialog.innerHTML = `
-        <div class="dialog-header">
-          <div class="dialog-title">${escapeHtml(title)}</div>
-          <button class="icon-close" type="button">×</button>
-        </div>
-        <div class="dialog-body scenario-config-body">
-          <div class="scenario-config-row scenario-config-row-multi">
-            <span class="scenario-config-label">${escapeHtml(label)}${tooltip ? labelTipsHtml(tooltip) : ''}</span>
-            <div class="scenario-config-multi-wrap">
-              <div class="scenario-config-multi-rows" data-multi="rowFilterRules"></div>
-              <button class="text-action small" type="button" data-action="add-rule">${escapeHtml(addLabel)}</button>
-            </div>
-          </div>
-          ${singleDateFilter ? `
-          <div class="single-date-filter-row">
-            <label class="single-date-filter-label">
-              <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
-              <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}${labelTipsHtml(SINGLE_DATE_FILTER_HINT)}</span>
-            </label>
-          </div>` : ''}
-        </div>
-        <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="save">保存</button>
-          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
-        </div>
-      `;
-
-      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
-
-      const container = dialog.querySelector('[data-multi="rowFilterRules"]');
-
+      // 特征值引用以 NUL 开头，不能写进 HTML：先记下标，render() 解析后再用 DOM 属性赋值
+      let deferredOptionValues = [];
       function renderFieldOptions(selected, placeholder = '请选择字段') {
-        const options = [`<option value="">${escapeHtml(placeholder)}</option>`]
-          .concat(headerList.filter((header) => header !== '').map((header) => (
-            `<option value="${escapeHtml(header)}"${header === selected ? ' selected' : ''}>${escapeHtml(header)}</option>`
-          )));
-        // 模板【更新】后规则字段已不在表头：保留一个「（已删除）」选项，保存模板时由主进程拒绝。
-        if (selected && !headerSet.has(selected)) {
-          options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)}（已删除）</option>`);
+        const option = (value, text) => {
+          let valueAttribute = `value="${escapeHtml(value)}"`;
+          if (parseLogicValueFeatureCandidate(value) !== null) {
+            deferredOptionValues.push(value);
+            valueAttribute = `data-option-value="${deferredOptionValues.length - 1}"`;
+          }
+          return `<option ${valueAttribute}${value === selected ? ' selected' : ''}>${escapeHtml(text)}</option>`;
+        };
+        const headerOptions = headerList.filter((header) => header !== '').map((header) => option(header, header));
+        const options = [`<option value="">${escapeHtml(placeholder)}</option>`].concat(featureRefs.length ? [
+          `<optgroup label="源字段">${headerOptions.join('')}</optgroup>`,
+          `<optgroup label="特征值">${featureRefs.map((ref) => option(ref, describeLogicValueCandidate(ref, featureFilters))).join('')}</optgroup>`
+        ] : headerOptions);
+        // 模板【更新】后规则字段已不在表头、或特征值已删除：保留一个「（已删除）」选项，保存模板时由主进程拒绝。
+        if (selected && !knownFields.has(selected)) {
+          options.push(option(selected, parseLogicValueFeatureCandidate(selected) === null ? `${selected}（已删除）` : '特征值（已删除）'));
         }
         return options.join('');
       }
 
       function staleClass(field) {
-        return field && !headerSet.has(field) ? ' is-stale' : '';
+        return field && !knownFields.has(field) ? ' is-stale' : '';
       }
 
       // 字段运算：模板字段单选下拉框；空值 / 非空值：隐藏值输入框；其余：文本输入框。
@@ -7716,6 +7846,7 @@
       }
 
       function render() {
+        deferredOptionValues = [];
         container.innerHTML = groups.map((group) => `
           <div class="scenario-config-billtype-group" data-seq="${group.seq}">
             <div class="scenario-config-billtype-group-head">
@@ -7735,6 +7866,9 @@
             `).join('')}
           </div>
         `).join('');
+        container.querySelectorAll('option[data-option-value]').forEach((element) => {
+          element.value = deferredOptionValues[Number(element.dataset.optionValue)];
+        });
       }
 
       function findCondition(element) {
@@ -7795,14 +7929,62 @@
           render();
         }
       });
-      dialog.querySelector('[data-action="add-rule"]').addEventListener('click', () => {
-        groups.push({ seq: groups.length + 1, conditions: [createBlankRowFilterCondition()] });
-        render();
-      });
+
+      render();
+      return {
+        addRule() {
+          groups.push({ seq: groups.length + 1, conditions: [createBlankRowFilterCondition()] });
+          render();
+        },
+        // 默认允许没有规则：由调用方决定哪些必填
+        collect: (options = { allowEmpty: true }) => normalizeRowFilterDraft(groups, options)
+      };
+    }
+
+    // v3.2.21：title / label / addLabel / missingMessage 供「跨 Sheet 回填 → 待回填行条件」复用本编辑器
+    function createRowFilterRulesDialog({
+      headers = [], initialRules = [], tooltip = '', title = '过滤规则设置', label = '过滤规则',
+      addLabel = '+ 新增过滤规则', missingMessage = '请至少设置一条过滤规则', singleDateFilter = null, onDone, onCancel
+    }) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card scenario-config-card row-filter-rules-card';
+
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">${escapeHtml(title)}</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="dialog-body scenario-config-body">
+          <div class="scenario-config-row scenario-config-row-multi">
+            <span class="scenario-config-label">${escapeHtml(label)}${tooltip ? labelTipsHtml(tooltip) : ''}</span>
+            <div class="scenario-config-multi-wrap">
+              <div class="scenario-config-multi-rows" data-multi="rowFilterRules"></div>
+              <button class="text-action small" type="button" data-action="add-rule">${escapeHtml(addLabel)}</button>
+            </div>
+          </div>
+          ${singleDateFilter ? `
+          <div class="single-date-filter-row">
+            <label class="single-date-filter-label">
+              <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
+              <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}${labelTipsHtml(SINGLE_DATE_FILTER_HINT)}</span>
+            </label>
+          </div>` : ''}
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="save">保存</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>
+      `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
+
+      const editor = createRowFilterRuleEditor({ container: dialog.querySelector('[data-multi="rowFilterRules"]'), headers, initialRules });
+      dialog.querySelector('[data-action="add-rule"]').addEventListener('click', editor.addRule);
 
       dialog.querySelector('[data-action="save"]').addEventListener('click', () => {
         const singleDateChecked = Boolean(singleDateFilter && dialog.querySelector('[data-role="single-date-filter"]').checked);
-        const { rules, errors } = normalizeRowFilterDraft(groups, { missingMessage, allowEmpty: singleDateChecked });
+        const { rules, errors } = editor.collect({ missingMessage, allowEmpty: singleDateChecked });
         if (errors.length) {
           pushAlert(overlay, () => createAlertDialog(errors.map((line) => escapeHtml(line)).join('<br>'), { onConfirm: null }));
           return;
@@ -7812,10 +7994,27 @@
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => onCancel());
       dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());
 
-      render();
       overlay.appendChild(dialog);
       return overlay;
     }
+
+    // v3.2.35：「Pending账单设置」（dialogs/pending-bill.js）复用的部件
+    const pendingBillKit = Object.freeze({
+      createRowFilterRuleEditor,
+      buildFeatureRef: buildLogicValueFeatureCandidate,
+      describeRef: describeLogicValueCandidate,
+      isFeatureRef: (ref) => parseLogicValueFeatureCandidate(ref) !== null,
+      isFieldCompareOp: (op) => ROW_FILTER_FIELD_COMPARE_OP_SET.has(op),
+      // 引用最终读取的源字段：特征值取它的筛选字段
+      sourceFieldOf(ref, featureFilters) {
+        const id = parseLogicValueFeatureCandidate(ref);
+        if (id === null) return String(ref ?? '').trim();
+        const item = findFeatureFilterById(featureFilters, id);
+        return item ? String(item.sourceField ?? '').trim() : ref;
+      },
+      labelTipsHtml,
+      bindFloatingTips
+    });
 
     // ==================== v3.2.21 模板「日期格式」 ====================
     // v3.2.21：映射关系管理「日期格式」勾选后的弹窗：选日在前 / 月在前；【保存】只暂存，随映射【保存】提交。

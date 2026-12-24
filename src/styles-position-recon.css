@@ -608,8 +608,13 @@ select.position-recon-input.compact {
   min-width: 860px;
 }
 
+/* 间距与窄输入框收紧：默认窗口宽（1240）下 8 列放得下，不用横向滚动 */
 .position-recon-feature-table tbody td {
-  padding: 8px 10px !important;
+  padding: 8px 6px !important;
+}
+
+.position-recon-feature-table input[data-fv="name"] {
+  min-width: 110px;
 }
 
 /* 最长的字段名「最新操作时间」加箭头放得下 */
@@ -617,8 +622,13 @@ select.position-recon-input.compact {
   min-width: 124px;
 }
 
+/* 最长的取值方式「取筛选字段的部分值作为特征值」（14 个字）加箭头放得下 */
+.position-recon-feature-table select[data-fv="separator"] {
+  min-width: 228px;
+}
+
 .position-recon-feature-table .position-recon-input.narrow {
-  width: 84px;
+  width: 72px;
 }
 
 .position-recon-inline-field {

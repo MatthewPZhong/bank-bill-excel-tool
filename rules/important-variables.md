@@ -139,7 +139,8 @@
   - 回滚到 v3.2.17：数组形状被旧版读为未设置规则，用到该值的模板保存与生成失败关闭
   - BillDate 取该值时合计行识别取所选特征值的源单元格（资金红线回归在集成脚本 ⑦）
   - v3.2.21：「逻辑取值」（`LOGIC_VALUE_MAPPING_FIELD`）的候补也可以是特征值，在其 `mapped_fields_json` 中存 `\u0000__FEATURE_FILTER__:<id>`（`common.js` 的 `LOGIC_VALUE_FEATURE_CANDIDATE_PREFIX`，渲染端 `configuration.js` 有同值常量；以 NUL 开头，旧版本形如 `__FEATURE_FILTER__:1` 的源列名候补仍是源列，**不要**用 `parseFeatureFilterToken` 识别候补）。按源字段处理候补的路径须先用 `parseLogicValueFeatureFilterRef` 识别，保存前用 `buildLogicValueFeatureCandidate` 统一写法；引用收集（删除保护 `listTemplateFeatureFilterReferences` 的 `logicValueMappingValue`、生成 `resolveStatementFeatureFilters` / `collectLogicValueFeatureFilterIds`、模板【更新】`usedFeatureFilterIds`）都要计入。只经候补引用的特征值不记未筛出提示；BillDate 候补含特征值时合计行识别同样检查其源单元格（回归在 `statement-logic-value.js` ⑦）；用到时模板包写 v9（`SUPPORTED_BUNDLE_VERSION`，v8 档为 `LOGIC_VALUE_BUNDLE_VERSION`）。spec `changes/v3.2.21/feat/mapping-logic-feature-layout/spec.md`
-  - 必跑：`scripts/integration/statement-feature-filter.js`、`scripts/integration/statement-logic-value.js`、`node scripts/test-renderer-lifecycle.js configuration-dialogs`
+  - v3.2.35：分隔符键 `partial`（`FEATURE_FILTER_PARTIAL_SEPARATOR`，「取筛选字段的部分值作为特征值」）不拆段，从第 `partialStart` 位（1–200，含，按码点计）取到末尾；网银账单与线下调拨单共用 `extractFeatureValue`。**只有该模式的规则带 `partialStart` 键**：线下调拨单【导入模板配置】要求规整前后完全相等，拆分模式多写一个键会让旧版本导出的文件导不进来。键名与上限同 `REFUND_BACKFILL_FIELD_MAP.featureValue`、`position-recon/match-rules.js` 三处一致（`feature-filter.test.js` 钉死）；标签表 `FEATURE_FILTER_SEPARATOR_LABELS` 由平盘 `getConfig` 原样传给界面，增减选项会同时改到平盘的「取值方式」。v3.2.18～v3.2.34 校验到 `partial` 报「不支持的分隔符」，例外见 spec §4.3。spec `changes/v3.2.35/feat/feature-value-partial/spec.md`
+  - 必跑：`scripts/integration/statement-feature-filter.js`、`scripts/integration/statement-logic-value.js`、`node scripts/test-renderer-lifecycle.js configuration-dialogs`；改标签表另跑 `position-recon`、`offline-allocation` 两个夹具
 
 ### `MERCHANT_ID_SELF_INPUT_OPTION`
 - 定义：`src/main.js`

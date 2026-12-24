@@ -1,4 +1,6 @@
 const path = require('node:path');
+const { cloneDetailRowsWith } = require('../backend/file-service/duplicate-source-rows');
+const { objectToRow, rowToObject } = require('../backend/file-service/pending-bill-plan');
 
 function cloneRowsWithMetadata(rows = []) {
   const clonedRows = Array.isArray(rows)
@@ -77,6 +79,11 @@ function cloneRowsWithMetadata(rows = []) {
       droppedRows: (Array.isArray(rows.singleDateFilter.droppedRows) ? rows.singleDateFilter.droppedRows : [])
         .map((row) => ({ ...row }))
     };
+  }
+
+  // v3.2.35：「存在Pending账单」的映射信息，处理后为处理结果（只读，共用同一对象）
+  if (rows.pendingBill && typeof rows.pendingBill === 'object') {
+    clonedRows.pendingBill = rows.pendingBill;
   }
 
   if (Array.isArray(rows.singleDateDroppedDays)) {
@@ -165,7 +172,7 @@ function removeStatementSessionEntriesByFilePath(session, targetFilePath) {
     return;
   }
 
-  session.fileEntries = session.fileEntries.filter((entry) => entry.filePath !== normalizedPath);
+  session.fileEntries = settlePendingBillRowsBeforeRemoval(session.fileEntries, normalizedPath).filter((entry) => entry.filePath !== normalizedPath);
   session.batches = session.batches.map((batch) => ({
     ...batch,
     entryIds: batch.entryIds.filter((entryId) => !removedEntryIds.includes(entryId))
@@ -199,7 +206,126 @@ function getStatementSessionEntries(session, scope = 'all') {
       .filter(Boolean);
   }
 
-  return session.fileEntries.slice();
+  // 之后的导入重做过的「存在Pending账单」行先在整个会话里去掉，再由调用方按模板、渠道、地区分组：重做它的条目可能分到别的组
+  //   （如子模板移出了渠道、已删除），分组之后就看不到了
+  return dropSupersededPendingBillRows(session.fileEntries.slice());
+}
+
+// v3.2.35「存在Pending账单」：分几次导入重做同一天时，同一笔（原账单、反向明细按账户与币种分开）以最后一次重做它的导入为准，
+//   那次没有输出（已取消、已作废）的也不再取之前的。decided、pendingBillToken 见 pending-bill-plan.js。
+function lastPendingBillBatches(mappedRowsList) {
+  const lastBatchByToken = new Map();
+  mappedRowsList.forEach((rows) => {
+    const pendingBill = rows && rows.pendingBill;
+    ((pendingBill && pendingBill.decided) || []).forEach((token) => lastBatchByToken.set(token, pendingBill.batch));
+  });
+  return lastBatchByToken;
+}
+
+// 返回 isSuperseded(rows, meta)：rows 里的这一行已被之后的导入取代。没有启用本功能的条目时返回 null
+function createPendingBillSupersededCheck(mappedRowsList) {
+  const lastBatchByToken = lastPendingBillBatches(mappedRowsList);
+  if (!lastBatchByToken.size) return null;
+  return (rows, meta) => Boolean(meta && meta.pendingBillToken) && (meta.pendingBillWithdrawn === true
+    || (lastBatchByToken.has(meta.pendingBillToken) && lastBatchByToken.get(meta.pendingBillToken) !== (rows.pendingBill && rows.pendingBill.batch)));
+}
+
+// 同一模板 / 渠道的全部条目里去掉已被取代的行，条目本身不改。按地区拆开之前须先去掉：取代它的那次导入在这个地区可能没有
+//   勾选本功能的条目，拆开后就看不到了
+function dropSupersededPendingBillRows(entries) {
+  const isSuperseded = createPendingBillSupersededCheck(entries.map((entry) => entry && entry.detailRows));
+  return isSuperseded ? dropDetailRowsWhere(entries, isSuperseded) : entries;
+}
+
+// 覆盖旧记录、移除 filePath 的条目之前：那次导入是最后一次重做某一笔的，移除后【导出全部】会退回更早导入里的旧内容，与已写入的
+//   余额、记录对不上。原条目不改，返回新的条目：
+//   - 判定为不计入的（withdrawn：已取消、已作废），更早导入里的标为 pendingBillWithdrawn，不再取用。不删：之后重做又计入时还要换到这里；
+//   - 照常写出的，把最后写出的内容（金额、日期可能更正过）换到更早导入里的同一笔上；更早没有这一笔的随文件去掉
+function settlePendingBillRowsBeforeRemoval(entries, filePath) {
+  const lastBatchByToken = lastPendingBillBatches(entries.map((entry) => entry.detailRows));
+  if (!lastBatchByToken.size) return entries;
+  const metasOf = (entry) => (entry.detailRows && entry.detailRows.rowMetas) || [];
+  const batchOf = (entry) => entry.detailRows && entry.detailRows.pendingBill && entry.detailRows.pendingBill.batch;
+  const withdrawn = new Set();
+  const lastRows = new Map();
+  entries.filter((entry) => entry.filePath === filePath && batchOf(entry)).forEach((entry) => {
+    const isLast = (token) => lastBatchByToken.get(token) === batchOf(entry);
+    (entry.detailRows.pendingBill.withdrawn || []).filter(isLast).forEach((token) => withdrawn.add(token));
+    metasOf(entry).forEach((meta, index) => {
+      const token = meta && meta.pendingBillToken;
+      if (!token || !isLast(token)) return;
+      if (meta.pendingBillWithdrawn) {
+        withdrawn.add(token);
+        return;
+      }
+      if (!lastRows.has(token)) lastRows.set(token, []);
+      lastRows.get(token).push(rowToObject(entry.detailRows[0], entry.detailRows[index + 1]));
+    });
+  });
+  // 换到哪个条目：其余条目里最后一个有这一笔的
+  const holders = new Map();
+  entries.filter((entry) => entry.filePath !== filePath).forEach((entry) => metasOf(entry).forEach((meta) => {
+    if (meta && lastRows.has(meta.pendingBillToken)) holders.set(meta.pendingBillToken, entry);
+  }));
+  if (!withdrawn.size && !holders.size) return entries;
+  const indexOf = new Map(entries.map((entry, index) => [entry, index]));
+  const isWithdrawn = (meta) => Boolean(meta) && withdrawn.has(meta.pendingBillToken);
+  return entries.map((entry, index) => {
+    if (entry.filePath === filePath || !entry.detailRows) return entry;
+    const held = metasOf(entry).some((meta) => meta && holders.get(meta.pendingBillToken) === entry);
+    // 之后的导入不再写明重做了它（如同一次导入的其他文件，整批共用一份 decided），否则换好的这一行仍会被当成已取代。
+    //   更早的保留：再覆盖一次时要靠它们判断哪一行是最后的
+    const isReleased = (token) => holders.has(token) && index > indexOf.get(holders.get(token)) && batchOf(holders.get(token)) !== batchOf(entry);
+    const pendingBill = entry.detailRows.pendingBill;
+    const released = Boolean(pendingBill && (pendingBill.decided || []).some(isReleased));
+    const hidden = metasOf(entry).some(isWithdrawn);
+    if (!held && !released && !hidden) return entry;
+    const detailRows = held ? replacePendingBillRows(entry, holders, lastRows) : cloneDetailRowsWith(entry.detailRows, entry.detailRows.slice());
+    if (released) detailRows.pendingBill = { ...pendingBill, decided: pendingBill.decided.filter((token) => !isReleased(token)) };
+    if (hidden) detailRows.rowMetas = detailRows.rowMetas.map((meta) => (isWithdrawn(meta) ? { ...meta, pendingBillWithdrawn: true } : meta));
+    return { ...entry, detailRows };
+  });
+}
+
+// 条目里由 holders 指定换到这里的每一笔，内容换成 lastRows 里的；一笔有几行时行数可能不同，都放在原来第一行的位置
+function replacePendingBillRows(entry, holders, lastRows) {
+  const source = entry.detailRows;
+  const rows = [source[0]];
+  const rowMetas = [];
+  const replaced = new Set();
+  source.slice(1).forEach((row, index) => {
+    const meta = source.rowMetas[index];
+    const token = meta && meta.pendingBillToken;
+    if (!token || holders.get(token) !== entry) {
+      rows.push(row);
+      rowMetas.push(meta);
+      return;
+    }
+    if (replaced.has(token)) return;
+    replaced.add(token);
+    const { sourceRowNumber, pendingBillRecord } = meta;
+    lastRows.get(token).forEach((item) => {
+      rows.push(objectToRow(source[0], item));
+      rowMetas.push({ ...(sourceRowNumber ? { sourceRowNumber } : {}), ...(pendingBillRecord ? { pendingBillRecord } : {}), pendingBillToken: token });
+    });
+  });
+  const next = cloneDetailRowsWith(source, rows);
+  next.rowMetas = rowMetas;
+  return next;
+}
+
+// 逐条目去掉 isDropped(rows, meta) 的行；没有要去掉的条目原样返回，原条目不改
+function dropDetailRowsWhere(entries, isDropped) {
+  return entries.map((entry) => {
+    const rows = entry && entry.detailRows;
+    const metas = rows && Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+    if (!metas.some((meta) => isDropped(rows, meta))) return entry;
+    const detailRows = cloneDetailRowsWith(rows, rows.filter((_row, index) => index === 0 || !isDropped(rows, metas[index - 1])));
+    detailRows.rowMetas = metas.filter((meta) => !isDropped(rows, meta));
+    // 有行已被之后的导入取代：生成分组时据此略过没有交易的组
+    detailRows.pendingBillReplaced = true;
+    return { ...entry, detailRows };
+  });
 }
 
 function mergeMappedDetailRows(mappedRowsList = []) {
@@ -212,17 +338,17 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const mergedRows = [Array.isArray(nonEmptyRows[0][0]) ? nonEmptyRows[0][0].slice() : []];
   const mergedRowMetas = [];
   const mergedIssues = [];
+  const isSuperseded = createPendingBillSupersededCheck(nonEmptyRows) || (() => false);
 
   nonEmptyRows.forEach((rows) => {
-    rows.slice(1).forEach((row) => {
+    const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+    rows.slice(1).forEach((row, index) => {
+      if (isSuperseded(rows, metas[index])) return;
       mergedRows.push(Array.isArray(row) ? row.slice() : row);
     });
-
-    if (Array.isArray(rows.rowMetas)) {
-      rows.rowMetas.forEach((meta) => {
-        mergedRowMetas.push(meta ? { ...meta } : meta);
-      });
-    }
+    metas.forEach((meta) => {
+      if (!isSuperseded(rows, meta)) mergedRowMetas.push(meta ? { ...meta } : meta);
+    });
 
     if (Array.isArray(rows.issues)) {
       rows.issues.forEach((issue) => {
@@ -290,6 +416,7 @@ module.exports = {
   clearStatementExportCache,
   cloneRowsWithMetadata,
   createStatementImportSession,
+  dropSupersededPendingBillRows,
   getOrCreateStatementImportSession,
   getStatementSessionEntries,
   getStatementSessionKey,

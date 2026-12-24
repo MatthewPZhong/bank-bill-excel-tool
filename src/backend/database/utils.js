@@ -3,6 +3,7 @@ const MERCHANT_ID_MULTI_ACCOUNT_MARKER = '__MULTI_BIG_ACCOUNT__';
 const { MERCHANT_ID_CURRENCY_ONLY_MARKER } = require('../file-service/common');
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
+const { normalizePendingBillConfig } = require('../file-service/pending-bill');
 
 // v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
 // v3.2.27：'detail-balance' 明细+余额账单——照常按明细账单制作网银账单，另用「Balance（余额校验）」的列在生成时自动核对
@@ -165,7 +166,9 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.26：「过滤账单 → 规则设置」里的「单一日期文件过滤原始账单」是否勾选（「过滤账单」也勾选时才生效）
     preprocessSingleDateFilter: Number(row.preprocessSingleDateFilter || 0) === 1,
     // v3.2.21：「原始账单预处理 → 跨 Sheet 回填」规则（未设置为 null；开关是映射行）
-    crossSheetBackfillRule: normalizeCrossSheetBackfillRule(row.crossSheetBackfillRuleJson)
+    crossSheetBackfillRule: normalizeCrossSheetBackfillRule(row.crossSheetBackfillRuleJson),
+    // v3.2.35：个性化映射设置「存在Pending账单」的设置（未设置为 null；开关是映射行）
+    pendingBillConfig: normalizePendingBillConfig(row.pendingBillConfigJson)
   };
 }
 

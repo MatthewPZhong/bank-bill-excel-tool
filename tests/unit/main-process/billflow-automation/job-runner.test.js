@@ -152,6 +152,43 @@ test('重新投递且内容相同、产物仍在：不重新生成，只重写 r
   assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'skipped' });
 });
 
+test('回执状态 warning（v3.2.35）：照常写产物与 DONE；内容相同的重新投递与补写回执仍是 warning，换内容后按新的结果', async (t) => {
+  let resultStatus = 'warning';
+  const context = setup(t, {
+    runTask: async ({ stagingDirectory, deliver: deliverOutputs }) => {
+      const detail = path.join(stagingDirectory, 'detail.xlsx');
+      fs.writeFileSync(detail, 'detail');
+      const state = { seedMarks: [], seedRestores: [], resultMessage: resultStatus === 'warning' ? '存在 pending 记录：1 笔' : '', resultStatus };
+      return { outputs: deliverOutputs([{ sourcePath: detail, name: 'a.xlsx', billType: 'TRANSACTION', rows: 39 }], state), notes: [], ...state };
+    }
+  });
+  deliver(context.root);
+  assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  const first = readResult(context.root);
+  assert.deepEqual([first.status, first.message, first.files.length, outbox(context.root)], ['warning', '存在 pending 记录：1 笔', 1, ['DONE', 'a.xlsx', 'result.json']]);
+  assert.equal(context.logs.at(-1).level, 'warning');
+  // 账本自己的结论仍是成功；回执状态另记
+  const entry = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  assert.deepEqual([entry.status, entry.resultStatus], ['ok', 'warning']);
+
+  redeliver(context.root);
+  assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.deepEqual(readResult(context.root), first);
+
+  // 回执待补写：下一轮照原来的状态补写
+  context.ledger.set(`${TASK_ID}|${FOLDER}`, { ...context.ledger.get(`${TASK_ID}|${FOLDER}`), resultPending: true });
+  fs.rmSync(path.join(context.root, 'outbox', FOLDER, 'result.json'));
+  assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.deepEqual(readResult(context.root), first);
+
+  resultStatus = 'ok';
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root, 2);
+  await context.runner.processFolder(FOLDER, context.root);
+  assert.equal(readResult(context.root).status, 'ok');
+  assert.ok(!Object.hasOwn(context.ledger.get(`${TASK_ID}|${FOLDER}`), 'resultStatus'));
+});
+
 test('重新投递但内容变了，或产物已不在：清掉旧结果后重新处理', async (t) => {
   const context = setup(t);
   deliver(context.root);

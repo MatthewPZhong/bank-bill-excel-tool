@@ -7,6 +7,7 @@
 //   - 会话里始终保存拆分前的条目：拆出的条目带 splitSource 指回原条目，重新生成时按当时的账户表与勾选重新拆。
 
 const { isZeroOrBlankAmount } = require('../backend/file-service/normalizers');
+const { dropSupersededPendingBillRows } = require('./statement-session');
 
 function normalizeText(value) {
   return value === null || value === undefined ? '' : String(value).trim();
@@ -14,7 +15,14 @@ function normalizeText(value) {
 
 const locationKey = (location) => normalizeText(location).normalize('NFC').toLowerCase();
 
-// 返回各数据行的地区（与 detailRows.slice(1) 同序）；没有交易的文件全部为 ''
+// v3.2.35「存在Pending账单」：拆分账单第一行没有金额时的占位行（file-service.js buildPendingBillLeadRow），只用来认定是哪一笔
+function isPendingBillPlaceholder(detailRows, index) {
+  const meta = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas[index] : null;
+  return Boolean(meta && meta.pendingBill && meta.pendingBill.placeholder);
+}
+
+// 返回各数据行的地区（与 detailRows.slice(1) 同序）；没有交易的文件全部为 ''。null 为不带上的占位行：它的账户属于这份文件里
+//   没有交易的另一个地区，跟着别的行走会认错是哪一笔
 function resolveRowLocations(detailRows, { homeLocation, locate }) {
   const header = Array.isArray(detailRows[0]) ? detailRows[0] : [];
   const indexOf = (field) => header.findIndex((name) => normalizeText(name) === field);
@@ -23,19 +31,27 @@ function resolveRowLocations(detailRows, { homeLocation, locate }) {
   const creditIndex = indexOf('Credit Amount');
   const debitIndex = indexOf('Debit Amount');
   let previous = '';
-  const locations = detailRows.slice(1).map((row) => {
+  const isPlaceholder = (index) => isPendingBillPlaceholder(detailRows, index);
+  const ownLocation = (cells) => locate(
+    merchantIdIndex < 0 ? '' : normalizeText(cells[merchantIdIndex]),
+    currencyIndex < 0 ? '' : normalizeText(cells[currencyIndex])
+  );
+  const locations = detailRows.slice(1).map((row, index) => {
     const cells = Array.isArray(row) ? row : [];
+    if (isPlaceholder(index)) return ownLocation(cells);
     const skipped = creditIndex >= 0 && debitIndex >= 0
       && isZeroOrBlankAmount(cells[creditIndex]) && isZeroOrBlankAmount(cells[debitIndex]);
     if (skipped) return previous;
-    previous = locate(
-      merchantIdIndex < 0 ? '' : normalizeText(cells[merchantIdIndex]),
-      currencyIndex < 0 ? '' : normalizeText(cells[currencyIndex])
-    ) || homeLocation;
+    previous = ownLocation(cells) || homeLocation;
     return previous;
   });
-  const first = locations.find((location) => location !== '') || '';
-  return locations.map((location) => location || first);
+  const present = new Set(locations.filter((location, index) => location !== '' && !isPlaceholder(index)));
+  const first = locations.find((location, index) => location !== '' && !isPlaceholder(index)) || '';
+  return locations.map((location, index) => {
+    if (!isPlaceholder(index) || !present.size || present.has(location)) return location || first;
+    // 占位行紧跟着同一源行的其他行：查不到自己的地区时随它们走
+    return location === '' ? (locations[index + 1] || first) : null;
+  });
 }
 
 // 源行号 → 提示归哪个地区：「拆分/合并明细账单」一行可以拆到几个地区，按行号的提示只留在其中第一个，不重复也不丢
@@ -43,7 +59,7 @@ function resolveIssueLocations(detailRows, rowLocations, present) {
   const result = new Map();
   detailRows.slice(1).forEach((_row, index) => {
     const meta = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas[index] : null;
-    if (!meta || meta.sourceRowNumber === undefined) return;
+    if (!meta || meta.sourceRowNumber === undefined || rowLocations[index] === null) return;
     const known = result.get(meta.sourceRowNumber);
     if (known === undefined || present.indexOf(rowLocations[index]) < present.indexOf(known)) result.set(meta.sourceRowNumber, rowLocations[index]);
   });
@@ -87,13 +103,14 @@ function pickEntryRows(entry, locations, location, { primary, issueLocations, lo
       })
     };
   }
-  return { ...entry, detailRows: rows, splitSource: entry };
+  return { ...entry, detailRows: rows };
 }
 
 // entries：同一归属（普通模板或渠道）的条目；locations：[原地区, ...共用地区]；locate(merchantId, currency) → 地区（locations 之一）
 //   或 ''。返回 [{ location, entries }]，按 locations 的顺序，只含有行的地区；没有任何交易时全部归原地区
-function splitEntriesByLocation({ entries, locations, locate }) {
+function splitEntriesByLocation({ entries: sourceEntries, locations, locate }) {
   const homeLocation = locations[0];
+  const entries = dropSupersededPendingBillRows(sourceEntries);
   const cache = new Map();
   const cachedLocate = (merchantId, currency) => {
     const key = JSON.stringify([merchantId, currency]);
@@ -109,13 +126,14 @@ function splitEntriesByLocation({ entries, locations, locate }) {
   entries.forEach((entry, index) => {
     const present = locations.filter((location) => rowLocations[index].includes(location));
     if (!present.length) {
-      byLocation.get(fallback).push({ ...entry, splitSource: entry });
+      byLocation.get(fallback).push({ ...entry, splitSource: sourceEntries[index] });
       return;
     }
     const issueLocations = resolveIssueLocations(entry.detailRows, rowLocations[index], present);
     present.forEach((location, order) => {
       const piece = pickEntryRows(entry, rowLocations[index], location, { primary: order === 0, issueLocations, locate: cachedLocate, homeLocation });
       // 旧日期明细所依据的另一个文件：在拆分前的整组里核对，都在时不再按地区核对（那个文件可能没有本地区的行）
+      piece.splitSource = sourceEntries[index];
       const info = piece.detailRows.singleDateFilter;
       if (info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.every((filePath) => groupFilePaths.has(filePath))) {
         piece.detailRows.singleDateFilter = { ...info, keptInFilePaths: [] };

@@ -34,8 +34,10 @@ function accountKeyOf(merchantId, currency) {
   return JSON.stringify([merchantId, currency]);
 }
 
+// v3.2.35：batchOnly 表示只为「存在Pending账单」记去掉的旧日期（按本批最晚日期判断，见 pending-bill-plan.js），不走本模块的逐文件口径
 function isSingleDateFilterEnabled(detailRows) {
-  return Boolean(detailRows && detailRows.singleDateFilter && typeof detailRows.singleDateFilter === 'object');
+  return Boolean(detailRows && detailRows.singleDateFilter && typeof detailRows.singleDateFilter === 'object'
+    && detailRows.singleDateFilter.batchOnly !== true);
 }
 
 function hasSingleDateFilter(entries) {
@@ -237,6 +239,7 @@ function dropSingleDateRows(entries, scan) {
 
 // 各账户被去掉明细的日期：[{ merchantId, currency, billDate }]（去重）。余额生成据此知道这几天是“已经做过”，不是缺失
 //   （statement-generation-business.js deriveBalanceRecords）。合并后的明细行另带 singleDateDroppedDays。
+//   settled：「存在Pending账单」已确定不计入的一笔（pending-bill-plan.js），不说明那天做过
 function collectSingleDateDroppedDays(entries) {
   const days = new Map();
   (Array.isArray(entries) ? entries : []).forEach((entry) => {
@@ -244,7 +247,7 @@ function collectSingleDateDroppedDays(entries) {
     if (!detailRows) return;
     const info = detailRows.singleDateFilter;
     [
-      ...(info && Array.isArray(info.droppedRows) ? info.droppedRows : []),
+      ...(info && Array.isArray(info.droppedRows) ? info.droppedRows.filter((row) => !row.settled) : []),
       ...(Array.isArray(detailRows.singleDateDroppedDays) ? detailRows.singleDateDroppedDays : [])
     ].forEach(({ merchantId, currency, billDate }) => {
       days.set(JSON.stringify([merchantId, currency, billDate]), { merchantId, currency, billDate });
@@ -285,9 +288,11 @@ function findSingleDateDaysWithoutEvidence(entries, { hasBalance }) {
 module.exports = {
   collectSingleDateDroppedDays,
   collectSingleDateKeptDays,
+  collectSourceRows,
   dropSingleDateRows,
   findSingleDateDaysWithoutEvidence,
   hasSingleDateFilter,
   isSingleDateFilterEnabled,
-  scanSingleDateRows
+  scanSingleDateRows,
+  toDateLabel
 };

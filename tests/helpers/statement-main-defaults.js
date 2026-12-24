@@ -4,6 +4,7 @@
 //   按「没有账户问题、没有共用地区」注入，函数体没有用到的不注入
 
 const { buildAccountMappingByBankId, resolveClearingAccountByCurrency } = require('../../src/backend/file-service/account-mapping-lookup');
+const { PENDING_BILL_LABEL } = require('../../src/backend/file-service/pending-bill');
 
 const normalizeCell = (value) => String(value == null ? '' : value).trim();
 
@@ -22,6 +23,16 @@ function statementMainDefaults(functionSource) {
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
     restoreSplitEntries: (entries) => entries,
     readCurrencyAccountMapping: () => null,
+    // v3.2.35：没有勾选「存在Pending账单」
+    buildPendingBillConfig: () => null,
+    isPendingBillEnabled: () => false,
+    hasPendingBill: () => false,
+    collectPendingBillFeatureIds: () => [],
+    normalizePendingBillConfig: () => null,
+    planPendingBillIdentityUpdates: () => [],
+    PENDING_BILL_LABEL,
+    PENDING_BILL_MAPPING_FIELD: PENDING_BILL_LABEL,
+    PENDING_BILL_ENABLED_OPTION: '是',
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -42,8 +53,22 @@ const MAIN_FUNCTIONS = [
   'entriesShareLocations', 'addCurrencyMappedBigAccounts', 'readCurrencyAccountMapping', 'writeAssignedMerchantId', 'withoutOverriddenAccountFlags',
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
   'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
-  'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog'
+  'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
+  'isDetailedImportErrorCode', 'assertPendingBillSavable'
 ];
+
+// v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
+function pendingBillDeps() {
+  const { buildPendingBillConfig, isPendingBillEnabled } = require('../../src/main-process/statement-pending-bill');
+  const {
+    PENDING_BILL_LABEL: label, collectPendingBillFeatureIds, hasPendingBill, normalizePendingBillConfig, validatePendingBillConfig
+  } = require('../../src/backend/file-service');
+  return {
+    buildPendingBillConfig, isPendingBillEnabled, collectPendingBillFeatureIds, hasPendingBill, normalizePendingBillConfig, validatePendingBillConfig,
+    planPendingBillIdentityUpdates: () => [],
+    PENDING_BILL_LABEL: label, PENDING_BILL_MAPPING_FIELD: label, PENDING_BILL_ENABLED_OPTION: '是', PENDING_BILL_BUNDLE_VERSION: 18
+  };
+}
 
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
@@ -56,6 +81,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     normalizeSharedLocations: require('../../src/backend/database/statement-shared-location-repository').normalizeLocations,
     SHARED_LOCATION_BUNDLE_VERSION: 17,
     splitTemplateName: require('../../src/backend/balance-seed-store').splitTemplateName,
+    ...pendingBillDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -76,4 +102,4 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
   return result;
 }
 
-module.exports = { completeStatementMain, statementMainDefaults, withStatementMainDefaults };
+module.exports = { completeStatementMain, pendingBillDeps, statementMainDefaults, withStatementMainDefaults };

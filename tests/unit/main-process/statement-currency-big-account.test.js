@@ -38,6 +38,7 @@ const {
   normalizeCrossSheetBackfillRule
 } = require('../../../src/backend/file-service');
 const { TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
+const { pendingBillDeps } = require('../../helpers/statement-main-defaults');
 const { normalizeMaintainedBigAccounts } = require('../../../src/main-process/big-account-recognition');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -96,6 +97,7 @@ const fns = loadMainFunctions([
   'isCrossSheetBackfillEnabled'
 ], {
   ...CONSTANTS,
+  ...pendingBillDeps(),
   // v3.2.19：逻辑取值（校验与映射归一化会引用）
   normalizeLogicValueFields: require('../../../src/backend/file-service').normalizeLogicValueFields,
   LOGIC_VALUE_MIN_FIELDS: require('../../../src/backend/file-service').LOGIC_VALUE_MIN_FIELDS,
@@ -269,7 +271,9 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   //   文件名/sheet名」的包写 v12；v3.2.26：勾选「单一日期文件过滤原始账单」的包写 v13；只用到本模式的包仍写 v6
   //   v3.2.27：含「明细+余额账单」模板的包写 v14；v3.2.28：勾选「发生额存在负数」的包写 v15
   //   v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 17);
+  //   v3.2.35：勾选「存在Pending账单」的包写 v18
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 18);
+  assert.equal(CONSTANTS.PENDING_BILL_BUNDLE_VERSION, 18);
   assert.equal(CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION, 16);
   assert.equal(CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION, 16);
   assert.equal(CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION, 15);
@@ -293,6 +297,7 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   const readBundle = (filePath) => loadMainFunctions(['readTemplateBundleFile', 'upgradeLegacyBundleFeatureFilterRefs', 'normalizeBundleBillSplitMeta',
     'resolveBundleEntryTemplateType'], {
     ...CONSTANTS,
+    ...pendingBillDeps(),
     FileValidationError,
     normalizeCell,
     normalizeFeeAmountFormula,

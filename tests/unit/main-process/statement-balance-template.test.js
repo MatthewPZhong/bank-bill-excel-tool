@@ -538,8 +538,8 @@ test('明细+余额账单：模板包 v14 起才有该类型；含该类型的�
     ...CONSTANTS, TEMPLATE_TYPES, normalizeTemplateType, normalizeCell
   });
   assert.equal(CONSTANTS.DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION, 14);
-  // v3.2.28：勾选「发生额存在负数」的包写 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16，可读最高版本随之为 16
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 17);
+  // v3.2.28：勾选「发生额存在负数」的包写 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16；v3.2.35：勾选「存在Pending账单」的包写 v18，可读最高版本随之为 18
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 18);
   const entry = (templateType, channelName = '渠道') => ({ templateType, channelName });
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 14), 'detail-balance');
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 13), 'detail');

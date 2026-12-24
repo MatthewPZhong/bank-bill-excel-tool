@@ -2113,7 +2113,7 @@
     }
 
     // v3.2.28「匹配特征值管理」：结构同网银账单「特征值管理」（configuration.js createFeatureFilterManagerDialog）；
-    //   分隔符多「取筛选字段的部分值作为特征值」——选中后分隔符下方出现起始位行，隐藏三项条件（D3）。【保存】与确认删除即落库。
+    //   分隔符选「取筛选字段的部分值作为特征值」后，下方出现起始位行，隐藏三项条件（D3；v3.2.35 起网银账单也有这一项）。【保存】与确认删除即落库。
     function createRefundFeatureValueManagerDialog(options) {
       const { getConfig } = options;
       const overlay = createOverlay();
@@ -2122,7 +2122,7 @@
       let currentList = cloneRefundFeatureValues((getConfig() || {}).featureValues);
       // 按列表下标定位正在修改的特征值（库中编号重复时，按编号定位会把两项一起改掉或删掉）
       let editingIndex = null;   // null：设置区隐藏；-1：新增；其他：正在修改 currentList 中这一下标的特征值
-      let formSnapshot = null;   // 回显已有特征值时的控件值，用来判断是否改动
+      let formSnapshot = null;   // 回显已有特征值、或没有特征值时自动显示新增区时的控件值，用来判断是否改动
       let writeBlocked = false;  // 写库失败且重读也失败：库中结果不确定，本弹窗不再写库
       const sourceOptions = ['<option value=""></option>']
         .concat(BANK_STATEMENT_FIELDS.map((field) => {
@@ -2193,6 +2193,9 @@
       const digitsInput = dialog.querySelector('.feature-filter-digits');
       const digitsLabel = dialog.querySelector('.feature-filter-digits-label');
       const writeScope = createRefundFeatureWriteScope(overlay, dialog);
+      // v3.2.35：没有特征值时打开即为新增，光标落在「特征值名」；已有特征值时按默认规则落焦
+      const isAddingFirst = () => editingIndex === -1 && !currentList.length;
+      registerModal(overlay, { initialFocus: () => (isAddingFirst() ? nameInput : null) });
 
       function isPartialMode() {
         return separatorSelect.value === REFUND_FEATURE_PARTIAL_SEPARATOR;
@@ -2298,20 +2301,25 @@
         return currentList[index] ? index : null;
       }
 
-      // 打开时默认选中最早新增的一个并回显（列表即新增顺序）；没有特征值时设置区隐藏。
+      // 打开时默认选中最早新增的一个并回显（列表即新增顺序）；没有特征值时（打开时，或删掉最后一个后）直接显示新增区，
+      //   并记快照：什么都没填时【保存】只关闭；点【新增】打开的不记，照常校验（同网银账单，v3.2.35）。
       function applyDefaultSelection() {
         renderPick(currentList.length ? 0 : null);
         if (!currentList.length) {
-          hideForm();
+          editingIndex = -1;
+          showForm(null);
+          formSnapshot = readDraft();
           return;
         }
         editingIndex = 0;
         showForm(currentList[0]);
       }
 
+      // 只比较当前分隔符用得到的控件，切换分隔符后已隐藏的输入不算改动（同网银账单，v3.2.35）
       function isDraftUnchanged(draft) {
         if (!formSnapshot) return false;
-        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+        const unused = draft.separator === REFUND_FEATURE_PARTIAL_SEPARATOR ? ['length', 'letterPrefixCount', 'digitsOnly'] : ['partialStart'];
+        return Object.keys(formSnapshot).every((key) => unused.includes(key) || formSnapshot[key] === draft[key]);
       }
 
       // 写库失败后以重读到的库中列表为准：正在修改的特征值已不在库中时回到默认选中，否则只刷新下拉、保留设置区草稿；
@@ -2410,6 +2418,8 @@
             message: `确定删除特征值「${escapeHtml(targetName)}」？`,
             confirmText: '确定删除',
             cancelText: '取消',
+            // 删除已落库但回包失败、重读后已没有特征值：取消确认框即回到新增，光标不留在【删除】
+            onCancel: () => { if (isAddingFirst()) nameInput.focus(); },
             onConfirm: async () => {
               if (writeBlocked) {
                 alertOn(confirmation, REFUND_FEATURE_UNCERTAIN_MESSAGE);
@@ -2442,6 +2452,7 @@
               if (closed.status !== 'closed') return;
               currentList = cloneRefundFeatureValues(outcome.config.featureValues);
               applyDefaultSelection();
+              if (isAddingFirst()) nameInput.focus();
             }
           });
           confirmScope = createRefundFeatureWriteScope(confirmation, confirmation);
@@ -2456,9 +2467,9 @@
       dialog.querySelector('.icon-close').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => closeManager('cancelled'));
       dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
-        // 空选（设置区隐藏）或已有特征值未改动：直接关闭、不写库
+        // 空选（设置区隐藏）、已有特征值未改动或自动显示的新增区没填任何内容：直接关闭、不写库
         const draft = editingIndex === null ? null : readDraft();
-        if (editingIndex === null || (editingIndex >= 0 && isDraftUnchanged(draft))) {
+        if (editingIndex === null || isDraftUnchanged(draft)) {
           closeManager('submitted');
           return;
         }
