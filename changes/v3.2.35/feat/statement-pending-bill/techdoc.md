@@ -31,6 +31,7 @@
    - `getStatementSessionEntries(session, 'all')` 先在整个会话里去掉已被取代的行（`dropSupersededPendingBillRows`），再由调用方分组；行全部去掉的条目标 `pendingBillEmptied`，`groupStatementEntriesForGeneration` 据此略过一行不剩的组。按地区拆开前 `splitEntriesByLocation` 同样先在整组里去掉。会话仍保存原条目。
    - `plan` 应用计划后调 `assertDuplicateRowsConsistent`（写记录之前，界面与 Billflow 共用）：与「重复账单过滤」用同一个 `scanDuplicateSourceRows` 查重，同一重复组里勾选了本功能的有两行以上、其中有带 token 的即拒绝。
 6. `withPendingBillRun` 包住两个导入入口的执行：失败时撤回记录，成功时把 `pendingBillLines` 带回界面。执行阶段会复制 `prepared`，所以用共用的容器 `pendingBillRun` 传递，不直接记在 `prepared` 上。
+7. 余额是否写入（spec §3.7）：`generateStatementFiles` 末尾的 `afterStatementFilesGenerated` 逐组调 `notePendingBillBalance` → `noteBalance`。导入期间（`startImport` 到 `settle`）记下没写入、但余额管理里已有余额的 账户 + 日期，`settle` 时 `hold` 只撤回涉及这些天的变更；不在导入期间的写入（补录、确认后重算、【导出全部】，都不整批回滚）触发 `release` 补存，期间变过的记录（`updatedAt`、`batchId` 与撤回后不同，或同一笔已有新记录）不动。
 
 报错明细里的文件名可能就是账号：`persistedDetailLines` 是写进日志与报错文件的版本，只写文件序号与行号。
 
@@ -52,6 +53,8 @@
 ## 4. 表结构
 
 `statement_pending_bills`：`template_id`、`identity_key`、`identity_label`、`merchant_id`、`currency`（前两项与后两项唯一索引）、`bill_date`、`credit_amount`、`debit_amount`、`status`（`open` / `resolved`）、`resolution`（`cleared` / `reversed` / `excluded` / `handled` / `void`）、`review_reason`、`billed`、`pending_state_text`、`final_state_text`、`pending_source_json`、`final_source_json`、`output_rows_json`、`final_batch_date`（记下终态时本批的最晚日期，用来识别之后又导入的更早下载的文件）、`reversal_date`、`reversal_rows_json`、`reversal_alone_json`、`record_uid`、`template_name`、`batch_id`、`recorded_at`、`resolved_at`、`updated_at`。
+
+存下的 `output_rows_json`、`reversal_rows_json` 里 `BillDate` 沿用原表的写法（`20261218`、`2026/12/18`），比较日期一律用 `bill_date`、`reversal_date`。
 
 写入在一个事务里完成并返回撤回函数（写入前的整行）；撤回同样在一个事务里。写入后、撤回函数返回前出错时就地撤回。
 

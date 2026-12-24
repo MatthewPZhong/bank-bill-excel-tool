@@ -295,6 +295,16 @@ function parent() {
     step('l2', '寅', [writeSource('寅', [...day1('cancel'), ...day2, row(D2, 'Z1', 8, '', 'pending', { account: OTHER })])],
       { balance: { merchantId: OTHER, currency: 'USD', billDate: D1, endBalance: 200 } });
 
+    // 那天的余额是人工录入的、与本次不同：返回核查（不确认替换）后继续导入；确认替换后继续导入
+    ['危', '室'].forEach((key, index) => {
+      define(key);
+      seed(key);
+      seed(key, D1);
+      const id = ['keep', 'swap'][index];
+      step(`${id}1`, key, [writeSource(key, [row(D1, 'A5', 100, '', 'pending')])], { balance: index ? 'replace' : 'dismiss' });
+      step(`${id}2`, key, [writeSource(key, [row(D1, 'A5', 100, '', 'cancel'), row(D2, 'B1', 20, '', 'paid')])]);
+    });
+
     // ⑥ 失败撤回
     define('卯');
     seed('卯');
@@ -542,6 +552,14 @@ function parent() {
     equal([of('k1').first.status, amounts('k2'), seeds('k2', '丑')], ['select-big-account', [REVERSAL, ['B1', 40, 0]], [[D0, 1000], [D1, 1167], [D2, 1200]]], '⑤ 选大账号后');
     equal([of('l2').first.status, of('l2').result.status, amounts('l2')], ['manual-balance-required', 'success', [REVERSAL, ['B1', 40, 0], ['Z1', 8, 0]]], '⑤ 补录余额后重新生成');
     equal(records('l2', '寅').map((item) => [item.identity_label, item.status]).sort(), [['A5', 'resolved'], ['Z1', 'open']], '⑤ 补录余额后重新生成：记录');
+    equal([of('keep1').result.status, of('keep1').result.manualBalancePrompt.reason, seeds('keep1', '危'), records('keep1', '危')],
+      ['manual-balance-required', 'seed-replace', [[D0, 1000], [D1, 1000]], []], '⑤ 余额等着确认替换：原余额不变，记录先不保存');
+    equal([amounts('keep2'), seeds('keep2', '危').slice(-1), records('keep2', '危').map((item) => [item.status, item.review_reason])],
+      [[['B1', 20, 0]], [[D2, 1020]], [['open', 'not-recorded']]], '⑤ 没有确认替换就继续导入：不冲销没有计入过的一笔，提示核对');
+    equal([of('swap1').first.status, of('swap1').result.status, seeds('swap1', '室').slice(-1), records('swap1', '室').map((item) => [item.status, item.review_reason])],
+      ['manual-balance-required', 'warning', [[D1, 1100]], [['open', '']]], '⑤ 确认替换：余额写入后保存记录');
+    equal([amounts('swap2'), seeds('swap2', '室').slice(-1), records('swap2', '室').map((item) => [item.status, item.resolution])],
+      [[['A5', 0, 100], ['B1', 20, 0]], [[D2, 1020]], [['resolved', 'reversed']]], '⑤ 确认替换后继续导入：照常冲销');
 
     // ⑥
     const before = [seeds('m1', '卯'), records('m1', '卯')];
@@ -595,7 +613,7 @@ function parent() {
       ['warning', 'ok', 2, [[D2, 1105]], ['cleared']], '⑧ 更正重投、首日的一笔改到次日：次日计入，余额不少记');
     equal(['w1', 'w2'].map((id) => [task(id).result.status, task(id).result.files[0].rows, task(id).state.seeds.slice(-1)[0], task(id).state.records.slice(-1).map((item) => [item.status, item.review_reason])[0]]),
       [['warning', 1, [D3, 1108], ['open', 'not-recorded']], ['warning', 1, [D4, 1112], ['open', 'not-recorded']]], '⑧ 无法确认是否已计入的一笔变成 paid：不出账、不自动消除，回执仍是 warning');
-    check(/已计入的请标记已处理，没有计入的请重做那天的账单/.test(task('w2').result.message) && task('w2').result.message.includes(D2), '⑧ 无法确认是否已计入：回执写明日期与处理办法', task('w2').result.message);
+    check(/对得上的标记已处理，对不上的重做那天的账单/.test(task('w2').result.message) && task('w2').result.message.includes(D2), '⑧ 无法确认是否已计入：回执写明日期与处理办法', task('w2').result.message);
     equal(['s1', 's2'].map((id) => [task(id).result.status, (task(id).result.files || []).filter((file) => file.billType === 'TRANSACTION').map((file) => file.rows)]), [['ok', [1]], ['ok', [1]]],
       `⑧ 两个渠道、其中一个只有首次取消的账单：合并交付与分渠道交付都照常成功：${JSON.stringify([task('s1').result, task('s2').result])}`);
     check(/1 笔取消类账单未计入账单/.test(task('s1').result.message) && task('s2').state.records.length === 2, '⑧ 两个渠道：取消的一笔留底并在 message 里说明', [task('s1').result.message, task('s2').state.records]);
@@ -723,7 +741,10 @@ function child() {
             });
           }
           if (result.status === 'duplicate-review') result = await call('files.importFile', { duplicateReviewContextId: result.contextId });
-          if (result.status === 'manual-balance-required') result = await call('files.saveBalanceSeed', step.balance);
+          if (result.status === 'manual-balance-required' && step.balance !== 'dismiss') {
+            result = await call('files.saveBalanceSeed', step.balance === 'replace'
+              ? { confirmBalanceSeedReplaceKeys: result.manualBalancePrompt.replacements.map((item) => item.key) } : step.balance);
+          }
           failLog = false;
           failSeed = '';
           failExport = false;

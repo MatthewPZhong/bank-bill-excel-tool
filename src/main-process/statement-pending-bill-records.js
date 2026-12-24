@@ -2,7 +2,7 @@
 
 // v3.2.35：【Pending账单记录】页的查询、查看、导出与标记已处理（spec：changes/v3.2.35/feat/statement-pending-bill/spec.md §4）。
 //   记录的写入见 statement-pending-bill.js；这里只读记录，唯一的写入是把未消除的记录标记为已处理。
-const { RECORD_STATUS, REVIEW_TEXT } = require('./statement-pending-bill');
+const { RECORD_STATUS, REVIEW_TEXT, isAwaitingReversal } = require('./statement-pending-bill');
 
 const EXPORT_SHEET_NAME = 'Pending账单记录';
 const SECTION_LABELS = Object.freeze({ open: '未消除', resolved: '已消除' });
@@ -31,8 +31,7 @@ function localTimeText(value) {
 function describeRecord(record) {
   if (record.status === RECORD_STATUS.open) {
     if (record.reviewReason) return { stateKey: 'review', stateText: '需核对', note: REVIEW_TEXT[record.reviewReason] || '与记录不一致' };
-    // 终态的状态文字可以是空的（规则选「空值」），按是否已记下终态判断
-    return record.finalBatchDate
+    return isAwaitingReversal(record)
       ? { stateKey: 'open', stateText: '等待冲销', note: '已变为取消类终态，等之后的账单再生成反向明细' }
       : { stateKey: 'open', stateText: '等待终态', note: '' };
   }

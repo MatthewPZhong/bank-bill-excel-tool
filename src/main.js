@@ -15329,6 +15329,7 @@ function withPendingBillRun(execute) {
   return async function executeWithPendingBills(event, prepared, ...rest) {
     const holder = { run: null };
     if (prepared) prepared.pendingBillRun = holder;
+    statementPendingBills.startImport();
     let result = null;
     try {
       result = await execute(event, prepared, ...rest);
@@ -15337,6 +15338,14 @@ function withPendingBillRun(execute) {
     }
     return result;
   };
+}
+
+// 每组账单生成之后：余额有没有写进余额管理，「存在Pending账单」的记录据此保存。Billflow 任务余额没写入时整批失败并撤回，不经这里
+function notePendingBillBalance({ config, preparedBatch, result, includeBalance = null }) {
+  if (statementAutomationRunContext || includeBalance === false || !preparedBatch || !preparedBatch.balanceRequested) return;
+  statementPendingBills.noteBalance({
+    bankName: splitTemplateName(config.outputName || resolveStatementOutputName(config.template)).bankName, detailRows: preparedBatch.detailRows, written: Boolean(result && result.balance)
+  });
 }
 
 // 去掉了明细的模板编号（各文件用哪个模板写在逐行记录里）
@@ -15559,7 +15568,10 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
   buildMappedRowsForFile,
   buildStatementGenerationConfig,
   // v3.2.27：生成完成后自动核对明细+余额账单模板（只读，结论追加到提示）
-  afterStatementFilesGenerated: (options) => runStatementDualTemplateCheck(options),
+  afterStatementFilesGenerated: (options) => {
+    notePendingBillBalance(options);
+    runStatementDualTemplateCheck(options);
+  },
   // 「币种取自账单内容」：每次构建批次前核对勾选模板的条目每行币种（界面导入、确认后生成、Billflow 自动制作同一入口）
   assertEntryRowCurrencies: (options) => assertRowCurrenciesFromContent(options),
   // v3.2.25：自动化生成时各组的明细 / 余额写到任务暂存目录

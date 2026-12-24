@@ -11,13 +11,14 @@ const {
 const {
   RECORD_STATUS, applyPendingBillPlan, assertDuplicateRowsConsistent, findEmptiedScopes, hasPendingBill, planPendingBills, resolvePendingBillTemplateId
 } = require('../backend/file-service/pending-bill-plan');
+const { toDateLabel } = require('../backend/file-service/single-date-filter');
 const { formatLoggedCurrency, maskAccountNumber } = require('./statement-duplicate-review');
 
 const PENDING_BILL_ENABLED_OPTION = '是';
 const NOTICE_LINE_LIMIT = 30;
 
 const REVIEW_TEXT = Object.freeze({
-  'not-recorded': '该日期的账单已做过，但没有这一笔的记录，无法确认是否已计入（已计入的请标记已处理，没有计入的请重做那天的账单）',
+  'not-recorded': '该日期的账单已做过，但没有这一笔的记录，无法确认是否已计入（请核对那天的账单：已取消的不应在账里，其余的应在账里；对得上的标记已处理，对不上的重做那天的账单）',
   'amount-mismatch': '收支金额、账户或币种与记录不一致',
   'split-mismatch': '拆分出的行数与记录不一致',
   'cleared-then-reversed': '已消除后又变为取消类终态',
@@ -47,6 +48,30 @@ const KIND_SUMMARY = Object.freeze([
 ]);
 const ATTENTION_KINDS = new Set(['review', 'reversal-missing']);
 const UNMATCHED_REASONS = new Set(['state-unmatched', 'cleared-state-unmatched']);
+
+// 已变为取消类终态、等之后的账单再冲销（终态的状态文字可以是空的，按是否已记下终态判断）
+const isAwaitingReversal = (record) => !record.reviewReason && Boolean(record.finalBatchDate);
+
+const balanceDayKey = (merchantId, currency, billDate) => JSON.stringify([normalizeCell(merchantId), normalizeCell(currency), billDate]);
+
+// 明细里各 账户 + 日期，日期按自然日
+function collectBalanceDays(detailRows) {
+  const [header = [], ...rows] = Array.isArray(detailRows) ? detailRows : [];
+  const indexes = ['MerchantId', 'Currency', 'BillDate'].map((field) => header.findIndex((cell) => normalizeCell(cell) === field));
+  const raw = new Map();
+  rows.forEach((row) => {
+    const values = indexes.map((index) => (index < 0 ? '' : normalizeCell(row[index])));
+    raw.set(JSON.stringify(values), values);
+  });
+  return Array.from(raw.values(), ([merchantId, currency, date]) => ({ merchantId, currency, billDate: toDateLabel(date) }))
+    .filter(({ merchantId, billDate }) => merchantId && billDate);
+}
+
+// 一条记录写进了哪些 账户 + 日期 的账单
+function daysOfRecord(record) {
+  const daysOf = (rows, billDate) => (billDate && Array.isArray(rows) ? rows : []).map((row) => balanceDayKey(row.MerchantId, row.Currency, billDate));
+  return record ? daysOf(record.outputRows, record.billDate).concat(daysOf(record.reversalRows, record.reversalDate)) : [];
+}
 
 // 映射行中「存在Pending账单」是否勾选
 function isPendingBillEnabled(mappings) {
@@ -166,7 +191,7 @@ function buildAutomationSummary({ notices, outstanding, unmatched = [] }) {
   const review = outstanding.filter((record) => record.reviewReason);
   const parts = [];
   if (pending.length) {
-    const deferred = notices.filter((notice) => notice.kind === 'reversal-deferred').length;
+    const deferred = pending.filter(isAwaitingReversal).length;
     parts.push(`${pending.length} 笔${deferred ? '未消除' : '仍为过渡态'}（账单日期 ${listText(uniqueSorted(pending.map((record) => record.billDate)))}），已照常计入账单，`
       + (deferred ? `其中 ${deferred} 笔已变为取消类终态、等之后的账单再冲销` : '等待终态'));
   }
@@ -226,6 +251,91 @@ function planIdentityUpdates({ records, config, featureFilters = [], previous = 
 
 // listSiblingTemplateIds(templateId)：同一渠道的全部子模板编号；不属于渠道的返回空
 function createStatementPendingBills({ getRepository, getTemplateName, listSiblingTemplateIds, createBalanceLookup, appendActivityLogEntry, randomUUID }) {
+  // 界面导入：生成之后余额可能还没写进余额管理（等着确认替换、补录，或余额生成失败）。那天原来有余额的，账里仍是原来的内容，
+  //   这几天的记录变更先撤回，余额写入后再补存；用户不确认就一直不存（spec §3.7）。
+  //   importDays：正在进行的界面导入里各天的余额写没写；held：先撤回、等余额写入的变更 [{ record, before, days }]
+  let importDays = null;
+  let held = [];
+
+  function startImport() {
+    importDays = { written: new Set(), kept: new Set(), all: new Set() };
+  }
+
+  // 每组账单生成之后调用。written：这一组的余额写进了余额管理
+  function noteBalance({ bankName, detailRows, written }) {
+    if (!importDays && !held.length) return;
+    const days = collectBalanceDays(detailRows);
+    const keyOf = ({ merchantId, currency, billDate }) => balanceDayKey(merchantId, currency, billDate);
+    if (!importDays) {
+      // 补录、确认之后的重新生成，或【导出全部】
+      if (written) release(new Set(days.map(keyOf)));
+      return;
+    }
+    days.forEach((day) => importDays.all.add(keyOf(day)));
+    if (written) {
+      days.forEach((day) => importDays.written.add(keyOf(day)));
+      return;
+    }
+    let hasBalance = () => true;
+    try {
+      hasBalance = createBalanceLookup();
+      days.filter((day) => hasBalance({ bankName, ...day })).forEach((day) => importDays.kept.add(keyOf(day)));
+    } catch (_error) {
+      // 余额管理读不出来：不能确认那几天有没有余额，都按没有写入处理
+      days.forEach((day) => importDays.kept.add(keyOf(day)));
+    }
+  }
+
+  // 撤回这次写入的记录里、余额没有写入的那几天的变更，返回笔数
+  function hold({ mutations, before }, keptDays) {
+    const items = mutations.map((record, index) => ({ record, before: before[index] }))
+      .map((item) => ({ ...item, days: new Set(daysOfRecord(item.record).concat(daysOfRecord(item.before.record)).filter((day) => keptDays.has(day))) }))
+      .filter((item) => item.days.size);
+    if (!items.length) return 0;
+    getRepository().restore(items.map((item) => item.before));
+    held = held.concat(items);
+    appendActivityLogEntry({
+      level: 'info',
+      message: `「${PENDING_BILL_LABEL}」：余额还没有写入，这几天的记录变更先不保存，确认并写入余额后再保存`,
+      details: [`笔数：${items.length}`, `账单日期：${listText(uniqueSorted(items.map(({ record }) => record.reversalDate || record.billDate)))}`]
+    });
+    return items.length;
+  }
+
+  // 余额已写入：补存之前撤回的变更。记录在这期间又变过的不动，之后的导入会按没有记录或当时的记录判断
+  function release(days) {
+    const ready = held.filter((item) => {
+      days.forEach((day) => item.days.delete(day));
+      return !item.days.size;
+    });
+    if (!ready.length) return;
+    held = held.filter((item) => item.days.size);
+    try {
+      const repository = getRepository();
+      const isUnchanged = ({ record, before }) => {
+        if (before.record) {
+          const current = repository.get(before.id);
+          return Boolean(current) && current.updatedAt === before.record.updatedAt && current.batchId === before.record.batchId;
+        }
+        return !repository.listByTemplates([record.templateId]).some((item) => (
+          item.identityKey === record.identityKey && item.merchantId === record.merchantId && item.currency === record.currency));
+      };
+      const saved = ready.filter(isUnchanged);
+      if (saved.length) repository.saveBatch(saved.map(({ record }) => record), { batchId: randomUUID() });
+      appendActivityLogEntry({
+        level: 'info',
+        message: `「${PENDING_BILL_LABEL}」：余额已写入，保存之前暂缓的记录变更`,
+        details: [`保存：${saved.length} 笔`, ...(ready.length > saved.length ? [`期间已变过、未保存：${ready.length - saved.length} 笔`] : [])]
+      });
+    } catch (error) {
+      appendActivityLogEntry({
+        level: 'error',
+        message: `余额已写入，但「${PENDING_BILL_LABEL}」的记录变更未能保存，请在【Pending账单记录】中核对`,
+        details: [String(error && error.message || error)]
+      });
+    }
+  }
+
   // 只算不写：预检与执行同一口径。entries 为逐文件「单一日期文件过滤」之前的条目，keptEntries 为之后的，都带 scope。
   //   处理后一行不剩的生成组：界面导入拒绝；Billflow（有 batchEndDate）只要别的组还有交易就照常继续，
   //   emptiedFileGroups 逐组给出这些组的文件下标，由调用方按无交易处理
@@ -276,12 +386,8 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
       if (!logged) return null;
     }
     const repository = getRepository();
-    const before = mutations.length
-      ? repository.saveBatch(
-        mutations.map((record) => ({ ...record, templateName: getTemplateName(record.templateId) || record.templateName || '' })),
-        { batchId: randomUUID() }
-      )
-      : [];
+    const saved = mutations.map((record) => ({ ...record, templateName: getTemplateName(record.templateId) || record.templateName || '' }));
+    const before = saved.length ? repository.saveBatch(saved, { batchId: randomUUID() }) : [];
     // 本次没有生成成功：撤回这次写入的记录。撤回失败不掩盖原错误，下次导入会按账单重新推导
     const rollback = () => {
       if (!before.length) return;
@@ -301,7 +407,8 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
         lines: buildNoticeLines(result),
         automation: buildAutomationSummary({ notices, outstanding: repository.listOpen(templateIds), unmatched: result.unmatched }),
         logLines: buildLogLines(result, { fileLabel }),
-        rollback
+        rollback,
+        hold: (keptDays) => hold({ mutations: saved, before }, keptDays)
       };
     } catch (error) {
       // 记录已写入、调用方还没有拿到撤回函数
@@ -310,19 +417,34 @@ function createStatementPendingBills({ getRepository, getTemplateName, listSibli
     }
   }
 
-  // 界面导入的结果带上处理说明；失败时撤回记录
+  // 界面导入的结果带上处理说明；失败时撤回记录，余额没有写入的那几天先不保存
   function settle(run, result) {
-    if (!run) return result;
+    const days = importDays;
+    importDays = null;
     if (!result || result.status === 'error') {
-      run.rollback();
+      if (run) run.rollback();
       return result;
     }
-    if (run.summary) result.message = [result.message, `Pending账单：${run.summary}`].filter(Boolean).join('；');
+    // 又导入了同一天：之前暂缓的不再补存，以这次的为准
+    if (days) held = held.filter((item) => !Array.from(item.days).some((day) => days.all.has(day)));
+    if (!run) return result;
+    const keptDays = new Set(days ? Array.from(days.kept).filter((day) => !days.written.has(day)) : []);
+    let heldCount = 0;
+    try {
+      heldCount = keptDays.size ? run.hold(keptDays) : 0;
+    } catch (error) {
+      appendActivityLogEntry({
+        level: 'error',
+        message: `余额没有写入，但「${PENDING_BILL_LABEL}」的记录变更未能撤回，请在【Pending账单记录】中核对`,
+        details: [String(error && error.message || error)]
+      });
+    }
+    if (run.summary) result.message = [result.message, `Pending账单：${run.summary}`, heldCount ? `其中 ${heldCount} 笔的记录等余额写入后再保存` : ''].filter(Boolean).join('；');
     if (run.lines.length) result.pendingBillLines = run.lines.slice();
     return result;
   }
 
-  return Object.freeze({ commit, plan, settle });
+  return Object.freeze({ commit, noteBalance, plan, settle, startImport });
 }
 
 module.exports = {
@@ -334,6 +456,7 @@ module.exports = {
   buildNoticeLines,
   buildPendingBillConfig,
   createStatementPendingBills,
+  isAwaitingReversal,
   isPendingBillEnabled,
   planIdentityUpdates
 };

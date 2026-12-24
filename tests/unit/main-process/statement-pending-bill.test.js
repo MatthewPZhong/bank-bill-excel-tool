@@ -11,6 +11,10 @@ const { EXPORT_HEADERS, createStatementPendingBillRecords } = require('../../../
 const { getStatementSessionEntries, mergeMappedDetailRows } = require('../../../src/main-process/statement-session');
 const { buildLogicValueFeatureCandidate } = require('../../../src/backend/file-service/logic-value');
 const { splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
+const { ensureStatementPendingBillSupport } = require('../../../src/backend/database/migrations');
+const { createStatementPendingBillRepository } = require('../../../src/backend/database/statement-pending-bill-repository');
+const { DatabaseSync } = require('node:sqlite');
+const { randomUUID } = require('node:crypto');
 
 const ACCOUNT = '6222020000001234';
 const RULES = {
@@ -55,7 +59,8 @@ test('回执：有未消除或需核对的记录为 warning，写笔数、日期
   assert.deepEqual(buildAutomationSummary({ notices: [notice('already-billed')], outstanding: [], unmatched: [{ count: 2 }] }),
     { status: 'ok', message: '1 行已在之前的日期计入，未重复出账；2 行的状态不在判定规则里，已按普通账单处理' });
   // 已是取消类终态、还不能冲销的不写成仍为过渡态
-  assert.match(buildAutomationSummary({ notices: [notice('reversal-deferred')], outstanding: [openRecord(), openRecord()] }).message,
+  //   按记录判断：之后的文件里没有这一笔时原因也不变
+  assert.match(buildAutomationSummary({ notices: [], outstanding: [openRecord(), openRecord({ finalBatchDate: '2026-12-18' })] }).message,
     /2 笔未消除（账单日期 2026-12-18），已照常计入账单，其中 1 笔已变为取消类终态、等之后的账单再冲销/);
   [pending, review, reversed, omitted].forEach(({ message }) => assert.doesNotMatch(message, /1234|SECRET|100\.5/));
 });
@@ -424,4 +429,75 @@ test('处理时一并核对「重复账单过滤」会去掉的行：原始内�
   assert.throws(() => service.plan([entry], [entry]), (error) => (
     error.code === 'PENDING_BILL_ROWS_INVALID' && /第 2、3 行：原始内容与另一行完全相同.*关闭「重复账单过滤」/.test(error.detailLines.join())
   ));
+});
+
+// 真实的记录库；balances 为余额管理里的 日期
+function createHeldWorld() {
+  const db = new DatabaseSync(':memory:');
+  ensureStatementPendingBillSupport(db);
+  const repository = createStatementPendingBillRepository(db);
+  const balances = new Set(['2026-12-18']);
+  const service = createStatementPendingBills({
+    getRepository: () => repository, getTemplateName: () => 'DEMO', listSiblingTemplateIds: () => [],
+    createBalanceLookup: () => ({ billDate }) => balances.has(billDate), appendActivityLogEntry: () => true, randomUUID
+  });
+  // written：余额有没有写进去
+  const importRows = (rows, { written = true, status = written ? 'success' : 'manual-balance-required' } = {}) => {
+    const entries = [pendingEntry(rows, { filePath: '/a.xlsx', templateId: 1, scope: 'template:1' })];
+    service.startImport();
+    const planned = service.plan(entries, entries);
+    const run = service.commit(planned.plan);
+    service.noteBalance({ bankName: '测试银行', detailRows: planned.entries[0].detailRows, written });
+    if (written) rows.forEach(([date]) => balances.add(date));
+    const result = service.settle(run, { status, message: '' });
+    return { result, detailRows: planned.entries[0].detailRows, output: planned.entries[0].detailRows.slice(1).map((row) => [row[0], row[3], row[4]]) };
+  };
+  const confirm = (detailRows) => service.noteBalance({ bankName: '测试银行', detailRows, written: true });
+  const records = () => repository.listAll().map((item) => [item.identityLabel, item.status, item.resolution, item.reviewReason, item.reversalDate]);
+  return { importRows, confirm, records };
+}
+const [HELD_1, HELD_2] = [['2026-12-18', 'X', '100', 'pending'], [['2026-12-18', 'X', '100', 'cancel'], ['2026-12-19', 'Y', '20', 'paid']]];
+
+test('那天原有余额、这次没有写入：记录先不保存；不确认就继续导入时按无法确认处理，不自动冲销', () => {
+  const world = createHeldWorld();
+  const first = world.importRows([HELD_1], { written: false });
+  assert.deepEqual([first.output.length, world.records()], [1, []]);
+  assert.match(first.result.message, /1 笔的记录等余额写入后再保存/);
+  const next = world.importRows(HELD_2);
+  assert.deepEqual([next.output, world.records()], [[['2026-12-19', '20', '']], [['X', 'open', '', 'not-recorded', '']]]);
+});
+
+test('确认并写入余额后补存记录，之后照常冲销；余额写入的不是那一天时不补存', () => {
+  const world = createHeldWorld();
+  const first = world.importRows([HELD_1], { written: false });
+  world.confirm([first.detailRows[0], ['2026-12-20', ...first.detailRows[1].slice(1)]]);
+  assert.deepEqual(world.records(), []);
+  world.confirm(first.detailRows);
+  assert.deepEqual(world.records(), [['X', 'open', '', '', '']]);
+  world.confirm(first.detailRows);
+  assert.equal(world.records().length, 1);
+  assert.deepEqual([world.importRows(HELD_2).output.length, world.records()], [2, [['X', 'resolved', 'reversed', '', '2026-12-19']]]);
+});
+
+test('已有记录的一笔：余额没写入时恢复原来的记录，账里仍是原来的内容，之后仍能冲销', () => {
+  const world = createHeldWorld();
+  world.importRows([HELD_1]);
+  const redo = world.importRows([['2026-12-18', 'X', '100', 'cancel'], ['2026-12-18', 'Z', '1', 'paid']], { written: false });
+  assert.deepEqual([redo.output.length, world.records()], [1, [['X', 'open', '', '', '']]]);
+  world.importRows(HELD_2);
+  assert.deepEqual(world.records(), [['X', 'resolved', 'reversed', '', '2026-12-19']]);
+  // 记录在这期间已变过：余额再写入时不拿旧的变更盖掉
+  world.confirm(redo.detailRows);
+  assert.deepEqual(world.records(), [['X', 'resolved', 'reversed', '', '2026-12-19']]);
+});
+
+test('那天原来没有余额、或同批别的日期已写入：照常保存；又导入同一天后，之前暂缓的作废', () => {
+  const world = createHeldWorld();
+  world.importRows([['2026-12-19', 'X', '100', 'pending']], { written: false });
+  assert.deepEqual(world.records(), [['X', 'open', '', '', '']]);
+  const again = createHeldWorld();
+  const first = again.importRows([HELD_1], { written: false });
+  again.importRows([['2026-12-18', 'Z', '1', 'paid']]);
+  again.confirm(first.detailRows);
+  assert.deepEqual(again.records(), []);
 });

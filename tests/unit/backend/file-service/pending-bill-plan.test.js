@@ -10,6 +10,7 @@ const {
   applyPendingBillPlan, assertDuplicateRowsConsistent, buildReversalRows, compareOutputRows, findEmptiedScopes, hasPendingBill, planPendingBills, recordKeyOf, resolvePendingBillTemplateId
 } = require('../../../../src/backend/file-service/pending-bill-plan');
 const { describeDuplicateKeeperReplacementConflicts, findDuplicateKeeperReplacementConflicts } = require('../../../../src/backend/file-service/duplicate-source-rows');
+const { findSingleDateDaysWithoutEvidence } = require('../../../../src/backend/file-service/single-date-filter');
 const { mergeMappedDetailRows, removeStatementSessionEntriesByFilePath } = require('../../../../src/main-process/statement-session');
 
 const HEADER = ['BillDate', 'ValueDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'TransactionId', 'Status', 'Remark'];
@@ -1591,4 +1592,111 @@ test('无法确认当时是否已计入的一笔变成仅消除的终态：每�
   const ordinary = createWorld();
   ordinary.done.add(`A1|USD|${D1}`);
   assert.equal(ordinary.importFiles([file([paid(D1, 'X', '100'), paid(D2, 'P2')])]).plan.mutations.length, 0);
+});
+
+test('原表日期写成 20261218、2026/12/18：带上存下的原账单时照样要求与那天的另一份文件一起覆盖', () => {
+  ['2026-12-18', '20261218', '2026/12/18'].forEach((written) => {
+    const world = createWorld();
+    world.done.has = (key) => Set.prototype.has.call(world.done, key) || Set.prototype.has.call(world.done, key.replace(D1, written));
+    world.importFiles([file([bill(written, 'X', '100', '', 'pending'), paid(written, 'P')])]);
+    world.importFiles([file([bill(written, 'X', '100', '', 'cancel'), paid(D2, 'P2')])]);
+    const { entries, rows } = world.importFiles([
+      file([bill(written, 'X', '100', '', 'cancel')], { filePath: '/x.xlsx' }), file([paid(written, 'P')], { filePath: '/p.xlsx' })
+    ]);
+    assert.deepEqual(rows.map((row) => row[1]).sort(), ['P', 'X'], written);
+    const conflicts = findDuplicateKeeperReplacementConflicts(entries, ['/x.xlsx']);
+    assert.equal(conflicts.length > 0, true, `${written}：只覆盖一份须拦下`);
+  });
+});
+
+test('无法确认的一笔标记已处理后，重做那天时状态不在规则里：已写进账单，之后再重做照原来计入', () => {
+  const world = createWorld();
+  world.done.add(`A1|USD|${D1}`);
+  world.importFiles([file([bill(D1, 'X', '100', '', 'pending'), paid(D2, 'P2')])]);
+  world.updateRecord('X', { status: 'resolved', resolution: 'handled' });
+  assert.deepEqual(world.importFiles([file([bill(D1, 'X', '100', '', 'processing'), paid(D1, 'P')])]).rows.map((row) => row[1]), ['X', 'P']);
+  assert.deepEqual(world.stateOf('X'), [['resolved', 'handled', '', '']]);
+  assert.deepEqual(world.importFiles([file([bill(D1, 'X', '100', '', 'cancel'), paid(D1, 'P')])]).rows.map((row) => row[1]).sort(), ['P', 'X']);
+});
+
+test('同批读到两种状态：首次消除、首次冲销、已冲销与无法确认的，两份原始明细都更新', () => {
+  const noted = (item) => ({ ...item, account: 'A1' });
+  const sourcesOf = (world) => [world.records[0].pendingSource, world.records[0].finalSource].map((source) => source && source.日期);
+  const both = (state) => [
+    file([noted(bill('2026/12/18', 'X', '100', '', 'pending')), paid(D2, 'P')], { filePath: '/a.xlsx' }),
+    file([noted(bill(D1, 'X', '100', '', state)), paid(D2, 'Q')], { filePath: '/b.xlsx' })
+  ];
+  ['paid', 'cancel'].forEach((state) => {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.importFiles(both(state));
+    assert.deepEqual([world.records[0].resolution, sourcesOf(world)], [state === 'paid' ? 'cleared' : 'reversed', ['2026/12/18', D1]]);
+  });
+  const reversed = createWorld();
+  reversed.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+  reversed.importFiles([file([bill(D1, 'X', '100', '', 'cancel'), paid(D2, 'P2')])]);
+  reversed.importFiles([...both('cancel')]);
+  assert.deepEqual([reversed.records[0].resolution, sourcesOf(reversed)], ['reversed', ['2026/12/18', D1]]);
+  const unknown = createWorld();
+  unknown.done.add(`A1|USD|${D1}`);
+  unknown.importFiles([file([bill(D1, 'X', '100', '', 'cancel'), paid(D2, 'P2')])]);
+  assert.equal(unknown.records[0].pendingSource, null);
+  unknown.importFiles(both('paid'));
+  assert.deepEqual([unknown.stateOf('X')[0][2], sourcesOf(unknown)], ['not-recorded', ['2026/12/18', D1]]);
+});
+
+test('补做较早日期的文件：不覆盖较新的终态，不解除核对，也不据此消除或冲销', () => {
+  const later = (state, credit) => {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.importFiles([file([bill(D1, 'X', credit, '', state), paid(D3, 'P3')])]);
+    return world;
+  };
+  const older = (world, state, credit = '100') => {
+    const before = JSON.stringify(world.records);
+    const next = world.importFiles([file([bill(D1, 'X', credit, '', state), paid(D2, 'P2')])]);
+    assert.deepEqual([next.rows.map((row) => row[1]), JSON.stringify(world.records) === before], [['P2'], true], `${state} ${credit}`);
+  };
+  // 已消除，较早的文件里金额不同：不论什么状态都不重新打开
+  ['pending', 'paid', 'cancel'].forEach((state) => older(later('paid', '100'), state, '40'));
+  // 较新的文件金额不一致、已转为核对：不按旧状态解除
+  ['pending', 'paid', 'cancel'].forEach((state) => {
+    const world = later('paid', '99');
+    assert.deepEqual(world.stateOf('X'), [['open', '', 'amount-mismatch', '']]);
+    older(world, state);
+  });
+  // 已取消、等着冲销（最晚一天已有余额、本批没有那天的明细）：较早的文件里还是过渡态或 paid，保持等着冲销
+  ['pending', 'paid'].forEach((state) => {
+    const world = createWorld();
+    world.importFiles([file([bill(D1, 'X', '100', '', 'pending')])]);
+    world.done.add(`A1|USD|${D3}`);
+    world.importFiles([file([bill(D1, 'X', '100', '', 'cancel'), paid(D3, 'B', '1', { account: 'B1' })])]);
+    assert.deepEqual([world.stateOf('X'), world.records[0].finalBatchDate], [[['open', '', '', '']], D3]);
+    older(world, state);
+  });
+});
+
+test('「单一日期文件过滤」依据同批另一份文件去掉的一笔，在那份文件里也不计入：不再要求那天留有明细或余额', () => {
+  const settledOf = (first, second = 'cancel') => {
+    const world = createWorld();
+    const full = [
+      file([bill(D1, 'X', '100', '', first)], { filePath: '/18.xlsx' }),
+      file([bill(D1, 'X', '100', '', second), paid(D2, 'Y')], { filePath: '/19.xlsx' })
+    ];
+    full.forEach((entry) => { delete entry.detailRows.singleDateFilter.batchOnly; });
+    const kept = full.map((entry, index) => {
+      if (!index) return entry;
+      const detailRows = [entry.detailRows[0], entry.detailRows[2]];
+      detailRows.rowMetas = [entry.detailRows.rowMetas[1]];
+      detailRows.pendingBill = entry.detailRows.pendingBill;
+      detailRows.singleDateFilter = { ...entry.detailRows.singleDateFilter, droppedRows: [{ sourceRowNumber: 2, merchantId: 'A1', currency: 'USD', billDate: D1, creditAmount: '100', debitAmount: '' }] };
+      return { ...entry, detailRows };
+    });
+    const plan = planPendingBills({ entries: full, keptEntries: kept, records: world.records, hasBalance: () => false });
+    const entries = applyPendingBillPlan(kept, plan);
+    return [entries.flatMap((entry) => entry.detailRows.slice(1)).map((row) => row[6]), findSingleDateDaysWithoutEvidence(entries, { hasBalance: () => false }).map((day) => day.billDate)];
+  };
+  assert.deepEqual(settledOf('cancel'), [['Y'], []]);
+  assert.deepEqual(settledOf('pending'), [['Y'], []]);
+  assert.deepEqual(settledOf('pending', 'paid'), [['X', 'Y'], []]);
 });
