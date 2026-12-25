@@ -27,7 +27,9 @@ function checkProperties(tables, { rows, claims, missing }, fail, note) {
   const flowOf = new Map(flows.map((flow) => [flow.id, flow]));
   const resultOf = new Map(rows.map((row) => [row.biz_id, row]));
   const isPending = (flow) => resultOf.get(flow.id)?.outcome === 'pending';
-  const isOpen = (flow) => isPending(flow) && UNMATCHED.includes(resultOf.get(flow.id).reason);
+  const claimedIds = new Set(claims.map((item) => item.split('|')[0]));
+  // 收款账户名取不出开户地的，对上了、没有对上都是同一个原因。
+  const isOpen = (flow) => isPending(flow) && (UNMATCHED.includes(resultOf.get(flow.id).reason) || (resultOf.get(flow.id).reason === 'account-name' && !claimedIds.has(flow.id)));
 
   const repairs = records(REPAIR_HEADERS, tables.repair);
   const transfers = records(D.TRANSFER_HEADERS, tables.transfer);
@@ -89,25 +91,53 @@ function checkProperties(tables, { rows, claims, missing }, fail, note) {
       if (!list.some(hasWhereabouts)) fail(`调拨单 ${list.map((order) => order.no).join('、')} 的付款 ${flow.id} 已经对上，收款既没有对上，也没有列为缺少`);
     }
   }
-  // 5 1对多（账单修复表的记录都用得上）缺的，一条就是一笔拆分：只有一个 Reference，金额就是那一笔的。
+  // 5 1对多（账单修复表的记录都用得上）缺的，一条就是一笔拆分：只有一个 Reference，金额就是那一笔的。整笔合成一行到了、但按设置不校验的，列一条整笔。
   const rowsOf = (no) => missing.filter((row) => row.order_no === no);
   const isSplit = ({ types, pieces, currency, amount }) => types.length === 1 && ['1对多', '1'].includes(types[0]) && pieces.length > 1 && pieces.every((piece) => piece.ref && same(piece.currency, currency))
     && pieces.reduce((sum, piece) => sum + piece.amount, 0) === amount;
+  // 几笔合成一行的，单号是主对账Id，或各笔共用的 Reference。
+  const wholeNumbers = (leg) => [...leg.numbers.filter((number) => !leg.refs.includes(number)), ...(leg.refs.length === 1 ? leg.refs : [])];
+  const isWholeSkipped = (row, leg) => row.status === 'skipped' && cents(row.amount) === leg.amount && flows.some((flow) => flow.skipped && alike(flow, leg) && flow.amounts.includes(leg.amount) && wholeNumbers(leg).includes(flow.no));
   for (const order of orders.filter((item) => item.sound && item.byMe && isSplit(item.in))) for (const row of rowsOf(order.no)) {
     note('拆分的缺少');
-    if (!order.in.pieces.some((piece) => piece.ref === row.refs && piece.amount === cents(row.amount))) fail(`调拨单 ${order.no} 是 1对多，缺的 ${row.amount}（${row.refs}）不是其中哪一笔`);
+    if (!isWholeSkipped(row, order.in) && !order.in.pieces.some((piece) => piece.ref === row.refs && piece.amount === cents(row.amount))) fail(`调拨单 ${order.no} 是 1对多，缺的 ${row.amount}（${row.refs}）不是其中哪一笔`);
   }
-  // 6 几张单用主对账Id 对上同一行收款：这一行只够一张单，付款都已经用 Reference 对上的，其余每一张的每一笔都要列为缺少，或在待确认里有一行正好是它。
+  // 6 几张单用主对账Id 对上同一行收款：这一行只够一张单，付款都已经用 Reference 对上的，其余每一张的每一笔都要列为缺少，或在待确认里有一行正好是它
+  // （1对多 的几笔合成一行也算：单号是主对账Id，或各笔共用的 Reference）。
   for (const flow of flows.filter((item) => item.side === 'C')) {
     const sharing = orders.filter((order) => order.sound && order.byMe && !isNetted(order.in) && !order.in.refs.includes(flow.no) && claimList.some(([bizId, no, side]) => bizId === flow.id && no === order.no && side === 'C')
       && claimList.some(([bizId, no, side]) => no === order.no && side === 'D' && order.out.refs.includes(flowOf.get(bizId).no)));
     if (sharing.length < 2) continue;
     note('共用一行收款');
-    const settled = sharing.filter(({ no, in: leg }) => (isSplit(leg) ? leg.pieces : [{ ref: '', amount: leg.amount }]).every((piece) => rowsOf(no).some((row) => (!piece.ref || row.refs === piece.ref) && cents(row.amount) === piece.amount)
-      || flows.some((other) => isOpen(other) && alike(other, leg) && other.amounts.includes(piece.amount) && (piece.ref ? [piece.ref, ...leg.numbers.filter((number) => !leg.refs.includes(number))] : leg.numbers).includes(other.no))));
+    const settled = sharing.filter(({ no, in: leg }) => {
+      const mains = leg.numbers.filter((number) => !leg.refs.includes(number));
+      const isOpenRow = (numbers, amount) => flows.some((other) => isOpen(other) && (leg.place === null ? maybeAlike(other, leg) : alike(other, leg)) && other.amounts.includes(amount) && numbers.includes(other.no));
+      return isOpenRow(wholeNumbers(leg), leg.amount) || rowsOf(no).some((row) => isWholeSkipped(row, leg)) || (isSplit(leg) ? leg.pieces : [{ ref: '', amount: leg.amount }]).every((piece) => (
+        rowsOf(no).some((row) => (!piece.ref || row.refs === piece.ref) && cents(row.amount) === piece.amount) || isOpenRow(piece.ref ? [piece.ref, ...mains] : leg.numbers, piece.amount)));
+    });
     if (settled.length < sharing.length - 1) fail(`调拨单 ${sharing.map((order) => order.no).join('、')} 共用一行收款 ${flow.id}，只有 ${settled.length} 张另有下落`);
   }
-  // 7 缺买入方流水的说明要与列出来的流水对得上。
+  // 7 用主对账Id 自动算给一张单的那一行，不能正好是别的单的：1对多 已经用 Reference 对上一部分的，剩下的几笔（或它们的合计）；
+  // 不在自己渠道里的，则是哪张单在它自己渠道里的整笔或一笔拆分。
+  for (const [bizId, no, side] of claimList) {
+    const flow = flowOf.get(bizId);
+    const own = side === 'D' ? orderOf.get(no).out : orderOf.get(no).in;
+    if (own.refs.includes(flow.no)) continue;
+    for (const order of orders.filter((item) => item.no !== no && item.sound)) {
+      const leg = side === 'D' ? order.out : order.in;
+      if (!leg.numbers.includes(flow.no) || leg.refs.includes(flow.no) || !alike(flow, leg)) continue;
+      // 对上了的看归属；没有归属的，只有一行流水都没写它的 Reference 才说得准还没到（别人发起的单，补导的对账单里对上了也不登记）。
+      const got = isSplit(leg) ? leg.pieces.filter((piece) => claimList.some(([other, name, way]) => name === order.no && way === side && flowOf.get(other).no === piece.ref)) : [];
+      const left = isSplit(leg) ? leg.pieces.filter((piece) => !got.includes(piece)).map((piece) => piece.amount) : [];
+      if (isSplit(leg) && leg.pieces.some((piece) => !got.includes(piece) && flows.some((other) => other.no === piece.ref))) continue;
+      note('别的单也用这个主对账Id');
+      if (got.length && left.length && [...left, left.reduce((sum, amount) => sum + amount, 0)].some((amount) => flow.amounts.includes(amount))) fail(`${bizId} 正好是调拨单 ${order.no} 还差的那一笔，却算给了 ${no}`);
+      if (own.place !== flow.place && [leg.amount, ...(isSplit(leg) ? leg.pieces.map((piece) => piece.amount) : [])].some((amount) => flow.amounts.includes(amount))) {
+        fail(`${bizId} 不在调拨单 ${no} 的渠道里，正好是 ${order.no} 在它自己渠道里的一笔，却算给了 ${no}`);
+      }
+    }
+  }
+  // 8 缺买入方流水的说明要与列出来的流水对得上。
   for (const row of missing) {
     const { in: leg } = orderOf.get(row.order_no);
     const numbers = [...row.refs.split('/'), ...JSON.parse(row.rule).mainIds].filter(Boolean);

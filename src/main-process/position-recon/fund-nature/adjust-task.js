@@ -130,18 +130,23 @@ async function stageShared(sharedOriginals, { stagingDir, checkCancel }) {
 
 // 流水归属（claims）供以后的批次核对（spec I16）。自动对上调拨单的，运行时已经登记，这里按最后的去向改：
 //   没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属；人工改成别的资金性质的，不再归那张单；
-//   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，按它的单号登记这个方向上可能归的全部调拨单
+//   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，按它的单号登记这个方向上可能归的全部调拨单；
+//   原来对上的收款从一张单换到另一张单的（spec I42），改登记到换到的那一张
 function settleClaims(db) {
   db.prepare(`DELETE FROM claims WHERE biz_id IN (SELECT biz_id FROM final_rows WHERE outcome = ?
     UNION SELECT a.biz_id FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.outcome = ? AND r.outcome = ?)`).run(OUTCOME.PENDING, KEPT, OUTCOME.PENDING);
   const removeOthers = db.prepare('DELETE FROM claims WHERE biz_id = ? AND dir <> ?');
-  const kept = db.prepare('SELECT 1 FROM claims WHERE biz_id = ? LIMIT 1');
+  const isClaimed = db.prepare('SELECT 1 FROM claims WHERE biz_id = ? LIMIT 1');
   const insert = db.prepare('INSERT INTO claims (biz_id, order_no, dir) SELECT DISTINCT ?, order_no, dir FROM open_numbers WHERE no = ? AND dir = ?');
+  const isMoved = db.prepare('SELECT 1 FROM moved_claims WHERE biz_id = ? LIMIT 1');
+  const clear = db.prepare('DELETE FROM claims WHERE biz_id = ?');
+  const insertMoved = db.prepare('INSERT INTO claims (biz_id, order_no, dir) SELECT biz_id, order_no, ? FROM moved_claims WHERE biz_id = ?');
   for (const { bizId, newType, no } of db.prepare(`SELECT a.biz_id AS bizId, a.new_type AS newType, o.no FROM adjustments a LEFT JOIN open_flows o ON o.src = a.src AND o.seq = a.seq
     WHERE a.outcome = ? ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED)) {
     const direction = transferDirection(classifyType(newType).family); // 不是调拨的为 0：原来的归属全部去掉
     removeOthers.run(bizId, direction);
-    if (direction && no !== null && !kept.get(bizId)) insert.run(bizId, no, direction);
+    if (!direction || no === null) continue;
+    if (!isClaimed.get(bizId)) insert.run(bizId, no, direction); else if (isMoved.get(bizId)) { clear.run(bizId); insertMoved.run(direction, bizId); }
   }
 }
 

@@ -29,6 +29,23 @@ test('后面的可以让前面已经配上的换一行，但不会让它落空',
   assert.deepEqual(allot(['A', { x: 'near' }], ['B', { x: 'exact', y: 'near' }]), { B: 'x' });
 });
 
+test('几笔合成一行的，一行算这几笔；用掉的行不再给别的', () => {
+  // bundles：[[哪几笔, 正好是它们合计的几行]]。
+  const share = (bundles, needs, extra = {}) => {
+    const table = new Map(needs);
+    return Object.fromEntries(allotRows([...table.keys()], { ...relationOf(table), ...extra,
+      bundlesOf: (left) => bundles.filter(([list]) => list.every((need) => left.includes(need))).map(([list, rows]) => ({ needs: list, fits: (row) => rows.includes(row) })) }));
+  };
+  const pair = (name) => [[`${name}1`, { x: 'near' }], [`${name}2`, { x: 'near' }]];
+  const whole = (name) => [[`${name}1`, `${name}2`], ['x']];
+  assert.deepEqual(share([whole('A')], pair('A')), { A1: 'x', A2: 'x' });
+  assert.deepEqual(share([whole('A')], [...pair('A'), ['B', { x: 'exact' }]]), { B: 'x' }, '先给正好是一笔的');
+  assert.deepEqual(share([whole('A')], [['B', { x: 'near' }], ...pair('A')]), { A1: 'x', A2: 'x' }, '比只有单号对得上的先');
+  assert.deepEqual(share([whole('A'), whole('B')], [...pair('A'), ...pair('B')]), { A1: 'x', A2: 'x' }, '一行只够一组');
+  assert.deepEqual(share([whole('A')], [['A1', { x: 'near', y: 'exact' }], ['A2', {}]]), { A1: 'y' }, '已经配上的不再算进去');
+  assert.deepEqual(share([], [['A', { x: 'near' }], ['B', { y: 'near' }]], { isOther: (row) => row !== 'x' }), { B: 'y' }, '单号对得上也不能给的');
+});
+
 test('小规模随机数据：分法总在穷举出来的合规分法里', () => {
   const seen = { 空: 0, 不止一种: 0, 换行: 0 };
   for (let seed = 1; seed <= 1500; seed += 1) {

@@ -178,11 +178,13 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const absentRows = db.prepare('SELECT order_no AS orderNo FROM scratch.absent WHERE reference = ? AND dir = ? ORDER BY order_no');
   const insertVerdict = db.prepare('INSERT INTO scratch.verdicts (seq, data) VALUES (?, ?)');
   const insertClaim = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
-  const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, cur, amt, amt_fee, unit, by_me) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, dir, cur, amt, amt_fee, unit, by_me) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const insertReceipt = db.prepare('INSERT INTO receipts (unit, n, order_no, channel, pay_channel, currency, amount, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur) VALUES (?, ?, ?, ?)');
   const addMissing = prepareMissing(db);
-  let units = 0;
+  const addReceipt = (unit, n, item) => insertReceipt.run(unit, n, item.orderNo, item.channelLabel, item.payLabel, item.currency, item.amount, JSON.stringify(item.rule));
+  let units = 0; // 到了的收款从 1 编起；0 是付款不在、找到过的流水分给了别的单的那几笔
+  let idleCount = 0;
   const present = new Set(dictionaries.flatMap(({ channels }) => [...channels.values()].map((channel) => channel.key)));
   for (const [batch, rows] of groupRows(db.prepare('SELECT n.batch, f.* FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id ORDER BY n.batch, f.src, f.seq').iterate(), (row) => row.batch)) {
     checkCancel();
@@ -195,17 +197,18 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
         amountWithFee: row.amt_fee, channelKey: channel.key, channelLabel: channel.label, typeDirection: transferDirection(type.type.family), skip: channel.inScope && type.skip, prior: priorOf.all(row.biz_id),
         own, type, fxChannel: row.fx, channel };
     });
-    const { verdicts, claims, missing, arrived, linksOf } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
+    const { verdicts, claims, missing, arrived, idle, linksOf } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
       channelPresent: (key) => present.has(key), absentOf: (reference, direction) => absentRows.all(reference, direction).map((row) => row.orderNo) });
     // 只处理、只登记由我处理的流水：我的渠道里的，与由我作为发起方回填的（不在我的渠道里也列出来，好在待确认表里直接处理，spec I21）。别人的流水这次
     // 没有列出来，登记了会盖掉以前批次里的归属，或让那边以后无故待确认（spec I16）。
     const handled = new Set();
     const openNumbers = new Set();
     const unitOf = new Map(); // 流水 → 它算到的那一组收款
+    for (const item of idle) addReceipt(0, idleCount += 1, item);
     for (const { flows: found, receipts } of arrived) {
       units += 1;
       for (const flow of found) unitOf.set(flow, units);
-      receipts.forEach((item, n) => insertReceipt.run(units, n, item.orderNo, item.channelLabel, item.payLabel, item.currency, item.amount, JSON.stringify(item.rule)));
+      receipts.forEach((item, n) => addReceipt(units, n, item));
     }
     for (const flow of flows) {
       const verdict = verdicts.get(flow);
@@ -219,9 +222,9 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       }
       const matched = Boolean(verdict && verdict.matched);
       if (matched) handled.add(flow);
-      // 对上了、却不是我要等的收款（别人发起的单、付款不在的单）：同样不能再抵别的缺口，自成一组。
+      // 对上了、却不是由我回填的收款（别人发起的单）：同样不能再抵别的缺口，自成一组。
       if (!unitOf.has(flow) && matched && flow.direction === DIRECTION.CREDIT) unitOf.set(flow, units += 1);
-      insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0);
+      insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.direction, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0);
       openNumbers.add(flow.reconId);
     }
     for (const claim of claims) if (handled.has(claim.flow)) insertClaim.run(claim.flow.bizId, claim.orderNo, claim.direction);

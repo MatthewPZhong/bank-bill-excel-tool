@@ -373,8 +373,172 @@ test('一笔收款有几行流水可以算：否掉一行、填好另一行的�
     bank: [BANK[0], ...['X', 'Y'].map((biz) => bankRow({ biz, type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...UBS }))] });
   assert.deepEqual([finalOf(run).X[0], finalOf(run).Y[0], lackingOf(run)], ['pending', 'pending', []]);
   const fill = fillWith('FX-HSBC');
-  for (const [here, there] of [['X', 'Y'], ['Y', 'X']]) assert.deepEqual(lackingOf(await adjust([fill(here), keep(there)])), [], here);
+  // 另一行没动过、还在待确认里的，这一笔也还在。
+  for (const [here, there] of [['X', 'Y'], ['Y', 'X']]) assert.deepEqual([lackingOf(await adjust([fill(here), keep(there)])), lackingOf(await adjust([keep(there)]))], [[], []], here);
   assert.deepEqual(lackingOf(await adjust([keep('X'), keep('Y')])), ['T1|rejected|7800']);
+  // 改成普通调拨入（不判换汇）的，也还是一笔到账的收款。
+  const other = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: [transferRow({ no: 'T1', main: 'M1' })], repair: [T1.repair[0]],
+    bank: [BANK[0], ...['X', 'Y'].map((biz) => bankRow({ biz, type: 'Inbound', credit: 7800, currency: 'HKD', recon: 'M1', ...UBS }))] });
+  for (const [here, there] of [['X', 'Y'], ['Y', 'X']]) assert.deepEqual(lackingOf(await other.adjust([{ biz: here, type: 'FundTransfer-in', fx: '' }, keep(there)])), [], here);
+});
+
+// 收款都在 UBS-LU 的几张单：orders 是 [订单号, 付款渠道, 付款 USD, 收款 HKD, 收款的修复行 [[Reference, 金额], …]（几笔就是 1对多）]，主对账Id 都是 M1；absent 里的付款不在本次对账单。
+const place = (label) => { const [channel, region] = label.split('-'); return { channel, region }; };
+const sharing = (orders, rows, { absent = [], ...tables } = {}) => ({ skipMissingBuyers: true, inbound: null, transfer: orders.map(([no, pay, paid, received]) => transferRow({ no, main: 'M1', pay, out: ['USD', paid], into: ['HKD', received] })),
+  repair: orders.flatMap(([no, , paid, , parts = []]) => [repairRow({ no, side: 'out', ref: `RO-${no}`, amount: paid }), ...parts.map(([ref, amount]) => repairRow({ no, side: 'in', ref, type: parts.length > 1 ? '1对多' : '1对1', amount }))]),
+  bank: orders.filter(([no]) => !absent.includes(no)).map(([no, pay, paid]) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: paid, recon: `RO-${no}`, ...place(pay) })),
+  buyer: rows.map(([biz, recon, credit, extra]) => bankRow({ biz, type: 'FundTransfer-in', credit, currency: 'HKD', recon, ...UBS, ...extra })), ...tables });
+const both = (table) => Object.entries(table).map(([biz, fx]) => (fx ? fillWith(fx)(biz) : keep(biz)));
+
+test('几张单付款渠道不同、收款样样相同：到的几行填给谁、否掉哪一行，结论只看填的是什么，与哪一行在前无关', async (t) => {
+  const one = ['T1', 'HSBC-SG', 1000, 7800];
+  const two = ['T2', 'SCB-GB', 1000, 7800];
+  const rows = [['P', 'M1', 7800], ['Q', 'M1', 7800]];
+  const two2 = await setup(t, sharing([one, two], rows));
+  assert.deepEqual([finalOf(two2.run).P[0], finalOf(two2.run).Q[0], lackingOf(two2.run)], ['pending', 'pending', []]);
+  // 付款都在：否掉一行，另一行填哪张的换汇渠道就是哪张的，缺的是另一张。
+  for (const [here, there] of [['P', 'Q'], ['Q', 'P']]) {
+    assert.deepEqual(lackingOf(await two2.adjust(both({ [there]: '', [here]: 'FX-HSBC' }))), ['T2|rejected|7800'], here);
+    assert.deepEqual(lackingOf(await two2.adjust(both({ [there]: '', [here]: 'FX-SCB' }))), ['T1|rejected|7800'], here);
+    assert.deepEqual(lackingOf(await two2.adjust(both({ [there]: 'FX-SCB', [here]: 'FX-HSBC' }))), [], here);
+  }
+  // T1 的付款不在本次对账单里：它的收款不问缺不缺。
+  const absent = await setup(t, sharing([one, two], rows, { absent: ['T1'] }));
+  for (const [here, there] of [['P', 'Q'], ['Q', 'P']]) {
+    assert.deepEqual(lackingOf(await absent.adjust(both({ [there]: '', [here]: 'FX-SCB' }))), [], here);
+    assert.deepEqual(lackingOf(await absent.adjust(both({ [there]: '', [here]: 'FX-HSBC' }))), ['T2|rejected|7800'], here);
+  }
+  // 三张单只到两行，T2 金额不同、一直没到：两行怎么填给 T1、T3 都一样。
+  const three = await setup(t, sharing([one, ['T2', 'HSBC-SG', 700, 5460], ['T3', 'SCB-GB', 1000, 7800]], rows));
+  assert.deepEqual(lackingOf(three.run), ['T2|row-absent|5460']);
+  for (const [first, second] of [['FX-HSBC', 'FX-SCB'], ['FX-SCB', 'FX-HSBC']]) assert.deepEqual(lackingOf(await three.adjust(both({ P: first, Q: second }))), ['T2|row-absent|5460'], first);
+  // 两行都填 T3 的换汇渠道：T3 已经有一行了，不缺，另一行不算换过去；也不去抵金额不同的 T2。
+  assert.deepEqual(lackingOf(await three.adjust(both({ P: 'FX-SCB', Q: 'FX-SCB' }))), ['T2|row-absent|5460']);
+});
+
+test('付款不在本次对账单里的单：到了的收款照建议值填好仍是它的，不拿去抵别的单缺的收款', async (t) => {
+  // T1 的付款不在，收款 X 到了；T2 的付款在，收款没到；付款渠道相同。
+  const orders = [['T1', 'HSBC-SG', 1000, 7800], ['T2', 'HSBC-SG', 500, 3900]];
+  const lack = ['T2|row-absent|3900'];
+  for (const [name, row, refs] of [['FundType 不是调拨的', ['X', 'M1', 7800, { type: 'Inbound' }]], ['自动已改的', ['X', 'M1', 7800]], ['用 Reference 对上的', ['X', 'M1', 7800], [['M1', 7800]]]]) {
+    const [first, second] = orders;
+    const { run, adjust } = await setup(t, sharing([refs ? [...first, refs] : first, second], [row], { absent: ['T1'] }));
+    assert.deepEqual([finalOf(run).X.slice(1, 3), lackingOf(run)], [['Fundtransfer-in&FX', 'FX-HSBC'], lack], name);
+    assert.deepEqual(lackingOf(await adjust(both({ X: 'FX-HSBC' }))), lack, name);
+    // 否掉的也不列 T1：付款不在，不问它缺不缺。
+    assert.deepEqual(lackingOf(await adjust([{ biz: 'X', type: 'Inbound&FX', fx: 'FX-HSBC' }])), lack, name);
+  }
+  // T2 由另一个渠道付、金额相同，只到一行：先算给付款在的 T2，不缺；人工填的是 T1 的换汇渠道，这一行就是 T1 的，T2 缺，归属也换过去。
+  const other = await setup(t, sharing([orders[0], ['T2', 'SCB-GB', 1000, 7800]], [['X', 'M1', 7800]], { absent: ['T1'] }));
+  assert.deepEqual([finalOf(other.run).X[0], lackingOf(other.run)], ['pending', []]);
+  for (const [fx, lacking, owners] of [['FX-SCB', [], ['T1|1', 'T2|1']], ['FX-HSBC', ['T2|rejected|7800'], ['T1|1']], ['FX-UBS', [], ['T1|1', 'T2|1']]]) {
+    const adjusted = await other.adjust(both({ X: fx }));
+    assert.deepEqual([lackingOf(adjusted), await claimsOf(adjusted, 'X')], [lacking, owners], fx);
+  }
+});
+
+test('1对多 几笔用同一个 Reference、几张单合用一个 Reference 的：否掉一行只重新算缺那一笔，没动过的照样算到了', async (t) => {
+  const { run, adjust } = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, [['R9', 3000], ['R9', 4800]]]], [['X', 'R9', 3000], ['Y', 'R9', 4800], ['D', 'M1', 3000]]));
+  assert.deepEqual([['X', 'Y', 'D'].map((biz) => finalOf(run)[biz][0]), lackingOf(run)], [['changed', 'changed', 'pending'], []]);
+  const off = (biz) => ({ biz, type: 'HX-in', fx: '' });
+  const fill = fillWith('FX-HSBC');
+  const by = async (...rows) => lackingOf(await adjust(rows));
+  // 另一行没动、再填一遍，结果相同。D 没动过、正好也是 3000，还在待确认里，3000 那一笔就不缺。
+  assert.deepEqual([await by(off('Y')), await by(off('Y'), fill('X')), await by(off('X')), await by(off('X'), fill('Y'))], [['T1|rejected|4800'], ['T1|rejected|4800'], [], []]);
+  assert.deepEqual([await by(off('X'), off('D')), await by(off('X'), off('Y')), await by(off('X'), off('Y'), off('D')), await by(off('X'), off('Y'), fill('D'))],
+    [['T1|rejected|3000'], ['T1|rejected|4800'], ['T1|rejected|3000', 'T1|rejected|4800'], ['T1|rejected|4800']]);
+  // 两张单合用一个 Reference：B1 正好是 T1 的，B2 正好是 T2 的；金额对不上哪一笔的，否掉一行两笔都说不准。
+  const group = async (amounts) => {
+    const made = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, [['G', 7800]]], ['T2', 'HSBC-SG', 700, 5460, [['G', 5460]]]], amounts.map((amount, index) => [`B${index + 1}`, 'G', amount])));
+    assert.deepEqual([finalOf(made.run).B1[0], lackingOf(made.run)], ['changed', []]);
+    return [lackingOf(await made.adjust([off('B2')])), lackingOf(await made.adjust([off('B2'), fill('B1')]))];
+  };
+  assert.deepEqual(await group([7800, 5460]), Array(2).fill(['T2|rejected|5460']));
+  assert.deepEqual((await group([10000, 3260]))[0], ['T1|rejected|7800', 'T2|rejected|5460']);
+});
+
+test('样样相同的两行，否掉哪一行都不缺：先对上的那一行被否掉，另一行还在待确认里', async (t) => {
+  const single = (parts, rows) => sharing([['T1', 'HSBC-SG', 1000, 7800, parts]], rows);
+  // B 用 Reference 对上，X 列为重复；两行用同一个 Reference、合计多出一倍；1对多 对上一部分，另一笔来了两行。
+  for (const [name, tables, sorts] of [['重复到账', single([['RI', 7800]], [['B', 'RI', 7800], ['X', 'M1', 7800]]), ['changed', 'pending']], ['合计不等', single([['RI', 7800]], [['B', 'RI', 7800], ['X', 'RI', 7800]]), ['pending', 'pending']],
+    ['1对多', single([['R8', 3000], ['R9', 4800]], [['A', 'R8', 3000], ['B', 'M1', 4800], ['X', 'M1', 4800]]), ['pending', 'pending']]]) {
+    const { run, adjust } = await setup(t, tables);
+    assert.deepEqual([finalOf(run).B[0], finalOf(run).X[0], lackingOf(run)], [...sorts, []], name);
+    const off = (biz) => ({ biz, type: 'HX-in', fx: '' });
+    const amount = name === '1对多' ? 4800 : 7800;
+    assert.deepEqual([lackingOf(await adjust([off('B')])), lackingOf(await adjust([off('X')])), lackingOf(await adjust([off('B'), off('X')]))], [[], [], [`T1|rejected|${amount}`]], name);
+  }
+});
+
+test('1对多 几笔合成一行到账：人工认定是哪一行，几笔都抵掉；换到别的 1对多 上也一样', async (t) => {
+  const parts = [['R8', 3000], ['R9', 4800]];
+  const pair = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, parts]], [['Y', 'M1', 7800], ['Z', 'M1', 7800]]));
+  assert.deepEqual([finalOf(pair.run).Y[0], lackingOf(pair.run)], ['pending', []]);
+  const twoLines = ['T1|rejected|3000', 'T1|rejected|4800'];
+  for (const [here, there] of [['Y', 'Z'], ['Z', 'Y']]) assert.deepEqual(lackingOf(await pair.adjust(both({ [here]: 'FX-HSBC', [there]: '' }))), [], here);
+  assert.deepEqual(lackingOf(await pair.adjust(both({ Y: '', Z: '' }))), twoLines);
+  // 对上一部分，其余两笔合成一行。
+  const rest = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, [['R8', 3000], ['R9', 2000], ['R7', 2800]]]], [['B', 'R8', 3000], ['Y', 'M1', 4800], ['Z', 'M1', 4800]]));
+  assert.deepEqual([finalOf(rest.run).Y[0], lackingOf(rest.run)], ['pending', []]);
+  assert.deepEqual([lackingOf(await rest.adjust(both({ Y: '', Z: 'FX-HSBC' }))), lackingOf(await rest.adjust(both({ Y: '', Z: '' })))], [[], ['T1|rejected|2000', 'T1|rejected|2800']]);
+  // T1、T2 都是 1对多，只到了一行整笔，先算给 T1；填的是 T2 的换汇渠道：T2 的两笔都抵掉，T1 的两笔重新算缺。
+  const shared = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, parts], ['T2', 'SCB-GB', 1000, 7800, [['R5', 2000], ['R6', 5800]]]], [['Y', 'M1', 7800]]));
+  const lack = ['T2|row-absent|2000', 'T2|row-absent|5800'];
+  assert.deepEqual(lackingOf(shared.run), lack);
+  assert.deepEqual([lackingOf(await shared.adjust(both({ Y: 'FX-HSBC' }))), lackingOf(await shared.adjust(both({ Y: 'FX-SCB' })))], [lack, [...lack.map((line) => `${line}|已抵`), ...twoLines]]);
+});
+
+test('填好的一行正好等于已经到了的那一笔，是重复到账，不拿去抵金额不同的缺口；差一点的那一行才抵', async (t) => {
+  // T1 是 1对多，R9 的 4800 到了，R8 的 3000 没到；D 与到了的那一笔相同，E 差 10。
+  const parts = [['R8', 3000], ['R9', 4800]];
+  const some = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, parts]], [['A', 'R9', 4800], ['D', 'M1', 4800], ['E', 'M1', 2990]]));
+  const lack = 'T1|mismatch|3000';
+  assert.deepEqual([finalOf(some.run).D[0], lackingOf(some.run)], ['pending', [lack]]);
+  const by = async (made, table) => lackingOf(await made.adjust(both(table)));
+  assert.deepEqual([await by(some, { D: 'FX-HSBC' }), await by(some, { E: 'FX-HSBC' }), await by(some, { D: 'FX-HSBC', E: 'FX-HSBC' })], [[lack], [`${lack}|已抵`], [`${lack}|已抵`]]);
+  // 到了的那一行照原样再填一遍，与没动过一样；它被否掉，D 就是那一笔。
+  assert.deepEqual([await by(some, { A: 'FX-HSBC', D: 'FX-HSBC' }), lackingOf(await some.adjust([{ biz: 'A', type: 'HX-in', fx: '' }, fillWith('FX-HSBC')('D')]))], [[lack], [lack]]);
+  // 整张单都到了的，合成一行的合计也是重复的；先对上的那一行被否掉、由样样相同的另一行顶上的，照样算到了。
+  const full = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800, parts], ['T2', 'HSBC-SG', 700, 5460]], [['A', 'R8', 3000], ['B', 'M1', 4800], ['C', 'M1', 4800], ['S', 'M1', 7800]]));
+  const other = ['T2|mismatch|5460'];
+  assert.deepEqual(lackingOf(full.run), other);
+  assert.deepEqual([await by(full, { S: 'FX-HSBC' }), await by(full, { B: '', S: 'FX-HSBC' }), await by(full, { C: '', S: 'FX-HSBC' })], [other, other, other]);
+  // 样样相同的两行，只等一笔：填哪一行、两行都填，都不去抵 T2 的。
+  const twin = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800], ['T2', 'HSBC-SG', 500, 3900]], [['P', 'M1', 7800], ['Q', 'M1', 7800]]));
+  const still = lackingOf(twin.run);
+  assert.deepEqual(still.map((line) => line.replace(/\|.+\|/, '|')), ['T2|3900']);
+  for (const table of [{ P: 'FX-HSBC' }, { Q: 'FX-HSBC' }, { P: 'FX-HSBC', Q: 'FX-HSBC' }]) assert.deepEqual(await by(twin, table), still, Object.keys(table).join());
+});
+
+test('几张单共用多对1 的 Reference、金额对不上：填的是哪张单的换汇渠道，金额相等的那一行就先算它的；付款不在的单排在后面', async (t) => {
+  // T1（FX-SCB）、T2（FX-HSBC，付款不在）的收款都是 G、各 7800，G 上来了 7800 两行和多出来的 1800 一行，合计不等。
+  const made = await setup(t, { ...sharing([['T1', 'SCB-GB', 1000, 7800], ['T2', 'HSBC-SG', 1000, 7800]], [['P', 'G', 7800], ['Q', 'G', 7800], ['W', 'G', 1800]], { absent: ['T2'] }),
+    repair: [...['T1', 'T2'].map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })), ...['T1', 'T2'].map((no) => repairRow({ no, side: 'in', ref: 'G', type: '多对1' }))] });
+  assert.deepEqual([finalOf(made.run).P[0], lackingOf(made.run)], ['pending', []]);
+  for (const [here, there] of [['P', 'Q'], ['Q', 'P']]) {
+    const off = { biz: there, type: 'HX-in', fx: '' };
+    assert.deepEqual(lackingOf(await made.adjust([off, fillWith('FX-SCB')(here)])), [], here);
+  }
+});
+
+test('用 Reference 对上的与没有 Reference 的两笔都被否掉：主对账Id 的那一行先抵没有 Reference 的', async (t) => {
+  // T1 只有主对账Id，来了样样相同的 P、Q；T2 用自己的 G9 对上 B。否掉 B 和 P、Q 里的一行，填好另一行。
+  const made = await setup(t, sharing([['T2', 'HSBC-SG', 1001, 7800, [['G9', 7800]]], ['T1', 'HSBC-SG', 1000, 7800]], [['B', 'G9', 7800], ['P', 'M1', 7800], ['Q', 'M1', 7800]]));
+  assert.deepEqual([finalOf(made.run).B[0], finalOf(made.run).P[0], lackingOf(made.run)], ['changed', 'pending', []]);
+  for (const [here, there] of [['P', 'Q'], ['Q', 'P']]) {
+    const off = (biz) => ({ biz, type: 'HX-in', fx: '' });
+    assert.deepEqual(lackingOf(await made.adjust([off('B'), off(there), fillWith('FX-HSBC')(here)])), ['T2|rejected|7800'], here);
+  }
+});
+
+test('收款在别的渠道里找到、来了样样相同的两行：否掉一行、填好另一行的不缺；都否掉才重新算缺', async (t) => {
+  // T1 该在 UBS-LU 收，两行 7800 都在 SCB-GB（我的渠道），分不清是哪一行。
+  const made = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800]], [], { buyer: null, bank: [bankRow({ biz: 'OUT', type: 'FundTransfer-out', debit: 1000, recon: 'RO-T1' }),
+    ...['P', 'Q'].map((biz) => bankRow({ biz, type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...place('SCB-GB') }))] }));
+  assert.deepEqual([finalOf(made.run).P[0], finalOf(made.run).Q[0], lackingOf(made.run)], ['pending', 'pending', []]);
+  const off = (biz) => ({ biz, type: 'HX-in', fx: '' });
+  for (const [here, there] of [['P', 'Q'], ['Q', 'P']]) assert.deepEqual(lackingOf(await made.adjust([off(there), fillWith('FX-HSBC')(here)])), [], here);
+  assert.deepEqual(lackingOf(await made.adjust([off('P'), off('Q')])), ['T1|rejected|7800']);
 });
 
 test('几张单共用主对账Id 只到一行：人工填的是另一张单的换汇渠道，就算到那一张，原来算的这一张重新算缺', async (t) => {
@@ -386,16 +550,53 @@ test('几张单共用主对账Id 只到一行：人工填的是另一张单的�
   assert.deepEqual([finalOf(run).IN[0], lackingOf(run)], ['pending', ['T2|row-absent|7800']]);
   const by = async (fx) => lackingOf(await adjust([fillWith(fx)('IN')]));
   assert.deepEqual([await by('FX-HSBC'), await by('FX-SCB'), await by('FX-UBS')], [['T2|row-absent|7800'], ['T2|row-absent|7800|已抵', 'T1|rejected|7800'], ['T2|row-absent|7800']]);
+  // 批次里登记的归属跟着换到 T2；没有换的，自动结果里算在哪几张上就还是哪几张。
+  const owner = async (fx) => claimsOf(await adjust([fillWith(fx)('IN')]), 'IN');
+  assert.deepEqual([await owner('FX-SCB'), await owner('FX-HSBC')], [['T2|1'], ['T1|1', 'T2|1']]);
+  // 再回导一次、填回 T1 的：不留上一次换过去的归属。
+  const moved = await adjust([fillWith('FX-SCB')('IN')]);
+  assert.deepEqual(await claimsOf(await adjust([fillWith('FX-HSBC')('IN')], {}, moved), 'IN'), ['T1|1', 'T2|1']);
   // 两张单的付款渠道相同：填的就是 T1 的，仍算 T1 的，缺的还是 T2。
   const same = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: nos.map((no) => transferRow({ no, main: 'M1' })), repair: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
     bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), bankRow({ biz: 'IN', type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...UBS })] });
-  assert.deepEqual(lackingOf(await same.adjust([fillWith('FX-HSBC')('IN')])), ['T2|row-absent|7800']);
+  const kept = await same.adjust([fillWith('FX-HSBC')('IN')]);
+  assert.deepEqual([lackingOf(kept), await claimsOf(kept, 'IN')], [['T2|row-absent|7800'], ['T1|1', 'T2|1']]);
   // 原来就填着别的换汇渠道、人工定为保持原值的：仍算 T1 的，不会算到 T2 去。
   const had = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: nos.map((no) => transferRow({ no, main: 'M1' })), repair: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
     bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), bankRow({ biz: 'IN', type: 'Fundtransfer-in&FX', credit: 7800, currency: 'HKD', recon: 'M1', fx: 'FX-UBS', ...UBS })] });
   assert.deepEqual([finalOf(had.run).IN[0], lackingOf(await had.adjust([keep('IN')]))], ['pending', ['T2|row-absent|7800']]);
   // 待确认而保持原值、原值没有填好的：T1、T2 都缺。
   assert.deepEqual(lackingOf(await adjust([keep('IN')])), ['T2|row-absent|7800', 'T1|rejected|7800']);
+});
+
+test('一行换到别的单上：抵掉哪几张就登记到哪几张；那张另有流水抵了的，登记到换汇渠道对得上的那张', async (t) => {
+  // A 是主对账Id 上的 7800，自动算给 T1（FX-HSBC）；人工填 FX-SCB。T2 收 7800、T3 收 7900，付款渠道都是 SCB-GB：只抵 T2。
+  const some = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800], ['T2', 'SCB-GB', 1001, 7800], ['T3', 'SCB-GB', 1002, 7900]], [['A', 'M1', 7800]]));
+  const moved = await some.adjust(both({ A: 'FX-SCB' }));
+  assert.deepEqual([lackingOf(moved).map((line) => line.replace(/\|[a-z-]+\|/, '|')), await claimsOf(moved, 'A')], [['T2|7800|已抵', 'T3|7900', 'T1|7800'], ['T2|1']]);
+  // T2 的付款不在，修复记录没有修复成功；R2 上另有一行正好是它的，也填好了：A 仍登记到 T2。
+  const other = await setup(t, { ...sharing([['T1', 'HSBC-SG', 1000, 7800], ['T2', 'SCB-GB', 1001, 7800]], [['A', 'M1', 7800], ['C', 'R2', 7800]], { absent: ['T2'] }),
+    repair: [repairRow({ no: 'T1', side: 'out', ref: 'RO-T1' }), repairRow({ no: 'T2', side: 'in', ref: 'R2', result: '修复失败' })] });
+  const both2 = await other.adjust(both({ A: 'FX-SCB', C: 'FX-SCB' }));
+  assert.deepEqual([lackingOf(other.run), lackingOf(both2), await claimsOf(both2, 'A')], [[], ['T1|rejected|7800'], ['T2|1']]);
+});
+
+test('付款不在、收款到了的单不再占别的行；没否掉的一行只顶一笔，顶上的照样算到了；付款改成普通调拨入的不算收款', async (t) => {
+  // T1 的付款不在，收款 A 到了；B 差一点，填了 T1 的换汇渠道：T1 不缺，抵 T2。
+  const here = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800], ['T2', 'SCB-GB', 1001, 7900]], [['A', 'M1', 7800], ['B', 'M1', 7850]], { absent: ['T1'] }));
+  assert.deepEqual(lackingOf(await here.adjust(both({ B: 'FX-HSBC' }))), ['T2|mismatch|7900|已抵']);
+  // T1、T2 用同一个 Reference，到了 A、B 两行。否掉 B、照原样又填了一遍 A：A 只够一张；X 与 A 相同，是重复到账，不抵 T2 的 4800。
+  const off = (biz) => ({ biz, type: 'HX-in', fx: '' });
+  for (const [first, second, extra] of [[3900, 3900, []], [3000, 4800, [['X', 'M1', 3000]]]]) {
+    const group = await setup(t, sharing([['T1', 'HSBC-SG', 1000, first, [['G', first]]], ['T2', 'HSBC-SG', 1001, second, [['G', second]]]], [['A', 'G', first], ['B', 'G', second], ...extra]));
+    assert.deepEqual([finalOf(group.run).A[0], lackingOf(group.run)], ['changed', []]);
+    assert.deepEqual(lackingOf(await group.adjust([off('B'), ...both(Object.fromEntries(['A', ...extra.map(([biz]) => biz)].map((biz) => [biz, 'FX-HSBC'])))])), [`T2|rejected|${second}`], String(first));
+  }
+  // D 是记在 Debit 的付款，单号、渠道、币种、金额都与收款相同：否掉收款 A、把 D 改成普通调拨入，这一笔仍缺。
+  const debit = await setup(t, sharing([['T1', 'HSBC-SG', 1000, 7800]], [], { buyer: null, transfer: [transferRow({ no: 'T1', main: 'M1', recv: 'SCB-GB' })], bank: [bankRow({ biz: 'OUT', type: 'FundTransfer-out', debit: 1000, recon: 'RO-T1' }),
+    bankRow({ biz: 'A', type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...place('SCB-GB') }), bankRow({ biz: 'D', type: 'FundTransfer-out', debit: 7800, currency: 'HKD', recon: 'M1', ...place('SCB-GB') })] }));
+  assert.deepEqual([finalOf(debit.run).A[0], finalOf(debit.run).D[0]], ['changed', 'pending']);
+  assert.deepEqual(lackingOf(await debit.adjust([off('A'), { biz: 'D', type: 'FundTransfer-in', fx: '' }])), ['T1|rejected|7800']);
 });
 
 test('几张单合成一行收款、发起方不都是我：标为由发起方回填，由我发起的那张重新算缺', async (t) => {
@@ -419,6 +620,8 @@ test('对上别人发起的单的收款：照它的发起方填，不能抵我�
     assert.deepEqual([finalOf(run).X, lackingOf(run)], [['initiator', 'Fundtransfer-in&FX', 'FX-UBS', 0], ['T1|row-absent|950']], main);
     const by = async (fx) => lackingOf(await adjust([fillWith(fx)('X')]));
     assert.deepEqual([await by('FX-UBS'), await by('FX-SCB')], [['T1|row-absent|950'], ['T1|row-absent|950|已抵']], main);
+    const owner = async (fx) => claimsOf(await adjust([fillWith(fx)('X')]), 'X');
+    assert.deepEqual([await owner('FX-UBS'), await owner('FX-SCB')], [['T9|1'], ['T1|1']], main);
   }
 });
 

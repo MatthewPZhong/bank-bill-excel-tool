@@ -160,4 +160,61 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
   return { bank, buyer, transfer, repair, ...tables, accounts, prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
 }
 
-module.exports = { randomizer, randomTables };
+// 密集的一组：两三张单共用一个主对账Id，金额只有几种，收（或付）款渠道只有两个，流水的单号在主对账Id 与各 Reference 里随便挑。一行流水像是好几笔的、几笔合成
+// 一行的、对上一部分的、多出来一行的，都比上面的造法多得多。
+function denseTables(seed, { clusters = 12 } = {}) {
+  const { chance, pick, int } = randomizer(seed);
+  const transfer = [];
+  const repair = [];
+  const flows = [];
+  const prior = [[], []];
+  const SPLITS = { 7800: [[3000, 4800], [3000, 4800], [3900, 3900], [3000, 3000, 1800]], 4800: [[3000, 1800]], 3000: [[1800, 1200]] };
+  const flow = (side, at, currency, amount, recon, more = {}) => {
+    const [channel, region] = at.split('-');
+    const plain = side === 'out' ? 'FundTransfer-out' : 'FundTransfer-in';
+    const fee = chance(0.1) ? 5 : null;
+    const row = { biz: `F${seed}-${flows.length}`, channel, region, type: chance(0.1) ? 'Inbound' : chance(0.2) ? OPPOSITE[plain] : plain, currency, recon, fee, fx: chance(0.08) ? pick(['FX-A', 'FX-B']) : null,
+      [side === 'out' ? 'debit' : 'credit']: fee ? amount - fee : amount, ...more };
+    flows.push({ row, buyer: side === 'in' && chance(0.25) });
+    if (chance(0.03)) pick(prior).push({ bizId: row.biz, orderNo: `T${int(clusters)}-0` });
+  };
+  for (let cluster = 0; cluster < clusters; cluster += 1) {
+    const main = `M${cluster}`;
+    const tight = chance(0.2) ? 'out' : 'in'; // 密集的那一边；另一边各用各的 Reference，多半对得上
+    const places = tight === 'out' ? ['HSBC-SG', pick(['HSBC-SG', 'SCB-GB'])] : [pick(['UBS-LU', 'DB-US']), pick(['UBS-LU', 'DB-US', 'SCB-GB', 'HSBC-SG'])];
+    const numbers = [main, main, main];
+    const count = pick([1, 2, 2, 2, 3]);
+    for (let index = 0; index < count; index += 1) {
+      const no = `T${cluster}-${index}`;
+      const amount = pick([3000, 4800, 7800, 7800, 7800]);
+      const [near, far] = [pick(places), tight === 'out' ? pick(['UBS-LU', 'SCB-GB']) : pick(['HSBC-SG', 'HSBC-SG', 'SCB-GB', 'UBS-LU'])];
+      const order = { no, main: chance(0.93) ? main : '', ...(tight === 'out' ? { pay: near, recv: far, out: ['USD', amount], into: ['HKD', 1000 + index] } : { pay: far, recv: near, out: ['USD', 1000 + index], into: ['HKD', amount] }) };
+      if (chance(0.04)) order[tight === 'in' ? '收款账户名' : '付款账户名'] = '主体';
+      if (chance(0.03)) order[pick(['付款币种', '收款币种'])] = null;
+      if (chance(0.1)) order.into = ['USD', order.into[1]]; // 不换汇的单也在一起找
+      transfer.push(transferRow(order));
+      if (chance(0.04)) transfer.push(transferRow({ ...order, 手续费: '9' }));
+      const other = tight === 'in' ? 'out' : 'in';
+      const [otherAt, [otherCurrency, otherAmount]] = other === 'out' ? [order.pay, order.out] : [order.recv, order.into];
+      repair.push(repairRow({ no, side: other, ref: `P${no}`, type: '1对1', currency: otherCurrency, amount: otherAmount }));
+      if (chance(0.88)) flow(other, otherAt, otherCurrency, otherAmount, chance(0.9) ? `P${no}` : main);
+      const currency = tight === 'in' ? order.into[0] : order.out[0];
+      const kind = pick(['split', 'split', 'split', 'one', 'one', 'merge', 'none', 'none', chance(0.3) ? 'net' : 'one']);
+      const parts = kind === 'split' ? pick(SPLITS[amount]) : [amount];
+      const sameRef = chance(0.3);
+      const refs = parts.map((_value, part) => (kind === 'merge' ? `G${cluster}` : kind === 'net' ? `N${cluster}` : `R${no}${kind === 'split' && !sameRef ? `-${part}` : ''}`));
+      if (kind !== 'none') parts.forEach((value, part) => repair.push(repairRow({ no, side: tight, ref: refs[part], type: { split: '1对多', one: '1对1', merge: '多对1', net: '多对1（轧差合并）' }[kind], currency, amount: value, origin: `O${no}` })));
+      if (kind !== 'none') numbers.push(...refs);
+      const numberOf = (part) => (kind === 'none' || chance(0.35) ? main : refs[part]);
+      if (parts.length > 1 && chance(0.3)) flow(tight, chance(0.9) ? near : pick(places), currency, amount, numberOf(0));
+      else parts.forEach((value, part) => { if (chance(0.72)) flow(tight, chance(0.9) ? near : pick(places), currency, value, numberOf(part)); });
+    }
+    for (let extra = pick([0, 0, 1, 2]); extra > 0; extra -= 1) flow(tight, pick(places), pick(['HKD', 'HKD', 'HKD', 'USD']), pick([3000, 4800, 7800, 7800, 3900, 1800]), pick(numbers));
+  }
+  const bank = flows.filter((item) => !item.buyer).map((item) => bankRow(item.row));
+  const buyer = flows.filter((item) => item.buyer || chance(0.1)).map((item) => bankRow(item.row));
+  const config = { skipCheck: chance(0.4) ? { enabled: true, types: ['Inbound', 'Inbound&FX'] } : { enabled: false, types: [] }, customRules: [] };
+  return { bank, buyer, transfer, repair, inbound: [], outbound: [], payout: [], accounts: [], prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
+}
+
+module.exports = { randomizer, randomTables, denseTables };

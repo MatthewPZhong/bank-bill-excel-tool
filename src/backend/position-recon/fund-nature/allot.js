@@ -33,20 +33,29 @@ function pairUp(needs, rowsOf) {
   return rowOf;
 }
 
-// 分四遍，后一遍不用前面用过的行：1 金额正好相等的，一行算一笔；2 单号就是这一笔的 Reference 的，几笔可以合用一行（多对1 是几张单合成一行）；3 只差金额的（渠道、
-// 币种相同），一行算一笔；4 其余单号对得上的，一行算一笔。
-// needs：要配的各笔，排在前面的优先；rowsOf(need)：单号对得上它的流水，同一行在各笔里须是同一个对象。返回 Map(need → 流水)，配不上的不在里面。
-function allotRows(needs, { rowsOf, isExact, isShared, isAlike }) {
-  const used = new Set();
-  const found = new Map();
-  const take = (pairs) => { for (const [need, row] of pairs) { found.set(need, row); used.add(row); } };
-  const left = () => needs.filter((need) => !found.has(need));
-  const freeRows = (fits) => (need) => rowsOf(need).filter((row) => !used.has(row) && fits(row, need));
-  take(pairUp(left(), freeRows(isExact)));
-  take(left().map((need) => [need, freeRows(isShared)(need)[0]]).filter(([, row]) => row));
-  take(pairUp(left(), freeRows(isAlike)));
-  take(pairUp(left(), freeRows(() => true)));
+// 金额正好相等的，一行算一笔；没配上的里，还有几笔合成一行的，一行算这几笔。
+// needs：要配的各笔，排在前面的优先；rowsOf(need)：单号对得上它的流水，同一行在各笔里须是同一个对象；bundlesOf(还没配上的各笔)：哪几笔可能合成一行
+// [{ needs, fits(row) }]。返回 Map(need → 流水)，配不上的不在里面。
+function allotExact(needs, { rowsOf, isExact, bundlesOf = () => [] }) {
+  const found = pairUp(needs, (need) => rowsOf(need).filter((row) => isExact(row, need)));
+  const used = new Set(found.values());
+  const bundles = pairUp(bundlesOf(needs.filter((need) => !found.has(need))), ({ needs: [first], fits }) => rowsOf(first).filter((row) => !used.has(row) && fits(row)));
+  for (const [bundle, row] of bundles) for (const need of bundle.needs) found.set(need, row);
   return found;
 }
 
-module.exports = { allotRows };
+// 分四遍，后一遍不用前面用过的行：1 金额正好相等的（allotExact）；2 单号就是这一笔的 Reference 的，几笔可以合用一行（多对1 是几张单合成一行）；3 只差金额的（渠道、
+// 币种相同），一行算一笔；4 其余单号对得上的（isOther），一行算一笔。参数与返回同 allotExact。
+function allotRows(needs, { rowsOf, isExact, isShared, isAlike, isOther = () => true, bundlesOf }) {
+  const found = allotExact(needs, { rowsOf, isExact, bundlesOf });
+  const used = new Set(found.values());
+  const take = (pairs) => { for (const [need, row] of pairs) { found.set(need, row); used.add(row); } };
+  const left = () => needs.filter((need) => !found.has(need));
+  const freeRows = (fits) => (need) => rowsOf(need).filter((row) => !used.has(row) && fits(row, need));
+  take(left().map((need) => [need, freeRows(isShared)(need)[0]]).filter(([, row]) => row));
+  take(pairUp(left(), freeRows(isAlike)));
+  take(pairUp(left(), freeRows(isOther)));
+  return found;
+}
+
+module.exports = { allotExact, allotRows };

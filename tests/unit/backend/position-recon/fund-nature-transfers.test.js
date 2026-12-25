@@ -43,6 +43,8 @@ const out = (biz, recon, debit = 1000, extra = {}) => bankRow({ biz, recon, debi
 const into = (biz, recon, credit = 7800, extra = {}) => bankRow({ biz, recon, credit, channel: 'UBS', region: 'LU', currency: 'HKD', type: 'FundTransfer-in', ...extra });
 const FX = (fxChannel = 'FX-HSBC') => [true, 'fx', '', fxChannel];
 const oneToOne = [repairRow({ no: 'T1', side: 'out', ref: 'RO' }), repairRow({ no: 'T1', side: 'in', ref: 'RI' })];
+const splitIn = (no, parts) => parts.map(([ref, amount]) => repairRow({ no, side: 'in', ref, type: '1对多', amount }));
+const amountsLeft = (result) => result.missing.map((item) => [item.orderNo, item.status, item.amount]);
 
 test('账户名取第 1 与第 2 个“-”之间的部分；取不出为空', () => {
   assert.equal(T.regionOfAccountName('主体-SG-HSBC-1001-USD'), 'SG');
@@ -419,6 +421,39 @@ test('人工填好一行只抵一笔缺的收款：1对多、共用主对账Id�
   assert.deepEqual([returned.missing[0].status, leftAfter(returned, ['R'], [back])], ['channel-absent', [['T1', '7800']]]);
 });
 
+test('填好的流水抵哪一笔：换汇渠道、金额、几笔合成一行、重复到账，与没否掉的流水先抵自己那一组', () => {
+  // gap：缺的或到了的一笔收款；row：填好的一行。单号默认是主对账Id，渠道、币种默认相同。
+  const gap = (orderNo, amount, rule = {}) => ({ orderNo, amount: String(amount), rule: { references: [], mainIds: ['M1'], channels: ['UBS'], currency: 'HKD', fxChannel: 'FX-HSBC', merged: false, own: false, asked: true, ...rule } });
+  const row = (bizId, amount, extra = {}) => ({ bizId, reconId: 'M1', channelKey: 'UBS', currency: 'HKD', currencyFits: true, amount: String(amount), amountWithFee: null, fxChannel: 'FX-HSBC', ...extra });
+  const show = (found) => Object.fromEntries([...found].map(([{ orderNo, amount }, { bizId }]) => [`${orderNo} ${amount}`, bizId]));
+  const filled = (...args) => show(T.allotFilled(...args));
+  // 同等时先给要问缺不缺的，再给没有自己流水的。
+  assert.deepEqual(filled([gap('T1', 7800, { asked: false }), gap('T2', 7800, { own: true })], [row('X', 7800)]), { 'T2 7800': 'X' });
+  assert.deepEqual(filled([gap('T1', 7800, { own: true }), gap('T2', 7800)], [row('X', 7800)]), { 'T2 7800': 'X' });
+  // 付款渠道的换汇渠道定不下来的，填哪个都算；多对1 合用一行的不看这一条，也不因为金额正好等于其中一张就只抵那一张。
+  assert.deepEqual(filled([gap('T1', 7800, { fxChannel: 'FX-SCB' }), gap('T2', 7800, { fxChannel: '' })], [row('X', 7800)]), { 'T2 7800': 'X' });
+  const merged = { references: ['G'], merged: true };
+  assert.deepEqual(filled([gap('T1', 1000, merged), gap('T2', 2000, { ...merged, fxChannel: 'FX-SCB' })], [row('X', 2000, { reconId: 'G' })]), { 'T1 1000': 'X', 'T2 2000': 'X' });
+  // 1对多 几笔合成一行：单号要对得上其中每一笔；已经单独抵掉的那一笔不算进合计。
+  const parts = [gap('T1', 3000, { references: ['R8'] }), gap('T1', 4800, { references: ['R9'] })];
+  assert.deepEqual([filled(parts, [row('X', 7800)]), filled(parts, [row('X', 7800, { reconId: 'R8' })])], [{ 'T1 3000': 'X', 'T1 4800': 'X' }, { 'T1 3000': 'X' }]);
+  assert.deepEqual(filled([gap('T1', 1000, { references: ['R7'] }), ...parts], [row('X', 7800), row('Y', 1000, { reconId: 'R7' })]), { 'T1 1000': 'Y', 'T1 3000': 'X', 'T1 4800': 'X' });
+  // 正好等于已经到了的那一笔，是重复到账，不抵金额不同的，多对1 合用的也一样；渠道、币种不同，或填的是缺着的那张单的换汇渠道的，不是重复。
+  const lack = [gap('T1', 7900)];
+  const T1 = { 'T1 7900': 'X' };
+  assert.deepEqual([filled(lack, [row('X', 7800)], [gap('T2', 7800)]), filled(lack, [row('X', 7800)], [gap('T2', 7700)])], [{}, T1]);
+  assert.deepEqual(filled([gap('T1', 1000, merged)], [row('X', 3000, { reconId: 'G' })], [gap('T2', 3000, merged)]), {});
+  assert.deepEqual(filled([gap('T1', 7900, { channels: ['DB'] })], [row('X', 7800, { channelKey: 'DB' })], [gap('T2', 7800)]), T1);
+  assert.deepEqual(filled(lack, [row('X', 7800, { currency: 'JPY', currencyFits: false })], [gap('T2', 7800)]), T1);
+  assert.deepEqual(filled(lack, [row('X', 7800)], [gap('T2', 7800, { fxChannel: 'FX-SCB' })]), T1);
+  // 没否掉的：同一组的、没有算到收款上的才行；照原样又填了一遍的先抵自己，填成别的换汇渠道的不算。
+  const kept = (...rows) => show(T.allotKept([{ unit: 1, ...gap('T1', 7800) }], rows));
+  const K = { 'T1 7800': 'X' };
+  assert.deepEqual([1, 0, 2].map((unit) => kept(row('X', 7800, { unit }))), [K, K, {}]);
+  assert.deepEqual(kept(row('Y', 7800, { unit: 0 }), row('X', 7800, { unit: 1, isFilled: true })), K);
+  assert.deepEqual(kept(row('X', 7800, { unit: 1, isFilled: true, fxChannel: 'FX-UBS' })), {});
+});
+
 test('只对出账找到、入账用主对账Id 在补导的里找到', () => {
   const result = match({ transfers: [transferRow({ no: 'T1', main: 'M1' })], repairs: [oneToOne[0]], bank: [out('A', 'RO')], buyers: [into('B', 'M1')] });
   assert.deepEqual(result.brief('B'), FX());
@@ -493,6 +528,12 @@ test('主对账Id 对上不止一行、分不清的，不再算给收在别处�
   const paid = [repairRow({ no: 'T1', side: 'out', ref: 'RO1' }), repairRow({ no: 'T2', side: 'out', ref: 'RO2' })];
   const result = match({ transfers: [order('T1'), order('T2', { recv: 'SCB-GB' })], repairs: paid, bank: [out('A', 'RO1'), out('B', 'RO2'), into('X', 'M1'), into('Y', 'M1')] });
   assert.deepEqual([result.of('X').matched, result.of('Y').matched, result.claims], [false, false, ['A|T1|2', 'B|T2|2']]);
+  // 付款分不清是哪一行的，不说成收款。
+  const paying = match({ transfers: [order('T1')], bank: [out('P', 'M1'), out('Q', 'M1')] });
+  assert.deepEqual([paying.of('P').reason, paying.of('P').owed], ['main-id-multiple', null]);
+  // P 加不加手续费各等于一张单的金额，Q 只等于 T2 的：举对上两行的 T2，不举只对上 P 的 T1。
+  const fee = match({ transfers: [order('T1'), order('T2', { into: ['HKD', 7805] })], repairs: paid, bank: [out('A', 'RO1'), out('B', 'RO2')], buyers: [into('P', 'M1', 7800, { fee: 5 }), into('Q', 'M1', 7805)] });
+  assert.match(fee.of('P').basis, /调拨单 T2 的主对账Id M1 对上 2 行方向、币种、金额都相同的流水/);
 });
 
 test('有一行手续费不能用：整组只比原金额，不能有的加、有的不加', () => {
@@ -613,19 +654,18 @@ test('买入方检查：付款不在本次对账单里的不查；用主对账Id
   // T2 的付款不在本次对账单里，共用的那一行仍可能是它的；T1 自己的收款差 10，照样要核对。
   const shared = match({ transfers: [...plain, transferRow({ no: 'T2', main: 'M1' })], repairs: oneToOne, bank: [out('A', 'RO'), into('IN1', 'M1'), into('IN2', 'RI', 7790)] });
   assert.deepEqual(missingOf(shared), [['T1', 'mismatch', 'UBS-LU', '7800']]);
-  // 到了的收款：由我发起、付款在的才记；整笔用主对账Id 对上的 1对多，写成各笔拆分。
-  const arrivedOf = (result) => result.arrived.map(({ flows, receipts }) => [flows.map((flow) => flow.bizId).join(), receipts.map((item) => `${item.orderNo} ${item.amount}`)]);
+  // 到了的收款：由我发起的才记，付款不在的不问缺不缺、只占着那一行；1对多 整笔用主对账Id 对上的、几笔用同一个 Reference 的，都写成各笔拆分。
+  const arrivedOf = (result) => result.arrived.map(({ flows, receipts }) => [flows.map((flow) => flow.bizId).join(), receipts.map((item) => `${item.orderNo} ${item.amount}${item.rule.asked ? '' : ' 不问'}`)]);
   assert.deepEqual([arrivedOf(whole), arrivedOf(rest)], [[['B', ['T1 3000', 'T1 4800']]], [['B', ['T1 3000']], ['C', ['T1 4800']]]]);
-  for (const recon of ['RI', 'M1']) assert.deepEqual(arrivedOf(match({ transfers: plain, repairs: oneToOne, buyers: [into('B', recon)] })), [['B', []]], `${recon} 付款不在`);
+  const joined = splitIn('T1', [['R9', 3000], ['R9', 4800]]);
+  assert.deepEqual(arrivedOf(match({ transfers: plain, repairs: [oneToOne[0], ...joined], bank: [out('A', 'RO')], buyers: [into('B', 'R9', 3000), into('C', 'R9', 4800)] })), [['B,C', ['T1 3000', 'T1 4800']]]);
+  for (const recon of ['RI', 'M1']) assert.deepEqual(arrivedOf(match({ transfers: plain, repairs: oneToOne, buyers: [into('B', recon)] })), [['B', ['T1 7800 不问']]], `${recon} 付款不在`);
   const theirs = match({ transfers: [transferRow({ no: 'T1', pay: 'UBS-LU', recv: 'SCB-GB' })], repairs: oneToOne, bank: [out('A', 'RO', 1000, { channel: 'UBS', region: 'LU' }), into('B', 'RI', 7800, { channel: 'SCB', region: 'GB' })] });
   assert.deepEqual([theirs.of('B').kind, arrivedOf(theirs)], ['initiator', [['B', []]]]);
   // 设为不校验、单号相同，但渠道、币种都是付款的（付款退回）：不是这一笔。
   const back = into('S', 'M1', 1000, { channel: 'HSBC', region: 'SG', currency: 'USD', type: 'Inbound' });
   assert.deepEqual(missingOf(match({ transfers: plain, repairs: oneToOne, bank: [out('A', 'RO'), back], skip: ['S'] })), [['T1', 'channel-absent', 'UBS-LU', '7800']]);
 });
-
-const splitIn = (no, parts) => parts.map(([ref, amount]) => repairRow({ no, side: 'in', ref, type: '1对多', amount }));
-const amountsLeft = (result) => result.missing.map((item) => [item.orderNo, item.status, item.amount]);
 
 test('几张单共用主对账Id，没分到那一行的是 1对多：按各笔拆分列；填好其中一笔只抵那一笔', () => {
   const transfers = ['T1', 'T2'].map((no) => transferRow({ no, main: 'M1' }));
@@ -821,6 +861,10 @@ test('重复到账：靠手续费对上的，与拆分金额、加手续费前�
     assert.deepEqual([result.brief('B'), result.of('X').reason, result.of('X').mine], [FX(), 'already-matched', true], String(amount));
     assert.match(result.of('X').basis, /已经对上流水 B，这一行多出来，请核对是否重复/);
   }
+  // 依据写已经对上的那几笔的合计，不写整笔。
+  assert.match(run(3000).of('X').basis, /调拨单 T1 的收款 3000 HKD 已经对上流水 B，/);
+  const all = match({ transfers: [transferRow({ no: 'T1', main: 'M1' })], repairs: [oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]])], bank: [out('A', 'RO')], buyers: [into('B', 'R8', 3000), into('C', 'R9', 4800), into('X', 'M1', 7800)] });
+  assert.match(all.of('X').basis, /调拨单 T1 的收款 7800 HKD 已经对上流水 B、C，/);
   // 与哪一笔都不同的：不是重复，是还差的那一笔（4800）没有对上。
   assert.deepEqual([run(2900).of('X').reason, amountsLeft(run(2900))], ['transfer-mismatch', [['T1', 'mismatch', '4800']]]);
   // 两笔拆分用同一个 Reference：各笔的金额、合计都算；一笔分成几行到的，每一行（加手续费前后）也算。
@@ -914,6 +958,28 @@ test('单号、渠道、方向、币种、金额都相同的流水比等着的�
   assert.deepEqual(hints({ repairs: splitIn('T1', [['RI', 3000], ['RI', 3000], ['RI', 1800]]), rows: [[3000], [3000], [3000]] }), ['', '', '']);
   // Reference 就是主对账Id 的 1对多：等的可能是那一笔，也可能是整笔。
   assert.deepEqual(hints({ main: 'M1', repairs: splitIn('T1', [['M1', 3000], ['R9', 4800]]), rows: [same, same] }), ['', '']);
+  // 1对多 一笔都没对上、各笔写主对账Id 到账的：等着几笔同样金额的，就只有几行不算多。
+  const halves = splitIn('T1', [['R8', 3900], ['R9', 3900]]);
+  assert.deepEqual([2, 3].map((count) => hints({ main: 'M1', repairs: halves, rows: Array(count).fill([3900]) })), [['FX-HSBC', 'FX-HSBC'], ['', '', '']]);
+  assert.deepEqual(hints({ main: 'M1', repairs: splitIn('T1', [['R8', 3000], ['R9', 4800]]), rows: [[3000], [3000], [4800]] }), ['', '', 'FX-HSBC']);
+  // 两笔金额相同，其中一笔的 Reference 就是主对账Id：来两行，两笔各一行；单号只是其中一笔的 Reference 的，只等那一笔。
+  assert.deepEqual(hints({ main: 'M1', repairs: splitIn('T1', [['M1', 3900], ['R9', 3900]]), rows: [[3900], [3900]] }), ['FX-HSBC', 'FX-HSBC']);
+  assert.deepEqual(hints({ main: 'M1', repairs: halves, rows: [[3900, { recon: 'R8' }], [3900, { recon: 'R8' }]] }), ['', '']);
+  // 同样的流水分在 Reference 和主对账Id 上的，合起来数。
+  const by = (recon) => [7800, { recon }];
+  assert.deepEqual(hints({ nos: ['T1', 'T2'], main: 'M1', repairs: [single('T1'), single('T2')], rows: [by('RI'), by('M1')] }), ['FX-HSBC', 'matched']);
+  assert.deepEqual(hints({ nos: ['T1', 'T2'], main: 'M1', repairs: [single('T1'), single('T2')], rows: [by('RI'), by('M1'), by('M1')] }), ['', '', '']);
+  // 同一订单号有两份内容，只等一笔，Reference、主对账Id 各来一行。
+  const twice = match({ transfers: ['1', '2'].map((account) => transferRow({ no: 'T1', main: 'M1', 收款账号: account })), repairs: oneToOne, bank: [out('A', 'RO')], buyers: [into('X', 'RI'), into('Y', 'M1')] });
+  assert.deepEqual(['X', 'Y'].map((biz) => [twice.of(biz).reason, twice.of(biz).owed.fxChannel]), Array(2).fill(['order-problem', '']));
+  // 别的单也在等的单号上，那一行可能是别人的，不算进来：RI 上是 T1 的，M1 上的那一行是 T9（付款渠道不同）的。
+  const apart = match({ transfers: [transferRow({ no: 'T1', main: 'M1' }), transferRow({ no: 'T9', main: 'M1', pay: 'SCB-GB' })], repairs: [oneToOne[0], repairRow({ no: 'T1', side: 'in', ref: 'RI', result: '修复失败' }), repairRow({ no: 'T9', side: 'out', ref: 'RO9' })],
+    bank: [out('A', 'RO'), out('A9', 'RO9', 1000, { channel: 'SCB', region: 'GB' })], buyers: [into('X', 'RI'), into('Y', 'M1', 7790)] });
+  assert.equal(apart.of('X').owed.fxChannel, 'FX-HSBC');
+  // 金额相同、付款渠道也相同的 T2 在等 M1：M1 上的那一行可能是它的，不算进 T1 的。
+  const near = match({ transfers: ['T1', 'T2'].map((no) => transferRow({ no, main: 'M1' })), repairs: [oneToOne[0], repairRow({ no: 'T1', side: 'in', ref: 'RI', result: '修复失败' }), repairRow({ no: 'T2', side: 'out', ref: 'RO2' })],
+    bank: [out('A', 'RO'), out('A2', 'RO2')], buyers: [into('X', 'RI'), into('Y', 'M1')] });
+  assert.equal(near.of('X').owed.fxChannel, 'FX-HSBC');
 });
 
 test('可能是它的单全都由我发起的记下来：不能标成由别人回填；有一张不是、或说不准的不算', () => {
@@ -1021,6 +1087,129 @@ test('1对多 只对上一部分，另一笔写主对账Id 到账：列入待确
   assert.match(paid.of('B').basis, /这张单的付款是 1对多，已经用 Reference 对上一部分，还差 400 USD/);
 });
 
+test('1对多 对上一部分的，还在等的那一行不自动算给别的单：分不出是哪一张的，收款、付款都一样', () => {
+  const transfer = transferRow({ no: 'T1', main: 'M1' });
+  const repairs = [oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]]), repairRow({ no: 'T2', side: 'out', ref: 'RO2', currency: 'EUR', amount: 500 })];
+  // T2 的整笔收款正好是 T1 还差的 4800，渠道、主对账Id 都相同。
+  const run = (extra, rows, paid = {}) => match({ transfers: [transfer, transferRow({ no: 'T2', main: 'M1', out: ['EUR', 500], into: ['HKD', 4800], ...extra })], repairs, bank: [out('A', 'RO'), ...(paid ? [out('A2', 'RO2', 500, { currency: 'EUR', ...paid })] : [])],
+    buyers: [into('B', 'R8', 3000), ...rows.map((biz) => into(biz, 'M1', 4800))] });
+  const scb = { channel: 'SCB', region: 'GB' };
+  // 两张应填的换汇渠道不同，不给建议值；相同的照给。这一行算在 T1 上，缺的是 T2。
+  for (const [extra, paid, hint] of [[{ pay: 'SCB-GB' }, scb, ''], [{}, {}, 'FX-HSBC']]) {
+    const result = run(extra, ['C'], paid);
+    assert.deepEqual([result.brief('B'), result.of('C').reason, result.of('C').owed.fxChannel, result.counted, amountsLeft(result)], [FX(), 'transfer-mismatch', hint, ['C'], [['T2', 'row-absent', '4800']]], hint);
+    assert.match(result.of('C').basis, /单号 M1 是调拨单 T1 的主对账Id。这张单的收款是 1对多，已经用 Reference 对上一部分，还差 4800 HKD，这一行没有自动算上/);
+    // 两行都到了：各算一张的，都待确认，不缺；行数不比等着的多。
+    const full = run(extra, ['C', 'D'], paid);
+    assert.deepEqual([['C', 'D'].map((biz) => [full.of(biz).matched, full.of(biz).kind, full.of(biz).owed.fxChannel]), full.missing], [Array(2).fill([false, 'pending', hint]), []]);
+  }
+  // T2 的付款不在本次对账单里、T2 由别人发起的，同样说不准。
+  for (const [extra, paid] of [[{ pay: 'SCB-GB' }, null], [{ pay: 'DB-US' }, { channel: 'DB', region: 'US' }]]) {
+    const result = run(extra, ['C'], paid);
+    assert.deepEqual([result.of('C').matched, result.of('C').reason, result.of('C').owed.fxChannel, result.missing], [false, 'transfer-mismatch', '', []]);
+  }
+  // T1 的几笔都用 Reference 对上了，不再等：那一行就是 T2 的。
+  const settled = match({ transfers: [transfer, transferRow({ no: 'T2', main: 'M1', out: ['EUR', 500], into: ['HKD', 4800] })], repairs, bank: [out('A', 'RO'), out('A2', 'RO2', 500, { currency: 'EUR' })], buyers: [into('B', 'R8', 3000), into('B9', 'R9', 4800), into('C', 'M1', 4800)] });
+  assert.deepEqual([settled.brief('C'), settled.missing], [FX(), []]);
+  // 付款一侧：T1 换汇，付 400；T2 不换汇，付款是 1对多 600 + 400，只对上 600。单号 M1 的 400 可能是 T2 的，不照 T1 填。
+  const paying = match({ transfers: [transferRow({ no: 'T1', main: 'M1', out: ['USD', 400] }), transferRow({ no: 'T2', main: 'M1', into: ['USD', 1000] })], repairs: [['P8', 600], ['P9', 400]].map(([ref, amount]) => repairRow({ no: 'T2', side: 'out', ref, type: '1对多', amount })),
+    bank: [out('A', 'P8', 600), out('C', 'M1', 400)] });
+  assert.deepEqual([paying.of('C').matched, paying.of('C').reason], [false, 'transfer-mismatch']);
+});
+
+test('不在自己渠道里的，正好是别的单在它自己渠道里的那一行就不去认：到了的不报缺，没到的照报', () => {
+  // T1 的收款在 UBS-LU，1对多 对上一部分；T2 的主对账Id 相同，收款在 SCB-GB，金额正好是 T1 还差的 4800，没有到。
+  const T1 = transferRow({ no: 'T1', main: 'M1' });
+  const paid = repairRow({ no: 'T2', side: 'out', ref: 'RO2', amount: 615 });
+  const T2 = { mine: [transferRow({ no: 'T2', main: 'M1', out: ['USD', 615], recv: 'SCB-GB', into: ['HKD', 4800] }), out('A2', 'RO2', 615)],
+    theirs: [transferRow({ no: 'T2', main: 'M1', pay: 'UBS-LU', out: ['USD', 615], recv: 'SCB-GB', into: ['HKD', 4800] }), out('A2', 'RO2', 615, { channel: 'UBS', region: 'LU' })] };
+  for (const [name, lacking] of [['mine', [['T2', 'channel-absent', '4800']]], ['theirs', []]]) {
+    const [transfer, payment] = T2[name];
+    const rows = [into('B', 'R8', 3000), into('C', 'M1', 4800)];
+    const result = match({ transfers: [T1, transfer], repairs: [oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]]), paid], bank: [out('A', 'RO'), payment], buyers: rows });
+    assert.deepEqual([result.of('C').matched, result.of('C').reason, result.of('C').owed.fxChannel, amountsLeft(result), leftAfter(result, ['C'], rows)], [false, 'transfer-mismatch', 'FX-HSBC', lacking, lacking.map(([no, , amount]) => [no, amount])], name);
+    // 1对1 的重复到账也不被别的渠道的单认走，照样列为重复。
+    const again = match({ transfers: [T1, transferRow({ no: 'T3', main: 'M1', pay: name === 'mine' ? 'HSBC-SG' : 'UBS-LU', recv: 'SCB-GB' })], repairs: oneToOne, bank: [out('A', 'RO')], buyers: [into('X', 'RI'), into('X2', 'M1')] });
+    assert.deepEqual([again.brief('X'), again.of('X2')?.reason], [FX(), 'already-matched'], name);
+    // 别的单就是它自己渠道里没有、只在别处来了一行的，仍照“渠道不一致”列出来。
+    const away = match({ transfers: [T1, transfer], repairs: [...oneToOne, paid], bank: [out('A', 'RO'), payment, into('B', 'RI')], buyers: [into('C', 'M1', 4800, { channel: 'DB', region: 'US' })] });
+    assert.deepEqual([away.of('C').reason, away.missing], ['bank-mismatch', []], name);
+  }
+  // T1、T2 收到 UBS-LU，T3 收到 DB-US，金额相同：到了两行 UBS-LU，不论在哪份对账单里，缺的都只是 T3。
+  const nos = ['T1', 'T2', 'T3'];
+  const go = (bank, buyers) => match({ transfers: nos.map((no) => transferRow({ no, main: 'M1', recv: no === 'T3' ? 'DB-US' : 'UBS-LU' })), repairs: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })), bank: [...nos.map((no) => out(`OUT-${no}`, `RO-${no}`)), ...bank], buyers });
+  const [X, Y] = [into('X', 'M1'), into('Y', 'M1')];
+  for (const [bank, buyers] of [[[X], [Y]], [[X, Y], []], [[], [X, Y]]]) assert.deepEqual(amountsLeft(go(bank, buyers)), [['T3', 'channel-absent', '7800']]);
+  assert.deepEqual(amountsLeft(go([X], [Y, into('Z', 'M1', 7800, { channel: 'DB', region: 'US' })])), []);
+  // 方向或币种不同的，不是那张单的：T1 该在 UBS-LU 收 1000 USD，这一行在 DB-US；T2 是从 DB-US 付 1000 USD，或在 DB-US 收 1000 EUR。
+  for (const other of [{ pay: 'DB-US' }, { pay: 'UBS-LU', recv: 'DB-US', into: ['EUR', 1000] }]) {
+    const apart = match({ transfers: [transferRow({ no: 'T1', main: 'M1', out: ['EUR', 900], into: ['USD', 1000] }), transferRow({ no: 'T2', main: 'M1', ...other })], bank: [into('X', 'M1', 1000, { channel: 'DB', region: 'US', currency: 'USD' })] });
+    assert.deepEqual([apart.brief('X'), apart.claims], [[true, 'pending', 'bank-mismatch', ''], ['X|T1|1']], JSON.stringify(other));
+  }
+});
+
+test('收款在别的渠道里来了样样相同的两行，那个渠道另有别人发起的单也用这个单号：不算缺，两行都由我处理、列入待确认', () => {
+  // T1（我发起）该在 UBS-LU 收 7800，两行都在 DB-US；T9（UBS-LU 发起）在 DB-US 收 3000，共用 M1。
+  const at = { channel: 'DB', region: 'US' };
+  const run = (...rows) => match({ transfers: [transferRow({ no: 'T1', main: 'M1' }), transferRow({ no: 'T9', main: 'M1', pay: 'UBS-LU', recv: 'DB-US', out: ['USD', 385], into: ['HKD', 3000] })], repairs: [oneToOne[0]], bank: [out('A', 'RO'), ...rows] });
+  const two = run(into('P', 'M1', 7800, at), into('Q', 'M1', 7800, at));
+  for (const biz of ['P', 'Q']) {
+    const { reason, mine, byMe, owed, basis } = two.of(biz);
+    assert.deepEqual([reason, mine, byMe, owed], ['main-id-multiple', true, false,
+      { text: '调拨单 T1 的收款由你作为发起方回填；这个单号还对得上不由你回填的调拨单 T9，请先核对是哪一张的', fxChannel: '' }], biz);
+    assert.match(basis, /调拨单 T1 的主对账Id M1 对上 2 行方向、币种、金额都相同的流水，分不出是哪一行/);
+  }
+  assert.deepEqual(two.missing, []);
+  // 别人发起、收在另一处的 T0 也等着同样的金额，排在 T1 前面：照样归我处理。
+  const three = match({ transfers: [transferRow({ no: 'T0', main: 'M1', pay: 'UBS-LU', recv: 'JPM-US' }), transferRow({ no: 'T1', main: 'M1' }), transferRow({ no: 'T9', main: 'M1', pay: 'UBS-LU', recv: 'DB-US', out: ['USD', 385], into: ['HKD', 3000] })],
+    repairs: [oneToOne[0]], bank: [out('A', 'RO'), into('P', 'M1', 7800, at), into('Q', 'M1', 7800, at)] });
+  assert.deepEqual([three.of('P').mine, /^调拨单 T1 的收款由你作为发起方回填/.test(three.of('P').owed?.text)], [true, true]);
+  // 只有一行的，用主对账Id 对上，渠道不符待确认；金额不是 T1 的那一行是 T9 的，不归我。
+  const one = run(into('P', 'M1', 7800, at), into('R', 'M1', 2990, at));
+  assert.deepEqual([one.brief('P'), one.of('P').mine, one.of('R').mine, one.missing], [[true, 'pending', 'bank-mismatch', ''], true, false, []]);
+});
+
+test('没对上的依据：两边都对上的单不说还差；先举还没找到流水的单；只有渠道不同的写出两边的渠道', () => {
+  const transfer = transferRow({ no: 'T1', main: 'M1' });
+  const received = [into('B', 'RI')];
+  // 1对1、1对多 都对上了，又来一行写主对账Id 的零头。
+  for (const [repairs, rows] of [[oneToOne, received], [[oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]])], [into('B', 'R8', 3000), into('C', 'R9', 4800)]]]) {
+    const result = match({ transfers: [transfer], repairs, bank: [out('A', 'RO'), out('FEE', 'M1', 25)], buyers: rows });
+    assert.equal(result.of('FEE').reason, 'transfer-mismatch');
+    assert.match(result.of('FEE').basis, /方向、币种或金额不符：流水是出 25 USD，调拨单 T1 付 1000 USD、收 7800 HKD$/);
+  }
+  // T1 对齐了，T2 差 200：说的是 T2。
+  const T2 = transferRow({ no: 'T2', main: 'M1', out: ['USD', 700], into: ['HKD', 5460] });
+  const parts = [['P8', 500], ['P9', 200]].map(([ref, amount]) => repairRow({ no: 'T2', side: 'out', ref, type: '1对多', amount }));
+  const two = match({ transfers: [transfer, T2], repairs: [...oneToOne, ...parts], bank: [out('A', 'RO'), out('A2', 'P8', 500), out('X', 'M1', 30)], buyers: received });
+  assert.match(two.of('X').basis, /单号 M1 是调拨单 T2 的主对账Id。这张单的付款是 1对多，已经用 Reference 对上一部分，还差 200 USD/);
+  // 还没找到流水的 T2 排在后面，也先举它。
+  const plain = match({ transfers: [transfer, T2], repairs: oneToOne, bank: [out('A', 'RO'), out('X', 'M1', 690)], buyers: received });
+  assert.match(plain.of('X').basis, /流水是出 690 USD，调拨单 T2 付 700 USD、收 5460 HKD$/);
+  // 又来一行在 DB-US 的：方向、币种、金额都相同，差的是渠道；方向不同的不提渠道。
+  const away = { channel: 'DB', region: 'US' };
+  const nos = ['T1', 'T2'];
+  const shared = match({ transfers: nos.map((no) => transferRow({ no, main: 'M1' })), repairs: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })), bank: [...nos.map((no) => out(`OUT-${no}`, `RO-${no}`)), into('X', 'M1')], buyers: [into('Y', 'M1', 7790, away)] });
+  assert.match(shared.of('Y').basis, /流水是入 7790 HKD，调拨单 T1 付 1000 USD、收 7800 HKD；渠道不符：流水的渠道是「DB-US」，调拨单 T1 的清结算收款银行是「UBS-LU」$/);
+  const partly = match({ transfers: [transfer], repairs: [oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]])], bank: [out('A', 'RO')], buyers: [into('B', 'R8', 3000), into('C', 'M1', 4800, away)] });
+  assert.match(partly.of('C').basis, /还差 4800 HKD，这一行没有自动算上；渠道不符：流水的渠道是「DB-US」，调拨单 T1 的清结算收款银行是「UBS-LU」$/);
+  const paid = match({ transfers: [transfer], repairs: oneToOne, bank: [out('A', 'RO'), out('X', 'M1', 900, away)], buyers: received });
+  assert.match(paid.of('X').basis, /；渠道不符：流水的渠道是「DB-US」，调拨单 T1 的清结算付款银行是「HSBC-SG」$/);
+  const euro = match({ transfers: [transfer], repairs: oneToOne, bank: [out('A', 'RO'), out('X', 'M1', 900, { ...away, currency: 'EUR' })], buyers: received });
+  assert.doesNotMatch(euro.of('X').basis, /渠道不符/);
+  // 收款账户名取不出开户地的，没有渠道可写。
+  const unnamed = match({ transfers: [transferRow({ no: 'T1', main: 'M1', 收款账户名: '主体' })], repairs: [oneToOne[0]], bank: [out('A', 'RO')], buyers: [into('X', 'M1', 7790)] });
+  assert.match(unnamed.of('X').basis, /流水是入 7790 HKD，调拨单 T1 付 1000 USD、收 7800 HKD$/);
+  // 两张 1对多 都还差：先说收款就在这个渠道的那张。
+  const T3 = transferRow({ no: 'T3', main: 'M1', out: ['USD', 700], recv: 'DB-US', into: ['HKD', 5460] });
+  const pair = match({ transfers: [transfer, T3], repairs: [oneToOne[0], ...splitIn('T1', [['R8', 3000], ['R9', 4800]]), repairRow({ no: 'T3', side: 'out', ref: 'RO3', amount: 700 }), ...splitIn('T3', [['P8', 960], ['P9', 4500]])],
+    bank: [out('A', 'RO'), out('A3', 'RO3', 700)], buyers: [into('B', 'R8', 3000), into('C', 'P8', 960, away), into('X', 'M1', 4400, away)] });
+  assert.match(pair.of('X').basis, /调拨单 T3 的主对账Id。这张单的收款是 1对多，已经用 Reference 对上一部分，还差 4500 HKD，这一行没有自动算上$/);
+  // 哪一张都不像的，也先举还没找到流水的 T2。
+  const none = match({ transfers: [transfer, T2], repairs: oneToOne, bank: [out('A', 'RO')], buyers: [...received, into('X', 'M1', 5, { ...away, currency: 'JPY' })] });
+  assert.match(none.of('X').basis, /流水是入 5 JPY，调拨单 T2 付 700 USD、收 5460 HKD$/);
+});
+
 test('与已经对上的那一行重复，币种为空或借贷两列都有金额的：说不准的当作相同，列入待确认，不照自己的资金性质填', () => {
   const place = { channel: 'SCB', region: 'GB' };
   for (const recon of ['RI', 'M1']) for (const type of ['Inbound&FX', 'FX-buy', 'Inbound', 'FundTransfer-in']) for (const extra of [{ currency: '' }, { debit: 0.01 }]) {
@@ -1047,6 +1236,31 @@ test('几张单共用主对账Id、收款都到了：1对多 的那张不再拆�
   const own = [into('Y', 'R1', 2990)];
   const apart = match({ transfers, repairs, bank: [...bank, ...skipped], buyers: own, skip: ['S'] });
   assert.deepEqual([amountsLeft(apart), leftAfter(apart, ['Y'], own)], [[['T2', 'mismatch', '3000'], ['T2', 'skipped', '4800']], [['T2', '4800']]]);
+});
+
+test('1对多 整笔写主对账Id 到账、因别的原因待确认的：按整笔看，不拆成各笔报缺；单号只是其中一笔的 Reference 的不算整笔', () => {
+  const split = splitIn('T1', [['R8', 3000], ['R9', 4800]]);
+  const apart = [['T1', 'mismatch', '3000'], ['T1', 'row-absent', '4800']];
+  const twice = ['2026-12-01 10:00:00', '2026-12-02 10:00:00'].map((time) => transferRow({ no: 'T1', main: 'M1', 完成时间: time }));
+  const unnamed = [transferRow({ no: 'T1', main: 'M1', 收款账户名: '主体' })];
+  // 同一订单号两份内容；主对账Id 还被一张付款金额为 0 的单共用；收款账户名取不出开户地、FundType 又不是调拨的。
+  for (const [transfers, extra, reason] of [[twice, {}, 'order-problem'], [[transferRow({ no: 'T1', main: 'M1' }), transferRow({ no: 'T2', main: 'M1', out: ['USD', 0] })], {}, 'order-problem'], [unnamed, { type: 'Inbound' }, 'account-name']]) {
+    const run = (amount, recon = 'M1') => { const rows = [into('X', recon, amount, extra)]; const result = match({ transfers, repairs: [oneToOne[0], ...split], bank: [out('A', 'RO')], buyers: amount ? rows : [] }); return [result, rows]; };
+    const [whole, rows] = run(7800);
+    const own = (result) => amountsLeft(result).filter(([no]) => no === 'T1');
+    assert.deepEqual([whole.of('X').reason, own(whole), leftAfter(whole, ['X'], rows).filter(([no]) => no === 'T1')], [reason, [], []], reason);
+    assert.deepEqual(whole.arrived.map(({ flows, receipts }) => [flows.map(({ bizId }) => bizId), receipts.map(({ amount }) => amount)]), [[['X'], ['3000', '4800']]]);
+    // 差 10 的、写成其中一笔的 Reference 的，说不准别的几笔到没到，按各笔列；一行都没有的也一样。
+    assert.deepEqual([own(run(7790)[0]), own(run(7800, 'R8')[0])], [apart, apart], reason);
+    assert.deepEqual(own(run(0)[0]).map(([, , amount]) => amount), ['3000', '4800'], reason);
+  }
+  // 两张单共用主对账Id，整笔的一行算给了 T1；T2 的一笔 Reference 上来了一行、金额是整笔的：T2 两笔都列。
+  const transfers = ['T1', 'T2'].map((no) => transferRow({ no, main: 'M1' }));
+  const result = match({ transfers, repairs: [oneToOne[0], repairRow({ no: 'T2', side: 'out', ref: 'RO2' }), ...splitIn('T2', [['R1', 3000], ['R2', 4800]])], bank: [out('A', 'RO'), out('A2', 'RO2')], buyers: [into('X', 'M1'), into('Y', 'R1')] });
+  assert.deepEqual([result.brief('X'), amountsLeft(result)], [FX(), [['T2', 'mismatch', '3000'], ['T2', 'row-absent', '4800']]]);
+  // 几笔写的是同一个 Reference，那一行就是整笔。
+  const joined = match({ transfers, repairs: [oneToOne[0], repairRow({ no: 'T2', side: 'out', ref: 'RO2' }), ...splitIn('T2', [['R1', 3000], ['R1', 4800]])], bank: [out('A', 'RO'), out('A2', 'RO2')], buyers: [into('X', 'M1'), into('Y', 'R1', 7800, { type: 'Inbound' })] });
+  assert.deepEqual([joined.brief('X'), joined.missing], [FX(), []]);
 });
 
 test('单号是一张单自己的 Reference 时，写它没有对上的真正原因，不说成几张单共用的主对账Id', () => {
@@ -1084,6 +1298,11 @@ test('调拨单本身有问题、收款却说得准的：到没到照样查；�
     // 收款那一行自己已经写明由谁回填，不重复提醒。
     assert.doesNotMatch(run(transfers, [into('B', 'RI')]).of('B').basis, /没有核对/);
   }
+  // 币种为空也是单子本身有问题：付款币种为空的，收款照样查；收款币种为空的不知道等哪一笔，付款那一行提醒。
+  const blank = (extra) => match({ transfers: [transferRow({ no: 'T1', main: 'M1', ...extra })], bank: [out('A', 'M1')] });
+  const [payless, into2] = [blank({ out: ['', 1000] }), blank({ into: ['', 7800] })];
+  assert.deepEqual([payless.of('A').reason, missingOf(payless), /没有核对/.test(payless.of('A').basis)], ['order-problem', absent, false]);
+  assert.deepEqual([into2.of('A').reason, into2.missing, /没有核对/.test(into2.of('A').basis)], ['order-problem', [], true]);
   // 别人发起的不提醒，也不查。
   const others = match({ transfers: twice({ into: ['HKD', 7801] }, { pay: 'UBS-LU', recv: 'SCB-GB' }), repairs: oneToOne, bank: [out('A', 'RO', 1000, { channel: 'UBS', region: 'LU' })] });
   assert.deepEqual([others.missing, /没有核对/.test(others.of('A').basis)], [[], false]);

@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { queryFile, runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
-const { randomTables, randomizer } = require('../../helpers/position-fund-random');
+const { randomTables, denseTables, randomizer } = require('../../helpers/position-fund-random');
 const { referenceRun } = require('../../helpers/position-fund-reference');
 const { checkProperties, checkSettled } = require('../../helpers/position-fund-properties');
 const { createFile, writeMeta } = require('../../../src/backend/position-recon/files');
@@ -38,20 +38,25 @@ function adjustable({ rows, files, query }) {
     .filter((row) => open.has(row.seq) && !listed.has(row.biz_id)).map((row) => ({ ...row, outcome: 'unlisted' }))];
 }
 
+// 每个种子造两组：一组什么情形都有一点，一组密集（几张单抢几行流水），后一组改过的行也多。
+const KINDS = { random: { make: randomTables, share: 0.1 }, dense: { make: denseTables, share: 0.35 } };
+const kinds = (process.env.POSITION_FUND_KINDS || 'random,dense').split(',');
+
 test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买入方清单，与人工填好之后的都和对照实现一致`, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-random-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const seen = new Map();
   const note = (name) => seen.set(name, (seen.get(name) || 0) + 1);
-  for (let seed = START; seed < START + SEEDS; seed += 1) {
-    const tables = randomTables(seed);
+  for (const [kind, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => kinds.map((name) => [name, value]))) {
+    const { make, share } = KINDS[kind];
+    const tables = make(seed);
     const { prior, ...payload } = tables;
     const batches = prior.map((claims, index) => writeBatch(dir, claims, `2026-11v${prior.length - index}`));
     const run = await runTables(dir, { ...payload, skipMissingBuyers: true, batches });
     const { outcome, rows, query } = run;
     const expected = referenceRun(tables);
     const { unsure } = expected;
-    if (unsure.orders.size) note('unsure');
+    if (unsure.orders.size) note(`unsure-${kind}`);
     const actual = new Map(rows.map((row) => [row.biz_id, row]));
     assert.equal(actual.size, rows.length, `种子 ${seed}：同一笔流水不能列两次`);
     const counts = { verified: 0, changed: 0, initiator: 0, pending: 0, missed: 0, none: 0, kept: 0 };
@@ -84,7 +89,7 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
     // 随便挑几行，多数人工改成调拨入的换汇，其余改成别的或定为保持原值；再看缺的哪几笔算填好、确认之后各归哪张单。
     const { chance, pick } = randomizer(seed);
     const fxFor = (row) => pick(['FX-A', 'FX-B'].filter((fx) => fx !== row.old_fx));
-    const adjusted = adjustable(run).filter((row) => chance({ pending: 0.7, unlisted: 0.7 }[row.outcome] || 0.1)).map((row) => {
+    const adjusted = adjustable(run).filter((row) => chance({ pending: 0.7, unlisted: 0.7 }[row.outcome] || share)).map((row) => {
       if (!(/&fx|^fx-/i.test(row.old_type) && !row.old_fx) && chance(0.15)) return { action: '保持原值', biz: row.biz_id, type: row.old_type, fx: row.old_fx };
       const type = chance(0.75) ? 'Fundtransfer-in&FX' : pick(['Fundtransfer-out&FX', 'Fundtransfer-out&FX', 'Inbound&FX', 'HX-in', 'FundTransfer-in'].filter((item) => item.toLowerCase() !== row.old_type.toLowerCase()));
       return { biz: row.biz_id, type, fx: /&FX$/.test(type) ? fxFor(row) : null };
@@ -95,12 +100,15 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
     const changes = adjusted.map((item) => ({ bizId: item.biz, action: item.action || '', fundType: item.type, fxChannel: item.fx || '' }));
     const batch = await confirmRun(after);
     const settled = claimsOf(batch.query);
-    assert.deepEqual(settled, expected.settled(changes).sort(), `种子 ${seed}：确认之后的归属`);
+    const wantedAfter = expected.after(changes);
+    const isClear = (item) => !wantedAfter.vague.has(item.split('|')[0]);
+    assert.deepEqual(settled.filter(isClear), wantedAfter.settled.filter(isClear).sort(), `种子 ${seed}：确认之后的归属`);
+    if (settled.filter(isClear).some((item) => !claims.includes(item) && claims.some((other) => other.split('|')[0] === item.split('|')[0] && other.endsWith(item.slice(-1))))) note('moved');
     checkSettled(tables, { finals: batch.query('SELECT biz_id, outcome, new_type, adjusted FROM final_rows'), claims: settled }, (message) => assert.fail(`种子 ${seed}：${message}`), note);
     // 人工改过之后还要找的收款：缺的、被改成别的而重新算缺的，各填好了没有。几笔样样相同的，只看填好了几笔。
     const keyed = (rows) => { const map = new Map(); for (const [orderNo, status, amount, refs, filled] of rows) { const key = [orderNo, status, amount, refs].join('|'); map.set(key, [...(map.get(key) || []), filled]); } return map; };
     const got = keyed(after.query('SELECT order_no, status, amount, refs, filled FROM missing_buyers ORDER BY id').filter((row) => sure(row.order_no)).map((row) => [row.order_no, row.status, cents(row.amount), row.refs, Boolean(row.filled)]));
-    const wanted = keyed(expected.receiptsAfter(changes).filter(([orderNo]) => sure(orderNo)));
+    const wanted = keyed(wantedAfter.receipts.filter(([orderNo]) => sure(orderNo)));
     assert.deepEqual([...got.keys()].filter((key) => !wanted.has(key)), [], `种子 ${seed}：调整之后要找的收款`);
     for (const [key, list] of wanted) {
       const found = got.get(key) || [];
@@ -120,5 +128,5 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
     const { REASON_LABELS } = require('../../../src/backend/position-recon/fund-nature/decide');
     assert.deepEqual([...Object.keys(REASON_LABELS), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open', 'rejected'].filter((name) => !seen.has(name)), [], '没有走到的情形');
   }
-  assert.ok((seen.get('unsure') || 0) <= SEEDS / 4, `分法说不准的有 ${seen.get('unsure')} 组，太多了`);
+  assert.ok((seen.get('unsure-random') || 0) <= SEEDS / 4, `分法说不准的有 ${seen.get('unsure-random')} 组，太多了`);
 });
