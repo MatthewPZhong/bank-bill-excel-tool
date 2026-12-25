@@ -3,6 +3,7 @@
 // 平盘对账（重做）· 第二步「平盘资金性质校验」的服务（口径见 changes/v3.2.37/feat/position-fund-nature-check/{spec,techdoc}.md）。
 // 做法同 ../service.js，两边共用的编排在 ../feature-runtime.js。方法名与销账服务相同，IPC 按 feature 取其中一个。
 // 平盘渠道分工表、账单修复表、渠道分工、账期与“是否存储原始文件”登记在销账那一边（writeoff），这里读取，要改时交给它改。
+const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const {
@@ -11,7 +12,7 @@ const {
 } = require('../../../backend/position-recon/fund-nature/definitions');
 const { SHARED_INPUT_KINDS, batchNo: formatBatchNo } = require('../../../backend/position-recon/definitions');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { lostInput, openReadonly } = require('../../../backend/position-recon/files');
+const { lostInput, LOST_RUN, lostBatch, openReadonly } = require('../../../backend/position-recon/files');
 const { SOURCE, classifyType, typeKey, skipOptions } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { accountOf } = require('../../../backend/position-recon/fund-nature/accounts');
@@ -59,7 +60,7 @@ function resultNote(stats) {
   const parts = [
     // 有几种就列几种：是用户自己选的，要能逐项核对（spec I37）。
     skipped.length ? `按设置没有校验 ${sumRows(skipped)} 行（${skipped.map((item) => `${item.name} ${item.rows}`).join('、')}）` : '',
-    outside[OUTCOME.CHANGED] || outside[OUTCOME.PENDING] ? `另有不在我的渠道里、由我作为发起方回填的流水 ${outside[OUTCOME.CHANGED]} 行已改、${outside[OUTCOME.PENDING]} 行待确认` : '',
+    outside[OUTCOME.CHANGED] || outside[OUTCOME.PENDING] ? `另有其他渠道或补导进来的、由我作为发起方回填的流水 ${outside[OUTCOME.CHANGED]} 行已改、${outside[OUTCOME.PENDING]} 行待确认` : '',
     missing.count ? `有 ${missing.count} 笔调拨缺买入方流水` : '',
     channels.withoutMapping.length ? `换汇渠道 ${listed(channels.withoutMapping)} 没有清结算渠道映射` : '',
     channels.withoutRows.length ? `${listed(channels.withoutRows)} 在银行对账单里没有流水` : '',
@@ -77,7 +78,7 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
   const { shared } = writeoff;
   const { lane } = shared;
   const root = path.join(userDataDir, 'run-data', 'position-fund-nature');
-  const runtime = createFeatureRuntime({ id: FEATURE_ID, label: FEATURE_NAME, catalog, root, dataRoots, lane, log: writeLog, now, keepOriginals: shared.keepOriginals, before: shared.initialize });
+  const runtime = createFeatureRuntime({ id: FEATURE_ID, label: FEATURE_NAME, catalog, root, dataRoots, lane, log: writeLog, now, keepOriginals: shared.keepOriginals, before: shared.initialize, keepLostBatches: true });
   const { log, store, initialize, exclusive } = runtime;
 
   // 当前的输入（含共用的两张）、分工、账期、配置与账户表。
@@ -308,6 +309,16 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     }));
   }
 
+  // 确认时，这次用到的原始文件里哪些没有存进批次（spec I39）。gone：登记过、但这时复制不了的共用原始文件。登记也没有的（软件关着的时候丢失，启动时已从登记里
+  // 去掉；或导入时没有勾选「存储原始导入文件」），只在现在勾选着的时候说明：没有勾选的，本来就不打算存。
+  function originalWarning(gone) {
+    const isGone = (item) => gone.some((ref) => ref.sha256 === item.sha256);
+    const unkept = !shared.keepOriginals() ? [] : originalFiles().filter((item) => (item.current || item.pending) && !isGone(item) && !(item.stored && fs.existsSync(sourceOf(item))));
+    const parts = [[gone, '已丢失、读不出来或被改动过，没有存进这个批次'], [unkept, '没有存着（导入时没有勾选「存储原始导入文件」，或已丢失）']].filter(([items]) => items.length)
+      .map(([items, text]) => `${[...new Set(items.map((item) => `「${ORIGINAL_LABELS[item.kind]}」的原始文件「${item.fileName}」`))].join('、')}${text}`);
+    return { count: gone.length + unkept.length, warning: parts.length ? `${parts.join('；')}，以后不能从这个批次导出` : '' };
+  }
+
   // revision：界面上显示的那份运行结果的标识。force：还有待确认的行没处理也确认（没有带时返回 unresolved，由界面再问一次）。
   function confirm({ revision, force } = {}) {
     return exclusive('confirm', async () => {
@@ -331,17 +342,16 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
         if (snapshot().fingerprint !== snap.fingerprint) return noRun();
         store.placeOriginals(stagingDir, originals, batchFailure);
         const copied = new Set(originals.map((item) => item.sha256));
+        const { warning, count: missingOriginals } = originalWarning(refs.filter((ref) => lost.some((item) => item.sha256 === ref.sha256)));
         const saved = store.commitFile(stagingDir, fileName, 'batches', (fileRelPath) => catalog.confirmBatch({ period: run.period, version, batchNo, channels: run.channels, stats,
           inputFingerprint: run.inputFingerprint, fileRelPath, runFile: run.fileRelPath, originals: refs.filter((ref) => copied.has(ref.sha256)),
           inputs: INPUT_ORDER.filter((kind) => snap.inputs.has(kind)).map((kind) => {
             const { fileName: name, sha256, rowCount, data } = snap.inputs.get(kind);
-            return { kind, fileName: name, sha256, rowCount, ...(kind === INPUT_KINDS.BUYER ? { files: data.files } : {}) };
+            return { kind, fileName: name, sha256, rowCount, ...(data && data.files ? { files: data.files } : {}) };
           }) }, now().toISOString()));
         store.removeRels([saved.runFile]);
-        const gone = refs.filter((ref) => lost.some((item) => item.sha256 === ref.sha256));
-        const warning = gone.length ? `${[...new Set(gone.map((ref) => `「${INPUT_LABELS[ref.kind]}」的原始文件「${ref.fileName}」`))].join('、')}已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出它` : '';
         log({ level: warning ? 'warning' : 'info', message: `${FEATURE_NAME}：结果已确认${warning ? '，有原始文件没有存进批次' : ''}`,
-          details: { batchNo, changed: changedOf(stats), pending: pendingOf(stats), missingBuyers: stats.missing.count, adjusted: stats.adjusted, ...(warning ? { lostOriginals: gone.length } : {}) } });
+          details: { batchNo, changed: changedOf(stats), pending: pendingOf(stats), missingBuyers: stats.missing.count, adjusted: stats.adjusted, ...(warning ? { missingOriginals } : {}) } });
         return { status: 'success', batch: batchView(saved.batch), warning, message: `已确认，批次 ${batchNo}：改动 ${changedOf(stats)} 行${pendingOf(stats)
           ? `；${pendingOf(stats)} 行待确认没有处理，保持原样，列在「未处理清单」里` : ''}${stats.missing.count ? `；${missingNote(stats)}` : ''}` };
       });
@@ -352,10 +362,10 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
   function resolveSource({ source, batchId }, snap) {
     if (source === 'run') {
       const run = currentRun(snap);
-      return run ? { kind: 'run', label: `${run.period}待确认`, stats: run.stats, paths: { dbPath: store.resolveRel(run.fileRelPath), bankPath: pathOf(snap, INPUT_KINDS.BANK), buyerPath: pathOf(snap, INPUT_KINDS.BUYER) } } : null;
+      return run ? { kind: 'run', label: `${run.period}待确认`, stats: run.stats, paths: { dbPath: store.resolveRel(run.fileRelPath), lostMessage: LOST_RUN, bankPath: pathOf(snap, INPUT_KINDS.BANK), buyerPath: pathOf(snap, INPUT_KINDS.BUYER) } } : null;
     }
     const batch = catalog.getBatch(Number(batchId));
-    return batch ? { kind: 'batch', label: batch.batchNo, stats: batch.stats, paths: { dbPath: store.resolveRel(batch.fileRelPath) } } : null;
+    return batch ? { kind: 'batch', label: batch.batchNo, stats: batch.stats, paths: { dbPath: store.resolveRel(batch.fileRelPath), lostMessage: lostBatch(batch.batchNo) } } : null;
   }
   const changedData = () => ({ status: 'error', message: '数据不存在或已变更，请刷新后重试' });
   // 主面板【导出文件】：待确认时导出待确认表，已确认时导出这个批次的结果。带 section：数据管理里的导出。只取文件名，不改数据。
@@ -402,7 +412,7 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     const own = catalog.listOriginalRefs();
     const { inputs } = shared.read();
     return listOriginalFiles({ kinds: ORIGINAL_KINDS, labels: ORIGINAL_LABELS, refs: [...own, ...shared.originalRefs()], run: catalog.getRun(), batches: catalog.listBatches(), adjustedRows: (stats) => stats.adjusted,
-      inputs: [...inputs.values(), ...catalog.listInputs().map((item) => ({ ...item, files: item.data && item.data.files }))] });
+      inputs: [...inputs.values(), ...catalog.listInputs()] });
   }
   const sourceOf = (item) => (catalog.listOriginalRefs().some((ref) => ref.sha256 === item.sha256) ? store : shared).originalPath(item.sha256);
   function listOriginals() { return { status: 'success', keepOriginals: shared.keepOriginals(), files: originalFiles() }; }

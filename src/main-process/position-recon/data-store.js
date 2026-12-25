@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { targetIdentity, isInsideDirectory } = require('../biz-op-check/target-identity');
+const { isPresent } = require('../../backend/position-recon/files');
 const { ORIGINAL_NAME, STAGED_DIR, originalName, saveFailure } = require('./originals');
 
 const SUBDIRS = Object.freeze(['inputs', 'runs', 'batches']);
@@ -16,7 +17,8 @@ const REL_PATH = /^(inputs|runs|batches)\/[0-9a-f-]{36}\.sqlite$/;
 const MODULE_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.sqlite$/;
 
 // onPeerStale：共用的输入表丢失时，另一个功能一并作废的运行结果文件（见 position-recon-repository.js 的 peer）。
-function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) {
+// keepLostBatches：批次的数据文件丢了，仍留在列表里等用户自己删：运行时还要用以前的批次核对，悄悄移除就少核对了一个，谁也不知道。
+function createDataStore({ root, catalog, label, log, onPeerStale = () => {}, keepLostBatches = false }) {
   const dirs = Object.fromEntries([...SUBDIRS, 'originals', 'staging'].map((name) => [name, path.join(root, name)]));
   let initialized = false;
 
@@ -33,7 +35,10 @@ function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) 
   // 后台线程存进 staging 的原始文件改名到位。内容相同的已经在了也照样换成这一份（摘要刚核对过）。moveFailure：没能到位时给用户的说明。
   function placeOriginals(stagingDir, originals, moveFailure = saveFailure) {
     for (const sha256 of new Set((originals || []).map((item) => item.sha256))) {
-      try { fs.renameSync(path.join(stagingDir, STAGED_DIR, originalName(sha256)), originalPath(sha256)); } catch (error) { throw moveFailure(error); }
+      try {
+        fs.mkdirSync(dirs.originals, { recursive: true });
+        fs.renameSync(path.join(stagingDir, STAGED_DIR, originalName(sha256)), originalPath(sha256));
+      } catch (error) { throw moveFailure(error); }
     }
   }
   // 删掉没有归属的原始文件。每次写操作之后（不论成败）与启动时各做一次；读不出登记时不删。
@@ -43,9 +48,10 @@ function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) 
       for (const name of fs.readdirSync(dirs.originals)) if (ORIGINAL_NAME.test(name) && !used.has(name)) removeQuietly(path.join(dirs.originals, name));
     } catch (_error) { /* 下次再清理 */ }
   }
-  // staging 里写好的数据文件改名到位，返回登记用的相对路径。
+  // staging 里写好的数据文件改名到位，返回登记用的相对路径。应用开着的时候子目录可能被删掉（例如清理空文件夹的工具），先补建，不然要重启才恢复。
   function placeFile(stagingDir, fileName, subdir) {
     const rel = `${subdir}/${fileName}`;
+    fs.mkdirSync(dirs[subdir], { recursive: true });
     fs.renameSync(path.join(stagingDir, fileName), resolveRel(rel));
     return rel;
   }
@@ -75,15 +81,16 @@ function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) 
     foreign += fs.readdirSync(dirs.originals).filter((name) => !ORIGINAL_NAME.test(name)).length;
     if (foreign) log({ level: 'warning', message: `${label}：数据目录里有 ${foreign} 个不是本模块生成的文件，已保留未删除` });
     const lost = [];
+    let lostBatches = 0;
     let unreadable = 0;
     for (const entry of entries) {
       if (!REL_PATH.test(entry.fileRelPath)) { lost.push(entry); continue; }
-      // 空文件也是丢失：数据文件写好后才改名到位，不会是空的。
-      try { if (!fs.statSync(resolveRel(entry.fileRelPath)).size) lost.push(entry); } catch (error) {
-        if (error && error.code === 'ENOENT') lost.push(entry);
-        else unreadable += 1;
-      }
+      try {
+        if (isPresent(resolveRel(entry.fileRelPath))) continue;
+        if (keepLostBatches && entry.kind === 'batch') lostBatches += 1; else lost.push(entry);
+      } catch (_error) { unreadable += 1; }
     }
+    if (lostBatches) log({ level: 'warning', message: `${label}：${lostBatches} 个批次的数据文件已丢失，仍留在列表里` });
     if (unreadable) log({ level: 'warning', message: `${label}：${unreadable} 个数据文件暂时无法读取，已保留` });
     if (lost.length) {
       const { staleFiles, peerStaleFiles = [] } = catalog.removeEntries(lost);

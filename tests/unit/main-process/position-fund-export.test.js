@@ -94,6 +94,16 @@ test('待确认表：八张工作表，明细只取自动判定的结果，46 �
   assert.equal(again.sheets[0].调整资金性质.length, 1);
 });
 
+test('由我作为发起方回填的行，说明写它从哪来：本次对账单里别人的渠道，或补导的对账单（可能就在我的渠道里）', async (t) => {
+  const near = (biz, place) => bankRow({ biz, type: 'FundTransfer-in', credit: 7790, currency: 'HKD', recon: `RI-${biz}`, ...place });
+  const nos = ['MAIN', 'BUYER', 'MINE'];
+  const { run } = await setup(t, { inbound: null, transfer: nos.map((no) => transferRow({ no, ...(no === 'MINE' ? { recv: 'SCB-GB' } : {}) })), repair: nos.flatMap((no) => [repairRow({ no, side: 'out', ref: `RO-${no}` }), repairRow({ no, side: 'in', ref: `RI-${no}` })]),
+    bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), near('MAIN', UBS)], buyer: [near('BUYER', UBS), near('MINE', { channel: 'SCB', region: 'GB' })] });
+  const { sheets: [sheets] } = await exportRun(run, 'pending');
+  const bases = Object.fromEntries(sheets.待确认.slice(1).map((row) => [row[LEAD + D.B.bizId].value, row[2].value.split('。')[0]]));
+  assert.deepEqual(bases, { MAIN: '不在我的渠道里，由我作为发起方回填', BUYER: '在补导的买入方对账单里，由我作为发起方回填', MINE: '在补导的买入方对账单里，由我作为发起方回填' });
+});
+
 test('「调整资金性质」的处理方式、BizId、FundType、fxChannel 几列预设为文本：空白格里手工填的单号不会变成数字', async (t) => {
   const { run } = await setup(t);
   const { targetPath } = await exportRun(run, 'pending');

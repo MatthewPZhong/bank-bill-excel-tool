@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { B, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
-const { SOURCE, typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
+const { SOURCE, DIRECTION, typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { OWNER, OWNER_LABELS, channelLabel, buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { repairColumns, buildOrder, numbersOf, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
 const { judgeOrder, combineOrders } = require('../../../backend/position-recon/fund-nature/orders');
@@ -18,10 +18,10 @@ const { buildAccountIndex, judgeAccounts } = require('../../../backend/position-
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { isFx, decideFlow } = require('../../../backend/position-recon/fund-nature/decide');
 const { currencyKey } = require('../../../backend/position-recon/fund-nature/values');
-const { FORMAT, DDL } = require('../../../backend/position-recon/fund-nature/files');
-const { summarizeMissing, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
+const { FORMAT, LOST_BUYER, DDL } = require('../../../backend/position-recon/fund-nature/files');
+const { summarizeMissing, prepareMissing, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { locateSeq, lostInput, attach, attachScratch, createFile, writeMeta, assertMeta, fsyncFile } = require('../../../backend/position-recon/files');
+const { locateSeq, lostInput, isPresent, invalidFile, attach, attachScratch, createFile, writeMeta, assertMeta, fsyncFile } = require('../../../backend/position-recon/files');
 
 const ORDER_KINDS = Object.freeze([INPUT_KINDS.INBOUND, INPUT_KINDS.OUTBOUND, INPUT_KINDS.PAYOUT]);
 // 一个单号被（订单数 × 流水数）这么多对共用，或者单是一边就有这么多行时，多半是“-”之类的占位值：逐对核对没有意义，也跑不完、放不进内存。
@@ -29,7 +29,7 @@ const MAX_SHARED_PAIRS = 5000000;
 const MAX_SHARED_ROWS = 20000;
 const SAMPLE_LIMIT = 20;
 
-const SCRATCH_DDL = `CREATE TABLE scratch.repairs (order_no TEXT NOT NULL, seq INTEGER NOT NULL, dir INTEGER NOT NULL, reference TEXT NOT NULL, data TEXT NOT NULL,
+const SCRATCH_DDL = `CREATE TABLE scratch.repairs (order_no TEXT NOT NULL, seq INTEGER NOT NULL, dir INTEGER NOT NULL, reference TEXT NOT NULL, done INTEGER NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY (order_no, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.orders (id INTEGER PRIMARY KEY, order_no TEXT NOT NULL, data TEXT NOT NULL);
   CREATE TABLE scratch.order_numbers (no TEXT NOT NULL, id INTEGER NOT NULL);
@@ -83,10 +83,10 @@ function readDictionaries(db, schema, index, compiled) {
 
 // 1 归并调拨单，写出调拨平盘对账单。返回 { orders, fx }。
 function prepareOrders(db, index) {
-  const insertRepair = db.prepare('INSERT INTO scratch.repairs (order_no, seq, dir, reference, data) VALUES (?, ?, ?, ?, ?)');
+  const insertRepair = db.prepare('INSERT INTO scratch.repairs (order_no, seq, dir, reference, done, data) VALUES (?, ?, ?, ?, ?, ?)');
   for (const row of db.prepare('SELECT seq, cells FROM repair.rows ORDER BY seq').iterate()) {
     const columns = repairColumns(JSON.parse(row.cells));
-    if (columns) insertRepair.run(columns.orderNo, row.seq, columns.direction, columns.reference, JSON.stringify(columns));
+    if (columns) insertRepair.run(columns.orderNo, row.seq, columns.direction, columns.reference, columns.done ? 1 : 0, JSON.stringify(columns));
   }
   const repairsOf = db.prepare('SELECT data FROM scratch.repairs WHERE order_no = ? ORDER BY seq');
   const cellsOf = db.prepare('SELECT cells FROM transfer.transfers WHERE seq = ?');
@@ -108,9 +108,11 @@ function prepareOrders(db, index) {
     }
     count += 1;
   }
+  // 调拨单里没有的订单，单号也照 spec I11 取：有修复成功的行时，没成功的连 Reference 也不看。
   db.exec(`CREATE INDEX scratch.orders_no ON orders (order_no);
     INSERT OR IGNORE INTO scratch.absent (reference, dir, order_no) SELECT reference, dir, order_no FROM scratch.repairs r
-      WHERE reference <> '' AND NOT EXISTS (SELECT 1 FROM scratch.orders o WHERE o.order_no = r.order_no);
+      WHERE reference <> '' AND NOT EXISTS (SELECT 1 FROM scratch.orders o WHERE o.order_no = r.order_no)
+      AND (r.done = 1 OR NOT EXISTS (SELECT 1 FROM scratch.repairs s WHERE s.order_no = r.order_no AND s.dir = r.dir AND s.done = 1));
     CREATE INDEX scratch.order_numbers_no ON order_numbers (no, id);
     INSERT INTO scratch.numbers (no, orders) SELECT no, COUNT(*) FROM scratch.order_numbers GROUP BY no`);
   return { orders: count, fx };
@@ -152,11 +154,15 @@ function groupOrders(db, count) {
   const insertMember = db.prepare('INSERT INTO scratch.members (batch, id) VALUES (?, ?)');
   for (let id = 0; id < count; id += 1) if (used[id]) insertMember.run(rootOf(id), id);
 }
-// 这些流水在以前的批次里归过哪几张调拨单：从新到旧逐个批次查，以最近一个登记过的为准（spec I16）。
+// 这些流水在以前的批次里归过哪几张调拨单：从新到旧逐个批次查，以最近一个登记过的为准（spec I16）。数据文件丢了的核对不了，一次说全是哪几个。
 function collectPriorClaims(db, batches) {
+  const lost = batches.filter(({ batchPath }) => !isPresent(batchPath)).map(({ batchNo }) => batchNo);
+  if (lost.length) {
+    throw invalidFile(`批次 ${lost.slice(0, SAMPLE_LIMIT).join('、')}${lost.length > SAMPLE_LIMIT ? ` 等 ${lost.length} 个` : ''} 的数据文件已丢失，不能核对流水在里面归了哪张调拨单。请到【配置/数据管理】的「校验结果」里删除，再重新运行`);
+  }
   db.exec('COMMIT'); // 挂接、解除挂接都不能在事务里做
   for (const { batchPath, batchNo } of batches) {
-    attach(db, 'prior', batchPath, `批次 ${batchNo} 的数据文件已丢失，不能核对流水在这个批次里归了哪张调拨单。请到【配置/数据管理】的「校验结果」里删除这个批次，再重新运行`);
+    attach(db, 'prior', batchPath);
     assertMeta(db, { kind: 'batch', batchNo }, 'prior', FORMAT);
     db.prepare(`INSERT OR IGNORE INTO scratch.prior_claims (biz_id, order_no, batch_no) SELECT c.biz_id, c.order_no, ? FROM scratch.flows f
       CROSS JOIN prior.claims c WHERE c.biz_id = f.biz_id AND NOT EXISTS (SELECT 1 FROM scratch.prior_claims p WHERE p.biz_id = f.biz_id AND p.batch_no <> ?)`).run(batchNo, batchNo);
@@ -172,9 +178,11 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const absentRows = db.prepare('SELECT order_no AS orderNo FROM scratch.absent WHERE reference = ? AND dir = ? ORDER BY order_no');
   const insertVerdict = db.prepare('INSERT INTO scratch.verdicts (seq, data) VALUES (?, ?)');
   const insertClaim = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
-  const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, amt, amt_fee, counted) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, order_no) VALUES (?, ?)');
-  const insertMissing = db.prepare('INSERT INTO missing_buyers (order_no, status, channel, pay_channel, currency, amount, refs, main_ids, rule, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, cur, amt, amt_fee, unit, by_me) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertReceipt = db.prepare('INSERT INTO receipts (unit, n, order_no, channel, pay_channel, currency, amount, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur) VALUES (?, ?, ?, ?)');
+  const addMissing = prepareMissing(db);
+  let units = 0;
   const present = new Set(dictionaries.flatMap(({ channels }) => [...channels.values()].map((channel) => channel.key)));
   for (const [batch, rows] of groupRows(db.prepare('SELECT n.batch, f.* FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id ORDER BY n.batch, f.src, f.seq').iterate(), (row) => row.batch)) {
     checkCancel();
@@ -184,32 +192,41 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       const type = types.get(row.ft);
       const own = row.src === 0 && channel.inScope;
       return { src: row.src, seq: row.seq, bizId: row.biz_id, reconId: row.recon_id, direction: row.dir, currency: currencyKey(row.cur), currencyText: row.cur, amount: row.amt,
-        amountWithFee: row.amt_fee, channelKey: channel.key, channelLabel: channel.label, typeDirection: transferDirection(type.type.family), skip: own && type.skip, prior: priorOf.all(row.biz_id),
+        amountWithFee: row.amt_fee, channelKey: channel.key, channelLabel: channel.label, typeDirection: transferDirection(type.type.family), skip: channel.inScope && type.skip, prior: priorOf.all(row.biz_id),
         own, type, fxChannel: row.fx, channel };
     });
-    const { verdicts, claims, missing, counted, ordersOf } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
+    const { verdicts, claims, missing, arrived, linksOf } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
       channelPresent: (key) => present.has(key), absentOf: (reference, direction) => absentRows.all(reference, direction).map((row) => row.orderNo) });
     // 只处理、只登记由我处理的流水：我的渠道里的，与由我作为发起方回填的（不在我的渠道里也列出来，好在待确认表里直接处理，spec I21）。别人的流水这次
     // 没有列出来，登记了会盖掉以前批次里的归属，或让那边以后无故待确认（spec I16）。
     const handled = new Set();
     const openNumbers = new Set();
+    const unitOf = new Map(); // 流水 → 它算到的那一组收款
+    for (const { flows: found, receipts } of arrived) {
+      units += 1;
+      for (const flow of found) unitOf.set(flow, units);
+      receipts.forEach((item, n) => insertReceipt.run(units, n, item.orderNo, item.channelLabel, item.payLabel, item.currency, item.amount, JSON.stringify(item.rule)));
+    }
     for (const flow of flows) {
       const verdict = verdicts.get(flow);
-      if (!flow.own && !(verdict && verdict.mine)) continue;
+      // 补导的对账单里、我的渠道设为不校验的：没有结论，只留着，单号正好是缺的那笔时可以人工填（spec I22）。
+      if (!flow.own && !flow.skip && !(verdict && verdict.mine)) continue;
       if (flow.own && verdict) {
         const { matched, owed, kind, reason, fxChannel, basis } = verdict;
         insertVerdict.run(flow.seq, JSON.stringify({ matched, owed, kind, reason, fxChannel, basis }));
       } else if (verdict) {
         insertResult(flow, 1, decideFlow({ flow: { type: flow.type.type, fundType: flow.type.name, direction: flow.direction, fxChannel: flow.fxChannel, skip: false }, owner: flow.channel, transfer: verdict, outside: true }));
       }
-      if (verdict && verdict.matched) handled.add(flow);
-      else { insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.amount, flow.amountWithFee, counted.has(flow) ? 1 : 0); openNumbers.add(flow.reconId); }
+      const matched = Boolean(verdict && verdict.matched);
+      if (matched) handled.add(flow);
+      // 对上了、却不是我要等的收款（别人发起的单、付款不在的单）：同样不能再抵别的缺口，自成一组。
+      if (!unitOf.has(flow) && matched && flow.direction === DIRECTION.CREDIT) unitOf.set(flow, units += 1);
+      insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0);
+      openNumbers.add(flow.reconId);
     }
     for (const claim of claims) if (handled.has(claim.flow)) insertClaim.run(claim.flow.bizId, claim.orderNo, claim.direction);
-    for (const no of openNumbers) for (const orderNo of ordersOf(no)) insertNumber.run(no, orderNo);
-    for (const item of missing) {
-      insertMissing.run(item.orderNo, item.status, item.channelLabel, item.payLabel, item.currency, item.amount, item.references.join('/'), item.mainIds.join('/'), JSON.stringify(item.rule), item.note);
-    }
+    for (const no of openNumbers) for (const { orderNo, direction, currency } of linksOf(no)) insertNumber.run(no, direction, orderNo, currency);
+    missing.forEach(addMissing);
   }
 }
 
@@ -344,7 +361,7 @@ function runFundNature(payload, { checkCancel }) {
   try {
     attach(db, 'bank', bankPath, lostInput(INPUT_LABELS[INPUT_KINDS.BANK]));
     const bankMeta = assertMeta(db, { kind: INPUT_KINDS.BANK }, 'bank', FORMAT);
-    if (buyerPath) { attach(db, 'buyer', buyerPath, lostInput(INPUT_LABELS[INPUT_KINDS.BUYER])); assertMeta(db, { kind: INPUT_KINDS.BUYER }, 'buyer', FORMAT); }
+    if (buyerPath) { attach(db, 'buyer', buyerPath, LOST_BUYER); assertMeta(db, { kind: INPUT_KINDS.BUYER }, 'buyer', FORMAT); }
     attach(db, 'transfer', transferPath, lostInput(INPUT_LABELS[INPUT_KINDS.TRANSFER]));
     assertMeta(db, { kind: INPUT_KINDS.TRANSFER }, 'transfer', FORMAT);
     attach(db, 'repair', repairPath, lostInput(INPUT_LABELS[INPUT_KINDS.REPAIR]));

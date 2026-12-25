@@ -23,7 +23,7 @@
   // 参数是 renderer-position-reconciliation.js 里的公共件；返回本功能的描述（各项的含义见那边的「各功能」）。
   function createFundNatureFeature({ api, peerLabel, state, succeeded, clone, escapeHtml, optionsHtml, labelTipsHtml, listHtml, mountDialog, confirmDialog, showMessage,
     openImportDialog, importInput, cancelImport, startRun, adjustFileHtml, noAdjustmentText }) {
-    // 不在我的渠道里、由我作为发起方回填的流水（outside）另计。
+    // 其他渠道或补导进来的、由我作为发起方回填的流水（outside）另计。
     const bothOf = (stats, outcome) => stats.counts[outcome] + stats.outside[outcome];
     const names = (list) => (list.length > 5 ? `${list.slice(0, 5).join('、')} 等 ${list.length} 个` : list.join('、'));
     // 各 FundType 的行数 [{ name, rows }]，如「outbound 2、Ach Return 1」。有几种列几种：要逐项核对、据此决定要不要设为不校验（spec I37）。
@@ -43,7 +43,7 @@
     function pendingHint(stats) {
       const shown = OUTCOMES.filter(([outcome], index) => index < 2 || stats.counts[outcome]).map(([outcome, label]) => `${label} ${stats.counts[outcome]} 行`);
       const { changed, pending } = stats.outside;
-      return `我的渠道共 ${stats.total} 行流水：${shown.join('，')}。${changed || pending ? `另有其他渠道、由我作为发起方回填的流水：已改 ${changed} 行，待确认 ${pending} 行。` : ''}${stats.missing.count
+      return `我的渠道共 ${stats.total} 行流水：${shown.join('，')}。${changed || pending ? `另有其他渠道或补导进来的、由我作为发起方回填的流水：已改 ${changed} 行，待确认 ${pending} 行。` : ''}${stats.missing.count
         ? `有 ${stats.missing.count} 笔调拨缺买入方流水。` : ''}${skippedText(stats)}`;
     }
     function confirmedHint({ batchNo, stats }) {
@@ -151,7 +151,7 @@
         <div class="table-wrapper position-recon-table-wrap">
           <table class="data-table position-recon-summary-table">
             <thead><tr><th>流水</th><th class="number">合计</th>${columns.map(([, label]) => `<th class="number">${label}</th>`).join('')}</tr></thead>
-            <tbody>${rowHtml('我的渠道', stats.counts)}${outside ? rowHtml('其他渠道（由我回填）', stats.outside) : ''}</tbody>
+            <tbody>${rowHtml('我的渠道', stats.counts)}${outside ? rowHtml('其他渠道、补导（由我回填）', stats.outside) : ''}</tbody>
           </table>
         </div>${skipped ? `
         <p class="position-recon-warning" data-role="skipped">${escapeHtml(`${skipped}要校验的话，请到【配置/数据管理】改「${LABEL}」的设置，再重新运行。`)}</p>` : ''}${left ? `
@@ -162,7 +162,7 @@
         <p class="position-recon-note">${escapeHtml(adjustments
           ? `已读入调整「${adjustments.fileName}」共 ${adjustments.rows} 行：改值 ${adjustments.changed} 行，保持原值 ${adjustments.kept} 行，由发起方回填 ${adjustments.initiator} 行。`
           : noAdjustmentText(run))}</p>
-        <p class="position-recon-warning">如有调整，请用【导出文件】导出待确认表，把要处理的行整行粘贴到「${ADJUST.sheet}」sheet，再点左下角【导入文件】。「处理方式」留空表示按这一行的 FundType、fxChannel 两列改，填「保持原值」表示不改，填「由发起方回填」表示留给发起方。</p>`;
+        <p class="position-recon-warning">如有调整，请用【导出文件】导出待确认表，把要处理的行整行粘贴到「${ADJUST.sheet}」sheet，再点左下角【导入文件】。「处理方式」留空表示按这一行的 FundType、fxChannel 两列改，填「保持原值」表示不改（换汇值须已有换汇渠道），填「由发起方回填」表示留给发起方。</p>`;
     }
 
     // —— 配置：平盘资金性质校验 ——

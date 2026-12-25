@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const {
   B, BANK_HEADERS, INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, MAPPING_TYPE_SETTLEMENT, MAPPING_ENABLED
 } = require('../../../backend/position-recon/fund-nature/definitions');
-const { FORMAT, DDL } = require('../../../backend/position-recon/fund-nature/files');
+const { FORMAT, LOST_BUYER, DDL } = require('../../../backend/position-recon/fund-nature/files');
 const { bankColumns, comparableValue } = require('../../../backend/position-recon/fund-nature/values');
 const { mappingRowOf } = require('../../../backend/position-recon/fund-nature/channels');
 const { transferColumns } = require('../../../backend/position-recon/fund-nature/transfers');
@@ -109,7 +109,7 @@ function createBankSink({ stagingDir, fileNames, errors, checkCancel }) {
 // 没有导入时另给 changedRows：与之前补导过的内容不同的行数（要换成更正过的，得先删掉已有的）。
 function createBuyerSink({ stagingDir, fileNames, errors, payload }) {
   const { existing = null, slots = 0 } = payload;
-  const file = openTableFile({ stagingDir, ddl: existing ? '' : `${DDL.BANK}; ${DDL.BANK_INDEX}`, open: (target) => (existing ? copyForRewrite(existing, target) : createFile(target)) });
+  const file = openTableFile({ stagingDir, ddl: existing ? '' : `${DDL.BANK}; ${DDL.BANK_INDEX}`, open: (target) => (existing ? copyForRewrite(existing, target, LOST_BUYER) : createFile(target)) });
   const store = createBankStore(file.db, errors);
   const seqOfBiz = file.db.prepare('SELECT seq FROM bank WHERE biz_id = ? LIMIT 1');
   const cellsOf = file.db.prepare('SELECT cells FROM bank_cells WHERE seq = ?');

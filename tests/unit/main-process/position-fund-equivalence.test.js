@@ -7,10 +7,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runTables, writeAdjustments, adjustRun } = require('../../helpers/position-fund-files');
+const { queryFile, runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
 const { randomTables, randomizer } = require('../../helpers/position-fund-random');
 const { referenceRun } = require('../../helpers/position-fund-reference');
-const { checkProperties } = require('../../helpers/position-fund-properties');
+const { checkProperties, checkSettled } = require('../../helpers/position-fund-properties');
 const { createFile, writeMeta } = require('../../../src/backend/position-recon/files');
 const { FORMAT, DDL } = require('../../../src/backend/position-recon/fund-nature/files');
 
@@ -28,8 +28,17 @@ function writeBatch(dir, claims, batchNo) {
   return { batchPath, batchNo };
 }
 const cents = (amount) => Math.round(Number(amount) * 100);
+const claimsOf = (query) => query("SELECT biz_id || '|' || order_no || '|' || CASE dir WHEN 1 THEN 'C' ELSE 'D' END AS k FROM claims").map((row) => row.k).sort();
+// 能人工处理的行：结果里的，和补导的对账单里、我的渠道设为不校验的（不在结果里）。
+function adjustable({ rows, files, query }) {
+  if (!files.buyer) return rows;
+  const listed = new Set(rows.map((row) => row.biz_id));
+  const open = new Set(query('SELECT seq FROM open_flows WHERE src = 1').map((row) => row.seq));
+  return [...rows, ...queryFile(files.buyer)('SELECT b.seq, b.biz_id, t.name AS old_type, b.fx AS old_fx FROM bank b JOIN bank_types t ON t.id = b.ft ORDER BY b.seq')
+    .filter((row) => open.has(row.seq) && !listed.has(row.biz_id)).map((row) => ({ ...row, outcome: 'unlisted' }))];
+}
 
-test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买入方清单与填好的都和对照实现一致`, async (t) => {
+test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买入方清单，与人工填好之后的都和对照实现一致`, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-random-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const seen = new Map();
@@ -68,32 +77,48 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
     const listed = missing.filter((row) => sure(row.order_no)).map((row) => [row.order_no, row.status, cents(row.amount), row.refs]);
     assert.deepEqual(listed, expected.missing.filter(([orderNo]) => sure(orderNo)), `种子 ${seed}：缺买入方流水`);
     for (const [, status] of listed) note(status);
-    const claims = query("SELECT biz_id || '|' || order_no || '|' || CASE dir WHEN 1 THEN 'C' ELSE 'D' END AS k FROM claims").map((row) => row.k).sort();
+    const claims = claimsOf(query);
     assert.deepEqual(claims, expected.claims.sort(), `种子 ${seed}：归属`);
     checkProperties(tables, { rows, claims, missing }, (message) => assert.fail(`种子 ${seed}：${message}`), note);
 
-    // 随便挑几行收款，人工改成换汇或定为保持原值，再看缺的哪几笔算填好。
+    // 随便挑几行，多数人工改成调拨入的换汇，其余改成别的或定为保持原值；再看缺的哪几笔算填好、确认之后各归哪张单。
     const { chance, pick } = randomizer(seed);
-    const incoming = rows.filter((row) => row.outcome === 'pending' && !unsure.flow(row.biz_id) && chance(0.7));
-    const adjusted = incoming.map((row) => (/&fx/i.test(row.old_type) && row.old_fx && chance(0.5) ? { action: '保持原值', biz: row.biz_id, type: row.old_type, fx: row.old_fx }
-      : { biz: row.biz_id, type: 'Fundtransfer-in&FX', fx: pick(['FX-A', 'FX-B'].filter((fx) => fx !== row.old_fx)) }));
-    if (!adjusted.length || !missing.length) continue;
+    const fxFor = (row) => pick(['FX-A', 'FX-B'].filter((fx) => fx !== row.old_fx));
+    const adjusted = adjustable(run).filter((row) => chance({ pending: 0.7, unlisted: 0.7 }[row.outcome] || 0.1)).map((row) => {
+      if (!(/&fx|^fx-/i.test(row.old_type) && !row.old_fx) && chance(0.15)) return { action: '保持原值', biz: row.biz_id, type: row.old_type, fx: row.old_fx };
+      const type = chance(0.75) ? 'Fundtransfer-in&FX' : pick(['Fundtransfer-out&FX', 'Fundtransfer-out&FX', 'Inbound&FX', 'HX-in', 'FundTransfer-in'].filter((item) => item.toLowerCase() !== row.old_type.toLowerCase()));
+      return { biz: row.biz_id, type, fx: /&FX$/.test(type) ? fxFor(row) : null };
+    });
+    if (!adjusted.length) continue;
     const after = await adjustRun(run, await writeAdjustments(path.join(run.dir, 'adjust.xlsx'), adjusted));
     assert.equal(after.outcome.status, 'success', `种子 ${seed}：${JSON.stringify(after.outcome.errors)}`);
-    const want = expected.filled(adjusted.map((item) => ({ bizId: item.biz, fundType: item.type, fxChannel: item.fx })));
-    const filled = after.query('SELECT order_no, filled FROM missing_buyers ORDER BY order_no, id').filter((row) => sure(row.order_no));
-    const wanted = expected.missing.map(([orderNo], index) => [orderNo, want[index]]).filter(([orderNo]) => sure(orderNo));
-    filled.forEach((row, index) => {
-      if (wanted[index][1] === null) return;
-      assert.deepEqual([row.order_no, Boolean(row.filled)], wanted[index], `种子 ${seed}：第 ${index + 1} 笔缺的算不算填好`);
-      note(row.filled ? 'filled' : 'still-open');
-    });
+    const changes = adjusted.map((item) => ({ bizId: item.biz, action: item.action || '', fundType: item.type, fxChannel: item.fx || '' }));
+    const batch = await confirmRun(after);
+    const settled = claimsOf(batch.query);
+    assert.deepEqual(settled, expected.settled(changes).sort(), `种子 ${seed}：确认之后的归属`);
+    checkSettled(tables, { finals: batch.query('SELECT biz_id, outcome, new_type, adjusted FROM final_rows'), claims: settled }, (message) => assert.fail(`种子 ${seed}：${message}`), note);
+    // 人工改过之后还要找的收款：缺的、被改成别的而重新算缺的，各填好了没有。几笔样样相同的，只看填好了几笔。
+    const keyed = (rows) => { const map = new Map(); for (const [orderNo, status, amount, refs, filled] of rows) { const key = [orderNo, status, amount, refs].join('|'); map.set(key, [...(map.get(key) || []), filled]); } return map; };
+    const got = keyed(after.query('SELECT order_no, status, amount, refs, filled FROM missing_buyers ORDER BY id').filter((row) => sure(row.order_no)).map((row) => [row.order_no, row.status, cents(row.amount), row.refs, Boolean(row.filled)]));
+    const wanted = keyed(expected.receiptsAfter(changes).filter(([orderNo]) => sure(orderNo)));
+    assert.deepEqual([...got.keys()].filter((key) => !wanted.has(key)), [], `种子 ${seed}：调整之后要找的收款`);
+    for (const [key, list] of wanted) {
+      const found = got.get(key) || [];
+      // 人工认定不是、重新算缺的，又有别的流水填好的就不列了。
+      const reopened = key.split('|')[1] === 'rejected';
+      const shown = reopened ? list.filter((item) => item !== true) : list;
+      if (list.includes(null)) { assert.ok(found.length <= shown.length && (reopened || found.length === shown.length), `种子 ${seed} ${key}：调整之后要找的笔数`); continue; }
+      assert.deepEqual(found.sort(), shown.sort(), `种子 ${seed} ${key}：缺的算不算填好`);
+      if (reopened) note(shown.length ? 'rejected' : 'refilled');
+      if (!shown.length) continue;
+      note(list.includes(true) ? 'filled' : 'still-open');
+    }
   }
   if (process.env.POSITION_FUND_SHOW) console.log(JSON.stringify(Object.fromEntries([...seen].sort((left, right) => right[1] - left[1]))));
   // 造的数据要真的走到各种情形，不然比了也白比；说不准、没有比的不能多。
   if (SEEDS >= 40 && START === 1) {
     const { REASON_LABELS } = require('../../../src/backend/position-recon/fund-nature/decide');
-    assert.deepEqual([...Object.keys(REASON_LABELS), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open'].filter((name) => !seen.has(name)), [], '没有走到的情形');
+    assert.deepEqual([...Object.keys(REASON_LABELS), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open', 'rejected'].filter((name) => !seen.has(name)), [], '没有走到的情形');
   }
   assert.ok((seen.get('unsure') || 0) <= SEEDS / 4, `分法说不准的有 ${seen.get('unsure')} 组，太多了`);
 });

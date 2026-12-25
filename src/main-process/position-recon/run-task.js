@@ -15,7 +15,7 @@ const { rebuildResultTables } = require('../../backend/position-recon/result-tab
 const { readAdjustSheet, markSource } = require('./adjust-sheet');
 const { sha256File, stageOriginal } = require('./originals');
 const {
-  DDL, lostInput, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
+  DDL, lostInput, LOST_RUN, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
 } = require('../../backend/position-recon/files');
 
 // 两个按 seq 升序的数组并成一个。
@@ -178,7 +178,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOrigin
   let parsed;
   let source = 'unknown';
   const outcomes = new Map();
-  const current = openReadonly(runPath);
+  const current = openReadonly(runPath, LOST_RUN);
   try {
     const { runId } = assertMeta(current, { kind: 'run' });
     // 这份文件是不是当前这次运行导出的：same 是｜other 是另一次运行的｜unknown 文件里没有标识，看不出来。只说明、不拦截（spec I29）。
@@ -209,7 +209,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOrigin
   }
   checkCancel();
   // 在副本上改（staging 内）：中途失败整个副本丢弃，原结果不受影响。
-  const db = copyForRewrite(runPath, resultPath);
+  const db = copyForRewrite(runPath, resultPath, LOST_RUN);
   let stats;
   try {
     db.exec('BEGIN; DELETE FROM adjustments');
@@ -228,7 +228,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOrigin
 // 结果确认：复制运行结果为批次文件（staging 内），按调整重算最终销账行与匹配表状态，写入批次号。
 // 运行结果文件自生成后不再原地改写（回导调整是另起一份），复制到的总是一份完整提交过的文件。
 function runConfirm({ runPath, batchPath, batchNo, period, version }, { checkCancel }) {
-  const db = copyForRewrite(runPath, batchPath);
+  const db = copyForRewrite(runPath, batchPath, LOST_RUN);
   let stats;
   try {
     assertMeta(db, { kind: 'run' });

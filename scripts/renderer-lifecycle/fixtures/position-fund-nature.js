@@ -329,16 +329,16 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pf.discard(); pf.left = 4; pf.run = pf.newRun(); await pf.ui.invalidate();
       await pf.press('ExportBtn'); await pf.click('import-adjustments'); out.adjusted = { ...table(), text: pf.text(), reasons: Boolean(pf.top().querySelector('[data-role="reasons"]')) };
       await pf.click('confirm'); out.confirmed = { modals: pf.root.children.length, payload: pf.last('confirm') };`);
-    assert.match(result.status, /^我的渠道共 20 行流水：已改 5 行，待确认 3 行，由发起方回填 2 行，未命中 4 行，已核对 6 行。另有其他渠道、由我作为发起方回填的流水：已改 1 行，待确认 1 行。按设置没有校验 7 行：.+。可点击【导出文件】导出待确认表核对，确认无误后点击【结果确认】。$/);
+    assert.match(result.status, /^我的渠道共 20 行流水：已改 5 行，待确认 3 行，由发起方回填 2 行，未命中 4 行，已核对 6 行。另有其他渠道或补导进来的、由我作为发起方回填的流水：已改 1 行，待确认 1 行。按设置没有校验 7 行：.+。可点击【导出文件】导出待确认表核对，确认无误后点击【结果确认】。$/);
     assert.ok(result.status.includes(`按设置没有校验 7 行：${kinds}。`), '有几种列几种，不写“等 N 个”');
     assert.equal(result.dialog.skipped, `按设置没有校验 7 行：${kinds}。要校验的话，请到【配置/数据管理】改「平盘资金性质校验」的设置，再重新运行。`);
     assert.deepEqual(result.dialog.head, ['流水', '合计', '已改', '待确认', '由发起方回填', '未命中', '已核对']);
-    assert.deepEqual(result.dialog.rows, [['我的渠道', '20', '5', '3', '2', '4', '6'], ['其他渠道（由我回填）', '2', '1', '1', '0', '0', '0']]);
+    assert.deepEqual(result.dialog.rows, [['我的渠道', '20', '5', '3', '2', '4', '6'], ['其他渠道、补导（由我回填）', '2', '1', '1', '0', '0', '0']]);
     assert.equal(result.dialog.message, '账期 2026-12，2 个换汇渠道。确认后，已改的 6 行写进导出的结果，待确认的 4 行保持原样、不写进去。');
     assert.deepEqual(result.dialog.reasons, ['调拨单号对得上，但金额、币种或方向不符：3 行', '轧差合并，未自动处理：1 行']);
     assert.equal(result.dialog.notices, '换汇渠道 FX-Z 没有启用的清结算渠道映射，取不到对应的流水。SCB-SG 在银行对账单里没有流水。UBS-LU（FX-A / FX-C） 映射到不止一个换汇渠道，要填本渠道的流水都在待确认里（调拨入账填的是付款渠道的，不受影响）。'
       + '有 2 行已核对的流水，自定义规则的结论与订单相反（以订单为准），如 BizId BIZ-1、BIZ-2。对账单里另有 8 行流水的渠道没有映射到换汇渠道，不在处理范围内。');
-    assert.match(result.dialog.text, /尚未导入调整。.*粘贴到「调整资金性质」sheet，再点左下角【导入文件】。「处理方式」留空表示按这一行的 FundType、fxChannel 两列改，填「保持原值」表示不改，填「由发起方回填」表示留给发起方。/);
+    assert.match(result.dialog.text, /尚未导入调整。.*粘贴到「调整资金性质」sheet，再点左下角【导入文件】。「处理方式」留空表示按这一行的 FundType、fxChannel 两列改，填「保持原值」表示不改（换汇值须已有换汇渠道），填「由发起方回填」表示留给发起方。/);
     assert.deepEqual(result.dialog.footer, [['导入文件', 'danger-btn'], ['确认', 'primary-btn'], ['取消', 'secondary-btn']]);
     assert.deepEqual([result.asked.title, result.asked.focus], ['还有待确认的流水', '取消']);
     assert.match(result.asked.text, /还有 4 行待确认没有处理：.*3 行.*1 行.*保持对账单上的原值，不写进导出的结果，列在「数据管理 → 未处理清单」里/);
@@ -356,7 +356,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('平盘资金性质校验 确认成功、但有原始文件没能存进批次：状态框里一并说明，按警告显示', async () => {
     await setup({ stage: 'pending-confirm' });
-    const warning = '「账单修复表」的原始文件「账单修复表.xlsx」已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出它';
+    const warning = '「账单修复表」的原始文件「账单修复表.xlsx」已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出';
     const result = await run(`
       const batch = pf.newBatch(pf.run); pf.results.confirm = [{ status: 'success', batch, warning: '${warning}', message: '已确认，批次 ' + batch.batchNo + '：改动 6 行' }];
       await pf.press('ExportBtn'); await pf.click('confirm'); out.done = { modals: pf.root.children.length, status: pf.status(), tone: pf.tone() };`);

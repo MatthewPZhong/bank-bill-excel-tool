@@ -71,7 +71,7 @@ const revisionOf = (run) => path.basename(run.fileRelPath, '.sqlite');
 // 原始文件一览：存下来的每个文件一行（同一次导入的同一个文件，当前与各批次都用到时并成一行）；当前与各批次用到、
 // 却没有存原始文件的（升级前导入的，或导入时没有勾选）也列出来，stored 为 false。
 //   kinds / labels：各类文件的先后与名称；refs：有效的归属登记；inputs：当前的输入表；run：待确认的运行结果；batches：已确认批次。
-//   inputs 里 files 不为空的（分几次导入合成一份的表）按各次导入的文件列，没有存的、存的那份已经丢失的也列出来。
+//   由几个文件合成的表（files，当前的记在目录行的 data 里）一个文件一行，其中没有存的、存的那份已经丢失的也列出来；没有这份清单的（以前导入的）并成一行。
 //   adjustedRows(stats)：批次统计里读入的调整有多少行。
 function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjustedRows }) {
   const items = new Map();
@@ -91,7 +91,8 @@ function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjusted
   const addUnstored = (kind, item, usage) => add(`${kind}|${item.sha256 || ''}|${item.fileName || ''}`, { kind, stored: false, fileName: item.fileName || '',
     sizeBytes: null, rowCount: item.rowCount ?? null, importedAt: item.importedAt || '', ordinal: 0 }, usage);
   const addInput = (item, key, usage) => {
-    if (Array.isArray(item.files)) { for (const file of item.files) if (!storedFor.has(`${key}|${file.importedAt}|${file.sha256}`)) addUnstored(item.kind, file, usage); } else if (!storedFor.has(key)) addUnstored(item.kind, item, usage);
+    const files = item.files || (item.data && item.data.files);
+    if (files) { for (const file of files) if (!storedFor.has(`${key}|${file.importedAt}|${file.sha256}`)) addUnstored(item.kind, file, usage); } else if (!storedFor.has(key)) addUnstored(item.kind, item, usage);
   };
   for (const item of inputs) addInput(item, `input||${item.kind}`, { owner: 'input' });
   if (run && run.adjustments && !storedFor.has(`run||${ADJUSTMENT_KIND}`)) {
@@ -115,11 +116,11 @@ const pickRequest = (label, multiple) => ({ status: 'success', title: `选择${l
 
 // id / label：这个功能的标识与名称。dataRoots：各功能的数据目录（都不能作为导出位置）。
 // peer：{ id, label, removeFiles(rels) }——与本功能共用输入表的另一个功能（只有登记共用表的那一个给），removeFiles 删它数据目录下的文件。
-// before：每次动手前先做的事（用到别的功能的目录时，先让它完成启动清理）。
-function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], lane, log: writeLog, now, peer = null, keepOriginals, before = () => {} }) {
+// before：每次动手前先做的事（用到别的功能的目录时，先让它完成启动清理）。keepLostBatches 见 data-store.js。
+function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], lane, log: writeLog, now, peer = null, keepOriginals, before = () => {}, keepLostBatches = false }) {
   const log = (entry) => writeLog({ ...entry, details: detailLines(entry.details) });
   const removePeerFiles = (rels) => { if (peer) peer.removeFiles(rels || []); };
-  const store = createDataStore({ root, catalog, label, log, onPeerStale: removePeerFiles });
+  const store = createDataStore({ root, catalog, label, log, onPeerStale: removePeerFiles, keepLostBatches });
 
   const initialize = () => { before(); store.initialize(); };
   const busy = () => ({ status: 'busy', message: `正在${TASK_LABELS[lane.active.kind]}，请稍候` });
@@ -176,6 +177,8 @@ function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], la
       let peerStaleFiles = [];
       try {
         const entry = { kind, fileName, sha256: outcome.sha256, rowCount: outcome.rowCount, originals: outcome.originals, clears, ...entryOf(outcome, stamp) };
+        // 几个文件合成的逐个记下来：存下的原始文件以后丢了其中几个，还说得出是哪几个。
+        if (paths.length > 1) entry.data = { files: outcome.files.map((file) => ({ fileName: file.name, sha256: file.sha256, rowCount: file.rows, importedAt: stamp })), ...entry.data };
         store.placeOriginals(stagingDir, outcome.originals);
         if (outcome.fileName) {
           entry.fileRelPath = store.placeFile(stagingDir, outcome.fileName, 'inputs');

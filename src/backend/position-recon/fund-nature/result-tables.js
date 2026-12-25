@@ -4,8 +4,8 @@
 // 已核对、不判定的流水不写进 results，只有运行时数出来的行数（meta.base）；其余各去向从 final_rows（叠加调整之后）数。
 // 我的范围内每行只有一个去向，相加须等于对账单里这些渠道的行数；不等说明哪里算漏或算重了，不出结果。
 const { OUTCOME } = require('./definitions');
-const { classifyType } = require('./fund-types');
-const { MISSING, allotFilled } = require('./transfers');
+const { DIRECTION, classifyType, transferDirection } = require('./fund-types');
+const { MISSING, canFill, isPayer, allotFilled } = require('./transfers');
 const { REASON_LABELS, isFx } = require('./decide');
 const { KEPT } = require('./adjustments');
 const { sumAmounts } = require('./values');
@@ -28,15 +28,47 @@ function summarizeMissing(db) {
   return { count, groups: [...groups.values()].sort((left, right) => left.channel.localeCompare(right.channel, 'zh-Hans-CN') || order.indexOf(left.status) - order.indexOf(right.status)
     || left.currency.localeCompare(right.currency)) };
 }
-// 回导调整之后：收款渠道里单号对得上的流水，人工填成了调拨换汇（或原来就填好、定为保持原值），就抵掉一笔缺的买入方流水。一行只抵一笔（spec I36）。
-function markFilled(db) {
-  const rows = db.prepare(`SELECT o.no AS reconId, o.channel AS channelKey, o.amt AS amount, o.amt_fee AS amountWithFee, a.new_type AS fundType FROM adjustments a
-    JOIN open_flows o ON o.src = a.src AND o.seq = a.seq WHERE o.counted = 0 AND a.new_fx <> '' AND a.outcome IN (?, ?) ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED, KEPT)
-    .filter(({ fundType }) => { const { family, state } = classifyType(fundType); return Boolean(family) && family.key === 'transfer-in' && isFx(state); });
-  const needs = db.prepare('SELECT id, amount, rule FROM missing_buyers ORDER BY id').all().map((row) => ({ ...row, rule: JSON.parse(row.rule) }));
-  const filled = allotFilled(needs, rows);
+// 写一笔缺的买入方流水：{ orderNo, status, channelLabel, payLabel, currency, amount, rule, note }，见 transfers.js matchTransfers 的 missing。
+function prepareMissing(db) {
+  const insert = db.prepare('INSERT INTO missing_buyers (order_no, status, channel, pay_channel, currency, amount, refs, main_ids, rule, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  return ({ orderNo, status, channelLabel, payLabel, currency, amount, rule, note }) => insert.run(orderNo, status, channelLabel, payLabel, currency, amount, rule.references.join('/'), rule.mainIds.join('/'), JSON.stringify(rule), note);
+}
+// 回导调整之后重算缺的买入方流水。填好，是指最后是调拨入的换汇值（原来就是、人工定为保持原值的也算）；换汇值必有换汇渠道，回导时已经核对（adjustments.js）。
+//   原来算到流水上的收款，人工认定不是的，重新算缺（spec I42）：流水改成了别的资金性质、标为由发起方回填，或待确认而保持原值、原值又没有填好；
+//   几张单共用单号、人工填的是另一张缺着的单的换汇渠道的，也从这一张换到那一张；
+//   填好了、没有算到收款上的（或原来算的几笔不成立了，空出来的），单号、渠道对得上，就抵掉一笔缺的，一行只抵一笔（spec I36）
+function settleReceipts(db) {
+  const dropReopened = (extra = '') => db.prepare(`DELETE FROM missing_buyers WHERE status = ?${extra}`).run(MISSING.REJECTED);
+  dropReopened(); // 上一次调整留下的
+  const isExpected = db.prepare('SELECT 1 FROM open_numbers WHERE no = ? AND dir = ? AND cur = ? LIMIT 1');
+  const rows = db.prepare(`SELECT o.no AS reconId, o.channel AS channelKey, o.cur AS currency, o.amt AS amount, o.amt_fee AS amountWithFee, o.unit, a.biz_id AS bizId, a.outcome, a.new_type AS fundType,
+    a.new_fx AS fxChannel, r.outcome AS auto FROM adjustments a JOIN open_flows o ON o.src = a.src AND o.seq = a.seq LEFT JOIN results r ON r.src = a.src AND r.seq = a.seq
+    ORDER BY a.src, a.seq`).all().map((row) => {
+    const { family, state } = classifyType(row.fundType);
+    const isIn = transferDirection(family) === DIRECTION.CREDIT;
+    const isFilled = [OUTCOME.CHANGED, KEPT].includes(row.outcome) && isIn && isFx(state);
+    return { ...row, isFilled, currencyFits: Boolean(isExpected.get(row.reconId, DIRECTION.CREDIT, row.currency)), isDenied: row.outcome === KEPT ? row.auto === OUTCOME.PENDING && !isFilled : !(row.outcome === OUTCOME.CHANGED && isIn) };
+  });
+  const missing = () => db.prepare('SELECT id, amount, rule FROM missing_buyers ORDER BY id').all().map((row) => ({ ...row, rule: JSON.parse(row.rule) }));
+  const lacking = missing();
+  const receiptsOf = db.prepare('SELECT order_no AS orderNo, channel AS channelLabel, pay_channel AS payLabel, currency, amount, rule FROM receipts WHERE unit = ? ORDER BY n');
+  const addMissing = prepareMissing(db);
+  const free = rows.filter((row) => row.isFilled && !row.unit);
+  const units = new Map();
+  for (const row of rows) if (row.unit) units.set(row.unit, [...(units.get(row.unit) || []), row]);
+  for (const [unit, adjusted] of units) {
+    const receipts = receiptsOf.all(unit).map((row) => ({ ...row, rule: JSON.parse(row.rule) }));
+    const isMoved = (row) => row.isFilled && !receipts.some(({ rule }) => isPayer(row, rule)) && lacking.some(({ rule }) => canFill(row, rule) && isPayer(row, rule));
+    const gone = adjusted.filter((row) => row.isDenied || isMoved(row)).map((row) => row.bizId);
+    if (!gone.length) continue;
+    for (const receipt of receipts) addMissing({ ...receipt, status: MISSING.REJECTED, note: `原来算作这一笔的流水 ${gone.slice(0, 3).join('、')}${gone.length > 3 ? ` 等 ${gone.length} 行` : ''}，人工认定不是` });
+    free.push(...adjusted.filter((row) => row.isFilled));
+  }
+  const needs = missing();
+  const filled = allotFilled(needs, free);
   const update = db.prepare('UPDATE missing_buyers SET filled = ? WHERE id = ?');
   for (const need of needs) update.run(filled.has(need) ? 1 : 0, need.id);
+  dropReopened(' AND filled = 1'); // 又有别的流水填好的，等于没有缺过
 }
 
 // meta.base：{ total, verified, none, … }（verified、none：不在 results 里的行数；其余是运行时就定下来的说明，原样带出）。
@@ -62,4 +94,4 @@ function summarizeResults(db) {
     missing: summarizeMissing(db), adjusted: db.prepare('SELECT COUNT(*) AS n FROM adjustments').get().n };
 }
 
-module.exports = { summarizeMissing, markFilled, summarizeResults };
+module.exports = { summarizeMissing, prepareMissing, settleReceipts, summarizeResults };

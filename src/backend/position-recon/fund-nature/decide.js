@@ -102,7 +102,8 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
     const wanted = FAMILY_BY_KEY.get(flow.direction === DIRECTION.DEBIT ? 'transfer-out' : 'transfer-in');
     if (family !== wanted) {
       const suggestion = transfer.kind === 'fx' || transfer.kind === 'initiator' ? [wanted.fx, transfer.fxChannel] : transfer.kind === 'plain' ? [wanted.plain] : [];
-      return pending(REASON.TYPE, `${transfer.basis}。但 FundType 是「${flow.fundType || '空'}」`, ...suggestion);
+      // 渠道核对不了的，先要理清调拨单，原因写那个（spec I14）。
+      return pending(transfer.reason === REASON.ACCOUNT_NAME ? transfer.reason : REASON.TYPE, `${transfer.basis}。但 FundType 是「${flow.fundType || '空'}」`, ...suggestion);
     }
     if (transfer.kind === 'pending') return pending(transfer.reason, transfer.basis);
     if (transfer.kind === 'plain') return noteRule(toPlain(transfer.basis), CONCLUSION.NO_FX);
@@ -148,6 +149,7 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
     if (!family) return pending(REASON.RULE_TYPE, `${basis}判为换汇，但「${flow.fundType || '空'}」没有对应的换汇写法`);
     if (!unknownInitiator) return toOwnFx(`${basis}判为换汇`);
     if (!isFx(state) || !flow.fxChannel) return pending(REASON.NO_TRANSFER, `${basis}判为换汇，但不知道发起方，换汇渠道定不下来`, family.fx);
+    return missed(`${basis}判为换汇，换汇值和换汇渠道原来就有，不知道发起方，没法判断填得对不对`);
   }
   if (!judged) return result(OUTCOME.NONE, '', '');
   if (!isFx(state)) return missed(why);

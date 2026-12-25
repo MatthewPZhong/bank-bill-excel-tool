@@ -52,12 +52,15 @@ function invalidFile(message) { return Object.assign(new Error(message), { code:
 
 // 应用开着的时候数据文件也可能被删掉。挂接一个不存在的文件时 SQLite 会在原位置新建一个空的，重启后就认不出它已经丢失，所以打开之前先看一眼。
 // lostMessage：丢了的话给用户的说明，写明是哪一份、怎么办。
-const LOST_FILE = '数据文件已丢失，请重新导入或重新运行';
 const lostInput = (label) => `「${label}」的数据文件已丢失，请重新导入`;
-function assertPresent(filePath, lostMessage = LOST_FILE) {
-  let size = 0;
-  try { ({ size } = fs.statSync(filePath)); } catch (error) { if (!error || error.code !== 'ENOENT') throw error; }
-  if (!size) throw invalidFile(lostMessage);
+const LOST_RUN = '运行结果的数据文件已丢失，请重新点击【开始运行】';
+const lostBatch = (batchNo) => `批次 ${batchNo} 的数据文件已丢失，不能再查看、导出，请到【配置/数据管理】里删除这个批次`;
+function assertPresent(filePath, lostMessage = '数据文件已丢失') {
+  if (!isPresent(filePath)) throw invalidFile(lostMessage);
+}
+// 空文件也是丢失：数据文件写好后才改名到位，不会是空的。
+function isPresent(filePath) {
+  try { return fs.statSync(filePath).size > 0; } catch (error) { if (error && error.code === 'ENOENT') return false; throw error; }
 }
 
 // 只在 staging 中新建或改写副本：不写日志、不同步，写完由 fsyncFile 一次落盘。排序、分组的中间结果放临时文件，不占内存。
@@ -67,9 +70,9 @@ function createFile(filePath) {
   db.exec(STAGING_PRAGMAS);
   return db;
 }
-// 把一份已有的结果文件复制到 staging 并打开改写（目标须不存在；文件系统支持时用写时复制，不真的搬一遍数据）。
-function copyForRewrite(sourcePath, targetPath) {
-  assertPresent(sourcePath);
+// 把一份已有的数据文件复制到 staging 并打开改写（目标须不存在；文件系统支持时用写时复制，不真的搬一遍数据）。lostMessage 见 assertPresent。
+function copyForRewrite(sourcePath, targetPath, lostMessage) {
+  assertPresent(sourcePath, lostMessage);
   fs.copyFileSync(sourcePath, targetPath, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
   const db = new DatabaseSync(targetPath);
   db.exec(STAGING_PRAGMAS);
@@ -121,4 +124,4 @@ function fsyncFile(filePath) {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
-module.exports = { FORMAT_VERSION, SEQ_FILE_STRIDE, seqOf, locateSeq, DDL, lostInput, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, readMeta, assertMeta, createResultTables, fsyncFile };
+module.exports = { FORMAT_VERSION, SEQ_FILE_STRIDE, seqOf, locateSeq, DDL, lostInput, LOST_RUN, lostBatch, isPresent, invalidFile, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, readMeta, assertMeta, createResultTables, fsyncFile };

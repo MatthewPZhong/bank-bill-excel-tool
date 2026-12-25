@@ -141,6 +141,29 @@ test('取消勾选：只影响之后的导入，不作废运行结果；没存�
   assert.deepEqual(list('originals'), names([inputs.repair, inputs.statement, inputs.source, part]));
 });
 
+test('几个文件合成的表，存下的原件丢了其中一个：重启之后仍逐个列出，换表之后批次里的也是；以前导入、没有清单的并成一行', async (t) => {
+  const { make, inputs, file, root, db } = await setup(t);
+  const service = make();
+  await importAll(service, inputs);
+  const parts = [await writeBook(file('全量表_1.xlsx'), 'Sheet1', WRITEOFF_HEADERS, [row('A')]), await writeBook(file('全量表_2.xlsx'), 'Sheet1', WRITEOFF_HEADERS, [row('B', reverse)])];
+  ok(await service.importFile({ kind: INPUT_KINDS.SOURCE, filePaths: parts }));
+  ok(await service.run());
+  ok(await service.confirm());
+  const all = (batches, current = true) => [['全量表_1.xlsx', true, current, false, batches], ['全量表_2.xlsx', true, current, false, batches]];
+  assert.deepEqual(usage(service, INPUT_KINDS.SOURCE), all(['2026-12v1']));
+  fs.rmSync(path.join(root, 'originals', `${sha(parts[1])}.xlsx`));
+  const again = make();
+  const lost = all(['2026-12v1']);
+  lost[1][1] = false;
+  assert.deepEqual(usage(again, INPUT_KINDS.SOURCE), lost);
+  ok(await again.importFile({ kind: INPUT_KINDS.SOURCE, filePath: inputs.source }));
+  assert.deepEqual(usage(again, INPUT_KINDS.SOURCE).filter((item) => !item[2]), lost.map((item) => [item[0], item[1], false, false, item[4]]));
+  // 以前的版本没有记清单：没有存的并成一行，照原来的名字。
+  ok(await again.importFile({ kind: INPUT_KINDS.SOURCE, filePaths: parts }));
+  db.exec("DELETE FROM position_recon_original_refs WHERE kind = 'source' AND owner = 'input'; UPDATE position_recon_inputs SET data_json = NULL WHERE kind = 'source'");
+  assert.deepEqual(usage(again, INPUT_KINDS.SOURCE).filter((item) => item[2]), [['全量表_1.xlsx 等 2 个文件', false, true, false, []]]);
+});
+
 test('原始文件存不下来：整次导入不生效，原数据与运行结果保留；主库登记失败时不留下文件', async (t) => {
   const { make, inputs, list, file, root, db } = await setup(t);
   const service = make();

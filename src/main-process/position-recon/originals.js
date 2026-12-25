@@ -29,7 +29,8 @@ const failureWith = (message) => (error) => {
 const saveFailure = failureWith((reason) => `原始文件没能存下来（${reason}），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「配置 → 导入文件」取消勾选「存储原始导入文件」`);
 const batchFailure = failureWith((reason) => `共用表的原始文件没能复制进批次（${reason}），结果没有确认，请处理后再确认`);
 
-// 边读边写边算摘要：返回的摘要与大小就是写下去的内容的。writeFailure 把写入方的错误换成给用户看的说明（读取方的错误照原样抛）。
+// 边读边写边算摘要：返回的摘要与大小就是写下去的内容的。writeFailure 把写入方的错误换成给用户看的说明；读取方的错误照原样抛，是系统给的，带 syscall（isReadFailure）。
+const isReadFailure = (error) => Boolean(error && error.syscall);
 async function copyWithDigest(sourcePath, targetPath, checkCancel, writeFailure) {
   const writing = (work) => { try { return work(); } catch (error) { throw writeFailure(error); } };
   const hash = createHash('sha256');
@@ -44,7 +45,7 @@ async function copyWithDigest(sourcePath, targetPath, checkCancel, writeFailure)
     }
     writing(() => fs.fsyncSync(fd));
   } finally {
-    fs.closeSync(fd);
+    writing(() => fs.closeSync(fd));
   }
   return { sha256: hash.digest('hex'), sizeBytes };
 }
@@ -70,4 +71,4 @@ async function runExportOriginal({ sourcePath, sha256, targetPath, expectedTarge
   }, expectedTarget);
 }
 
-module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, batchFailure, stageOriginal, runExportOriginal };
+module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, batchFailure, isReadFailure, stageOriginal, runExportOriginal };

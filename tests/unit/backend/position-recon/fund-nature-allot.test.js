@@ -7,15 +7,18 @@ const { allotRows } = require('../../../../src/backend/position-recon/fund-natur
 const { allotments } = require('../../../helpers/position-fund-reference');
 const { randomizer } = require('../../../helpers/position-fund-random');
 
-// needs：[名称, { 流水: 'exact' | 'shared' | 'near' }]。exact 金额正好，shared 单号就是这一笔的 Reference（几笔可以合用），near 只有单号对得上。
-const relationOf = (table) => ({ rowsOf: (need) => Object.keys(table.get(need)), isExact: (row, need) => table.get(need)[row] === 'exact', isShared: (row, need) => table.get(need)[row] === 'shared' });
+// needs：[名称, { 流水: 'exact' | 'shared' | 'alike' | 'near' }]。exact 金额正好，shared 单号就是这一笔的 Reference（几笔可以合用），alike 只差金额，near 只有单号对得上。
+const relationOf = (table) => ({ rowsOf: (need) => Object.keys(table.get(need)), isExact: (row, need) => table.get(need)[row] === 'exact', isShared: (row, need) => table.get(need)[row] === 'shared',
+  isAlike: (row, need) => table.get(need)[row] === 'alike' });
 const allot = (...needs) => { const table = new Map(needs); return Object.fromEntries(allotRows([...table.keys()], relationOf(table))); };
 
-test('一行只算一笔：先给金额正好的，再给单号就是自己 Reference 的，其余按先后', () => {
+test('一行只算一笔：先给金额正好的，再给单号就是自己 Reference 的、只差金额的，其余按先后', () => {
   assert.deepEqual(allot(['A', { x: 'near' }], ['B', { x: 'exact' }]), { B: 'x' });
   assert.deepEqual(allot(['A', { x: 'near' }], ['B', { x: 'near' }]), { A: 'x' });
   assert.deepEqual(allot(['A', { x: 'shared' }], ['B', { x: 'shared' }]), { A: 'x', B: 'x' }, '几张单合成一行到账');
   assert.deepEqual(allot(['A', { x: 'near' }], ['B', { x: 'shared' }]), { B: 'x' });
+  assert.deepEqual(allot(['A', { x: 'near' }], ['B', { x: 'alike' }]), { B: 'x' });
+  assert.deepEqual(allot(['A', { x: 'alike' }], ['B', { x: 'alike', y: 'near' }], ['C', { x: 'shared' }]), { C: 'x', B: 'y' });
 });
 
 test('后面的可以让前面已经配上的换一行，但不会让它落空', () => {
@@ -31,7 +34,7 @@ test('小规模随机数据：分法总在穷举出来的合规分法里', () =>
   for (let seed = 1; seed <= 1500; seed += 1) {
     const { chance, pick, int } = randomizer(seed);
     const rows = Array.from({ length: 1 + int(5) }, (_value, index) => `r${index}`);
-    const needs = new Map(Array.from({ length: 1 + int(5) }, (_value, index) => [`n${index}`, Object.fromEntries(rows.filter(() => chance(0.45)).map((row) => [row, pick(['exact', 'near', 'near', 'shared'])]))]));
+    const needs = new Map(Array.from({ length: 1 + int(5) }, (_value, index) => [`n${index}`, Object.fromEntries(rows.filter(() => chance(0.45)).map((row) => [row, pick(['exact', 'near', 'alike', 'shared'])]))]));
     const show = (map) => JSON.stringify([...needs.keys()].map((need) => map.get(need) || ''));
     const ways = allotments([...needs.keys()], relationOf(needs)).map(show);
     const got = show(allotRows([...needs.keys()], relationOf(needs)));

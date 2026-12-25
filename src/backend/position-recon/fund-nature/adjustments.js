@@ -13,7 +13,7 @@ const ERROR_LIMIT = 200;
 const KEPT = 'kept'; // 人工定为保持原值
 
 // rows：[{ rowNumber, action, bizId, fundType, fxChannel }]（各列为文本，空行已剔除）
-// flowOf(bizId)：这一行流水 { src, seq, scope, fundType, fxChannel, byMe }；不是我的范围内、也不由我回填的为 null。byMe：自动判定为由我作为发起方回填的
+// flowOf(bizId)：这一行流水 { src, seq, scope, fundType, fxChannel, byMe }；不是我的范围内、也不由我回填的为 null。byMe：可能是它的调拨单全都由我发起，不能说成等别人回填
 // enumValues：FundType 枚举模板的值；channels：分工表与映射里的换汇渠道（Set）
 // 返回 { ok: true, adjustments: [{ src, seq, bizId, scope, outcome, oldType, oldFx, newType, newFx }] } 或 { ok: false, errorCount, errors }。
 function parseAdjustments(rows, { flowOf, enumValues, channels }) {

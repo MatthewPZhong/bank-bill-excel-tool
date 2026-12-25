@@ -17,7 +17,8 @@ const { setText, setStored, resumable, noRecords, writeSheet, writeExport } = re
 
 const NOTE_MAX = 30000;
 const ALL_ROWS = -1;
-const OUTSIDE_NOTE = '不在我的渠道里，由我作为发起方回填';
+// 我的范围以外、由我作为发起方回填的行（scope 1）从哪来的。补导进来的也可能就在我的渠道里。
+const outsideNote = ({ src }) => `${src === 0 ? '不在我的渠道里' : '在补导的买入方对账单里'}，由我作为发起方回填`;
 
 // 程序拼出来的说明：长得超出一格放得下的，截断并写明（不能因为一格写不下就整份导不出来）。
 function setNote(cell, value) {
@@ -52,8 +53,8 @@ function setBankCells(row, offset, cells, changes) {
 function fillDetail(row, record) {
   const changes = changesOf(record);
   if (changes.length) setChanges(row.getCell(2), changes);
-  else setNote(row.getCell(2), record.reason ? REASON_LABELS[record.reason] : record.scope === 1 ? OUTSIDE_NOTE : '');
-  setNote(row.getCell(3), record.scope === 1 && (changes.length || record.reason) ? `${OUTSIDE_NOTE}。${record.basis}` : record.basis);
+  else setNote(row.getCell(2), record.reason ? REASON_LABELS[record.reason] : record.scope === 1 ? outsideNote(record) : '');
+  setNote(row.getCell(3), record.scope === 1 && (changes.length || record.reason) ? `${outsideNote(record)}。${record.basis}` : record.basis);
   if (!changes.length) {
     if (record.newType) setText(row.getCell(4), record.newType);
     if (record.newFx) setText(row.getCell(5), record.newFx);
@@ -147,11 +148,11 @@ function transfersPlan({ db }) {
 const PLANS = Object.freeze({ pending: pendingPlan, result: resultPlan, unresolved: unresolvedPlan, transfers: transfersPlan });
 
 // mode：pending 待确认表（只用于运行结果）｜result 校验结果｜unresolved 未处理清单｜transfers 调拨平盘对账单。
-// 运行结果的 46 列在输入文件里，要给 bankPath、buyerPath（没有补导过为 null）；批次不用。
-async function runFundExport({ dbPath, bankPath, buyerPath, targetPath, mode, expectedTarget, partRows }, { checkCancel }) {
+// 运行结果的 46 列在输入文件里，要给 bankPath、buyerPath（没有补导过为 null）；批次不用。lostMessage 见 openResult。
+async function runFundExport({ dbPath, lostMessage, bankPath, buyerPath, targetPath, mode, expectedTarget, partRows }, { checkCancel }) {
   if (!Object.hasOwn(PLANS, String(mode))) throw new TypeError('导出类型无效');
   return writeExport({ targetPath, expectedTarget, partRows, checkCancel }, () => {
-    const opened = openResult({ dbPath, bankPath, buyerPath });
+    const opened = openResult({ dbPath, lostMessage, bankPath, buyerPath });
     try { return { ...PLANS[mode](opened), close: () => opened.db.close() }; } catch (error) { opened.db.close(); throw error; }
   });
 }

@@ -40,12 +40,16 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
     const row = { biz: `F${seed}-${flows.length}`, ...where, type: chance(0.06) ? pick(TYPES) : side === 'in' && chance(0.14) ? 'Inbound' : chance(0.35) ? OPPOSITE[plain] : plain, currency: chance(0.04) ? pick(CODES) : currency, recon, fee, fx: chance(0.15) ? pick(['FX-A', 'FX-B', 'FX-C']) : pay && chance(0.1) ? fxOf(pay) : null };
     row[(side === 'out') !== flipped ? 'debit' : 'credit'] = value;
     if (chance(0.04)) row['Extra Fee'] = pick(['N/A', '-99999']);
-    flows.push({ row, buyer: side === 'in' && chance(0.3) });
+    // 借贷两列都有金额（判不出方向），或币种是空的。
+    if (chance(0.015)) row[(side === 'out') !== flipped ? 'credit' : 'debit'] = 7;
+    if (chance(0.015)) row.currency = null;
+    flows.push({ row, buyer: chance(side === 'in' ? 0.3 : 0.04) }); // 付款偶尔也在补导的里：不算付了款
     for (const batch of prior) if (chance(0.04)) batch.push({ bizId: row.biz, orderNo: `T${int(orders)}` }, ...(chance(0.3) ? [{ bizId: row.biz, orderNo: `T${int(orders)}` }] : []));
-    // 重复付款、重复到账。
-    if (chance(0.05)) flows.push({ row: { ...row, biz: `F${seed}-${flows.length}` }, buyer: side === 'in' && chance(0.5) });
+    // 重复付款、重复到账：照样再来一行，或手续费写法不同、到手一样多的一行。
+    if (chance(0.05)) flows.push({ row: { ...row, biz: `F${seed}-${flows.length}`, ...(chance(0.5) ? { [(side === 'out') !== flipped ? 'debit' : 'credit']: amount, fee: null } : {}) }, buyer: side === 'in' && chance(0.5) });
   };
   const mergedRefs = [];
+  const singleRefs = [];
   const made = [];
   for (let index = 0; index < orders; index += 1) {
     const no = `T${index}`;
@@ -54,7 +58,7 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
     const out = twin && chance(0.9) ? twin.out : [pick(CODES), pick(AMOUNTS)];
     const into = twin && chance(0.8) ? twin.into : chance(0.3) ? [...out] : [pick(CODES), pick(AMOUNTS)];
     const [pay, recv] = [twin && chance(0.8) ? twin.pay : pick(PLACES), twin && chance(0.7) ? twin.recv : chance(0.12) ? RARE_PLACE : pick(PLACES)];
-    const main = twin ? twin.main || (twin.main = `M${twin.no}`) : chance(0.55) ? `M${chance(0.1) ? int(orders) : index}` : '';
+    const main = twin ? twin.main || (twin.main = `M${twin.no}`) : chance(0.03) ? `N${int(4)}` : chance(0.55) ? `M${chance(0.1) ? int(orders) : index}` : '';
     const order = { no, main, pay, recv, out, into };
     made.push(order);
     if (chance(0.03)) order.付款账户名 = '主体';
@@ -62,15 +66,27 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
     transfer.push(transferRow(order));
     if (chance(0.1)) transfer.push(transferRow({ ...order, 账单文件ID: 'F2' }));
     if (chance(0.03)) transfer.push(transferRow({ ...order, 手续费: '9' }));
+    // 同一订单号另有一行，收付款整个对调，或渠道、币种不同；排在前面或后面。
+    if (chance(0.05)) {
+      const other = transferRow(chance(0.5) ? { ...order, pay: recv, recv: pay, out: into, into: out } : { ...order, pay: pick(PLACES), recv: pick(PLACES), out: [pick(CODES), out[1]], into: [pick(CODES), into[1]] });
+      if (chance(0.5)) transfer.push(other); else transfer.splice(transfer.length - 1, 0, other);
+    }
     for (const [side, at, [currency, amount]] of [['out', pay, out], ['in', recv, into]]) {
-      const kind = twin && chance(0.5) ? 0 : int(100);
-      // Reference 偶尔就是主对账Id，或与别的单共用一个占位的（不分出入、币种、渠道）。
-      const refOf = (usual) => (chance(0.05) && main ? main : chance(0.05) ? `K${int(3)}` : usual);
+      const kind = twin && chance(0.5) ? (side === 'in' && chance(0.4) ? 80 : 0) : int(100);
+      // Reference 偶尔就是主对账Id，或与别的单共用一个占位的（不分出入、币种、渠道），或与别的单轧差合并的相同。
+      const refOf = (usual) => (chance(0.05) && main ? main : chance(0.05) ? `K${int(3)}` : chance(0.03) ? `N${int(4)}` : usual);
       const add = (values) => { const row = repairRow({ no, side, currency, amount, ...values }); repair.push(row); if (chance(0.05)) repair.push([...row]); };
       const flow = (recon, value = amount) => { if (chance(at === RARE_PLACE ? 0.12 : 0.85)) flowFor(side, at, currency, value, recon, pay); };
       // 有 Reference 的，偶尔另有一行带主对账Id 的流水。
       if (main && kind >= 20 && chance(0.12)) flow(main);
-      if (kind < 20) { if (main) flow(main); } else if (kind < 58) { const ref = refOf(`R${no}${side}`); add({ ref, type: pick(['1对1', '0']) }); flow(ref); } else if (kind < 74) {
+      if (kind < 20) { if (main) flow(main); } else if (kind < 58) {
+        // 两张 1对1 偶尔共用一个 Reference：不是合成一行，各要各的。
+        const known = singleRefs.find((item) => item.side === side && item.currency === currency && item.at === at && chance(0.3));
+        const ref = known ? known.ref : refOf(`R${no}${side}`);
+        singleRefs.push({ side, currency, at, ref });
+        add({ ref, type: pick(['1对1', '0']) });
+        flow(ref);
+      } else if (kind < 74) {
         // 多对1：与前面某张同方向、同币种的单合到一行。
         const known = mergedRefs.find((item) => item.side === side && item.currency === currency && item.at === at && chance(0.7));
         const target = known || { side, currency, at, ref: `G${no}${side}`, amount: 0 };
@@ -95,6 +111,11 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
     if (chance(0.12)) {
       const [at, type, side, [currency, amount]] = chance(0.6) ? [pay, pick(['Wire Return', 'Wire Return', 'FundTransfer-in']), 'credit', out] : [recv, pick(['Ach Return', 'Ach Return', 'FundTransfer-out']), 'debit', into];
       flows.push({ row: { biz: `F${seed}-${flows.length}`, ...place(at), type, currency, recon: pick([main, main, `R${no}out`, `R${no}in`]), [side]: amount }, buyer: chance(0.1) });
+    }
+    // 渠道、借贷方向是一笔的，FundType、币种、金额又是另一笔的。
+    if (chance(0.04)) {
+      const [at, type, side, [currency, amount]] = chance(0.6) ? [recv, 'FundTransfer-out', 'credit', out] : [pay, 'FundTransfer-in', 'debit', into];
+      flows.push({ row: { biz: `F${seed}-${flows.length}`, ...place(at), type, currency, recon: pick([main, `R${no}out`, `R${no}in`]), [side]: amount }, buyer: false });
     }
   }
   // 多对1 的合计，偶尔分两行到账。
@@ -133,7 +154,7 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
     ['999000111', '', '停用', '自有', 'USD'], ['200300', '', '正常', '客资', 'HKD'], ['55666777', '', '正常', '自有', 'CNH'], ['888777000777', '', '停用', '客资', 'USD'], ['777000777', '', '正常', chance(0.3) ? '自有' : '客资', 'CNH']].map(([bankNo, systemNo, status, nature, currency]) => ({ bankNo, systemNo, status, nature, currency }));
   const bank = flows.filter((item) => !item.buyer).map((item) => bankRow(item.row));
   const buyer = flows.filter((item) => item.buyer || chance(0.15)).map((item) => bankRow(item.row));
-  const config = { skipCheck: chance(0.5) ? { enabled: true, types: ['Inbound', 'Inbound&FX', 'Reversal&FX', 'Test', 'Wire Return', 'WireReturn&FX'].slice(0, pick([3, 6])) } : { enabled: false, types: [] }, customRules: chance(0.5) ? [
+  const config = { skipCheck: chance(0.5) ? { enabled: true, types: ['Inbound', 'Inbound&FX', 'Reversal&FX', 'Test', 'Wire Return', 'WireReturn&FX'].slice(0, pick([3, 6])) } : { enabled: false, types: pick([[], ['Inbound', 'Inbound&FX']]) }, customRules: chance(0.5) ? [
     { conclusion: 'fx', conditions: [{ field: 'Payment Detail', operator: '包含', value: 'FX' }] }, { conclusion: 'no-fx', conditions: [{ field: 'Payment Detail', operator: '包含', value: 'salary' }, { field: 'Currency', operator: '等于', value: 'usd' }] },
     { conclusion: 'fx', conditions: [{ field: 'Payment Detail', operator: '等于', value: 'deal salary' }] }] : [] };
   return { bank, buyer, transfer, repair, ...tables, accounts, prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };

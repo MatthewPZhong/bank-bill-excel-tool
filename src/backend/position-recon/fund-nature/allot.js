@@ -33,17 +33,19 @@ function pairUp(needs, rowsOf) {
   return rowOf;
 }
 
-// 分三遍：1 金额正好相等的，一行算一笔；2 单号就是这一笔的 Reference 的，几笔可以合用一行（多对1 是几张单合成一行）；3 其余的（主对账Id 相同），一行算一笔。
+// 分四遍，后一遍不用前面用过的行：1 金额正好相等的，一行算一笔；2 单号就是这一笔的 Reference 的，几笔可以合用一行（多对1 是几张单合成一行）；3 只差金额的（渠道、
+// 币种相同），一行算一笔；4 其余单号对得上的，一行算一笔。
 // needs：要配的各笔，排在前面的优先；rowsOf(need)：单号对得上它的流水，同一行在各笔里须是同一个对象。返回 Map(need → 流水)，配不上的不在里面。
-function allotRows(needs, { rowsOf, isExact, isShared }) {
+function allotRows(needs, { rowsOf, isExact, isShared, isAlike }) {
   const used = new Set();
   const found = new Map();
   const take = (pairs) => { for (const [need, row] of pairs) { found.set(need, row); used.add(row); } };
   const left = () => needs.filter((need) => !found.has(need));
-  const freeRows = (need) => rowsOf(need).filter((row) => !used.has(row));
-  take(pairUp(left(), (need) => freeRows(need).filter((row) => isExact(row, need))));
-  take(left().map((need) => [need, freeRows(need).find((row) => isShared(row, need))]).filter(([, row]) => row));
-  take(pairUp(left(), freeRows));
+  const freeRows = (fits) => (need) => rowsOf(need).filter((row) => !used.has(row) && fits(row, need));
+  take(pairUp(left(), freeRows(isExact)));
+  take(left().map((need) => [need, freeRows(isShared)(need)[0]]).filter(([, row]) => row));
+  take(pairUp(left(), freeRows(isAlike)));
+  take(pairUp(left(), freeRows(() => true)));
   return found;
 }
 

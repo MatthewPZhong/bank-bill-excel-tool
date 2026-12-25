@@ -15,7 +15,7 @@ const {
 } = require('../../backend/position-recon/definitions');
 const { textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig, defaultConfig, PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS, parseStoredConfig } = require('../../backend/position-recon/match-rules');
-const { openReadonly, readMeta } = require('../../backend/position-recon/files');
+const { LOST_RUN, lostBatch, openReadonly, readMeta } = require('../../backend/position-recon/files');
 const { FEATURE_FILTER_SEPARATOR_LABELS } = require('../../backend/file-service/feature-filter');
 const { createTaskLane } = require('./task-lane');
 const {
@@ -283,8 +283,10 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
           batchNo, period: run.period, version });
         const saved = store.commitFile(stagingDir, fileName, 'batches', (fileRelPath) => catalog.confirmBatch({ period: run.period, version, batchNo,
           channels: run.channels, stats, inputFingerprint: run.inputFingerprint, fileRelPath, runFile: run.fileRelPath,
-          inputs: INPUT_ORDER.map((kind) => { const item = snap.inputs.get(kind); return { kind, fileName: item.fileName, sha256: item.sha256, rowCount: item.rowCount }; }) },
-        now().toISOString()));
+          inputs: INPUT_ORDER.map((kind) => {
+            const { fileName: name, sha256, rowCount, data } = snap.inputs.get(kind);
+            return { kind, fileName: name, sha256, rowCount, ...(data && data.files ? { files: data.files } : {}) };
+          }) }, now().toISOString()));
         store.removeRels([saved.runFile]);
         log({ level: 'info', message: `${FEATURE_NAME}：结果已确认`, details: { batchNo, writtenOff: stats.writtenOff, precise: stats.precise,
           fuzzy: stats.fuzzy, manual: stats.manual, adjustments: stats.adjustments } });
@@ -298,10 +300,10 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
   function resolveSource({ source, batchId }, snap) {
     if (source === 'run') {
       const run = currentRun(snap);
-      return run ? { fileRelPath: run.fileRelPath, label: `${run.period}待确认`, kind: 'run' } : null;
+      return run ? { fileRelPath: run.fileRelPath, lostMessage: LOST_RUN, label: `${run.period}待确认`, kind: 'run' } : null;
     }
     const batch = catalog.getBatch(Number(batchId));
-    return batch ? { fileRelPath: batch.fileRelPath, label: batch.batchNo, kind: 'batch', batchNo: batch.batchNo } : null;
+    return batch ? { fileRelPath: batch.fileRelPath, lostMessage: lostBatch(batch.batchNo), label: batch.batchNo, kind: 'batch', batchNo: batch.batchNo } : null;
   }
 
   // 主面板【导出文件】：待确认时导出待确认表，已确认时导出该批次的平盘订单销账表。只取文件名，不改数据。
@@ -331,7 +333,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       const target = resolveSource({ source: mode === 'pending' ? 'run' : source, batchId }, snapshot());
       if (!target) return { status: 'error', message: '数据不存在或已变更，请刷新后重试' };
       const started = Date.now();
-      const outcome = await lane.runWorker('export', { dbPath: store.resolveRel(target.fileRelPath), targetPath, expectedTarget, mode, channel: String(channel || ''),
+      const outcome = await lane.runWorker('export', { dbPath: store.resolveRel(target.fileRelPath), lostMessage: target.lostMessage, targetPath, expectedTarget, mode, channel: String(channel || ''),
         ...(exportPartRows ? { partRows: exportPartRows } : {}) });
       log({ level: 'info', message: `${FEATURE_NAME}：导出文件`, details: { mode, source: target.kind, rows: outcome.rows, files: outcome.files.length, elapsedMs: Date.now() - started } });
       return runtime.exportedResult(outcome, targetPath, { partsNote: mode === 'pending' ? '；调整填在其中任意一个文件的「调整销账订单」里，回导填了的那一个' : '' });
@@ -369,7 +371,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       const skip = Math.max(0, Number(offset) || 0);
       const filter = channel ? 'WHERE t.channel = ?' : '';
       const params = channel ? [String(channel)] : [];
-      const db = openReadonly(store.resolveRel(target.fileRelPath));
+      const db = openReadonly(store.resolveRel(target.fileRelPath), target.lostMessage);
       try {
         if (section === 'writeoff') {
           const total = db.prepare(`SELECT COUNT(*) AS total FROM final_rows t ${filter}`).get(...params).total;

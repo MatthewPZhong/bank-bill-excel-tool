@@ -139,6 +139,7 @@ test('网关出账：订单币种或原始币种不同为换汇；全部一致�
   assert.equal(read({ debit: 'HKD' }), 'pending:undetermined');
   assert.equal(read({ settle: 'HKD' }), 'pending:undetermined');
   assert.equal(read({ diff: 0.01 }), 'pending:undetermined');
+  assert.deepEqual([read({ currency: '' }), read({}, flowOf('outbound', ''))], Array(2).fill('pending:undetermined'), '订单或银行的币种为空');
   assert.equal(read({ type: 'AchReturn' }), 'none:type');
   assert.equal(read({ type: '' }), 'none:type');
   assert.equal(read({ type: 'AchReturn' }, flowOf('ach-return', 'USD')), 'plain');
@@ -165,6 +166,8 @@ test('一行流水对几张订单：结论一致才采用；类型不同的不�
   assert.equal(two.kind, 'fx');
   assert.match(two.text, /共 2 张单/);
   assert.equal(read([match({ origin: 'HKD' }), match({ no: 'X2' })]).reason, 'orders-disagree');
+  const unclear = read([match({ origin: 'HKD' }), match({ origin: '', no: 'X2' })]);
+  assert.deepEqual([unclear.reason, /对上订单 X2（共 2 张单），/.test(unclear.text)], ['undetermined', true], '有一张判不出的，原因写那一张');
   assert.equal(read([match({}), match({ type: 'WireReturn', no: 'X2' })]).kind, 'plain');
   const others = read([match({ type: 'WireReturn' }), match({ merchant: 'NET9' })]);
   assert.equal(others.kind, 'none');
@@ -191,6 +194,9 @@ test('账户类：一个自有账户加一个非自有账户，币种不同为�
   assert.match(judgeAccounts(mixedNature, ['1002', '5556', '']).text, /账户性质不唯一/, '系统账号相同的并成一组');
   const sameCurrency = buildAccountIndex([account('1002003', '自有', 'CNY'), account('1002003', '自有', 'CNH'), account('5556667', '客资', 'CNH')]);
   assert.equal(judgeAccounts(sameCurrency, ['1002003', '5556667', '']).kind, 'plain', 'CNY 与 CNH 相同');
+  assert.equal(judgeAccounts(buildAccountIndex([account('1002003', '自有', 'CNY'), account('5556667', '客资', 'CNH')]), ['1002003', '5556667', '']).kind, 'plain', '两边各写一种');
+  const unsure = judgeAccounts(buildAccountIndex([account('1002003', '自有', 'USD'), account('5556667', '客资', 'USD'), account('5556667', '客资', 'HKD')]), ['1002003', '5556667', '']);
+  assert.deepEqual([unsure.kind, /非自有账户 5556667 币种不唯一/.test(unsure.text)], ['pending', true]);
 });
 
 test('账户类：账号互相包含时只算最长的；写的是停用账户，不当成账号更短的另一个账户', () => {
@@ -213,6 +219,7 @@ test('配置：校验、规范化与读回；调拨类不能设为不校验', ()
   const config = normalizeConfig({ skipCheck: { enabled: true, types: [' Inbound ', 'inbound', 'WireReturn&FX'] },
     customRules: [{ conditions: [{ field: 'Payment Detail', operator: '包含', value: ' FX ' }], conclusion: 'fx' }] });
   assert.deepEqual(config.skipCheck, { enabled: true, types: ['Inbound', 'WireReturn&FX'] });
+  assert.deepEqual([true, false].map((enabled) => compileConfig(normalizeConfig({ skipCheck: { enabled, types: ['Inbound'] } })).skip.size), [1, 0], '没有勾选的，选了什么都照样校验');
   assert.equal(config.customRules[0].conditions[0].value, 'FX');
   assert.deepEqual(parseStoredConfig(JSON.stringify(config)), config);
   const rule = (conditions, conclusion = 'fx') => ({ customRules: [{ conditions, conclusion }] });
@@ -308,6 +315,8 @@ test('去向·调拨：发起方是我填付款渠道的，是别人标由发起
   assert.deepEqual(brief('Inbound', { transfer: transfer('fx') }), ['pending', REASON.TYPE, 'Fundtransfer-in&FX', 'FX-PAY']);
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('fx'), direction: DIRECTION.DEBIT })[1], REASON.TYPE, '方向与 FundType 相反');
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('pending', { reason: REASON.BANK }) })[1], REASON.BANK);
+  // 对上了、FundType 又不是调拨的：原因写 FundType 不符；只有渠道核对不了的，先要理清调拨单，写那个。
+  assert.deepEqual([REASON.BANK, REASON.ACCOUNT_NAME].map((reason) => brief('Inbound', { transfer: transfer('pending', { reason }) })), [['pending', REASON.TYPE, '', ''], ['pending', REASON.ACCOUNT_NAME, '', '']]);
   // 是调拨单的流水但没对上的：不论 FundType 是不是调拨都待确认，不去查订单（算不算这张单的由 transfers.js 定）。由我回填的收款才有建议值。
   const near = (owed = null) => ({ matched: false, kind: 'pending', reason: REASON.MISMATCH, fxChannel: '', basis: '差 5', owed });
   assert.deepEqual(brief('FundTransfer-in', { transfer: near() }), ['pending', REASON.MISMATCH, '', '']);
@@ -343,12 +352,16 @@ test('去向·自定义规则：只处理没有结论的；与订单相反时以
   assert.equal(brief('Inbound', { ...none, rule: RULE('no-fx') })[0], 'verified');
   assert.equal(brief('Inbound', { ...none, rule: RULE('conflict') })[1], REASON.RULES);
   assert.equal(brief('FundTransfer-in', { rule: RULE('fx') })[1], REASON.NO_TRANSFER);
-  assert.equal(brief('Fundtransfer-in&FX', { rule: RULE('fx'), fx: 'FX-Z' })[0], 'missed');
+  const kept = decide('Fundtransfer-in&FX', { rule: RULE('fx'), fx: 'FX-Z' });
+  assert.deepEqual([kept.outcome, kept.newType, kept.newFx], ['missed', '', '']);
+  assert.match(kept.basis, /；自定义规则第 1 组判为换汇，换汇值和换汇渠道原来就有，不知道发起方，没法判断填得对不对$/);
   assert.deepEqual(brief('Reversal', { rule: RULE('fx') }), ['changed', '', 'Reversal&FX', 'FX-A']);
   assert.equal(brief('HX-in', { rule: RULE('fx') })[1], REASON.RULE_TYPE);
   assert.equal(brief('HX-in', { rule: RULE('no-fx') })[0], 'verified');
   const opposed = decide('Inbound', { evidence: { kind: 'plain' }, rule: RULE('fx') });
   assert.deepEqual([opposed.outcome, opposed.ruleConflict], ['verified', true]);
+  const unsure = decide('Inbound', { evidence: { kind: 'plain' }, rule: RULE('conflict') });
+  assert.deepEqual([unsure.outcome, unsure.ruleConflict, unsure.basis], ['verified', false, '依据'], '几组规则自己就相反的，不算与订单相反');
   const agreed = decide('Inbound', { evidence: { kind: 'fx' }, rule: RULE('fx') });
   assert.deepEqual([agreed.outcome, agreed.ruleConflict], ['changed', false]);
   assert.match(decide('Inbound', { evidence: { kind: 'fx' }, rule: RULE('no-fx') }).basis, /自定义规则第 1 组的结论相反/);

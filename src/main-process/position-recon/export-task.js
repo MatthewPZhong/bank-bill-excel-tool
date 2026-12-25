@@ -92,9 +92,10 @@ function matchingPlan(db, channel) {
 }
 
 // mode：'pending' 待确认表（运行结果）｜'writeoff' 平盘订单销账表｜'matching' 平盘对账单匹配表。channel 为空表示全部渠道。
-async function runExport({ dbPath, targetPath, mode, channel = '', expectedTarget, partRows }, { checkCancel }) {
+// lostMessage：这份结果文件丢了的话给用户的说明。
+async function runExport({ dbPath, lostMessage, targetPath, mode, channel = '', expectedTarget, partRows }, { checkCancel }) {
   return writeExport({ targetPath, expectedTarget, partRows, checkCancel }, () => {
-    const db = openReadonly(dbPath);
+    const db = openReadonly(dbPath, lostMessage);
     try {
       let plan;
       if (mode === 'pending') plan = pendingPlan(db);
