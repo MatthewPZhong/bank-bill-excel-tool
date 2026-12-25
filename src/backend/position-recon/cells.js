@@ -191,4 +191,8 @@ function outputOf(stored) {
   return { value: stored.v, numFmt: stored.f || (typeof stored.v === 'string' ? '@' : null) };
 }
 
-module.exports = { rawText, encodeCell, textOf, sameDataValue, amountOf, dayOf, outputOf, serialToDateText };
+// 程序拼出来的说明写进一格：长得放不下的截断并写明（不能因为一格写不下就整份导不出来）。
+const NOTE_MAX = 30000;
+const clipNote = (text) => (text.length > NOTE_MAX ? `${text.slice(0, NOTE_MAX)}…（太长，后面的没有写出）` : text);
+
+module.exports = { rawText, encodeCell, textOf, sameDataValue, amountOf, dayOf, outputOf, serialToDateText, NOTE_MAX, clipNote };

@@ -11,6 +11,7 @@ const { DIRECTION } = require('./fund-types');
 const { OWNER, channelLabel } = require('./channels');
 const { currencyKey, comparableAmount, comparableValue, absolute, isZero, sumAmounts } = require('./values');
 const { allotExact, allotRows } = require('./allot');
+const { groupBills, sumBills } = require('../merged-bills');
 const { subtractCanonicalDecimals } = require('../../../main-process/financial-decimal');
 
 const REPAIR_TYPE = Object.freeze({ ONE_ONE: 'one-one', ONE_MANY: 'one-many', MANY_ONE: 'many-one', NETTING: 'netting' });
@@ -24,7 +25,7 @@ const SIDE = Object.freeze({ [DIRECTION.DEBIT]: '出', [DIRECTION.CREDIT]: '入'
 const BANK_SIDE = Object.freeze({ [DIRECTION.DEBIT]: '清结算付款银行', [DIRECTION.CREDIT]: '清结算收款银行' });
 const REASON = Object.freeze({
   PRIOR: 'prior-batch', ACCOUNT_NAME: 'account-name', BANK: 'bank-mismatch', INITIATOR: 'no-initiator', MAPPING: 'mapping-conflict', MIXED: 'mixed-orders',
-  ORDER: 'order-problem', MULTIPLE: 'main-id-multiple', TAKEN: 'already-matched', NETTING: 'netting', REPAIR: 'repair-issue', MISMATCH: 'transfer-mismatch'
+  ORDER: 'order-problem', MULTIPLE: 'main-id-multiple', TAKEN: 'already-matched', NETTING: 'netting', REPAIR: 'repair-issue', MISMATCH: 'transfer-mismatch', MERGED: 'merged-types'
 });
 const MISSING = Object.freeze({ CHANNEL: 'channel-absent', ROW: 'row-absent', MISMATCH: 'mismatch', SKIPPED: 'skipped', REJECTED: 'rejected' });
 const MISSING_LABELS = Object.freeze({ [MISSING.CHANNEL]: '对账单里没有这个渠道', [MISSING.ROW]: '有这个渠道，但没有这一笔', [MISSING.MISMATCH]: '有单号相同的，但金额、币种或方向不符',
@@ -171,11 +172,15 @@ const listFlows = (flows, text) => `${flows.slice(0, 3).map(text).join('、')}${
 const pushTo = (map, key, value) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
 const byNumber = (flows) => { const map = new Map(); for (const flow of flows) pushTo(map, flow.reconId, flow); return (no) => map.get(no) || []; };
 const isTransferType = (flow) => flow.typeDirection !== 0;
+// 已合并的子账单合成的一笔（rows）按各行算：有几行；其中哪一行在以前的批次里归了别的单。
+const countRows = (flows) => flows.reduce((count, flow) => count + (flow.rows ? flow.rows.length : 1), 0);
+const priorRowOf = (flow, isMine) => (flow.rows || [flow]).find(({ prior }) => prior && prior.length && !prior.some((item) => isMine(item.orderNo)));
 const SIDES = Object.freeze([DIRECTION.DEBIT, DIRECTION.CREDIT]);
 
 // orders：buildOrder 的结果，按订单号排好；流水 flows：[{ src, seq, bizId, reconId, direction, currency, currencyText, amount, amountWithFee, channelKey, channelLabel,
 //   typeDirection, skip, prior }]，src 0 本次对账单、1 补导的买入方对账单（BizId 与本次对账单相同的由调用方去掉）；typeDirection：FundType 是调拨入 1、调拨出 2、
-//   不是调拨 0；skip：我的渠道里设为不校验的，不参与找流水、不进合计（spec I22）；prior：以前最近一个批次里它归了哪些单 [{ orderNo, batchNo }]。
+//   不是调拨 0；skip：我的渠道里设为不校验的，不参与找流水、不进合计（spec I22）；prior：以前最近一个批次里它归了哪些单 [{ orderNo, batchNo }]；
+//   merged：已合并的子账单，先由 matchTransfers 合成一笔（rows 是各行）。
 // resolveOwner(bank, region)：渠道归属（channels.js）；channelPresent(key)：这个渠道在导入的对账单里有没有；
 // absentOf(reference, direction)：账单修复表里用这个 Reference、却不在调拨单里的订单号（只用于说明）。
 // 返回 { verdicts, claims: [{ flow, orderNo, direction }], missing, arrived, linksOf(no) }：
@@ -187,7 +192,7 @@ const SIDES = Object.freeze([DIRECTION.DEBIT, DIRECTION.CREDIT]);
 //             （付款不在，或轧差合并）不问缺不缺。人工认定不是的，这几笔重新算缺；其余的不能再去抵别的缺口（result-tables.js settleReceipts，spec I42）
 //   linksOf   这个单号是哪几张单、哪个方向、什么币种的 [{ orderNo, direction, currency }]：Reference 只算它所在的那一笔，主对账Id 两个方向都算，轧差合并的净额可能是
 //             反方向的，也都算；内容有几份、币种不同的各列一项
-function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf = () => [] }) {
+function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = () => [] }) {
   const flowsOf = byNumber(flows.filter((flow) => !flow.skip));
   const skippedOf = byNumber(flows.filter((flow) => flow.skip));
 
@@ -265,7 +270,8 @@ function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf 
       if (total !== fee && total !== plain) continue;
       group.flows = found;
       for (const { item } of group.members) item.matched.add(group.reference);
-      const how = `${group.members.length > 1 || found.length > 1 ? `${group.members.length} 张单合计 ${total} 与 ${found.length} 行流水合计` : `金额 ${total} 与流水`}相等${feeNote(plain, fee, total)}`;
+      const rows = countRows(found);
+      const how = `${group.members.length > 1 || rows > 1 ? `${group.members.length} 张单合计 ${total} 与 ${rows} 行流水合计` : `金额 ${total} 与流水`}相等${feeNote(plain, fee, total)}`;
       for (const flow of found) claim(flow, { how: 'reference', items: group.members.map((member) => member.item), text: `Reference ${group.reference}，${how}` });
     }
   };
@@ -311,9 +317,9 @@ function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf 
 
   // 跨批次：流水在以前最近一个批次里归了别的单（spec I7），这张单的两边都不自动处理。
   for (const [flow, entry] of claims) {
-    if (!flow.prior || !flow.prior.length) continue;
     for (const { state } of entry.items) {
-      if (!state.prior && !flow.prior.some((item) => item.orderNo === state.order.orderNo)) state.prior = { flow, orderNo: flow.prior[0].orderNo, batchNo: flow.prior[0].batchNo };
+      const row = state.prior ? null : priorRowOf(flow, (orderNo) => orderNo === state.order.orderNo);
+      if (row) state.prior = { flow: row, orderNo: row.prior[0].orderNo, batchNo: row.prior[0].batchNo };
     }
   }
 
@@ -440,7 +446,7 @@ function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf 
     const found = groupFlows(group, direction === DIRECTION.CREDIT);
     const plain = sumAmounts(found.map((item) => item.amount));
     const absent = absentOf(reference, direction);
-    group.mismatch = `Reference ${reference}：调拨单 ${listOrders(members.map((member) => member.item.state.order))} 合计 ${total}，流水 ${found.length} 行合计 ${plain}，差 ${absolute(subtractCanonicalDecimals(total, plain))}${
+    group.mismatch = `Reference ${reference}：调拨单 ${listOrders(members.map((member) => member.item.state.order))} 合计 ${total}，流水 ${countRows(found)} 行合计 ${plain}，差 ${absolute(subtractCanonicalDecimals(total, plain))}${
       absent.length ? `；账单修复表里还有 ${absent.slice(0, 3).join('、')}${absent.length > 3 ? ` 等 ${absent.length} 个订单` : ' '}用这个 Reference，调拨单里没有` : ''}`;
     return group.mismatch;
   };
@@ -493,15 +499,15 @@ function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf 
     const { found, crowded, owed } = owedOf(flow);
     const repeats = items.filter((item) => isRepeat(flow, item));
     const myRepeat = repeats.find(({ state, leg }) => state.payer && leg.direction === DIRECTION.CREDIT);
-    // 补导的买入方对账单只用来找由我回填的收款：是还没找到的那一笔，或是已找到的重复到账，其余的行不管。
-    if (flow.src !== 0 && !owed && !myRepeat) continue;
+    // 补导的买入方对账单只用来找由我回填的收款：是还没找到的那一笔，或是已找到的重复到账，其余的行不管。合成一笔的，里面有本次的行就要核对。
+    if ((flow.rows || [flow]).every((row) => row.src !== 0) && !owed && !myRepeat) continue;
     // FundType 不是调拨的：这一笔还没找到流水，或已找到、这一行与它重复，或可能是轧差合并后的净额，才是这张单的；其余的照自己的资金性质核对（spec I14）。
     const awaited = items.filter((item) => item.open.has(flow.reconId) && resembles(flow, item));
     const netted = nettedWith(flow);
     if (!isTransferType(flow) && !repeats.length && !awaited.length && !netted.length) continue;
     // 以前的批次里归了别的单：单号相同、但说的不是这一行的单不算（比如它的付款用了这个 Reference）。
     const candidates = owed ? found : items.filter((item) => fits(flow, item));
-    const before = flow.prior && flow.prior.length && !candidates.some(({ state }) => flow.prior.some((item) => item.orderNo === state.order.orderNo)) ? flow.prior[0] : null;
+    const [before = null] = priorRowOf(flow, (orderNo) => candidates.some(({ state }) => state.order.orderNo === orderNo))?.prior || [];
     // 可能是重复到账、可能是轧差合并后的净额，或以前的批次里归了别的单的，不给建议值：照着填就填错了（spec I7、I21、I33、I40）。
     const hint = owed && owed.fxChannel && (repeats.length || netted.length || before || amountsOf(flow).some((amount) => crowded.has(amount))) ? { ...owed, fxChannel: '' } : owed;
     const possible = [...found, ...repeats];
@@ -631,6 +637,32 @@ function matchTransfers({ orders, flows, resolveOwner, channelPresent, absentOf 
   const linksOf = (no) => (related.get(no) || []).flatMap(({ order, legs: both }) => both.filter(({ leg: { direction } }) => both.some(({ leg, numbers }) => leg.nettings.includes(no) || (leg.direction === direction && numbers.includes(no))))
     .flatMap(({ leg: { direction }, faces }) => [...new Set(faces.map((face) => face.currency))].map((currency) => ({ orderNo: order.orderNo, direction, currency }))));
   return { verdicts, claims: claimed, missing, arrived, idle, linksOf };
+}
+
+// 已合并的子账单合成一笔再找（spec I43），结论、归属、到账记录写回每一行；没有这样的行时就是 matchFlows 的结果。返回里另有 bills：各组的流水。
+// 一组里 FundType 说的方向不一致，或有的设为不校验的：照样合起来找，收款到没到才说得准；自动填不了，设为不校验的以外各行都待确认。
+function billFlow(rows) {
+  const [first] = rows;
+  const directions = rows.map((row) => row.typeDirection).filter(Boolean);
+  return { ...first, ...sumBills(rows), rows, src: Math.max(...rows.map((row) => row.src)), bizId: `${first.bizId} 等 ${rows.length} 行（已合并）`,
+    typeDirection: directions.includes(first.direction) ? first.direction : directions[0] || 0, skip: rows.every((row) => row.skip) };
+}
+function matchTransfers({ flows, ...input }) {
+  const bills = groupBills(flows);
+  if (!bills.length) return { ...matchFlows({ flows, ...input }), bills };
+  const billOf = new Map(bills.flatMap((rows) => { const bill = billFlow(rows); return rows.map((row) => [row, bill]); }));
+  const result = matchFlows({ flows: [...new Set(flows.map((flow) => billOf.get(flow) || flow))], ...input });
+  const rowsOf = (flow) => flow.rows || [flow];
+  const verdicts = new Map();
+  for (const [flow, verdict] of result.verdicts) {
+    const rows = rowsOf(flow);
+    const isMixed = rows.some((row) => row.typeDirection !== rows[0].typeDirection || row.skip !== rows[0].skip);
+    const basis = `${verdict.basis}。${flow.bizId} 的 FundType 不一致，不能自动处理`;
+    const shown = !isMixed ? verdict : verdict.kind === 'pending' ? { ...verdict, basis } : { ...verdict, kind: 'pending', reason: REASON.MERGED, fxChannel: '', basis };
+    for (const row of rows) if (!row.skip) verdicts.set(row, shown);
+  }
+  return { ...result, bills, verdicts, claims: result.claims.flatMap(({ flow, ...claim }) => rowsOf(flow).map((row) => ({ flow: row, ...claim }))),
+    arrived: result.arrived.map(({ flows: found, receipts }) => ({ flows: found.flatMap(rowsOf), receipts })) };
 }
 
 // 排先后：满足前面的条件的在前，其余的次序不变。

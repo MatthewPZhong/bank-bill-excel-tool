@@ -45,6 +45,8 @@
 
 **例外：平盘资金性质校验（v3.2.37，`position-fund-nature`）**。与上一条同一套做法和同一份 `data-store.js`，数据在 `{userData}/run-data/position-fund-nature/{inputs,runs,batches,originals,staging}/`；侧库 DDL 的唯一真相是 `src/backend/position-recon/fund-nature/files.js`；主库只存 `position_fund_*` 五张目录表（换汇渠道映射配置解析出的行是配置级小数据，存目录行的 `data_json`）。平盘渠道分工表、账单修复表与销账共用，只登记在销账那边：换掉、删掉或丢失时，两边未确认的结果在同一个主库事务里作废，各删各目录下的文件。
 
+**例外：平盘对账数据匹配（v3.2.38，`position-data-matching`）**。同一套做法和同一份 `data-store.js`，数据在 `{userData}/run-data/position-data-matching/{runs,batches,originals,staging}/`；侧库 DDL 的唯一真相是 `src/backend/position-recon/data-matching/files.js`；主库只存 `position_match_*` 五张目录表。没有自己的输入表：运行时只读打开前两步的批次，结果里不抄原值，确认时抄一份进批次，以后前两步的批次删了也不影响查看与导出。
+
 ## 四、生命周期键裁定准则（侧库文件键 = 该模块批量数据的生命周期键）
 
 通则：**侧库文件键 = 该模块批量数据被「整批回收」的最小生命周期单元**。
@@ -57,6 +59,7 @@
 | 业务OP校验 biz-op-check（v3.2.30） | **单份数据 / 单个结果版本**（uuid 文件） | 按（类型，日期，BU）整体替换，替换即换文件；结果是独立快照，可单独删除；区间可跨任意天数，按月分库会出现跨月边界 → 每份数据一个文件，运行时只读打开所需文件逐键归并，不 ATTACH、不复制 |
 | 平盘订单销账处理 position-recon（v3.2.34） | **单份输入 / 单次运行 / 单个批次**（uuid 文件） | 每类输入表重新导入即整份替换；未确认的运行结果只有一份，重跑、改输入或配置即整份作废；确认生成的批次是独立快照，逐个保留，由用户在数据管理里删除。账期只是批次标记，不决定数据归属，按月分库没有意义 |
 | 平盘资金性质校验 position-fund-nature（v3.2.37） | **单份输入 / 单次运行 / 单个批次**（uuid 文件） | 同上一行。买入方银行对账单例外：每次补导与已有的合并成一份新文件，换掉或删除银行对账单时一并清空。批次自带改动行与未处理行的 46 列和流水归属，跨批次核对只读打开以前的批次文件 |
+| 平盘对账数据匹配 position-data-matching（v3.2.38） | **单次运行 / 单个批次**（uuid 文件） | 没有输入文件。未确认的运行结果只有一份；依据的批次、分工、账期、配置变了就算过期，留到下次运行时替换。批次自带 31 列、46 列原值、网关单与每行的去向，以后的运行只读打开它们，沿用配对、认出重复付款 |
 | 前置资金对账 pre-fund-reconciliation | **month + 双生命周期模块** | `pre-fund-reconciliation` 按账单月持久保存临时 MPT，手工删完批次即可删月文件；`pre-fund-reconciliation-results` 按运行月保存最后一次候选池/结果，主库镜像保存精确 `side_db_rel_path + side_run_id`，新 run/重启整文件回收旧结果。两者分离，禁止把可丢弃结果写进需跨重启保留的 MPT 月库 |
 
 裁定步骤（新模块）：

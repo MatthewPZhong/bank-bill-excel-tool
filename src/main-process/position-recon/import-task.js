@@ -1,7 +1,8 @@
 'use strict';
 
 // 平盘对账·导入（在后台线程运行）。一次导入一张表：
-//   平盘渠道分工表      读第 1 个工作表：须有「换汇渠道」列与至少一个名称带“分工”的列；结果直接返回（数据很小，存主库）
+//   平盘渠道分工表      读第 1 个工作表：须有「换汇渠道」列与至少一个名称带“分工”的列；结果直接返回（数据很小，存主库）。
+//                       「平盘对账方式」列可有可无：hasMethod 记有没有这一列，有的话每行另存 method（v3.2.38 之前导入、存在主库里的没有这两项）
 //   其余各表（系统导出） 可以一次给多个 xlsx 文件（系统按行数上限拆开导出的同一张表）：每个文件第 1 个工作表的表头须与内置表头逐列一致
 //                       （银行对账单另接受模板文件当前版本的表头）；逐行校验后合写成一个数据文件（staging 内），由服务改名到位。
 //                       文件按调用方给的顺序接续，行号见 files.js seqOf。每张表存成什么样见各自的说明（table-specs.js、fund-nature/table-specs.js）。
@@ -12,7 +13,7 @@
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
-const { INPUT_KINDS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK } = require('../../backend/position-recon/definitions');
+const { INPUT_KINDS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_METHOD_HEADER, ASSIGNMENT_COLUMN_MARK } = require('../../backend/position-recon/definitions');
 const { rawText, encodeCell, textOf, sameDataValue } = require('../../backend/position-recon/cells');
 const { SEQ_FILE_STRIDE, seqOf } = require('../../backend/position-recon/files');
 const { sha256File, stageOriginal } = require('./originals');
@@ -121,6 +122,7 @@ function describeHeaderMismatch(actual, expected) {
 function readAssignment(scan, errors) {
   let header = null;
   let channelIndex = -1;
+  let methodIndex = -1;
   let columns = [];
   let headerBad = false;
   const rows = [];
@@ -139,7 +141,10 @@ function readAssignment(scan, errors) {
         header[cell.columnIndex] = rawText(cell);
       }
       channelIndex = header.indexOf(ASSIGNMENT_CHANNEL_HEADER);
-      if (channelIndex >= 0 && header.indexOf(ASSIGNMENT_CHANNEL_HEADER, channelIndex + 1) >= 0) errors.add(1, `表头有不止一个「${ASSIGNMENT_CHANNEL_HEADER}」列`);
+      methodIndex = header.indexOf(ASSIGNMENT_METHOD_HEADER);
+      for (const [name, index] of [[ASSIGNMENT_CHANNEL_HEADER, channelIndex], [ASSIGNMENT_METHOD_HEADER, methodIndex]]) {
+        if (index >= 0 && header.indexOf(name, index + 1) >= 0) errors.add(1, `表头有不止一个「${name}」列`);
+      }
       columns = header.map((name, index) => ({ name: name || '', index })).filter((item) => item.name.includes(ASSIGNMENT_COLUMN_MARK));
       if (channelIndex < 0) errors.add(1, `表头缺少「${ASSIGNMENT_CHANNEL_HEADER}」列`);
       if (!columns.length) errors.add(1, `表头没有名称带“${ASSIGNMENT_COLUMN_MARK}”的列`);
@@ -168,13 +173,13 @@ function readAssignment(scan, errors) {
     if (seenChannels.has(channel)) { errors.add(row.rowIndex, `换汇渠道「${channel}」与第 ${seenChannels.get(channel)} 行重复，一个渠道只能有一行`); return; }
     seenChannels.set(channel, row.rowIndex);
     if (rows.length >= ASSIGNMENT_MAX_ROWS) { errors.add(row.rowIndex, `分工表行数超过 ${ASSIGNMENT_MAX_ROWS} 行`); return; }
-    rows.push({ channel, values: columns.map((item) => values[item.index] || '') });
+    rows.push({ channel, values: columns.map((item) => values[item.index] || ''), ...(methodIndex >= 0 ? { method: values[methodIndex] || '' } : {}) });
   }).then(() => {
     if (!header) errors.add(null, '文件是空的，没有表头');
     else if (!errors.count && !rows.length) errors.add(null, '没有换汇渠道不为空的数据行');
     // 所有分工列都没填：导进来也选不出任何分工。
     else if (!errors.count && !rows.some((row) => row.values.some(Boolean))) errors.add(null, '各分工列都没有填写内容，无法选择渠道分工');
-    return { columns: columns.map((item) => item.name), rows };
+    return { columns: columns.map((item) => item.name), rows, hasMethod: methodIndex >= 0 };
   });
 }
 

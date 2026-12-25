@@ -4,16 +4,16 @@
 // 批次的在自己的 final_cells 里，不再依赖输入文件。
 const { lostInput, attach, assertMeta, openReadonly } = require('../files');
 const { B, BANK_HEADERS, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('./definitions');
-const { FORMAT, LOST_BUYER } = require('./files');
+const { FORMAT, LOST_BUYER, assertInput } = require('./files');
 
 const fromInput = (schema) => `(SELECT c.cells FROM ${schema}.bank_cells c WHERE c.seq = r.seq)`;
 // 把运行结果用到的对账单挂到 db 上，返回取别名 r 那一行 46 列原值的 SQL。
 function attachInputs(db, { bankPath, buyerPath = null }) {
   attach(db, INPUT_KINDS.BANK, bankPath, lostInput(INPUT_LABELS[INPUT_KINDS.BANK]));
-  assertMeta(db, { kind: INPUT_KINDS.BANK }, INPUT_KINDS.BANK, FORMAT);
+  assertInput(db, INPUT_KINDS.BANK, INPUT_KINDS.BANK);
   if (!buyerPath) return fromInput(INPUT_KINDS.BANK);
   attach(db, INPUT_KINDS.BUYER, buyerPath, LOST_BUYER);
-  assertMeta(db, { kind: INPUT_KINDS.BUYER }, INPUT_KINDS.BUYER, FORMAT);
+  assertInput(db, INPUT_KINDS.BUYER, INPUT_KINDS.BUYER);
   return `CASE r.src WHEN 0 THEN ${fromInput(INPUT_KINDS.BANK)} ELSE ${fromInput(INPUT_KINDS.BUYER)} END`;
 }
 // 只读打开。lostMessage：这份结果文件丢了的话给用户的说明。返回 { db, meta, cells }：cells 见 attachInputs。用完由调用方关闭 db。

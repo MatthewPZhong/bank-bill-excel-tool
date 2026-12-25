@@ -102,7 +102,8 @@ test('共用的表与设置：换掉以后两个功能没确认的结果一起�
   const { fund, writeoff } = make();
   await prepareFund(context, fund, { bank: [OUT, IN], ...T1 });
   await prepareWriteoff(context, writeoff);
-  const runBoth = async () => { ok(await fund.run()); ok(await writeoff.run()); assert.deepEqual([fund.getState().stage, writeoff.getState().stage, fund.getState().peerRun, writeoff.getState().peerRun], [STAGES.PENDING, STAGES.PENDING, true, true]); };
+  const runBoth = async () => { ok(await fund.run()); ok(await writeoff.run()); assert.deepEqual([fund.getState().stage, writeoff.getState().stage, fund.getState().peerRuns, writeoff.getState().peerRuns], [STAGES.PENDING, STAGES.PENDING,
+    [{ label: '平盘订单销账处理', inputs: ['assignment', 'repair'] }], [{ label: '平盘资金性质校验', inputs: ['assignment', 'repair'] }]]); };
   const gone = () => { assert.deepEqual([fund.getState().run, writeoff.getState().run, list('fund', 'runs'), list('writeoff', 'runs')], [null, null, [], []]); };
   await runBoth();
   const repaired = ok(await load(fund, 'repair', T1.repair));
@@ -318,7 +319,7 @@ test('数据文件在应用开着时丢了：说明是哪一份、怎么办，�
   assert.deepEqual([inputOf(again, 'bank').imported, fs.existsSync(bank), again.getState().stage], [false, false, STAGES.MISSING]);
 });
 
-test('批次的数据文件在软件关着时丢失：重启后仍留在列表里，运行时一次列全、不当作没有这几个批次；删除之后可以运行。销账的批次照旧移除', async (t) => {
+test('批次的数据文件在软件关着时丢失：重启后仍留在列表里，运行时一次列全、不当作没有这几个批次；删除之后可以运行。销账的批次也一样留着', async (t) => {
   const context = setupFeatures(t);
   const { ok, list, root, make, logs } = context;
   const { fund, writeoff } = make();
@@ -333,7 +334,7 @@ test('批次的数据文件在软件关着时丢失：重启后仍留在列表�
   for (const name of list('writeoff', 'batches')) fs.rmSync(path.join(root('writeoff'), 'batches', name));
   const { fund: again, writeoff: other } = make();
   const { batches } = again.listData();
-  assert.deepEqual([batches.map((item) => item.batchNo).sort(), other.listData().batches], [['2026-12v1', '2026-12v2', '2026-12v3'], []]);
+  assert.deepEqual([batches.map((item) => item.batchNo).sort(), other.listData().batches.map((item) => item.batchNo)], [['2026-12v1', '2026-12v2', '2026-12v3'], ['2026-12v1']], '第③步要能点名是哪个批次丢了');
   assert.ok(logs.some((entry) => /2 个批次的数据文件已丢失，仍留在列表里/.test(entry.message)));
   const refused = await again.run();
   assert.equal(refused.status, 'error');

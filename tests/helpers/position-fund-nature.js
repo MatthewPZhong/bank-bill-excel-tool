@@ -40,13 +40,15 @@ function repairRow({ no, side, type = '1对1', ref, currency = side === 'out' ? 
 function mappingRow({ bank, region, fx, status = '启用', type = '清结算渠道映射' }) {
   return rowOf(D.MAPPING_HEADERS, { 主体: '主体', 映射换汇渠道: fx, 状态: status, 清结算渠道名: bank, 开户地: region, 映射类型: type });
 }
-const inboundRow = ({ recon, no = `IN-${recon}`, type = 'Inbound-VA', merchant = 'NET001', currency = 'USD', origin = 'USD' }) => rowOf(D.INBOUND_HEADERS, { reconId: recon, orderNo: no,
-  tradeType: type, merchantId: merchant, currency, originOutboundCurrency: origin });
-const outboundRow = ({ recon, no = `OUT-${recon}`, type = 'Outbound', merchant = 'NET001', currency = 'USD', origin = 'USD', originAmount = 100, debit = '', settle = '', diff = null }) => rowOf(
+// 金额：数写成数值单元格，文本照原样，没给为空。
+const cellOf = (value) => (typeof value === 'number' ? num(value) : value);
+const inboundRow = ({ recon, no = `IN-${recon}`, type = 'Inbound-VA', merchant = 'NET001', currency = 'USD', origin = 'USD', amount = null, originAmount = null }) => rowOf(D.INBOUND_HEADERS, { reconId: recon, orderNo: no,
+  tradeType: type, merchantId: merchant, currency, originOutboundCurrency: origin, amount: cellOf(amount), originOutboundAmount: cellOf(originAmount) });
+const outboundRow = ({ recon, no = `OUT-${recon}`, type = 'Outbound', merchant = 'NET001', currency = 'USD', origin = 'USD', originAmount = 100, debit = '', settle = '', diff = null, amount = null, debitAmount = null }) => rowOf(
   D.OUTBOUND_HEADERS, { 主对账id: recon, 业务单号: no, 交易类型: type, 账户号: merchant, 币种: currency, 原始币种: origin, 原始金额: originAmount === null ? null : num(originAmount),
-    银行扣款币种: debit, 应结算币种: settle, 汇兑损益: diff === null ? null : num(diff) });
-const payoutRow = ({ recon, no = `PAY-${recon}`, status = '付款成功', source = 'USD', target = 'USD' }) => rowOf(D.PAYOUT_HEADERS, { 渠道流水号: recon, 付款单号: no, 付款状态: status,
-  源币种: source, 目标币种: target });
+    银行扣款币种: debit, 应结算币种: settle, 汇兑损益: diff === null ? null : num(diff), 金额: cellOf(amount), 银行扣款金额: cellOf(debitAmount) });
+const payoutRow = ({ recon, no = `PAY-${recon}`, status = '付款成功', source = 'USD', target = 'USD', sourceAmount = null, targetAmount = null }) => rowOf(D.PAYOUT_HEADERS, { 渠道流水号: recon, 付款单号: no, 付款状态: status,
+  源币种: source, 目标币种: target, 源金额: cellOf(sourceAmount), 目标金额: cellOf(targetAmount) });
 // 一张 HSBC-SG 付 1000 USD、UBS-LU 收 7800 HKD 的调拨单（订单号 no，两边的 Reference 是 RO、RI）与修复表里的两行。
 const fxTransfer = (no = 'T1', refs = ['RO', 'RI']) => ({ transfer: [transferRow({ no })], repair: [repairRow({ no, side: 'out', ref: refs[0] }), repairRow({ no, side: 'in', ref: refs[1] })] });
 

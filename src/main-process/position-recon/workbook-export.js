@@ -10,7 +10,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { withBoundedWorkbook } = require('../bounded-xlsx-writer');
 const { encodeExcelStXstring, assertExcelCellTextLength } = require('../../backend/xlsx/excel-text');
-const { outputOf } = require('../../backend/position-recon/cells');
+const { outputOf, clipNote } = require('../../backend/position-recon/cells');
 const { targetIdentity } = require('../biz-op-check/target-identity');
 const { exportError, assertTargetUnchanged, publish } = require('./publish');
 
@@ -30,6 +30,12 @@ function setStored(cell, stored) {
   if (typeof value === 'string') { setText(cell, value); return; }
   cell.value = value;
   if (numFmt) cell.numFmt = numFmt;
+}
+
+// 程序拼出来的说明：空的不写，太长的截断。
+function setNote(cell, value) {
+  const text = clipNote(String(value));
+  if (text) setText(cell, text);
 }
 
 // 目标位置上的是不是这次写出的那个文件：按改名前记下的设备、文件标识、大小与修改时间认（改名会更新变更时间，不看它）。
@@ -153,4 +159,4 @@ async function writeExport({ targetPath, expectedTarget: selectedTarget, partRow
   }
 }
 
-module.exports = { MAX_SHEET_ROWS, PART_ROWS, setText, setStored, resumable, noRecords, writeSheet, writeExport };
+module.exports = { MAX_SHEET_ROWS, PART_ROWS, setText, setStored, setNote, resumable, noRecords, writeSheet, writeExport };

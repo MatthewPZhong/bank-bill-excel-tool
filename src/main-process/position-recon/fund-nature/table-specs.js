@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const {
   B, BANK_HEADERS, INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, MAPPING_TYPE_SETTLEMENT, MAPPING_ENABLED
 } = require('../../../backend/position-recon/fund-nature/definitions');
-const { FORMAT, LOST_BUYER, DDL } = require('../../../backend/position-recon/fund-nature/files');
+const { FORMAT, LOST_BUYER, assertInput, DDL } = require('../../../backend/position-recon/fund-nature/files');
 const { bankColumns, comparableValue } = require('../../../backend/position-recon/fund-nature/values');
 const { mappingRowOf } = require('../../../backend/position-recon/fund-nature/channels');
 const { transferColumns } = require('../../../backend/position-recon/fund-nature/transfers');
@@ -16,9 +16,10 @@ const { identityKey } = require('../../../backend/database/statement-account-sou
 const { canonicalHeaderMapping, normalizeHeaders } = require('../../../backend/file-service/header-structure-diff');
 const { openTableFile, reportDuplicateKeys } = require('../table-file');
 
-// 渠道地区、FundType 各记一个小字典。种类多得不合常理时多半是选错了文件或列错了位，不导入。
+// 渠道地区、FundType 各记一个小字典，换汇渠道有几种也数着。种类多得不合常理时多半是选错了文件或列错了位，不导入。
 const MAX_CHANNELS = 10000;
 const MAX_TYPES = 2000;
+const MAX_FX_CHANNELS = 10000;
 const MAX_MAPPING_ROWS = 20000;
 // 判定用得到的列：模板文件当前版本里改了名或没有这一列时不能导入（当成空的会判错）。
 const USED_BANK_HEADERS = Object.freeze(Object.values(B).map((index) => BANK_HEADERS[index]));
@@ -33,10 +34,10 @@ function bankLayouts({ bankHeaders }) {
     ? `这个表头是「设置 → 模板文件」里「银行对账单（导入识别结构）」的当前版本，但它没有${missing.map((header) => `「${header}」`).join('')}列，平盘资金性质校验要用到，不能导入` : '' }];
 }
 
-// 银行对账单的写入：检索列、46 列原值、两个小字典与各渠道各 FundType 的行数。
+// 银行对账单的写入：检索列、46 列原值、两个小字典与各渠道、各 FundType、各换汇渠道的行数。
 function createBankStore(db, errors) {
-  const insertRow = db.prepare(`INSERT INTO bank (seq, ch, ft, dir, cur, amt, amt_fee, recon_id, order_no, customer_ref, merchant_id, biz_id, fx)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertRow = db.prepare(`INSERT INTO bank (seq, ch, ft, dir, cur, amt, amt_fee, recon_id, order_no, customer_ref, merchant_id, biz_id, fx, bill_date, value_date, merged)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertCells = db.prepare('INSERT INTO bank_cells (seq, cells) VALUES (?, ?)');
   const dictionary = (rows, limit, label) => {
     const ids = new Map(rows.map((row) => [row.key, row.id]));
@@ -53,15 +54,16 @@ function createBankStore(db, errors) {
   };
   const channels = dictionary(db.prepare('SELECT id, name, region FROM bank_channels').all().map((row) => ({ id: row.id, key: JSON.stringify([row.name, row.region]) })), MAX_CHANNELS, '渠道与地区');
   const types = dictionary(db.prepare('SELECT id, name FROM bank_types').all().map((row) => ({ id: row.id, key: row.name })), MAX_TYPES, 'FundType ');
+  const fxChannels = dictionary([], MAX_FX_CHANNELS, '换汇渠道（fxChannel）');
   const counts = new Map();
   return {
     add(seq, record, text) {
       const ch = channels.of(JSON.stringify([record.channel, record.region]));
       const ft = types.of(record.fundType);
       insertRow.run(seq, ch, ft, record.direction, record.currencyText, record.amount, record.amountWithFee, record.reconId, record.orderNo, record.customerRef,
-        record.merchantId, record.bizId, record.fxChannel);
+        record.merchantId, record.bizId, record.fxChannel, record.billDate, record.valueDate, record.merged ? 1 : 0);
       insertCells.run(seq, text);
-      const key = `${ch}|${ft}`;
+      const key = `${ch}|${ft}|${fxChannels.of(record.fxChannel)}`;
       counts.set(key, (counts.get(key) || 0) + 1);
     },
     finish() {
@@ -69,8 +71,9 @@ function createBankStore(db, errors) {
       for (const [key, id] of channels.ids) insertChannel.run(id, ...JSON.parse(key));
       const insertType = db.prepare('INSERT OR IGNORE INTO bank_types (id, name) VALUES (?, ?)');
       for (const [key, id] of types.ids) insertType.run(id, key);
-      const insertCount = db.prepare('INSERT INTO bank_counts (ch, ft, n) VALUES (?, ?, ?) ON CONFLICT(ch, ft) DO UPDATE SET n = n + excluded.n');
-      for (const [key, n] of counts) insertCount.run(...key.split('|').map(Number), n);
+      const insertCount = db.prepare('INSERT INTO bank_counts (ch, ft, fx, n) VALUES (?, ?, ?, ?) ON CONFLICT(ch, ft, fx) DO UPDATE SET n = n + excluded.n');
+      const fxNames = [...fxChannels.ids.keys()]; // 编号从 1 起，按先后
+      for (const [key, n] of counts) { const [ch, ft, fx] = key.split('|').map(Number); insertCount.run(ch, ft, fxNames[fx - 1], n); }
       return channels.ids.size;
     }
   };
@@ -82,7 +85,7 @@ function createBankSink({ stagingDir, fileNames, errors, checkCancel }) {
   const file = openTableFile({ stagingDir, ddl: DDL.BANK });
   const store = createBankStore(file.db, errors);
   // 已经有不合格的行时只记下 BizId，好把重复的一并查出来。
-  const insertKey = file.db.prepare(`INSERT INTO bank (seq, ch, ft, dir, cur, recon_id, order_no, customer_ref, merchant_id, biz_id, fx) VALUES (?, 0, 0, 0, '', '', '', '', '', ?, '')`);
+  const insertKey = file.db.prepare(`INSERT INTO bank (seq, ch, ft, dir, cur, recon_id, order_no, customer_ref, merchant_id, biz_id, fx, merged) VALUES (?, 0, 0, 0, '', '', '', '', '', ?, '', 0)`);
   return {
     check: checkBank,
     add({ seq, text, record, failed }) {
@@ -110,6 +113,7 @@ function createBankSink({ stagingDir, fileNames, errors, checkCancel }) {
 function createBuyerSink({ stagingDir, fileNames, errors, payload }) {
   const { existing = null, slots = 0 } = payload;
   const file = openTableFile({ stagingDir, ddl: existing ? '' : `${DDL.BANK}; ${DDL.BANK_INDEX}`, open: (target) => (existing ? copyForRewrite(existing, target, LOST_BUYER) : createFile(target)) });
+  if (existing) { try { assertInput(file.db, INPUT_KINDS.BUYER); } catch (error) { file.close(); throw error; } }
   const store = createBankStore(file.db, errors);
   const seqOfBiz = file.db.prepare('SELECT seq FROM bank WHERE biz_id = ? LIMIT 1');
   const cellsOf = file.db.prepare('SELECT cells FROM bank_cells WHERE seq = ?');

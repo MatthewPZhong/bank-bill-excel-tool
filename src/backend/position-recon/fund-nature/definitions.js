@@ -80,9 +80,9 @@ function columnsOf(headers, names) {
   })));
 }
 const B = columnsOf(BANK_HEADERS, {
-  bizId: 'BizId', channel: 'Channel', region: '地区', merchantId: 'MerchantId', currency: 'Currency', credit: 'Credit Amount', debit: 'Debit Amount',
-  reconId: 'ReconciliationId', orderNo: 'ChannelOrderNo', customerRef: 'CustomerRef', payeeCard: 'Payee CardNo', draweeCard: 'Drawee CardNo',
-  extraFee: 'Extra Fee', fundType: 'FundType', fxChannel: 'fxChannel'
+  bizId: 'BizId', billDate: 'BillDate', valueDate: 'ValueDate', channel: 'Channel', region: '地区', merchantId: 'MerchantId', currency: 'Currency',
+  credit: 'Credit Amount', debit: 'Debit Amount', reconId: 'ReconciliationId', orderNo: 'ChannelOrderNo', customerRef: 'CustomerRef', mergeStatus: '合并状态',
+  payeeCard: 'Payee CardNo', draweeCard: 'Drawee CardNo', extraFee: 'Extra Fee', fundType: 'FundType', fxChannel: 'fxChannel'
 });
 const T = columnsOf(TRANSFER_HEADERS, {
   fileId: '账单文件ID', payBank: '付款银行', payName: '付款账户名', recvBank: '收款银行', recvName: '收款账户名', mainId: '主对账Id', orderNo: '订单号',
@@ -93,12 +93,15 @@ const R = columnsOf(REPAIR_HEADERS, {
   orderNo: '本地订单号', source: 'OriginBillSource', type: 'Type', reference: 'Reference', currency: 'Currency', amount: 'Amount',
   originBizId: 'OriginBillBizId', reconBizId: 'ReconBillBizId', result: '处理结果'
 });
-const IN = columnsOf(INBOUND_HEADERS, { tradeType: 'tradeType', reconId: 'reconId', orderNo: 'orderNo', merchantId: 'merchantId', currency: 'currency', originCurrency: 'originOutboundCurrency' });
+const IN = columnsOf(INBOUND_HEADERS, { tradeType: 'tradeType', reconId: 'reconId', orderNo: 'orderNo', merchantId: 'merchantId', currency: 'currency', amount: 'amount',
+  originCurrency: 'originOutboundCurrency', originAmount: 'originOutboundAmount' });
 const OUT = columnsOf(OUTBOUND_HEADERS, {
-  merchantId: '账户号', tradeType: '交易类型', reconId: '主对账id', orderNo: '业务单号', currency: '币种', originCurrency: '原始币种', originAmount: '原始金额',
-  debitCurrency: '银行扣款币种', settleCurrency: '应结算币种', exchangeDiff: '汇兑损益'
+  merchantId: '账户号', tradeType: '交易类型', reconId: '主对账id', orderNo: '业务单号', currency: '币种', amount: '金额', originCurrency: '原始币种', originAmount: '原始金额',
+  debitCurrency: '银行扣款币种', debitAmount: '银行扣款金额', settleCurrency: '应结算币种', exchangeDiff: '汇兑损益'
 });
-const P = columnsOf(PAYOUT_HEADERS, { orderNo: '付款单号', status: '付款状态', sourceCurrency: '源币种', targetCurrency: '目标币种', reconId: '渠道流水号' });
+const P = columnsOf(PAYOUT_HEADERS, { orderNo: '付款单号', status: '付款状态', sourceCurrency: '源币种', sourceAmount: '源金额', targetCurrency: '目标币种', targetAmount: '目标金额',
+  reconId: '渠道流水号' });
+const MERGED_MARK = '已合并';
 
 const MAPPING_TYPE_SETTLEMENT = '清结算渠道映射';
 const MAPPING_ENABLED = '启用';
@@ -133,7 +136,7 @@ module.exports = {
   FEATURE_ID, FEATURE_NAME,
   BANK_HEADERS, TRANSFER_HEADERS, MAPPING_HEADERS, INBOUND_HEADERS, OUTBOUND_HEADERS, PAYOUT_HEADERS,
   INPUT_KINDS, OWN_KINDS, REQUIRED_KINDS, INPUT_ORDER, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS,
-  B, T, M, R, IN, OUT, P,
+  columnsOf, B, T, M, R, IN, OUT, P, MERGED_MARK,
   MAPPING_TYPE_SETTLEMENT, MAPPING_ENABLED, REPAIR_DONE, PAYOUT_PAID, ACCOUNT_NORMAL, ACCOUNT_OWN,
   OUTCOME, OUTCOME_LABELS,
   PENDING_SHEETS, DETAIL_LEAD_HEADERS, DETAIL_HEADERS, RESULT_LEAD_HEADERS, RESULT_SHEET_NAME, UNRESOLVED_SHEET_NAME, TRANSFER_EXTRA_HEADERS,

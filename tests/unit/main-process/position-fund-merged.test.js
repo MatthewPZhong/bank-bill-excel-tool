@@ -1,0 +1,179 @@
+'use strict';
+
+// 平盘资金性质校验·合并账单（资金性质 spec I43、I44）：银行对账单「合并状态」是已合并的子账单，ReconciliationId、渠道、方向、币种都相同的合起来算一笔。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { CHANNELS, UBS, bankRow, transferRow, repairRow } = require('../../helpers/position-fund-nature');
+const { runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
+const { randomTables, denseTables, randomizer, splitIntoBills } = require('../../helpers/position-fund-random');
+const { createFile, writeMeta } = require('../../../src/backend/position-recon/files');
+const { FORMAT, DDL } = require('../../../src/backend/position-recon/fund-nature/files');
+
+const MERGED = { 合并状态: '已合并' };
+const receipt = (biz, amount, more = {}) => bankRow({ biz, type: 'FundTransfer-in', credit: amount, currency: 'HKD', recon: 'M1', ...UBS, ...more });
+const payment = (biz, amount, more = {}) => bankRow({ biz, type: 'FundTransfer-out', debit: amount, recon: 'M1', ...more });
+
+function setup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-merged-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let count = 0;
+  return {
+    dir,
+    run: (tables) => runTables(dir, { ...CHANNELS, config: undefined, skipMissingBuyers: true, ...tables }),
+    adjust: async (run, rows) => { const outcome = await adjustRun(run, await writeAdjustments(path.join(dir, `adjust-${count += 1}.xlsx`), rows)); assert.equal(outcome.outcome.status, 'success', JSON.stringify(outcome.outcome.errors)); return outcome; }
+  };
+}
+const outcomesOf = ({ query }) => Object.fromEntries(query('SELECT biz_id, outcome, reason, new_fx FROM results ORDER BY biz_id').map((row) => [row.biz_id, [row.outcome, row.reason, row.new_fx]]));
+const missingOf = ({ query }) => query('SELECT order_no, status, amount, filled FROM missing_buyers ORDER BY order_no, id').map((row) => [row.order_no, row.status, row.amount, row.filled]);
+const claimsOf = ({ query }) => query("SELECT biz_id || '>' || order_no AS k FROM claims ORDER BY k").map((row) => row.k);
+
+test('同一笔的已合并子账单合起来等于调拨单：每一行都对上，算同一笔', async (t) => {
+  const { run } = setup(t);
+  const result = await run({ transfer: [transferRow({ no: 'T1', main: 'M1' })], bank: [payment('P1', 400, MERGED), payment('P2', 600, MERGED), receipt('R1', 7000, MERGED), receipt('R2', 800, MERGED)] });
+  assert.deepEqual(outcomesOf(result), { P1: ['changed', '', 'FX-HSBC'], P2: ['changed', '', 'FX-HSBC'], R1: ['changed', '', 'FX-HSBC'], R2: ['changed', '', 'FX-HSBC'] });
+  assert.deepEqual([missingOf(result), claimsOf(result)], [[], ['P1>T1', 'P2>T1', 'R1>T1', 'R2>T1']]);
+  assert.match(result.rows[0].basis, /主对账Id M1，方向、币种相同，金额 1000 与流水相等/);
+  // 没有标已合并的，仍是一行一行地比。
+  const plain = await run({ transfer: [transferRow({ no: 'T1', main: 'M1' })], bank: [payment('P1', 400), payment('P2', 600)] });
+  assert.deepEqual(outcomesOf(plain), { P1: ['pending', 'transfer-mismatch', ''], P2: ['pending', 'transfer-mismatch', ''] });
+});
+
+test('子账单碰巧等于另一张单的金额：不会单独算给那张单', async (t) => {
+  const { run } = setup(t);
+  // T1 收 500、T2 收 1000，主对账Id 相同；到账的是 T2 拆成的 500 + 500。
+  const orders = [transferRow({ no: 'T1', main: 'M1', into: ['HKD', 500] }), transferRow({ no: 'T2', main: 'M1', into: ['HKD', 1000] })];
+  const result = await run({ transfer: orders, bank: [payment('P1', 1000), payment('P2', 1000), receipt('R1', 500, MERGED), receipt('R2', 500, MERGED)] });
+  const outcomes = outcomesOf(result);
+  assert.deepEqual([outcomes.R1, outcomes.R2], [['changed', '', 'FX-HSBC'], ['changed', '', 'FX-HSBC']]);
+  assert.deepEqual([missingOf(result), claimsOf(result).filter((item) => item.startsWith('R'))], [[['T1', 'row-absent', '500', 0]], ['R1>T2', 'R2>T2']]);
+});
+
+test('手续费按整笔加；有一行的手续费不能用，整笔只比发生额；渠道、方向、币种不同的不是同一笔', async (t) => {
+  const { run } = setup(t);
+  const transfer = [transferRow({ no: 'T1', main: 'M1' })];
+  const outs = async (...bank) => { const { P1, P2 } = outcomesOf(await run({ transfer, bank })); assert.deepEqual(P1, P2); return P1.slice(0, 2); };
+  assert.deepEqual(await outs(payment('P1', 395, { ...MERGED, fee: 5 }), payment('P2', 600, MERGED)), ['changed', '']);
+  assert.deepEqual(await outs(payment('P1', 400, { ...MERGED, 'Extra Fee': 'N/A' }), payment('P2', 600, { ...MERGED, fee: 5 })), ['changed', '']);
+  assert.deepEqual(await outs(payment('P1', 395, { ...MERGED, 'Extra Fee': 'N/A' }), payment('P2', 600, { ...MERGED, fee: 5 })), ['pending', 'transfer-mismatch']);
+  const { P1, P2 } = outcomesOf(await run({ transfer, bank: [payment('P1', 400, MERGED), payment('P2', 600, { ...MERGED, channel: 'SCB', region: 'GB' })] }));
+  assert.deepEqual([P1.slice(0, 2), P2.slice(0, 2)], [['pending', 'transfer-mismatch'], ['pending', 'transfer-mismatch']]);
+  // CNY 与 CNH 是同一币种。
+  const mixed = outcomesOf(await run({ transfer: [transferRow({ no: 'T1', main: 'M1', out: ['CNY', 1000] })], bank: [payment('P1', 400, { ...MERGED, currency: 'CNY' }), payment('P2', 600, { ...MERGED, currency: 'CNH' })] }));
+  assert.deepEqual([mixed.P1[0], mixed.P2[0]], ['changed', 'changed']);
+});
+
+test('同一笔里 FundType 不一致、有的设为不校验：收款不算缺，但各行都待确认', async (t) => {
+  const { run } = setup(t);
+  const transfer = [transferRow({ no: 'T1', main: 'M1' })];
+  const types = await run({ transfer, bank: [payment('P1', 1000), receipt('R1', 7000, MERGED), receipt('R2', 800, { ...MERGED, type: 'Inbound' })] });
+  assert.deepEqual([outcomesOf(types).R1, outcomesOf(types).R2.slice(0, 2), missingOf(types)], [['pending', 'merged-types', ''], ['pending', 'not-transfer-type'], []]);
+  assert.match(types.rows.find((row) => row.biz_id === 'R1').basis, /R1 等 2 行（已合并） 的 FundType 不一致/);
+  const skipped = await run({ transfer, config: { skipCheck: { enabled: true, types: ['Inbound'] }, customRules: [] },
+    bank: [payment('P1', 1000), receipt('R1', 7000, { ...MERGED, channel: 'SCB', region: 'GB' }), receipt('R2', 800, { ...MERGED, type: 'Inbound', channel: 'SCB', region: 'GB' })] });
+  assert.deepEqual([outcomesOf(skipped).R1.slice(0, 2), outcomesOf(skipped).R2], [['pending', 'bank-mismatch'], undefined]);
+});
+
+test('一笔的子账单分在本次与补导的两份对账单里：付款只算本次的，照样待确认、列出缺的收款；收款两份合着看，对不上的本次那一行待确认', async (t) => {
+  const { run } = setup(t);
+  const transfer = [transferRow({ no: 'T1', main: 'M1' })];
+  const brief = (result) => [outcomesOf(result), missingOf(result).map(([no]) => no)];
+  // 付款 600 在本次、400 只在补导：不能靠补导的那一行凑齐，也不能当作与我无关跳过去。
+  assert.deepEqual(brief(await run({ transfer, bank: [payment('P1', 600, MERGED)], buyer: [payment('P2', 400, MERGED)] })), [{ P1: ['pending', 'transfer-mismatch', ''] }, ['T1']]);
+  // 本次的自己就等于这张单，补导里又有同号的一行：与补导里没有它时一样。
+  for (const buyer of [undefined, [payment('P3', 50, MERGED)]]) {
+    assert.deepEqual(brief(await run({ transfer, bank: [payment('P1', 600, MERGED), payment('P2', 400, MERGED)], buyer })), [{ P1: ['changed', '', 'FX-HSBC'], P2: ['changed', '', 'FX-HSBC'] }, ['T1']]);
+  }
+  // 别人发起、我收款：7000 在本次、另一行只在补导。合计相等的对上；不等的，本次那一行要待确认，补导的不列。
+  const theirs = [transferRow({ no: 'T5', main: 'M1', pay: 'UBS-LU', recv: 'HSBC-SG' })];
+  const got = (biz, amount) => bankRow({ biz, type: 'FundTransfer-in', credit: amount, currency: 'HKD', recon: 'M1', ...MERGED });
+  const resultOf = async (amount) => outcomesOf(await run({ transfer: theirs, bank: [got('R1', 7000)], buyer: [got('R2', amount)] }));
+  assert.deepEqual((await resultOf(800)).R1, ['initiator', '', 'FX-UBS']);
+  assert.deepEqual((await resultOf(700)).R1.slice(0, 2), ['pending', 'transfer-mismatch']);
+});
+
+test('人工填写按整笔抵缺口：填齐了抵一笔，只填一部分不抵，有一行认定不是的整笔都不算', async (t) => {
+  const { run, adjust } = setup(t);
+  const fill = (biz) => ({ biz, type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' });
+  // 三张单各缺 7800，主对账Id 相同；到账一笔 7700（少了 100，自动对不上），拆成三行。
+  const nos = ['T1', 'T2', 'T3'];
+  const first = await run({ transfer: nos.map((no) => transferRow({ no, main: 'M1' })), repair: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
+    bank: [...nos.map((no) => bankRow({ biz: `P-${no}`, debit: 1000, recon: `RO-${no}` })), ...[2000, 3000, 2700].map((amount, index) => receipt(`R${index}`, amount, MERGED))] });
+  assert.deepEqual(Object.values(outcomesOf(first)).filter(([outcome]) => outcome === 'pending').length, 3);
+  const filledOf = (result) => missingOf(result).map((row) => row[3]);
+  assert.deepEqual(filledOf(first), [0, 0, 0]);
+  assert.deepEqual(filledOf(await adjust(first, ['R0', 'R1'].map(fill))), [0, 0, 0], '只填了其中两行');
+  const all = await adjust(first, ['R0', 'R1', 'R2'].map(fill));
+  assert.deepEqual(filledOf(all).sort(), [0, 0, 1], '一笔到账只抵一笔');
+  // 三行填的换汇渠道不同，说不准是哪一笔的，也不抵。
+  assert.deepEqual(filledOf(await adjust(first, [fill('R0'), fill('R1'), { ...fill('R2'), fx: 'FX-SCB' }])), [0, 0, 0]);
+
+  // 自动对上的一笔，人工认定其中一行不是：这笔收款重新算缺，说明里写的是那一行。
+  const matched = await run({ transfer: [transferRow({ no: 'T9', main: 'M1' })], bank: [payment('P1', 1000), receipt('R1', 7000, MERGED), receipt('R2', 800, MERGED)] });
+  assert.deepEqual(missingOf(matched), []);
+  const denied = await adjust(matched, [{ biz: 'R2', type: 'Inbound&FX', fx: 'FX-HSBC' }]);
+  assert.deepEqual(missingOf(denied), [['T9', 'rejected', '7800', 0]]);
+  assert.match(denied.query('SELECT note FROM missing_buyers')[0].note, /原来算作这一笔的流水 R2，人工认定不是/);
+  // 照原样再填一遍，与没动过一样；只重填其中一行也一样。
+  for (const rows of [['R1', 'R2'], ['R1']]) assert.deepEqual(missingOf(await adjust(matched, rows.map(fill))), []);
+  assert.deepEqual(claimsOf(await confirmRun(denied)), ['P1>T9', 'R1>T9']);
+});
+
+// —— 随机数据：一行拆成几行已合并的，结论不变（没有拆的那一份另与独立对照实现比过，见 position-fund-equivalence.test.js） ——
+
+const SEEDS = Number(process.env.POSITION_FUND_SEEDS || 20);
+const START = Number(process.env.POSITION_FUND_SEED_START || 1);
+function writeBatch(dir, claims, batchNo) {
+  const batchPath = path.join(dir, `batch-${fs.readdirSync(dir).length}.sqlite`);
+  const db = createFile(batchPath);
+  db.exec(DDL.RESULTS);
+  writeMeta(db, { format: FORMAT, kind: 'batch', batchNo });
+  const insert = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, 1)');
+  for (const item of claims) insert.run(item.bizId, item.orderNo);
+  db.close();
+  return { batchPath, batchNo };
+}
+
+test(`随机数据 ${SEEDS} 组：一行拆成几行已合并的，去向、归属、缺的收款与人工填好之后的都不变`, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-merged-random-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let compared = 0;
+  let matchedBills = 0;
+  for (const [make, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => [[randomTables, value], [denseTables, value]])) {
+    const whole = make(seed);
+    const { tables: parts, partsOf } = splitIntoBills(whole, seed);
+    const label = `${make.name} 种子 ${seed}`;
+    const run = async ({ prior, ...tables }) => runTables(dir, { ...tables, skipMissingBuyers: true, batches: prior.map((claims, index) => writeBatch(dir, claims, `2026-11v${prior.length - index}`)) });
+    const [before, after] = [await run(whole), await run(parts)];
+    const idsOf = (bizId) => partsOf.get(bizId) || [bizId];
+    const originOf = new Map([...partsOf].flatMap(([bizId, ids]) => ids.map((id) => [id, bizId])));
+    const origin = (bizId) => originOf.get(bizId) || bizId;
+    const brief = (row) => (row ? [row.scope, row.outcome, row.reason, row.new_type, row.new_fx] : null);
+    const compare = (left, right, step) => {
+      const rowsOf = ({ query }) => new Map(query('SELECT biz_id, scope, outcome, reason, new_type, new_fx FROM final_rows').map((row) => [row.biz_id, brief(row)]));
+      const [was, now] = [rowsOf(left), rowsOf(right)];
+      for (const [bizId, row] of was) for (const id of idsOf(bizId)) { assert.deepEqual(now.get(id), row, `${label} ${step} ${id}`); compared += 1; }
+      for (const id of now.keys()) assert.ok(was.has(origin(id)), `${label} ${step} ${id}：多出来的行`);
+      assert.deepEqual(missingOf(right), missingOf(left), `${label} ${step}：缺的收款`);
+      const spread = claimsOf(left).flatMap((item) => { const [bizId, orderNo] = item.split('>'); return idsOf(bizId).map((id) => `${id}>${orderNo}`); });
+      assert.deepEqual(claimsOf(right), spread.sort(), `${label} ${step}：归属`);
+    };
+    compare(before, after, '运行');
+    matchedBills += claimsOf(after).filter((item) => originOf.has(item.split('>')[0])).length;
+    // 人工调整：同一笔的各行填一样的值。
+    const { chance, pick } = randomizer(seed);
+    const rows = before.rows.filter((row) => chance(row.outcome === 'pending' ? 0.7 : 0.25)).map((row) => {
+      if (!(/&fx|^fx-/i.test(row.old_type) && !row.old_fx) && chance(0.15)) return { action: '保持原值', biz: row.biz_id, type: row.old_type, fx: row.old_fx };
+      const type = chance(0.75) ? 'Fundtransfer-in&FX' : pick(['Fundtransfer-out&FX', 'Inbound&FX', 'HX-in', 'FundTransfer-in'].filter((item) => item.toLowerCase() !== row.old_type.toLowerCase()));
+      return { biz: row.biz_id, type, fx: /&FX$/.test(type) ? pick(['FX-A', 'FX-B'].filter((fx) => fx !== row.old_fx)) : null };
+    });
+    if (!rows.length) continue;
+    const adjust = async (result, list) => { const outcome = await adjustRun(result, await writeAdjustments(path.join(result.dir, 'adjust.xlsx'), list)); assert.equal(outcome.outcome.status, 'success', `${label}：${JSON.stringify(outcome.outcome.errors)}`); return outcome; };
+    const [left, right] = [await adjust(before, rows), await adjust(after, rows.flatMap((row) => idsOf(row.biz).map((id) => ({ ...row, biz: id }))))];
+    compare(left, right, '调整');
+    compare(await confirmRun(left), await confirmRun(right), '确认');
+  }
+  assert.ok(compared > SEEDS * 40 && matchedBills > SEEDS * 10, `比过 ${compared} 行，拆开后对上调拨单的 ${matchedBills} 行`);
+});

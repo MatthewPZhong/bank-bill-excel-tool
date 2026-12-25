@@ -2,6 +2,7 @@
 
 // 平盘对账·各功能服务共用的编排：忙碌判断、导入一张表、导出、原始文件、删除，以及结果作废的说明。
 // 每个功能一份 runtime（各自的目录表 catalog 与数据目录 store），共用一条 lane（同一时间只做一件事）。
+const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { createDataStore, checkTarget } = require('./data-store');
@@ -109,6 +110,17 @@ function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjusted
   const order = (item) => kinds.indexOf(item.kind);
   return [...items.values()].sort((left, right) => Number(right.current) - Number(left.current) || Number(right.pending) - Number(left.pending)
     || (left.importedAt < right.importedAt ? 1 : left.importedAt > right.importedAt ? -1 : 0) || order(left) - order(right) || left.ordinal - right.ordinal);
+}
+
+// 确认时，这次用到的原始文件里哪些没有存进批次（v3.2.37 spec I39）。files：上面的一览；sourceOf(item)：它存在哪里。
+// gone：登记过、但这时复制不了的共用原始文件。登记也没有的（软件关着的时候丢失，启动时已从登记里去掉；或导入时没有勾选「存储原始导入文件」），
+// 只在现在勾选着（keepOriginals）的时候说明：没有勾选的，本来就不打算存。返回 { count, warning }。
+function originalWarning({ gone, files, keepOriginals, labels, sourceOf }) {
+  const isGone = (item) => gone.some((ref) => ref.sha256 === item.sha256);
+  const unkept = !keepOriginals ? [] : files.filter((item) => (item.current || item.pending) && !isGone(item) && !(item.stored && fs.existsSync(sourceOf(item))));
+  const parts = [[gone, '已丢失、读不出来或被改动过，没有存进这个批次'], [unkept, '没有存着（导入时没有勾选「存储原始导入文件」，或已丢失）']].filter(([items]) => items.length)
+    .map(([items, text]) => `${[...new Set(items.map((item) => `「${labels[item.kind]}」的原始文件「${item.fileName}」`))].join('、')}${text}`);
+  return { count: gone.length + unkept.length, warning: parts.length ? `${parts.join('；')}，以后不能从这个批次导出` : '' };
 }
 
 // 选文件对话框的标题，以及能不能一次选多个。
@@ -304,4 +316,4 @@ function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], la
     saveSetting, deleteData });
 }
 
-module.exports = { ADJUSTMENT_KIND, TASK_LABELS, STAGES, stageOf, notReady, pickRequest, createFeatureRuntime, listOriginalFiles, failure, digest, stampText, naturalCompare, fileSafe, revisionOf };
+module.exports = { ADJUSTMENT_KIND, TASK_LABELS, STAGES, stageOf, notReady, pickRequest, createFeatureRuntime, listOriginalFiles, originalWarning, failure, digest, stampText, naturalCompare, fileSafe, revisionOf };

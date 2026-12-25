@@ -31,6 +31,7 @@ const { runAmazonInboundsSmokeTests } = require('./smoke/amazon-inbounds');
 const { runBizOpCheckSmokeTests } = require('./smoke/biz-op-check');
 const { runPositionReconSmokeTests } = require('./smoke/position-recon');
 const { runPositionFundNatureSmokeTests } = require('./smoke/position-fund-nature');
+const { runPositionDataMatchingSmokeTests } = require('./smoke/position-data-matching');
 // v3.2.33：线下调拨单制作 — 表头合同、取值口径与最短主链路
 const { runOfflineAllocationSmokeTests } = require('./smoke/offline-allocation');
 
@@ -65,6 +66,7 @@ async function run() {
   runPositionReconSmokeTests();
   // 平盘资金性质校验渠道归属、调拨单核对、订单与账户判换汇、去向与要写的值
   runPositionFundNatureSmokeTests();
+  await runPositionDataMatchingSmokeTests();
   // v3.2.33：线下调拨单制作表头合同、取值口径与建模板 → 导入 → 导出
   await runOfflineAllocationSmokeTests();
   console.log('smoke test passed');

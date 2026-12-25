@@ -89,8 +89,8 @@ function positionRedoResource(id, name, type) {
   });
 }
 
-// 已启用的模板（v3.2.34 平盘订单销账处理、v3.2.37 平盘资金性质校验）：导入按程序内置表头校验（backend/position-recon/definitions.js、
-//   fund-nature/definitions.js，单测保证与随包文件逐列一致），销账表由程序生成；因此只供查看与另存为，不可替换。
+// 已启用的模板（v3.2.34 平盘订单销账处理、v3.2.37 平盘资金性质校验、v3.2.38 平盘对账数据匹配）：导入按程序内置表头校验（backend/position-recon/
+//   definitions.js、fund-nature/definitions.js，单测保证与随包文件逐列一致），销账表、订单修复表由程序生成；因此只供查看与另存为，不可替换。
 function positionReconResource(id, name, type, readMode, use) {
   return resource({
     id, path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode,
@@ -235,7 +235,8 @@ const TEMPLATE_RESOURCES = Object.freeze([
   positionReconResource('position-bill-repair', '账单修复表', 'input', 'sample', '平盘订单销账处理、平盘资金性质校验 · 导入结构参考'),
   positionReconResource('position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
   positionReconResource('position-order-writeoff', '平盘订单销账表', 'output', 'generated', '平盘订单销账处理 · 销账表列结构'),
-  positionRedoResource('position-order-repair', '平盘订单修复表', 'output'),
+  // v3.2.38：平盘对账数据匹配确认后导出的 15 列订单修复表。
+  positionReconResource('position-order-repair', '平盘订单修复表', 'output', 'generated', '平盘对账数据匹配 · 修复表列结构'),
   positionRedoResource('position-fx-channel-config', '换汇渠道配置', 'config'),
   positionReconResource('position-fx-channel-mapping', '换汇渠道映射配置', 'config', 'sample', '平盘资金性质校验 · 导入结构参考'),
   positionReconResource('position-channel-assignment', '平盘渠道分工表', 'config', 'sample', '渠道分工 · 导入结构参考'),

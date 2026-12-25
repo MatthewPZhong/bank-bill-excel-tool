@@ -2,9 +2,11 @@
 
 // 平盘资金性质校验·回导调整与结果确认（在后台线程运行；口径见 backend/position-recon/fund-nature/adjustments.js 与 spec §4.9、§4.10）。
 // 都在运行结果的副本上改（staging 内），由服务在主库事务里切换过去；中途失败时原结果与原调整不变。
+const fs = require('node:fs');
 const path = require('node:path');
-const { B, INPUT_KINDS, PENDING_SHEETS, DETAIL_LEAD_HEADERS, DETAIL_HEADERS, OUTCOME, OUTCOME_LABELS } = require('../../../backend/position-recon/fund-nature/definitions');
-const { FORMAT, COLUMNS, DDL } = require('../../../backend/position-recon/fund-nature/files');
+const { randomUUID } = require('node:crypto');
+const { B, INPUT_KINDS, INPUT_LABELS, PENDING_SHEETS, DETAIL_LEAD_HEADERS, DETAIL_HEADERS, OUTCOME, OUTCOME_LABELS } = require('../../../backend/position-recon/fund-nature/definitions');
+const { FORMAT, COLUMNS, DDL, assertInput } = require('../../../backend/position-recon/fund-nature/files');
 const { typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
@@ -13,9 +15,10 @@ const { KEPT, parseAdjustments } = require('../../../backend/position-recon/fund
 const { settleReceipts, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { attachInputs, openResult } = require('../../../backend/position-recon/fund-nature/result-rows');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { LOST_RUN, copyForRewrite, assertMeta, writeMeta, fsyncFile } = require('../../../backend/position-recon/files');
+const { LOST_RUN, lostInput, attach, attachScratch, copyForRewrite, assertMeta, writeMeta, fsyncFile } = require('../../../backend/position-recon/files');
 const { readAdjustSheet, markSource } = require('../adjust-sheet');
-const { sha256File, stageOriginal, batchFailure, isReadFailure } = require('../originals');
+const { sha256File, stageOriginal, stageShared } = require('../originals');
+const { ORDER_KINDS, SCRATCH_DDL, keepAutoClaims, writeMatchRows } = require('./match-rows');
 
 const at = (index) => DETAIL_LEAD_HEADERS.length + index;
 const ADJUSTED_TEXT = Object.freeze({ [OUTCOME.CHANGED]: '人工调整', [KEPT]: '人工定为保持原值', [OUTCOME.INITIATOR]: '人工标为由发起方回填' });
@@ -115,19 +118,6 @@ async function runFundAdjust(payload, { checkCancel }) {
     summary: { rows: parsed.adjustments.length, changed: count(OUTCOME.CHANGED), kept: count(KEPT), initiator: count(OUTCOME.INITIATOR), source } };
 }
 
-// 登记在销账那边的两张共用表：原始文件复制一份进这个批次，以后换了表仍能导出。存放的文件读不出来（丢失、没有权限等）或被改动过的复制不了，记下来由服务提示，
-// 不拦着确认；写不下去的、取消的照常报错。返回 { originals, lost }，都是 [{ sha256 }]，originals 已复制到 staging。
-async function stageShared(sharedOriginals, { stagingDir, checkCancel }) {
-  const originals = [];
-  const lost = [];
-  for (const [sha256, { sourcePath }] of new Map(sharedOriginals.map((item) => [item.sha256, item]))) {
-    let staged = null;
-    try { staged = await stageOriginal(sourcePath, { stagingDir, expected: sha256, checkCancel, writeFailure: batchFailure }); } catch (error) { if (!isReadFailure(error)) throw error; }
-    (staged ? originals : lost).push({ sha256 });
-  }
-  return { originals, lost };
-}
-
 // 流水归属（claims）供以后的批次核对（spec I16）。自动对上调拨单的，运行时已经登记，这里按最后的去向改：
 //   没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属；人工改成别的资金性质的，不再归那张单；
 //   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，按它的单号登记这个方向上可能归的全部调拨单；
@@ -150,32 +140,43 @@ function settleClaims(db) {
   }
 }
 
-// 结果确认：把运行结果复制成批次文件，另存改动行与未处理行的 46 列（以后不再依赖输入文件），写入批次号。
-// payload：{ runPath, bankPath, buyerPath, batchPath, stagingDir, batchNo, period, version, sharedOriginals: [{ sourcePath, sha256 }] }。
-// 返回 { stats, originals, lost }，后两项见 stageShared。
+// 结果确认：把运行结果复制成批次文件，写下留给第③步的流水（match-rows.js），另存这些流水、改动行与未处理行的 46 列（以后不再依赖输入文件），写入批次号。
+// payload：{ runPath, bankPath, buyerPath, orderPaths, mapping, assigned, mine, config（以上同运行时用的）, batchPath, stagingDir, batchNo, period, version,
+//   sharedOriginals: [{ sourcePath, sha256 }] }。返回 { stats, originals, lost }，后两项见 stageShared。
 async function runFundConfirm(payload, { checkCancel }) {
-  const { runPath, bankPath, buyerPath = null, batchPath, stagingDir, batchNo, period, version, sharedOriginals = [] } = payload;
+  const { runPath, bankPath, buyerPath = null, orderPaths = {}, mapping, assigned, mine, config, batchPath, stagingDir, batchNo, period, version, sharedOriginals = [] } = payload;
   const { originals, lost } = await stageShared(sharedOriginals, { stagingDir, checkCancel });
+  const kinds = ORDER_KINDS.filter((kind) => orderPaths[kind]);
+  const scratchPath = path.join(stagingDir, `${randomUUID()}.scratch`);
   const db = copyForRewrite(runPath, batchPath, LOST_RUN);
   let stats;
   try {
     assertMeta(db, { kind: 'run' }, 'main', FORMAT);
     attachInputs(db, { bankPath, buyerPath });
-    db.exec(`${DDL.FINAL_CELLS}; BEGIN`);
+    for (const kind of kinds) { attach(db, kind, orderPaths[kind], lostInput(INPUT_LABELS[kind])); assertInput(db, kind, kind); }
+    attachScratch(db, 'scratch', scratchPath);
+    db.exec(`${DDL.FINAL_CELLS}; ${DDL.MATCH}; ${SCRATCH_DDL}; BEGIN`);
+    keepAutoClaims(db);
+    settleClaims(db);
+    const taken = writeMatchRows(db, { mapping, assigned, mine, config, kinds, hasBuyer: Boolean(buyerPath), checkCancel });
     [INPUT_KINDS.BANK, ...(buyerPath ? [INPUT_KINDS.BUYER] : [])].forEach((schema, src) => {
-      db.prepare(`INSERT INTO final_cells (src, seq, cells) SELECT r.src, r.seq, c.cells FROM final_rows r CROSS JOIN ${schema}.bank_cells c ON c.seq = r.seq
-        WHERE r.src = ? AND r.outcome IN (?, ?) ORDER BY r.seq`).run(src, OUTCOME.CHANGED, OUTCOME.PENDING);
+      db.prepare(`INSERT INTO final_cells (src, seq, cells) SELECT ?, r.seq, c.cells FROM (SELECT seq FROM final_rows WHERE src = ? AND outcome IN (?, ?) UNION SELECT seq FROM match_flows WHERE src = ? ORDER BY seq) r
+        CROSS JOIN ${schema}.bank_cells c ON c.seq = r.seq`).run(src, src, OUTCOME.CHANGED, OUTCOME.PENDING, src);
       checkCancel();
     });
-    settleClaims(db);
     writeMeta(db, { format: FORMAT, kind: 'batch', batchNo, period, version });
     stats = summarizeResults(db);
-    const wanted = [stats.counts, stats.outside].reduce((sum, counts) => sum + counts[OUTCOME.CHANGED] + counts[OUTCOME.PENDING], 0);
+    // 改动的、待确认的，加上留给第③步、而两者都不是的。
+    const others = db.prepare('SELECT COUNT(*) AS n FROM match_flows m WHERE NOT EXISTS (SELECT 1 FROM scratch.overlay o WHERE o.src = m.src AND o.seq = m.seq)').get().n;
+    const wanted = [stats.counts, stats.outside].reduce((sum, counts) => sum + counts[OUTCOME.CHANGED] + counts[OUTCOME.PENDING], others);
     const saved = db.prepare('SELECT COUNT(*) AS n FROM final_cells').get().n;
-    if (saved !== wanted) throw new Error(`改动与未处理的流水共 ${wanted} 行，只取到 ${saved} 行原值，结果没有确认，请重新运行`);
+    if (saved !== wanted) throw new Error(`改动、未处理与留给下一步的流水共 ${wanted} 行，只取到 ${saved} 行原值，结果没有确认，请重新运行`);
+    const pending = stats.counts[OUTCOME.PENDING] + stats.outside[OUTCOME.PENDING];
+    if (taken.pending !== pending) throw new Error(`待确认的流水有 ${pending} 行，只留给下一步 ${taken.pending} 行，结果没有确认，请重新运行`);
     db.exec('COMMIT');
   } finally {
     db.close();
+    fs.rmSync(scratchPath, { force: true });
   }
   fsyncFile(batchPath);
   return { stats, originals, lost };

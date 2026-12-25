@@ -7356,9 +7356,9 @@ function registerBizOpCheckHandlers() {
 
 let positionReconFeatures = null;
 
-// 平盘对账（重做）· 平盘订单销账处理与平盘资金性质校验：主库只存目录表与设置，输入表、运行结果与已确认批次在
-//   {userData}/run-data/ 的 position-recon/、position-fund-nature/ 下各自的 SQLite 文件；导入、运行、回导调整、确认、导出都在后台线程里做，
-//   两个功能合起来同一时间只做一件事。payload.feature 指明是哪个功能，不带就是销账。
+// 平盘对账（重做）· 平盘订单销账处理、平盘资金性质校验与平盘对账数据匹配：主库只存目录表与设置，输入表、运行结果与已确认批次在
+//   {userData}/run-data/ 的 position-recon/、position-fund-nature/、position-data-matching/ 下各自的 SQLite 文件；导入、运行、回导调整、确认、导出都在后台线程里做，
+//   各功能合起来同一时间只做一件事。payload.feature 指明是哪个功能，不带就是销账。
 function getPositionReconService(payload) {
   if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
   if (!positionReconFeatures) {
@@ -7430,12 +7430,12 @@ function registerPositionReconHandlers() {
     if (!filePaths) return { status: 'cancelled' };
     return service.importAdjustments({ filePath: filePaths[0] });
   });
-  // revision 必带：确认的须是确认框里显示的那份运行结果。force 只有资金性质校验用：还有待确认的行没处理也确认。
+  // revision 必带：确认的须是确认框里显示的那份运行结果。force：资金性质校验还有待确认的行没处理也确认；数据匹配有几张互不相干的平盘单会写成同一个主对账ID 也确认。
   supportIpcHandle('positionRecon:confirm', '确认平盘对账结果', (_event, payload) => getPositionReconService(payload).confirm({
     revision: String(payload && payload.revision !== undefined && payload.revision !== null ? payload.revision : ''),
     force: Boolean(payload) && payload.force === true
   }));
-  // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的结果）；带 section：数据管理的一键导出。
+  // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的结果；数据匹配确认后有几个文件，先返回 choose 由界面选）；带 section：数据管理的一键导出，或选好的那一个。
   supportIpcHandle('positionRecon:export', '导出平盘对账文件', async (_event, payload) => {
     const service = getPositionReconService(payload);
     const request = payload && payload.section

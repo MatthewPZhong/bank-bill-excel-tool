@@ -125,8 +125,9 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
   if (process.env.POSITION_FUND_SHOW) console.log(JSON.stringify(Object.fromEntries([...seen].sort((left, right) => right[1] - left[1]))));
   // 造的数据要真的走到各种情形，不然比了也白比；说不准、没有比的不能多。
   if (SEEDS >= 40 && START === 1) {
-    const { REASON_LABELS } = require('../../../src/backend/position-recon/fund-nature/decide');
-    assert.deepEqual([...Object.keys(REASON_LABELS), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open', 'rejected'].filter((name) => !seen.has(name)), [], '没有走到的情形');
+    const { REASON, REASON_LABELS } = require('../../../src/backend/position-recon/fund-nature/decide');
+    // 合并账单另有用例（position-fund-merged.test.js）。
+    assert.deepEqual([...Object.keys(REASON_LABELS).filter((name) => name !== REASON.MERGED), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open', 'rejected'].filter((name) => !seen.has(name)), [], '没有走到的情形');
   }
   assert.ok((seen.get('unsure-random') || 0) <= SEEDS / 4, `分法说不准的有 ${seen.get('unsure-random')} 组，太多了`);
 });

@@ -1,12 +1,12 @@
 'use strict';
 
-// 平盘对账两个功能的服务一起建起来（内存主库、临时数据目录、真实后台线程），供服务级用例用。渠道、单号、金额均为虚构。
+// 平盘对账各功能的服务一起建起来（内存主库、临时数据目录、真实后台线程），供服务级用例用。渠道、单号、金额均为虚构。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { ensurePositionReconSupport, ensurePositionFundSupport } = require('../../src/backend/database/migrations');
+const { ensurePositionReconSupport, ensurePositionFundSupport, ensurePositionMatchSupport } = require('../../src/backend/database/migrations');
 const { createPositionReconRepository } = require('../../src/backend/database/position-recon-repository');
 const { SHARED_INPUT_KINDS, WRITEOFF_HEADERS, STATEMENT_HEADERS } = require('../../src/backend/position-recon/definitions');
 const { createPositionReconFeatures } = require('../../src/main-process/position-recon');
@@ -17,7 +17,7 @@ const { ENUM_VALUES, writeSheets, writeTable } = require('./position-fund-files'
 const ASSIGNMENT_ROWS = Object.freeze(CHANNELS.assigned.map((channel, index) => [index + 1, channel, CHANNELS.mine.includes(channel) ? 'Alex' : 'Blake']));
 const catalogsOf = (db) => {
   const fund = createPositionReconRepository(db, { prefix: 'position_fund' });
-  return { writeoff: createPositionReconRepository(db, { peer: { catalog: fund, kinds: [...SHARED_INPUT_KINDS] } }), fund };
+  return { writeoff: createPositionReconRepository(db, { peer: { catalog: fund, kinds: [...SHARED_INPUT_KINDS] } }), fund, match: createPositionReconRepository(db, { prefix: 'position_match' }) };
 };
 // 账户管理里的一个账户（listAccounts 的一项）。
 const account = (bankNo, currency, nature = '自有', status = '正常') => ({ record: { 银行账号: bankNo, 系统账号: '', 账户状态: status, 账户性质: nature, 币种: currency } });
@@ -28,6 +28,7 @@ function setupFeatures(t) {
   const db = new DatabaseSync(':memory:');
   ensurePositionReconSupport(db);
   ensurePositionFundSupport(db);
+  ensurePositionMatchSupport(db);
   const settings = new Map();
   const logs = [];
   // accounts：账户管理的内容，null 为没有导入；换一份时把 snapshotNo 加一。
@@ -38,7 +39,7 @@ function setupFeatures(t) {
       userDataDir: path.join(dir, 'user'), log: (entry) => logs.push(entry), now: () => new Date(Date.UTC(2026, 11, 24, 18, 0, tick++)),
       sources: { fundTypes: async () => world.fundTypes, bankHeaders: async () => world.bankHeaders,
         accountMeta: () => (world.accounts ? { snapshotNo: world.snapshotNo, sha256: `s${world.snapshotNo}`, fileName: '账户.xlsx' } : null), accountRows: () => world.accounts || [] }, ...overrides });
-    return { fund: features.of('fund-nature'), writeoff: features.of(), features };
+    return { fund: features.of('fund-nature'), writeoff: features.of(), match: features.of('data-matching'), features };
   };
   const useAccounts = (accounts) => { world.accounts = accounts; world.snapshotNo += 1; };
   let serial = 0;
@@ -50,9 +51,9 @@ function setupFeatures(t) {
     return { ...await service.importFile({ kind, filePath }), filePath };
   };
   const ok = (result) => { assert.equal(result.status, 'success', JSON.stringify(result)); return result; };
-  const root = (feature) => path.join(dir, 'user', 'run-data', feature === 'fund' ? 'position-fund-nature' : 'position-recon');
+  const root = (feature) => path.join(dir, 'user', 'run-data', { fund: 'position-fund-nature', match: 'position-data-matching' }[feature] || 'position-recon');
   const list = (feature, sub) => fs.readdirSync(path.join(root(feature), sub)).sort();
-  return { dir, db, settings, logs, world, make, useAccounts, file, load, ok, root, list };
+  return { dir, db, settings, logs, world, catalogs: catalogsOf(db), make, useAccounts, file, load, ok, root, list };
 }
 
 const mappingRows = CHANNELS.mapping.map(({ bank, region, fxChannel }) => mappingRow({ bank, region, fx: fxChannel }));

@@ -4101,6 +4101,13 @@ function ensurePositionFundSupport(db) {
   createPositionCatalogTables(db, 'position_fund', { inputKinds, refKinds: [...inputKinds, 'assignment', 'repair', 'adjustment'] });
 }
 
+// v3.2.38：「平盘对账数据匹配」的目录表，数据在 {userData}/run-data/position-data-matching/ 下。纯新增，幂等；前两套不变。
+//   没有自己的输入表：position_match_inputs 为了三套结构相同照样建，什么都存不进去（kind IN () 恒为假）。
+//   原始文件只有确认批次时记下的渠道分工表与回导的待确认表。
+function ensurePositionMatchSupport(db) {
+  createPositionCatalogTables(db, 'position_match', { inputKinds: [], refKinds: ['assignment', 'adjustment'] });
+}
+
 function ensureAutomationInstitutionBindingSupport(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS automation_institution_bindings (
@@ -4227,6 +4234,7 @@ module.exports = {
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,
   ensurePositionFundSupport,
+  ensurePositionMatchSupport,
   ensureTableFileProcessingSupport,
   ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,

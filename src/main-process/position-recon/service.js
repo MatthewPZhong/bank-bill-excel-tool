@@ -60,15 +60,15 @@ function assignmentOptions(assignment) {
   });
 }
 
-// lane：与「平盘资金性质校验」共用的一条（同一时间只做一件事）；peer、dataRoots 见 feature-runtime.js，peer 另有 hasRun()（它有没有还没确认的
-// 结果）。都不给时本功能单独用。
+// lane：各功能共用的一条（同一时间只做一件事）；peer、dataRoots 见 feature-runtime.js；peerRuns()：别的功能里还没确认的结果，见 index.js。都不给时本功能单独用。
 // exportPartRows：导出时单个文件的行数上限，只给测试用（不给则用 export-task.js 的 PART_ROWS）。
-function createPositionReconService({ catalog, settings, userDataDir, log: writeLog = () => {}, now = () => new Date(), exportPartRows, peer = null, dataRoots,
+function createPositionReconService({ catalog, settings, userDataDir, log: writeLog = () => {}, now = () => new Date(), exportPartRows, peer = null, peerRuns = () => [], dataRoots,
   workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options)),
   lane = createTaskLane({ workerFactory, workerPath: WORKER_PATH }) }) {
   const root = path.join(userDataDir, 'run-data', 'position-recon');
   const keepOriginals = () => settings.get(SETTING_KEYS.keepOriginals) !== 'false';
-  const runtime = createFeatureRuntime({ id: FEATURE_ID, label: FEATURE_NAME, catalog, root, dataRoots, lane, log: writeLog, now, peer, keepOriginals });
+  // 批次的数据文件丢了仍留在列表里（v3.2.38）：「平盘对账数据匹配」以这里的批次为依据，悄悄移除的话它会退回更早的批次，谁也不知道。
+  const runtime = createFeatureRuntime({ id: FEATURE_ID, label: FEATURE_NAME, catalog, root, dataRoots, lane, log: writeLog, now, peer, keepOriginals, keepLostBatches: true });
   const { log, store, initialize, exclusive } = runtime;
 
   function readJsonSetting(key) {
@@ -136,9 +136,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
           rowCount: item ? item.rowCount : null, importedAt: item ? item.importedAt : null, warning: repeatedWarning(item) };
       }),
       selection: snap.selection, channels: snap.channels, period: snap.period, configError: snap.configError,
-      run: runView(run), latestBatch: batchView(latest), missedImport: runtime.missedImport(), keepOriginals: keepOriginals(),
-      // 另一个功能有没有还没确认的结果：换共用的表、改分工或账期会让它一起作废，动手前要提示。
-      peerRun: Boolean(peer && peer.hasRun()) };
+      run: runView(run), latestBatch: batchView(latest), missedImport: runtime.missedImport(), keepOriginals: keepOriginals(), peerRuns: peerRuns() };
   }
 
   // 选文件之前问一声：导哪张表（或回导调整），对话框标题写什么、能不能多选。
@@ -402,21 +400,24 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     }
   }
 
-  // 给「平盘资金性质校验」用：共用的输入表（分工表、账单修复表）、渠道分工、账期与“是否存原始文件”都登记在这一边，它只读；
+  // 给另外两个功能用：共用的输入表（分工表、账单修复表）、渠道分工、账期与“是否存原始文件”都登记在这一边，它们只读；
   // 要改时调用这边的方法（importFile、deleteData、saveAssignment 等）。
+  // confirmedBatches、batchPath 给「平盘对账数据匹配」用：已确认的批次（新的在前，只取目录里的登记，不看数据文件在不在）与批次文件的路径。
   const shared = Object.freeze({
-    lane, initialize, resolveRel: store.resolveRel, originalPath: store.originalPath, keepOriginals, hasRun: () => Boolean(catalog.getRun()),
+    lane, initialize, resolveRel: store.resolveRel, originalPath: store.originalPath, keepOriginals,
     read() {
       const inputs = new Map(catalog.listInputs().filter((item) => SHARED_INPUT_KINDS.includes(item.kind)).map((item) => [item.kind, item]));
       const assignment = inputs.get(INPUT_KINDS.ASSIGNMENT) ? inputs.get(INPUT_KINDS.ASSIGNMENT).data : null;
       return { inputs, assignment, ...readScope(assignment) };
     },
-    originalRefs: () => catalog.listOriginalRefs().filter((ref) => ref.owner === 'input' && SHARED_INPUT_KINDS.includes(ref.kind))
+    originalRefs: () => catalog.listOriginalRefs().filter((ref) => ref.owner === 'input' && SHARED_INPUT_KINDS.includes(ref.kind)),
+    confirmedBatches: () => catalog.listBatches().sort((left, right) => right.id - left.id),
+    batchPath: (batch) => store.resolveRel(batch.fileRelPath)
   });
 
   return Object.freeze({ getState, resolveImport, importFile, getAssignment, saveAssignment, savePeriod, getConfig, saveConfig, saveImportOptions, run,
     importAdjustments, confirm, resolveExport, exportFile, listData, listRows, listOriginals, resolveOriginal, exportOriginal, deleteData,
-    cancel: lane.cancel, shared });
+    cancel: lane.cancel, hasRun: () => Boolean(catalog.getRun()), shared });
 }
 
 module.exports = { FEATURE_ID, createPositionReconService, channelsOf, assignmentOptions, naturalCompare, STAGES, SETTING_KEYS };

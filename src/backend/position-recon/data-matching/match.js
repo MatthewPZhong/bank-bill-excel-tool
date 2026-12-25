@@ -1,0 +1,462 @@
+'use strict';
+
+// 平盘对账数据匹配·配对（纯函数，🔴 资金口径，spec §4.6、techdoc §5.4）：一批互相有关联的平盘单与票（bundles.js），定下平盘单的每一边配哪几行流水。
+//   Order  = { id, no, sell: { cur, raw, amt }, buy: { … }, days: { settle, bill, trade, create, sellValue, buyValue }, need, holder, mainId, pointed, refs }，amt 为 null 是金额不能用
+//   Ticket = 归笔出来的票，另有 id、bound（null，或以前的批次里它的另一边配给了哪张平盘单，-1 为那张这次不在）
+//   Block  = 共用流水的几张单，另有 id；Row 另有 mainId、rule: null | { refs, single, lateDays, earlyDays }
+//   shadows = [{ side, sell, buy }] 第②步待确认的流水，只用来判断只比一边的能不能配；vetoes = [{ order, row }] 人工取消过的
+// matchGroup(…) → { pairs, ambiguous, trace }，pairs 是平盘单的一边一项（identity：经哪张网关单配上的）；trace 只在 withTrace 时记，给对照实现逐次核对。
+// 次序：原主对账ID 相同（origin）→ 字段规则（rule）→ 日期（date）；后两步先配四个值都相同的（four）再配只比一边的（one），各分几轮由近及远。
+const { SIDES, otherSide, SOURCE } = require('./definitions');
+const { createGaps, combineGaps, better, roundsOf, usedDates } = require('./dates');
+const { MAX_DAYS, solve } = require('./solver');
+
+const { ORIGIN, RULE, DATE } = SOURCE;
+const TRANSFER = 'transfer';
+const isTransfer = (identity) => identity.startsWith(`${TRANSFER}:`);
+// 占用者的算法：调拨单只认空的和它自己；其他网关单（分不出是哪张的、按合计找的也算）只是不能与调拨单同占一张；没有网关单的不看；按合计找、里面有调拨单的只认空的和它自己，配上后由这几张单共同占着。
+const [OWNER_TRANSFER, OWNER_GATEWAY, OWNER_NONE, OWNER_TOTAL] = ['T', 'G', '', 'S'];
+const MIXED = null; // 一笔里各行的原主对账ID 不同
+// 分不出是哪张时，每张票最多记几张平盘单（写说明用）。
+const MAX_CHOICES = 5;
+
+const compareText = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
+const byId = (left, right) => left.id - right.id;
+const valueOf = (money) => (money && money.amt !== null ? `${money.cur} ${money.amt}` : null);
+const fourOf = ({ sell, buy }) => { const [left, right] = [valueOf(sell), valueOf(buy)]; return left === null || right === null ? null : `${left}|${right}`; };
+const addTo = (map, key, item) => { const list = map.get(key); if (list) list.push(item); else map.set(key, [item]); };
+
+const compiled = new WeakMap();
+function compile(profile) {
+  if (!compiled.has(profile)) {
+    const used = Object.fromEntries(SIDES.map((side) => [side, usedDates(profile, side)]));
+    compiled.set(profile, { gaps: createGaps(profile), rounds: roundsOf(profile.direction, profile.nearDays), direction: profile.direction,
+      flowDates: Object.fromEntries(SIDES.map((side) => [side, used[side].flow])), orderDates: [...new Set(SIDES.flatMap((side) => used[side].order))] });
+  }
+  return compiled.get(profile);
+}
+
+function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: blockList = [], shadows = [], vetoes = [], withTrace = false }) {
+  const { gaps, rounds, direction, flowDates, orderDates } = compile(profile);
+  const vetoed = new Set(vetoes.map(({ order, row }) => `${order} ${row}`));
+  const vetoedOrders = new Set(vetoes.map(({ order }) => order));
+  const vetoedRows = new Set(vetoes.map(({ row }) => row));
+
+  // —— 平盘单、票的状态 ——
+  // kept：配给它的调拨单这一边也有流水、只是超出日期范围，留着不配只比一边的。
+  const orders = orderList.map((order) => ({ id: order.id, order, four: fourOf(order), used: { sell: false, buy: false }, kept: { sell: false, buy: false }, holder: { ...order.holder }, refs: new Set(order.refs),
+    dates: orderDates.map((key) => order.days[key]).join() })).sort(byId);
+  const orderOf = new Map(orders.map((order) => [order.id, order]));
+  const ordersByFour = new Map();
+  const ordersBySide = { sell: new Map(), buy: new Map() };
+  for (const order of orders) {
+    if (order.four !== null) addTo(ordersByFour, order.four, order);
+    for (const side of SIDES) { const value = valueOf(order.order[side]); if (value !== null) addTo(ordersBySide[side], value, order); }
+  }
+  // 占着某张平盘单的网关单，配上一个加一个。
+  const held = new Set(orderList.flatMap(({ holder }) => SIDES.map((side) => holder[side])).filter((holder) => holder !== ''));
+
+  function unitState(unit) {
+    const pieces = unit.alts.map(({ rows }) => ({ rows, bizId: rows.map((row) => row.bizId).sort(compareText)[0],
+      origin: rows.every((row) => row.mainId === rows[0].mainId) ? rows[0].mainId : MIXED, isSingle: rows.every((row) => row.rule && row.rule.single) }));
+    return { side: unit.side, pieces, isPointed: pieces.some(({ rows }) => rows.some((row) => row.rule)), hasOrigin: pieces.some(({ origin }) => origin !== ''),
+      isVetoed: pieces.some(({ rows }) => rows.some((row) => vetoedRows.has(row.id))) };
+  }
+  // 一张票。units 里共用的那一笔也放进来；key 是开始时定下的四个值（或一边），stage 是在哪一段配。
+  function ticketState(ticket, units, block = null) {
+    const list = SIDES.map((side) => units[side]).filter(Boolean);
+    const state = { id: ticket.id, ticket, units, block, identity: ticket.identity, owner: ticket.transfer ? OWNER_TRANSFER : ticket.orders.length ? OWNER_GATEWAY : OWNER_NONE, key: null, stage: '', pass: '', bound: ticket.bound ?? null, isDone: false,
+      isPointed: list.some((unit) => unit.isPointed), isVetoed: list.some((unit) => unit.isVetoed) };
+    if (state.bound !== null) {
+      const target = orderOf.get(state.bound);
+      const counts = SIDES.filter((side) => units[side]);
+      const isSame = target && counts.every((side) => valueOf(ticket.keys[0][side]) === valueOf(target.order[side]));
+      return Object.assign(state, { key: isSame ? { sell: target.order.sell, buy: target.order.buy, counts } : null, stage: 'four', pass: TRANSFER });
+    }
+    if (block) return Object.assign(state, { key: ordersByFour.has(fourOf(ticket.keys[0])) ? ticket.keys[0] : null, stage: 'four' });
+    if (!ticket.keys.length) return Object.assign(state, { stage: 'four', pass: list[0].side });
+    const isFour = ticket.keys.every(({ sell, buy }) => sell && buy);
+    state.key = (isFour ? ticket.keys.find((key) => ordersByFour.has(fourOf(key))) : ticket.keys[0]) || null;
+    state.stage = isFour ? 'four' : 'one';
+    state.pass = isFour && ticket.transfer ? TRANSFER : ticket.keys[0].counts[0];
+    return state;
+  }
+  const stateOfUnits = (units) => ({ sell: units.sell ? unitState(units.sell) : null, buy: units.buy ? unitState(units.buy) : null });
+  const tickets = ticketList.map((ticket) => ticketState(ticket, stateOfUnits(ticket.units))).sort(byId);
+  const blocks = blockList.map((block) => {
+    const state = { id: block.id, isDone: false, isDead: block.tickets.some(({ bound }) => bound === -1), tickets: [], total: null, isPointed: false, orders: [] };
+    const shared = block.shared.map(({ side, unit, members }) => ({ side, members, unit: unitState(unit) }));
+    state.tickets = block.tickets.map((ticket, index) => {
+      const units = stateOfUnits(ticket.units);
+      for (const item of shared) if (item.members.includes(index)) units[item.side] = item.unit;
+      return ticketState(ticket, units, state);
+    }).sort(byId);
+    state.isPointed = state.tickets.some((ticket) => ticket.isPointed);
+    // 能拆开配：每一笔共用的流水都等于它那几张单之和，每张单的四个值都有平盘单、张数也够（以前的批次定了是哪张的，只看那一张）。
+    const wanted = new Map();
+    for (const { key, bound } of state.tickets) if (key && bound === null) wanted.set(fourOf(key), (wanted.get(fourOf(key)) || 0) + 1);
+    state.canSplit = block.split && state.tickets.every(({ key }) => key !== null) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
+    if (block.total) state.total = Object.assign(ticketState({ ...block.total, id: block.id, bound: null }, stateOfUnits(block.total.units), state), { owner: isTransfer(block.total.identity) ? OWNER_TOTAL : OWNER_GATEWAY });
+    state.bounds = [...new Set(state.tickets.map(({ bound }) => bound).filter((bound) => bound !== null))];
+    return state;
+  }).sort(byId);
+
+  // —— 一张票能不能配给一张平盘单 ——
+  const isVetoed = (order, piece) => vetoedOrders.has(order.id) && piece.rows.some((row) => vetoed.has(`${order.id} ${row.id}`));
+  const pointsTo = (rule, order) => Boolean(rule) && rule.refs.some((ref) => order.refs.has(ref));
+  // 这一笔里能用的（不看有没有被取消过）。
+  function usable(step, unit, order) {
+    if (step === ORIGIN && unit.hasOrigin) return unit.pieces.filter((piece) => piece.origin === order.order.mainId);
+    if (step === RULE && unit.isPointed) return unit.pieces.filter((piece) => piece.rows.every((row) => pointsTo(row.rule, order)));
+    return unit.pieces;
+  }
+  // 与别的票不能互换：有取消过的、绑定了一张平盘单的、同一张网关单已经占着某张平盘单的。
+  const isUnique = (ticket) => ticket.isVetoed || ticket.bound !== null || held.has(ticket.identity);
+  const isWelcome = (ticket, holder) => holder === '' || (ticket.owner === OWNER_GATEWAY ? !isTransfer(holder) : ticket.owner !== OWNER_NONE && holder === ticket.identity);
+  // 不看日期：这几边都空着、占用的允许、有能用的流水。四个值（或一边）相同由调用方保证。
+  function canTake(step, ticket, key, order) {
+    const { need, pointed, mainId } = order.order;
+    if (step === ORIGIN && mainId === '') return false;
+    for (const side of key.counts) if (!need[side] || order.used[side] || (step === DATE && pointed[side])) return false;
+    if (ticket.bound !== null && ticket.bound !== order.id) return false;
+    if (ticket.owner !== OWNER_NONE && SIDES.some((side) => !isWelcome(ticket, order.holder[side]))) return false;
+    let isKnown = step !== ORIGIN;
+    for (const side of SIDES) {
+      const unit = ticket.units[side];
+      if (!unit) continue;
+      const pieces = usable(step, unit, order);
+      if (!pieces.length || (key.counts.includes(side) && pieces.every((piece) => isVetoed(order, piece)))) return false;
+      if (unit.hasOrigin) isKnown = true;
+    }
+    return isKnown;
+  }
+  function pieceGap(step, unit, piece, order) {
+    const { side } = unit;
+    const { days } = order.order;
+    if (step === RULE && unit.isPointed) {
+      const found = combineGaps(piece.rows.map((row) => gaps.ruleGap(side, row, days, row.rule)));
+      return found && piece.isSingle ? { ...found, exact: true } : found;
+    }
+    return combineGaps(piece.rows.map((row) => gaps.rowGap(side, row, days) ?? (step === ORIGIN ? gaps.freeGap(side, row, days) : null)));
+  }
+  // 这一边用哪一行、相差几天；没有在范围内的为 null。
+  function bestOf(step, unit, order, isSingle = false) {
+    let best = null;
+    for (const piece of usable(step, unit, order)) {
+      if (isVetoed(order, piece) || (isSingle && !piece.isSingle)) continue;
+      const found = pieceGap(step, unit, piece, order);
+      if (found && (!best || (better(found, best, direction) || compareText(piece.bizId, best.piece.bizId)) < 0)) best = { exact: found.exact, gap: found.gap, piece };
+    }
+    return best;
+  }
+  const costOf = (order, side, { exact, gap, piece }) => ({ exact: exact ? 1 : 0, count: 1, days: gap === null ? MAX_DAYS : Math.min(Math.abs(gap), MAX_DAYS),
+    raw: piece.rows.some((row) => row.raw !== order.order[side].raw) ? 1 : 0 });
+  const addCosts = (list) => list.reduce((sum, item) => ({ exact: sum.exact + item.exact, count: sum.count + item.count, days: sum.days + item.days, raw: sum.raw + item.raw }));
+
+  // —— 配上 ——
+  const pairs = [];
+  const trace = [];
+  const blockedBy = new Map(); // 票 id → 最后一次分不出是哪张时，与它有边的平盘单
+  const context = new Map(); // pairs 的一项 → { order, ticket, key, piece }，最后写「同金额多候选」用
+  function take(step, ticket, key, order, sides, block = null) {
+    for (const { side, exact, gap, piece } of sides) {
+      const pair = { order: order.id, ticket: ticket.id, side, rows: piece.rows.map((row) => row.id), exact, gap, step, stage: ticket.stage, many: false, block: block ? block.id : null,
+        identity: ticket.identity };
+      pairs.push(pair);
+      context.set(pair, { order, ticket, key, piece, block });
+      order.used[side] = true;
+      order.holder[side] = ticket.identity;
+    }
+    for (const side of key.counts) if (!order.used[side]) order.kept[side] = true;
+    if (ticket.identity !== '') held.add(ticket.identity);
+    ticket.isDone = true;
+    blockedBy.delete(ticket.id);
+  }
+  const note = (entry, made) => { if (withTrace && made.length) trace.push({ single: false, exactOnly: false, ...entry, pairs: made }); };
+
+  // —— 只比一边的两条限制 ——
+  const shadowed = new Set(shadows.map((shadow) => `${shadow.side} ${fourOf(shadow)}`));
+  // 四个值相同、还没有配上的票，按平盘单的四个值找（绑定了一张的按那一张找）；不能拆开配的一组，按合计找的也算。一样的只留一个看，规则指到的按指到什么找。
+  const homeOf = (ticket) => ((ticket.block || ticket).isPointed ? RULE : DATE);
+  function collectRivals() {
+    const rivals = new Map();
+    const add = (four, ticket, key, tag = `#${ticket.id}`) => {
+      if (!rivals.has(four)) rivals.set(four, { alike: new Map(), byRef: new Map() });
+      const { alike, byRef } = rivals.get(four);
+      if (!ticket.isPointed || ticket.bound !== null) { alike.set(isUnique(ticket) ? tag : `${key.counts} ${ticket.owner} ${homeOf(ticket)}`, { ticket, key }); return; }
+      const refs = new Set(SIDES.flatMap((side) => (ticket.units[side] ? ticket.units[side].pieces.flatMap(({ rows }) => rows.flatMap(({ rule }) => (rule ? rule.refs : []))) : [])));
+      for (const ref of refs) addTo(byRef, ref, { ticket, key });
+    };
+    for (const ticket of [...tickets, ...blocks.filter((block) => !block.isDone).flatMap((block) => block.tickets)]) {
+      if (ticket.isDone || ticket.stage !== 'four') continue;
+      if (ticket.key) add(ticket.bound === null ? fourOf(ticket.key) : `#${ticket.bound}`, ticket, ticket.key);
+      else for (const choice of ticket.ticket.choices) add(fourOf(choice), ticket, choice);
+    }
+    for (const { id, isDone, canSplit, total, bounds } of blocks) {
+      if (!isDone && !canSplit && total && total.key && bounds.length < 2) add(bounds.length ? `#${bounds[0]}` : fourOf(total.key), total, total.key, `+${id}`);
+    }
+    return rivals;
+  }
+  function isReserved(rivals, order, side) {
+    if (order.kept[side] || (order.four !== null && shadowed.has(`${side} ${order.four}`))) return true;
+    // 按它自己那一步的条件看：没有被规则指到的，本来就不能配给已经被指到的平盘单，不用给它留着。
+    const isRival = ({ ticket, key }) => key.counts.includes(side) && canTake(homeOf(ticket), ticket, key, order);
+    return [order.four, `#${order.id}`].map((name) => rivals.get(name)).filter(Boolean)
+      .some(({ alike, byRef }) => [...alike.values()].some(isRival) || [...order.refs].some((ref) => (byRef.get(ref) || []).some(isRival)));
+  }
+
+  // —— 归并成几类 ——
+  const boundOrders = new Set([...tickets, ...blocks.flatMap((block) => block.tickets)].map(({ bound }) => bound).filter((bound) => bound !== null));
+  const holderText = (holder) => (holder === '' || isTransfer(holder) ? holder : 'G');
+  // 同一类的平盘单，换哪一张都一样。
+  function orderSign(step, stage, order) {
+    if (vetoedOrders.has(order.id) || boundOrders.has(order.id)) return `#${order.id}`;
+    const { sell, buy, need, pointed, mainId } = order.order;
+    const flags = SIDES.map((side) => `${need[side] && !order.used[side] ? 1 : 0}${pointed[side] ? 1 : 0}`).join('');
+    return [flags, order.dates, sell.raw, buy.raw, holderText(order.holder.sell), holderText(order.holder.buy), stage === 'one' ? `${sell.cur} ${sell.amt} ${buy.cur} ${buy.amt}` : '',
+      step === ORIGIN ? mainId : '', step === RULE ? [...order.refs].sort().join('\u0001') : ''].join('\u0000');
+  }
+  function ticketSign(step, ticket) {
+    if (isUnique(ticket)) return `#${ticket.id}`;
+    const rowSign = (side) => (row) => [...flowDates[side].map((key) => row[key]), row.raw, step === ORIGIN ? row.mainId : '',
+      step === RULE && row.rule ? `${row.rule.single ? 1 : 0} ${row.rule.lateDays} ${row.rule.earlyDays} ${[...row.rule.refs].sort().join('\u0001')}` : ''].join('\u0002');
+    return [ticket.key.counts, ticket.ticket.otherCur, ticket.owner,
+      ...SIDES.map((side) => (ticket.units[side] ? ticket.units[side].pieces.map((piece) => piece.rows.map(rowSign(side)).join('\u0003')).join('\u0004') : ''))].join('\u0000');
+  }
+  function classify(list, signOf) {
+    if (list.length === 1) return [{ first: list[0], members: list }];
+    const classes = new Map();
+    for (const item of list) addTo(classes, signOf(item), item);
+    return [...classes.values()].map((members) => ({ first: members[0], members }));
+  }
+
+  // —— 一次求解 ——
+  // 一对配上得到什么；不能配的为 null。sides：算上的各边用哪一行、相差几天。调拨单有一边在这一轮的范围内就行，另一边在日期范围内的一并算上。
+  function edgeOf({ step, round, pass, single, exactOnly }, ticket, order) {
+    if (ticket.stage === 'one' && ticket.ticket.otherCur !== '' && order.order[otherSide(ticket.pass)].cur !== ticket.ticket.otherCur) return null;
+    if (!canTake(step, ticket, ticket.key, order)) return null;
+    const isInRange = (found) => found !== null && (step === ORIGIN || rounds[round](found));
+    const inRange = [];
+    const later = [];
+    for (const side of pass === TRANSFER ? ticket.key.counts : [pass]) {
+      const found = bestOf(step, ticket.units[side], order, single);
+      if (isInRange(found) && (!exactOnly || found.exact)) inRange.push({ side, ...found }); else if (found) later.push({ side, ...found });
+    }
+    if (!inRange.length) return null;
+    const sides = pass === TRANSFER ? [...inRange, ...later] : inRange;
+    return { ...addCosts(sides.map((item) => costOf(order, item.side, item))), sides };
+  }
+  // 要看哪几类平盘单：字段规则、原主对账ID 按值找，日期的全看。
+  function candidateFinder(step, orderClasses) {
+    if (step === DATE) { const all = orderClasses.map((_item, index) => index); return () => all; }
+    const index = new Map();
+    orderClasses.forEach(({ first }, position) => { for (const value of step === ORIGIN ? [first.order.mainId] : first.refs) addTo(index, value, position); });
+    return (ticket) => {
+      const values = new Set(SIDES.flatMap((side) => (ticket.units[side] ? ticket.units[side].pieces.flatMap(({ rows }) => rows.flatMap((row) => (step === ORIGIN ? [row.mainId] : row.rule ? row.rule.refs : []))) : [])));
+      return [...new Set([...values].flatMap((value) => index.get(value) || []))].sort((left, right) => left - right);
+    };
+  }
+  // 由边连成一群一群的。
+  function componentsOf(edges, count) {
+    const parent = Array.from({ length: count }, (_value, index) => index);
+    const find = (item) => { let root = item; while (parent[root] !== root) root = parent[root]; for (let next = item; parent[next] !== root;) [parent[next], next] = [root, parent[next]]; return root; };
+    for (const { l, node } of edges) parent[find(node)] = find(l);
+    const groups = new Map();
+    for (const edge of edges) addTo(groups, find(edge.l), edge);
+    return [...groups.values()];
+  }
+  function solvePart(entry, list, others, limits) {
+    const { step, stage } = entry;
+    // 留着的逐张看：指到它的规则不同，结论就可能不同，不能按类看。
+    const candidates = limits ? others.filter((order) => !isReserved(limits.rivals, order, entry.pass)) : others;
+    if (!candidates.length) return [];
+    const orderClasses = classify(candidates, (order) => orderSign(step, stage, order));
+    const ticketClasses = classify(list, (ticket) => ticketSign(step, ticket));
+    const candidatesOf = candidateFinder(step, orderClasses);
+    const edges = [];
+    ticketClasses.forEach(({ first }, r) => {
+      for (const l of candidatesOf(first)) {
+        const edge = edgeOf(entry, first, orderClasses[l].first);
+        if (edge) edges.push({ l, r, node: orderClasses.length + r, ...edge });
+      }
+    });
+    if (!edges.length) return [];
+    const made = [];
+    const leftAt = orderClasses.map(() => 0);
+    const rightAt = ticketClasses.map(() => 0);
+    for (const part of componentsOf(edges, orderClasses.length + ticketClasses.length)) {
+      const [lefts, rights] = [[...new Set(part.map(({ l }) => l))], [...new Set(part.map(({ r }) => r))]];
+      const local = part.map((edge) => ({ ...edge, l: lefts.indexOf(edge.l), r: rights.indexOf(edge.r) }));
+      const sizes = () => ({ left: lefts.map((l) => orderClasses[l].members.length), right: rights.map((r) => ticketClasses[r].members.length) });
+      if (limits && isAmbiguous(entry.pass, lefts.map((l) => orderClasses[l]), local, sizes())) {
+        for (const r of rights) {
+          const found = part.filter((edge) => edge.r === r).flatMap(({ l }) => orderClasses[l].members.slice(0, MAX_CHOICES).map(({ id }) => id)).sort((left, right) => left - right).slice(0, MAX_CHOICES);
+          for (const { id } of ticketClasses[r].members) blockedBy.set(id, found);
+        }
+        continue;
+      }
+      for (const [index, count] of solve({ ...sizes(), edges: local })) {
+        const { l, r } = part[index];
+        for (let done = 0; done < count; done += 1) made.push([orderClasses[l].members[leftAt[l]++], ticketClasses[r].members[rightAt[r]++]]);
+      }
+    }
+    return made;
+  }
+  // 候选平盘单的另一边各不相同、流水又不够每张都配上：分不出是哪张。
+  function isAmbiguous(side, classes, edges, sizes) {
+    if (new Set(classes.map(({ first }) => { const { cur, amt } = first.order[otherSide(side)]; return `${cur} ${amt ?? ''}`; })).size < 2) return false;
+    const wanted = sizes.left.reduce((sum, count) => sum + count, 0);
+    if (sizes.right.reduce((sum, count) => sum + count, 0) < wanted) return true;
+    return solve({ ...sizes, edges: edges.map(({ l, r }) => ({ l, r, exact: 0, count: 1, days: 0, raw: 0 })) }).reduce((sum, [, count]) => sum + count, 0) < wanted;
+  }
+
+  // 一遍：各个桶（四个值相同的，或这一边相同的）分别求解。
+  function runPass(entry, parts, limits = null) {
+    const { step, pass } = entry;
+    const made = [];
+    for (const part of parts.values()) {
+      const open = part[pass].filter((ticket) => !ticket.isDone);
+      part[pass] = open;
+      const list = entry.single ? open.filter((ticket) => ticket.units[pass].pieces.some((piece) => piece.isSingle)) : open;
+      if (!list.length) continue;
+      const sides = pass === TRANSFER ? SIDES : [pass];
+      const candidates = part.orders.filter((order) => sides.some((side) => order.order.need[side] && !order.used[side] && !(step === DATE && order.order.pointed[side])));
+      if (!candidates.length) continue;
+      for (const [order, ticket] of solvePart(entry, list, candidates, limits)) made.push([order, ticket]);
+    }
+    for (const [order, ticket] of made) take(step, ticket, ticket.key, order, edgeOf(entry, ticket, order).sides);
+    note(entry, made.map(([order, ticket]) => [order.id, ticket.id]));
+    return made.length;
+  }
+
+  // —— 共用流水的几张单：整组配上，或者整组不配 ——
+  // 几张票各找一张平盘单（同一张只用一次），全都找到才算：精准的边最多、相差天数合计最小；找不齐的为 null。
+  function assignAll(step, round, list, bounds) {
+    const found = list.map((ticket) => {
+      const candidates = ticket.bound !== null ? [orderOf.get(ticket.bound)] : (ordersByFour.get(fourOf(ticket.key)) || []).filter((order) => ticket !== ticket.block.total || bounds.every((bound) => bound === order.id));
+      const edges = candidates.flatMap((order) => {
+        if (!canTake(step, ticket, ticket.key, order)) return [];
+        const sides = ticket.key.counts.map((side) => ({ side, ...bestOf(step, ticket.units[side], order) }));
+        return sides.some((item) => !item.piece || !(step === ORIGIN || rounds[round](item))) ? [] : [{ order, sides, ...addCosts(sides.map((item) => costOf(order, item.side, item))) }];
+      });
+      // 一共几张票，每张票就只用看最好的几张平盘单：再往后的，前面总有一张没有别的票在用。
+      return edges.sort((left, right) => right.exact - left.exact || left.days - right.days || left.raw - right.raw || byId(left.order, right.order)).slice(0, list.length);
+    });
+    if (found.some((edges) => !edges.length)) return null;
+    const targets = [...new Set(found.flatMap((edges) => edges.map(({ order }) => order)))].sort(byId);
+    const at = new Map(targets.map((order, index) => [order, index]));
+    const edges = found.flatMap((items, r) => items.map((item) => ({ ...item, l: at.get(item.order), r, count: 1 })));
+    const chosen = solve({ left: targets.map(() => 1), right: list.map(() => 1), edges, countFirst: true });
+    return chosen.length === list.length ? chosen.map(([index]) => ({ ticket: list[edges[index].r], order: edges[index].order, sides: edges[index].sides })) : null;
+  }
+  function runBlocks(step, round) {
+    for (const block of blocks) {
+      if (block.isDone || block.isDead || (step !== ORIGIN && block.isPointed !== (step === RULE))) continue;
+      // 能拆开配的只拆开配；按原主对账ID 的，拆开配不齐再按合计找一张。
+      const isTotal = Boolean(block.total && block.total.key);
+      let plan = block.canSplit ? assignAll(step, round, block.tickets, block.bounds) : null;
+      if (!plan && isTotal && (!block.canSplit || step === ORIGIN)) plan = assignAll(step, round, [block.total], block.bounds);
+      if (!plan) continue;
+      for (const { ticket, order, sides } of plan) take(step, ticket, ticket.key, order, sides, block);
+      block.isDone = true;
+      block.orders = plan.map(({ order }) => order.id);
+      note({ step, stage: 'four', round, pass: 'block' }, plan.map(({ ticket, order }) => [order.id, ticket.id]));
+    }
+  }
+
+  // —— 次序 ——
+  function runStep(step) {
+    const members = tickets.filter((ticket) => !ticket.isDone && (step === ORIGIN || ticket.isPointed === (step === RULE)));
+    const hasBlocks = blocks.some((block) => !block.isDone && !block.isDead && (step === ORIGIN || block.isPointed === (step === RULE)));
+    if (!members.length && !hasBlocks) return;
+    const restore = step === DATE ? [] : members.filter((ticket) => ticket.ticket.choices.length && chooseFor(step, ticket));
+    for (const stage of ['four', 'one']) {
+      const parts = new Map();
+      for (const ticket of members) {
+        if (ticket.stage !== stage || !ticket.key) continue;
+        const bucket = stage === 'four' ? fourOf(ticket.key) ?? `#${ticket.bound}` : `${ticket.pass} ${valueOf(ticket.key[ticket.pass])}`;
+        if (!parts.has(bucket)) {
+          parts.set(bucket, { [TRANSFER]: [], sell: [], buy: [],
+            orders: (stage === 'one' ? ordersBySide[ticket.pass].get(valueOf(ticket.key[ticket.pass])) : bucket.startsWith('#') ? [orderOf.get(ticket.bound)] : ordersByFour.get(bucket)) || [] });
+        }
+        parts.get(bucket)[ticket.pass].push(ticket);
+      }
+      if (!parts.size && !(stage === 'four' && hasBlocks)) continue;
+      const rivals = stage === 'one' && step !== ORIGIN ? collectRivals() : null;
+      for (let round = 0; round < (step === ORIGIN ? 1 : rounds.length); round += 1) {
+        const entry = { step, stage, round };
+        if (stage === 'four') {
+          if (hasBlocks) runBlocks(step, round);
+          for (const pass of [TRANSFER, ...SIDES]) runPass({ ...entry, pass }, parts);
+          continue;
+        }
+        for (const pass of SIDES) {
+          if (step === ORIGIN) { runPass({ ...entry, pass }, parts); continue; }
+          if (step === RULE) runPass({ ...entry, pass, single: true }, parts);
+          runPass({ ...entry, pass, exactOnly: true }, parts, { rivals });
+          runPass({ ...entry, pass }, parts, { rivals });
+        }
+      }
+    }
+    for (const ticket of restore) if (!ticket.isDone) { ticket.key = null; ticket.identity = ''; }
+  }
+  // 分不出是哪张网关单的：这一步指到的平盘单正好落在其中一项上，就用那一项。
+  function chooseFor(step, ticket) {
+    const { choices, orders: gateways } = ticket.ticket;
+    const unit = ticket.units[ticket.pass];
+    const other = otherSide(ticket.pass);
+    const found = choices.filter((choice) => (ordersByFour.get(fourOf(choice)) || []).some((order) => (step === ORIGIN ? unit.hasOrigin && order.order.mainId !== '' : unit.isPointed) && usable(step, unit, order).length));
+    if (found.length !== 1) return false;
+    const [gateway] = gateways.filter((item) => valueOf(item[other]) === valueOf(found[0][other])).sort((left, right) => compareText(left.no, right.no) || compareText(left.key, right.key));
+    ticket.key = found[0];
+    ticket.identity = gateway.key;
+    return true;
+  }
+
+  if (orders.some(({ order }) => order.mainId !== '')) runStep(ORIGIN);
+  runStep(RULE);
+  runStep(DATE);
+  markMany();
+  pairs.sort((left, right) => left.order - right.order || compareText(left.side, right.side));
+  return { pairs, ambiguous: [...blockedBy].map(([ticket, list]) => ({ ticket, orders: list })).sort((left, right) => left.ticket - right.ticket), trace };
+
+  // 同金额多候选（只作提示）：日期范围内还有别的同样金额的平盘单，或别的同样金额的流水。不管能不能配、有没有配掉。
+  function markMany() {
+    const isNear = (side, piece, order) => combineGaps(piece.rows.map((row) => gaps.rowGap(side, row, order.order.days))) !== null;
+    const orderGroups = new Map();
+    const ticketGroups = new Map();
+    // 日期都一样的只看一个。
+    const orderGroup = (name, list) => {
+      if (!orderGroups.has(name)) { const groups = new Map(); for (const order of list) addTo(groups, `${order.dates} ${order.order.sell.cur} ${order.order.buy.cur}`, order); orderGroups.set(name, [...groups.values()]); }
+      return orderGroups.get(name);
+    };
+    const dateSign = (side) => (piece) => piece.rows.map((row) => flowDates[side].map((key) => row[key]).join()).join(';');
+    if (pairs.length) {
+      for (const ticket of [...tickets, ...blocks.flatMap((block) => block.tickets)]) {
+        for (const key of ticket.ticket.choices.length ? ticket.ticket.choices : ticket.key ? [ticket.key] : []) {
+          for (const side of key.counts) {
+            const name = ticket.bound !== null ? `# ${side} ${ticket.bound}` : `${ticket.stage} ${side} ${ticket.stage === 'four' ? fourOf(key) : valueOf(key[side])}`;
+            if (!ticketGroups.has(name)) ticketGroups.set(name, new Map());
+            addTo(ticketGroups.get(name), `${ticket.ticket.otherCur} ${ticket.units[side].pieces.map(dateSign(side)).join('|')}`, ticket);
+          }
+        }
+      }
+    }
+    for (const pair of pairs) {
+      const { order, ticket, key, piece, block } = context.get(pair);
+      const { side, stage } = pair;
+      const isFour = stage === 'four';
+      const { otherCur } = ticket.ticket;
+      const isOwnOrder = (item) => (block ? block.orders.includes(item.id) : item === order);
+      const isOwnTicket = (item) => (block ? item.block === block : item === ticket);
+      const name = isFour ? fourOf(key) : `${side} ${valueOf(key[side])}`;
+      const alike = ticket.bound !== null ? [] : isFour ? ordersByFour.get(name) || [] : ordersBySide[side].get(valueOf(key[side])) || [];
+      const rivals = [`${stage} ${side} ${isFour ? order.four : valueOf(order.order[side])}`, ...(isFour ? [`# ${side} ${order.id}`] : [])].flatMap((group) => [...(ticketGroups.get(group) || new Map()).values()]);
+      pair.many = (alike.length > 0 && orderGroup(`${stage} ${name}`, alike).some((list) => (otherCur === '' || list[0].order[otherSide(side)].cur === otherCur) && isNear(side, piece, list[0]) && list.some((item) => !isOwnOrder(item))))
+        || rivals.some((list) => (list[0].ticket.otherCur === '' || order.order[otherSide(side)].cur === list[0].ticket.otherCur)
+          && list[0].units[side].pieces.some((item) => isNear(side, item, order)) && list.some((item) => !isOwnTicket(item)));
+    }
+  }
+}
+
+module.exports = { MAX_CHOICES, matchGroup };

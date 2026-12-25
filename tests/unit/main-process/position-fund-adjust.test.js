@@ -10,6 +10,7 @@ const { createHash } = require('node:crypto');
 const D = require('../../../src/backend/position-recon/fund-nature/definitions');
 const { CHANNELS, UBS, fxTransfer, bankRow, transferRow, repairRow, inboundRow } = require('../../helpers/position-fund-nature');
 const { writeSheets, writeTable, runTables, writeAdjustments, adjustRun, confirmRun, exportRun, queryFile } = require('../../helpers/position-fund-files');
+const { FORMAT } = require('../../../src/backend/position-recon/fund-nature/files');
 
 const T1 = fxTransfer();
 // 我的渠道 6 行：已改、已核对、未命中、待确认、不判定、（自定义规则命中的）未命中；范围外由我回填 1 行。
@@ -99,7 +100,7 @@ test('结果确认：批次自带改动行与未处理行的 46 列；没处理�
   assert.deepEqual(batch.outcome, { stats: adjusted.outcome.stats, originals: [{ sha256 }], lost: [{ sha256: 'f'.repeat(64) }] });
   assert.ok(fs.existsSync(path.join(batch.stagingDir, 'originals', `${sha256}.xlsx`)));
   const meta = Object.fromEntries(batch.query('SELECT key, value FROM meta').map((row) => [row.key, row.value]));
-  assert.deepEqual([meta.kind, meta.format, meta.batchNo, meta.period, meta.version], ['batch', 'fund-1', '2026-12v1', '2026-12', '1']);
+  assert.deepEqual([meta.kind, meta.format, meta.batchNo, meta.period, meta.version], ['batch', FORMAT, '2026-12v1', '2026-12', '1']);
   // 46 列与输入文件里存的一致。
   const saved = batch.query('SELECT f.src, r.biz_id, r.outcome, f.cells FROM final_cells f JOIN final_rows r ON r.src = f.src AND r.seq = f.seq ORDER BY r.biz_id');
   assert.deepEqual(saved.map((row) => [row.src, row.biz_id, row.outcome]), [[1, 'IN', 'changed'], [0, 'NOFX', 'pending'], [0, 'P2', 'pending'], [0, 'P4', 'changed']]);
@@ -140,7 +141,7 @@ test('结果确认：取不到某一行的原值时不确认', async (t) => {
   const db = new DatabaseSync(run.context.bankPath);
   db.exec("DELETE FROM bank_cells WHERE seq = (SELECT seq FROM bank WHERE biz_id = 'OUT')");
   db.close();
-  await assert.rejects(confirmRun(run), /改动与未处理的流水共 3 行，只取到 2 行原值，结果没有确认/);
+  await assert.rejects(confirmRun(run), /改动、未处理与留给下一步的流水共 3 行，只取到 2 行原值，结果没有确认/);
 });
 
 test('跨批次：上一批次里改过、核对过的流水再归到另一张调拨单时待确认；上一批次没处理的不拦', async (t) => {

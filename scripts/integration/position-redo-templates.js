@@ -3,7 +3,8 @@
 //     - 升级兼容：数据目录里已有旧平盘专用模板（平盘银行对账单、中台网关原始入账订单）的用户版本与变更记录时，
 //       重建服务（模拟升级后启动）不报错；列表、变更记录都不再显示它们；库记录与版本文件原样保留（孤儿清扫不碰）。
 //     - 新模板：平盘重做模板全部列出、显示「未启用」与不可替换原因；另存为与随包文件逐字节一致；导入新版本被拒。
-//       v3.2.34 起其中 5 个随平盘订单销账处理启用（3 个原有 + 2 个新增），v3.2.37 起平盘资金性质校验再启用 5 个：导入结构参考 / 程序生成，同样不可替换。
+//       v3.2.34 起其中 5 个随平盘订单销账处理启用（3 个原有 + 2 个新增），v3.2.37 起平盘资金性质校验再启用 5 个，
+//       v3.2.38 起平盘对账数据匹配再启用 1 个：导入结构参考 / 程序生成，同样不可替换。
 // 用法：node scripts/integration/position-redo-templates.js
 
 'use strict';
@@ -31,7 +32,7 @@ const REDO_TEMPLATES = Object.freeze([
   ['position-bill-repair', '账单修复表', 'input', 'sample', SAMPLE_REASON],
   ['position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', SAMPLE_REASON],
   ['position-order-writeoff', '平盘订单销账表', 'output', 'generated', GENERATED_REASON],
-  ['position-order-repair', '平盘订单修复表', 'output'],
+  ['position-order-repair', '平盘订单修复表', 'output', 'generated', GENERATED_REASON],
   ['position-fx-channel-config', '换汇渠道配置', 'config'],
   ['position-fx-channel-mapping', '换汇渠道映射配置', 'config', 'sample', SAMPLE_REASON],
   ['position-channel-assignment', '平盘渠道分工表', 'config', 'sample', SAMPLE_REASON]
@@ -106,7 +107,7 @@ async function run() {
       assert.deepEqual(states, ['position-bank:v2', 'position-gateway-raw-in:v2']);
       assert.equal(database.listTemplateResourceChanges(50, LEGACY_VERSIONS.map((item) => item.resourceId)).length, 2);
     }],
-    ['新模板：12 个平盘模板全部列出且不可替换（2 个未启用、10 个已启用），另存为与随包文件一致，导入新版本被拒', async () => {
+    ['新模板：12 个平盘模板全部列出且不可替换（1 个未启用、11 个已启用），另存为与随包文件一致，导入新版本被拒', async () => {
       const service = createService();
       const { resources } = await service.list();
       for (const [resourceId, name, type, readMode = 'disabled', reason = REASON] of REDO_TEMPLATES) {

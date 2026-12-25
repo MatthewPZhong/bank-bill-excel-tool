@@ -2,17 +2,17 @@
   'use strict';
 
   // 平盘对账数据处理的主面板：五个入口按功能下拉选中的那一项分派。弹窗、任务、导入表格、渠道分工、账期与配置 / 数据管理的外壳
-  //   两个功能共用；「平盘订单销账处理」（v3.2.34）自己的部分也在本文件，「平盘资金性质校验」（v3.2.37）自己的部分在
-  //   renderer-position-fund-nature.js。功能下拉的其余两项仍提示后续开放。
-  //   校验、配对、读写都在主进程的后台线程（main-process/position-recon/），这里只做交互。
-  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md、changes/v3.2.37/feat/position-fund-nature-check/spec.md；
-  //   原始文件与删除见 changes/v3.2.36/feat/position-writeoff-feedback/spec.md。
+  //   各功能共用；「平盘订单销账处理」（v3.2.34）自己的部分也在本文件，「平盘资金性质校验」（v3.2.37）、「平盘对账数据匹配」（v3.2.38）
+  //   自己的部分在 renderer-position-fund-nature.js、renderer-position-data-matching.js；匹配配置表单共用的部分在 renderer-position-config-form.js。
+  //   功能下拉的最后一项仍提示后续开放。校验、配对、读写都在主进程的后台线程（main-process/position-recon/），这里只做交互。
+  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md、changes/v3.2.37/feat/position-fund-nature-check/spec.md、
+  //   changes/v3.2.38/feat/position-data-matching/spec.md；原始文件与删除见 changes/v3.2.36/feat/position-writeoff-feedback/spec.md。
   const OWNER = 'position-reconciliation-process';
   const WRITEOFF_FUNCTION = 'position-order-writeoff';
   const FUND_FUNCTION = 'position-fund-nature-check';
+  const MATCH_FUNCTION = 'position-data-matching';
   const BUSY_LABELS = Object.freeze({ import: '导入', run: '运行', adjust: '读取调整', confirm: '确认', export: '导出', settings: '保存', delete: '删除' });
   const TABS = Object.freeze({ config: '配置', data: '数据管理' });
-  const GENERAL = '';
   const PAGE_SIZE = 200;
   const PERIOD_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
   // 回导的待确认表不是（或看不出是）当前这次运行导出的：照填的内容采用，但要在确认框里说出来；确定是另一次运行的，点【确认】时再问一次。
@@ -22,6 +22,7 @@
   };
   const FOREIGN_TASK_POLL_MS = 2000;
   const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
+  const SHARED_INPUT_TIPS = '标「共用」的表，别的功能用的也是这一份，换掉后它们未确认的结果会一起作废。';
   // 销账的调整填在待确认表的哪张 sheet、没有调整时的结果叫什么。
   const WRITEOFF_ADJUST = Object.freeze({ sheet: '调整销账订单', autoResult: '自动配对的结果' });
   const LINK_ID_TIP = '两行配成一对后，两行的关联ID 填同一个值：取这一对里先匹配到的那一笔（原表中靠前的一行）的业务主键或订单号。';
@@ -65,7 +66,6 @@
     let renderGeneration = 0;
     // 进行中的写入 / 导出调用数：大于 0 时不允许离开本模块。
     let pendingCalls = 0;
-    let featureSeq = 0;
     const live = (generation = renderGeneration) => active && !disposed && generation === renderGeneration;
     // 主面板上的一次点击，到真正动手之前要先查一两次状态。期间又点了别的、换了功能、离开过本模块，或有任务开始了，之前那次点击作废。
     let intentSeq = 0;
@@ -105,6 +105,7 @@
       return Promise.resolve(promise).finally(() => { pendingCalls -= 1; });
     }
     const succeeded = (result) => Boolean(result && result.status === 'success');
+    const namesText = (names) => names.map((name) => `「${name}」`).join('');
     const failureText = (result, fallback) => (result && result.message ? String(result.message) : fallback);
     // 功能下拉选中的功能；还没开放的为 null。
     const selectedFeature = () => features.get(elements.functionSelect ? elements.functionSelect.value : WRITEOFF_FUNCTION) || null;
@@ -143,8 +144,8 @@
       const { view, feature } = state;
       if (!view) return '';
       if (view.stage === 'missing-inputs') return `请点击【导入文件】导入：${missingInputs(view).join('、')}。`;
-      if (view.stage === 'need-assignment') return '所需文件已导入，请点击【开始运行】选择渠道分工。';
-      if (view.stage === 'need-period') return '请点击【开始运行】设置对账账期。';
+      if (view.stage === 'need-assignment') return view.blocked ? `${view.blocked}。` : `${view.inputs.length ? '所需文件已导入，' : ''}请点击【开始运行】选择渠道分工。`;
+      if (view.stage === 'need-period') return view.blocked ? `${view.blocked}。` : '请点击【开始运行】设置对账账期。';
       if (view.stage === 'ready') {
         const scope = `渠道分工「${view.selection.column}：${view.selection.value}」共 ${view.channels.length} 个换汇渠道，对账账期 ${view.period}`;
         return `${scope}${(feature.readyHint && feature.readyHint(view)) || '，可点击【开始运行】。'}`;
@@ -318,6 +319,8 @@
       }).then((value) => value === true);
     }
 
+    const configForm = global.__positionConfigForm.createPositionConfigForm({ escapeHtml, optionsHtml, clone, showMessage, succeeded });
+
     function showRejected(title, result) {
       const errors = Array.isArray(result.errors) ? result.errors : [];
       const more = result.errorCount > errors.length ? `这里列出前 ${errors.length} 处。` : '';
@@ -370,8 +373,8 @@
     }
     // 会让未确认结果作废的写入之前调用：先读一次最新状态再判断（手里的状态可能没读到，或已经过时）。
     // 返回要显示的警告（没有则为空字符串）；读不到状态时提示并返回 null，调用方停下。action：这次要做的事，用在提示里；
-    // shared：改的是两个功能共用的表或设置，另一个功能未确认的结果也会作废。
-    async function freshDiscardWarning({ action = '保存', shared = false } = {}) {
+    // shared：改的是几个功能共用的表（kind 是哪一张）或设置，别的功能未确认的结果也会作废。
+    async function freshDiscardWarning({ action = '保存', shared = false, kind = '' } = {}) {
       const generation = renderGeneration;
       const fresh = await refreshView();
       if (!live(generation)) return null;
@@ -385,8 +388,9 @@
         return null;
       }
       const own = stage() === 'pending-confirm';
-      return `${own ? '当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。' : ''}${shared && state.view.peerRun
-        ? `「${state.feature.peerLabel}」尚未确认的运行结果${own ? '也' : ''}会作废，需要重新运行。` : ''}`;
+      const peers = shared ? state.view.peerRuns.filter((item) => !kind || item.inputs.includes(kind)).map((item) => item.label) : [];
+      return `${own ? '当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。' : ''}${peers.length
+        ? `${namesText(peers)}尚未确认的运行结果${own ? '也' : ''}会作废，需要重新运行。` : ''}`;
     }
     // 没读到状态（进入模块时、或上一次写入之后）：打开弹窗前补读一次，仍读不到、或后台还在做别的事就不打开。
     function withView(open) {
@@ -453,7 +457,7 @@
     const importVerb = (item) => (state.feature.importVerb && state.feature.importVerb(item)) || (item.imported ? '重新导入' : '导入');
     // 会让未确认的运行结果作废、或会清掉别的表时，先确认再导入。
     async function confirmReimport(kind) {
-      const discard = await freshDiscardWarning({ shared: isSharedInput(kind) });
+      const discard = await freshDiscardWarning({ shared: isSharedInput(kind), kind });
       if (discard === null) return false;
       const item = inputOf(kind);
       const warning = item ? `${clearedText(kind)}${discard}` : '';
@@ -539,15 +543,18 @@
       return modal;
     }
 
+    // 没有自己的输入表的功能（给了 importHint）：【导入文件】用来回导待确认表里的调整，没有待确认的结果时说明数据从哪里来。
     function handleImport() {
       if (state.busy === 'import') return cancelImport();
-      return withView(openImportDialog);
+      const { importHint } = state.feature;
+      if (!importHint) return withView(openImportDialog);
+      return withView(() => (stage() === 'pending-confirm' ? importAdjustments() : showMessage('导入文件', importHint)));
     }
 
     // —— 渠道分工 ——
 
-    // 渠道分工、对账账期是两个功能共用的设置。
-    const sharedText = () => `与「${state.feature.peerLabel}」共用，改了两边都变。`;
+    // 渠道分工、对账账期、是否存储原始文件是各功能共用的设置。
+    const sharedText = () => `与${namesText([...features.values()].filter((item) => item !== state.feature).map((item) => item.label))}共用，改了都跟着变。`;
 
     // 两个下拉：左为名称带“分工”的列，右为该列的取值；下方列出对应的换汇渠道。返回读取当前选择的函数。
     function mountAssignmentFields(container, data, onChange = () => {}) {
@@ -708,6 +715,10 @@
       if (!succeeded(fresh)) { showMessage('读取状态失败', '读取当前状态失败，本次没有运行。请稍后再试。', { tone: 'error' }); return null; }
       if (foreignTask()) { showStage(); return null; }
       const view = state.view;
+      if (view.blocked) {
+        showMessage('无法运行', `${view.blocked}。`, { tone: 'warning' });
+        return null;
+      }
       if (view.stage === 'missing-inputs') {
         showMessage('无法运行', '请先点击【导入文件】导入以下文件：', { tone: 'warning', detailLines: missingInputs(view) });
         return null;
@@ -763,10 +774,54 @@
       return runTask('export', async (generation) => {
         const result = await track(state.feature.api.exportFile(request));
         if (!live(generation)) return { result };
-        if (result && result.status === 'cancelled') return { result, silent: true };
+        if (result && ['cancelled', 'choose'].includes(result.status)) return { result, silent: true };
         if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
         return { result, note: failureNote('导出失败', result, '导出未完成') };
       });
+    }
+
+    // 一个批次有几个文件可以导出：逐个选，导完一个留在原处，可以接着导下一个。choice：{ batchId, batchNo, choices: [{ section, label }] }。
+    function openExportChoices({ batchId, batchNo, choices }) {
+      const { feature } = state;
+      const modal = mountDialog({
+        title: '导出文件',
+        parent: null,
+        className: 'position-recon-export-card',
+        canClose: () => !state.busy,
+        contentHtml: `
+        <div class="position-recon-dialog-body">
+          <p class="position-recon-message">批次 ${escapeHtml(batchNo)} 已确认，选择要导出的文件：</p>
+          <ul class="position-recon-choice-list">${choices.map(({ section, label }) => `
+            <li>
+              <div><strong>${escapeHtml(label)}</strong><span class="position-recon-sub">${escapeHtml(feature.exportNotes[section] || '')}</span></div>
+              <button class="secondary-btn small" type="button" data-section="${escapeHtml(section)}" aria-label="导出${escapeHtml(label)}">导出</button>
+            </li>`).join('')}</ul>
+          <p class="position-recon-note" data-role="result" aria-live="polite" hidden></p>
+        </div>
+        <div class="dialog-actions right">
+          <button class="secondary-btn small" type="button" data-action="return">返回</button>
+        </div>
+      `
+      });
+      if (!modal) return null;
+      const note = modal.dialog.querySelector('[data-role="result"]');
+      const buttons = [...modal.dialog.querySelectorAll('.position-recon-choice-list button, [data-action="return"]')];
+      const draw = () => { if (modal.handle.isOpen()) buttons.forEach((button) => { button.disabled = Boolean(state.busy); }); };
+      state.busyListeners.add(draw);
+      modal.handle.closed.then(() => state.busyListeners.delete(draw));
+      modal.dialog.querySelector('.position-recon-choice-list').addEventListener('click', async (event) => {
+        const button = event.target.closest('[data-section]');
+        if (!button || state.busy) return;
+        const outcome = await exportFile({ source: 'batch', batchId, section: button.dataset.section });
+        if (!modal.isCurrent()) return;
+        // 主面板的状态框被弹窗挡着，导到哪里在这里也写一遍；失败的另有弹窗。
+        const done = outcome && succeeded(outcome.result) ? `${outcome.result.message}。` : '';
+        note.textContent = done;
+        note.hidden = !done;
+        button.focus();
+      });
+      modal.dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
+      return modal;
     }
 
     function exportOriginal(id) {
@@ -833,6 +888,24 @@
         <p class="position-recon-warning">如有调整，请把调整后的行粘贴到待确认表的「调整销账订单」sheet，再点左下角【导入文件】。销账类型与关联ID 都填表示按所填值销账，都留空表示取消该行销账。</p>`;
     }
 
+    function importAdjustments() {
+      return runTask('adjust', async (generation) => {
+        const result = await track(state.feature.api.importAdjustments());
+        if (!live(generation)) return { result };
+        if (result && result.status === 'cancelled') return { result, silent: true };
+        if (result && result.status === 'rejected') {
+          showRejected('调整未通过校验', result);
+          return { result, note: { text: failureText(result, '调整未通过校验'), tone: 'error' } };
+        }
+        if (succeeded(result)) {
+          // 立即换成返回的结果（开着的确认框按它重画），不等随后的状态刷新：刷新失败时也不能让人照着调整前的数字确认。
+          if (state.view && result.run) state.view = { ...state.view, run: result.run };
+          return { result, note: { text: `${result.message}。`, tone: 'success' } };
+        }
+        return { result, note: failureNote('读取调整失败', result, '调整未读入') };
+      });
+    }
+
     function openConfirmDialog() {
       const { feature } = state;
       const modal = mountDialog({
@@ -863,21 +936,8 @@
       };
       state.busyListeners.add(draw);
       modal.handle.closed.then(() => state.busyListeners.delete(draw));
-      modal.dialog.querySelector('[data-action="import-adjustments"]').addEventListener('click', () => runTask('adjust', async (generation) => {
-        const result = await track(feature.api.importAdjustments());
-        if (!live(generation)) return { result };
-        if (result && result.status === 'cancelled') return { result, silent: true };
-        if (result && result.status === 'rejected') {
-          showRejected('调整未通过校验', result);
-          return { result, note: { text: failureText(result, '调整未通过校验'), tone: 'error' } };
-        }
-        if (succeeded(result)) {
-          // 确认框立即按返回的结果重画，不等随后的状态刷新（刷新失败时也不能让人照着调整前的数字确认）。
-          if (state.view && result.run) state.view = { ...state.view, run: result.run };
-          return { result, note: { text: `${result.message}。`, tone: 'success' } };
-        }
-        return { result, note: failureNote('读取调整失败', result, '调整未读入') };
-      }));
+      modal.dialog.querySelector('[data-action="import-adjustments"]').addEventListener('click', importAdjustments);
+      const askAgain = (result) => (result && feature.confirmAgain && feature.confirmAgain[result.status]) || null;
       const submit = (options = {}) => runTask('confirm', async (generation) => {
         const result = await track(feature.api.confirm({ revision: shownRevision, ...options }));
         if (!live(generation)) return { result };
@@ -886,8 +946,8 @@
           if (state.view) state.view = { ...state.view, stage: 'confirmed', run: null, latestBatch: result.batch };
           return { result, note: { text: `${result.message}。${result.warning ? `${result.warning}。` : ''}`, tone: result.warning ? 'warning' : 'success' } };
         }
-        // 还有待确认的行没处理：由下面再问一次。
-        if (result && result.status === 'unresolved') return { result, silent: true };
+        // 要再问一次的（各功能自己的，见 confirmAgain）：由下面问。
+        if (askAgain(result)) return { result, silent: true };
         return { result, note: failureNote('确认失败', result, '结果未确认') };
       });
       modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', async () => {
@@ -900,10 +960,9 @@
           if (!agreed || !modal.isCurrent()) return;
         }
         let outcome = await submit();
-        if (outcome && outcome.result && outcome.result.status === 'unresolved') {
-          const { count, reasons } = outcome.result;
-          const agreed = modal.isCurrent() && await confirmDialog({ title: '还有待确认的流水', message: `还有 ${count} 行待确认没有处理：`,
-            detailLines: reasons.map((item) => `${item.label}：${item.count} 行`), warning: feature.unresolvedNote, confirmText: '仍然确认', focusCancel: true });
+        const question = outcome && askAgain(outcome.result);
+        if (question) {
+          const agreed = modal.isCurrent() && await confirmDialog({ ...question(outcome.result), confirmText: '仍然确认', focusCancel: true });
           if (!agreed || !modal.isCurrent()) return;
           outcome = await submit({ force: true });
         }
@@ -937,22 +996,6 @@
 
     // —— 配置：平盘订单销账处理 ——
 
-    function featureRowHtml(feature, options) {
-      const partial = feature.separator === options.partialSeparator;
-      const number = (value) => (value === null || value === undefined ? '' : escapeHtml(value));
-      return `
-        <tr data-feature-row data-id="${escapeHtml(feature.id)}">
-          <td><input class="position-recon-input compact" type="text" data-fv="name" maxlength="30" value="${escapeHtml(feature.name)}" aria-label="特征值名" /></td>
-          <td><select class="position-recon-input compact" data-fv="sourceField" aria-label="取值字段">${optionsHtml(options.fields, feature.sourceField, '请选择')}</select></td>
-          <td><select class="position-recon-input compact" data-fv="separator" aria-label="取值方式">${optionsHtml(Object.entries(options.separators), feature.separator)}</select></td>
-          <td><input class="position-recon-input compact narrow" type="number" min="1" max="${options.partialStartMax}" step="1" data-fv="partialStart" value="${number(feature.partialStart)}" aria-label="起始位"${partial ? '' : ' disabled'} /></td>
-          <td><input class="position-recon-input compact narrow" type="number" min="1" step="1" data-fv="length" value="${number(feature.length)}" aria-label="特征长度"${partial ? ' disabled' : ''} /></td>
-          <td><input class="position-recon-input compact narrow" type="number" min="0" step="1" data-fv="letterPrefixCount" value="${number(feature.letterPrefixCount)}" aria-label="前几位英文"${partial ? ' disabled' : ''} /></td>
-          <td class="position-recon-center"><input type="checkbox" data-fv="digitsOnly" aria-label="纯数字"${feature.digitsOnly ? ' checked' : ''}${partial ? ' disabled' : ''} /></td>
-          <td class="position-recon-row-actions"><button class="text-action danger" type="button" data-action="remove-feature">删除</button></td>
-        </tr>`;
-    }
-
     function profileHtml(profile, options) {
       const precise = profile.precise;
       const rule = precise.featureValueMatchRule || {};
@@ -974,13 +1017,7 @@
           <label class="position-recon-check"><input type="checkbox" data-field="feature-enabled"${precise.featureValueMatchEnabled ? ' checked' : ''} /><span>根据特征值匹配</span></label>
           <div class="position-recon-subgroup">
             <div class="position-recon-subhead"><span>特征值</span><button class="secondary-btn small" type="button" data-action="add-feature">新增特征值</button></div>
-            ${features.length ? `
-            <div class="table-wrapper position-recon-table-wrap">
-              <table class="data-table position-recon-feature-table">
-                <thead><tr><th>特征值名</th><th>取值字段</th><th>取值方式</th><th>起始位</th><th>特征长度</th><th>前几位英文</th><th class="position-recon-center">纯数字</th><th>操作</th></tr></thead>
-                <tbody>${features.map((feature) => featureRowHtml(feature, options)).join('')}</tbody>
-              </table>
-            </div>` : '<div class="position-recon-empty compact">还没有特征值</div>'}
+            ${configForm.featureTableHtml(features, options)}
             <div class="position-recon-rule-line">
               <span>匹配规则：对方行</span>
               <select class="position-recon-input compact" data-field="feature-target" aria-label="对方行字段">${optionsHtml(options.fields, rule.targetField, '字段')}</select>
@@ -1015,27 +1052,14 @@
         </section>`;
     }
 
-    // 数字框里填了一半的数字（如只有“-”“1e”）：浏览器给出的值是空的，不能当成“留空”——日期差额边界留空是不限制。
-    function unfinishedNumberInput(container) {
-      return [...container.querySelectorAll('input[type="number"]')].find((input) => !input.disabled && input.validity && input.validity.badInput) || null;
-    }
-
     // 把表单读回配置对象（数值留空为 null；是否合格由主进程保存时统一校验）。
     function readProfile(container, options) {
-      const number = (input) => (input.value.trim() === '' ? null : Number(input.value));
       const backfill = {};
       for (const orderType of options.orderTypes) {
         const pick = (name) => [...container.querySelectorAll(`[data-backfill="${name}"]`)].find((select) => select.dataset.orderType === orderType).value;
         backfill[orderType] = { writeoffType: pick('writeoffType'), linkIdField: pick('linkIdField') };
       }
-      const featureValues = [...container.querySelectorAll('[data-feature-row]')].map((row) => {
-        const field = (name) => row.querySelector(`[data-fv="${name}"]`);
-        const separator = field('separator').value;
-        const partial = separator === options.partialSeparator;
-        return { id: row.dataset.id, name: field('name').value.trim(), sourceField: field('sourceField').value, separator,
-          partialStart: partial ? number(field('partialStart')) : null, length: partial ? null : number(field('length')),
-          letterPrefixCount: partial ? null : number(field('letterPrefixCount')), digitsOnly: !partial && field('digitsOnly').checked, sample: '' };
-      });
+      const featureValues = configForm.readFeatures(container, options);
       const value = (name) => container.querySelector(`[data-field="${name}"]`).value;
       const rule = { targetField: value('feature-target'), operator: value('feature-operator'), featureValueId: value('feature-id') };
       const customRules = [...container.querySelectorAll('[data-group]')].map((group) => ({
@@ -1047,16 +1071,37 @@
         backfill,
         precise: { featureValueMatchEnabled: container.querySelector('[data-field="feature-enabled"]').checked, featureValues,
           featureValueMatchRule: rule.targetField || rule.operator || rule.featureValueId ? rule : null, customRules },
-        fuzzy: { dateTolerance: number(container.querySelector('[data-field="tolerance"]')) }
+        fuzzy: { dateTolerance: configForm.numberOf(container.querySelector('[data-field="tolerance"]')) }
       };
     }
+
+    const newCondition = (options) => ({ field: '', operator: options.operators[0], otherField: '' });
+    // 点了表单里的增、删：改这一套配置（见 renderer-position-config-form.js drawProfiles）。
+    function changeProfile(action, { button, profile: { precise }, options }) {
+      const group = button.closest('[data-group]') ? precise.customRules[Number(button.closest('[data-group]').dataset.group)] : null;
+      if (action === 'add-feature') precise.featureValues.push(configForm.newFeature());
+      else if (action === 'remove-feature') {
+        const id = button.closest('[data-feature-row]').dataset.id;
+        precise.featureValues = precise.featureValues.filter((item) => item.id !== id);
+        if (precise.featureValueMatchRule && precise.featureValueMatchRule.featureValueId === id) precise.featureValueMatchRule.featureValueId = '';
+      } else if (action === 'add-group') precise.customRules.push({ conditions: [newCondition(options)] });
+      else if (action === 'remove-group') precise.customRules.splice(precise.customRules.indexOf(group), 1);
+      else if (action === 'add-condition') group.conditions.push(newCondition(options));
+      else if (action === 'remove-condition') group.conditions.splice(Number(button.closest('[data-condition]').dataset.condition), 1);
+      else return false;
+      return true;
+    }
+    const drawWriteoff = (page, version) => configForm.drawProfiles(page, version, {
+      api, html: profileHtml, read: readProfile, act: changeProfile,
+      changed: (target, options, form) => configForm.handleFeatureChange(target, options, (id) => [...form.querySelector('[data-field="feature-id"]').options].filter((item) => item.value === id))
+    });
 
     // —— 配置 / 数据管理 ——
 
     function openManager({ initialTab = 'config', initialSection = '' } = {}) {
       const { feature } = state;
       const manager = { tab: Object.hasOwn(TABS, initialTab) ? initialTab : 'config', section: '', dirty: false, discard: false, busy: false, prompting: false };
-      const sections = { config: { assignment: '渠道分工', period: '对账账期', [feature.config.id]: feature.config.label, imports: '导入文件' },
+      const sections = { config: { assignment: '渠道分工', period: '对账账期', [feature.config.id]: feature.config.label, ...(feature.importHint ? {} : { imports: '导入文件' }) },
         data: { ...feature.data.sections, originals: '原始文件' } };
       const sectionsOf = (tab) => sections[tab];
       manager.section = Object.hasOwn(sectionsOf(manager.tab), initialSection) ? initialSection : Object.keys(sectionsOf(manager.tab))[0];
@@ -1206,109 +1251,6 @@
         }));
       }
 
-      // 平盘订单销账处理：按换汇渠道配置，默认“通用”；渠道勾选「使用通用配置」时没有专属配置。
-      async function drawWriteoff(version) {
-        footer.innerHTML = footerHtml('', saveButtonHtml);
-        const loaded = await fetchOrError(() => feature.api.getConfig());
-        if (!current(version)) return;
-        if (!succeeded(loaded)) { showLoadError(loaded.message); return; }
-        const options = loaded.options;
-        const draft = clone(loaded.config);
-        const channels = [...new Set([...loaded.channels, ...Object.keys(draft.channels)])];
-        let channel = GENERAL;
-        toolbar.innerHTML = `<label class="position-recon-toolbar-field"><span>换汇渠道</span>
-          <select class="position-recon-input compact" data-field="config-channel">${optionsHtml([[GENERAL, '通用'], ...channels.map((name) => [name, Object.hasOwn(draft.channels, name) ? `${name}（专属）` : name])], GENERAL)}</select></label>`;
-        content.innerHTML = `
-          <div class="position-recon-form wide">
-            ${loaded.configError ? `<p class="position-recon-warning">已保存的配置无效，以下显示默认配置：${escapeHtml(loaded.configError)}</p>` : ''}
-            <label class="position-recon-check" data-role="inherit-row" hidden><input type="checkbox" data-field="inherit" /><span>使用通用配置</span></label>
-            <div data-role="profile"></div>
-          </div>`;
-        const channelSelect = toolbar.querySelector('[data-field="config-channel"]');
-        const inheritRow = content.querySelector('[data-role="inherit-row"]');
-        const inherit = content.querySelector('[data-field="inherit"]');
-        const form = content.querySelector('[data-role="profile"]');
-        // 勾选「使用通用配置」时收起来的专属配置：保存前取消勾选要原样放回，不能换成通用配置的副本（会改变销账结果）。
-        const shelved = new Map();
-        const inherited = () => channel !== GENERAL && !Object.hasOwn(draft.channels, channel);
-        const profile = () => (channel === GENERAL || inherited() ? draft.general : draft.channels[channel]);
-        // 把表单当前内容收进草稿（渠道沿用通用配置时表单只读，不收）。数字框没填完时不收，返回 false，调用方停下。
-        const commit = () => {
-          if (inherited() || !form.querySelector('[data-field="tolerance"]')) return true;
-          const unfinished = unfinishedNumberInput(form);
-          if (unfinished) {
-            showMessage('配置未填完', '有数字框里填的不是完整的数字（比如只填了“-”或“1e”），请改正或清空后再继续。', { tone: 'warning' });
-            return false;
-          }
-          const next = readProfile(form, options);
-          if (channel === GENERAL) draft.general = next; else draft.channels[channel] = next;
-          return true;
-        };
-        const drawProfile = () => {
-          inheritRow.hidden = channel === GENERAL;
-          inherit.checked = inherited();
-          form.innerHTML = profileHtml(profile(), options);
-          form.classList.toggle('is-readonly', inherited());
-          form.querySelectorAll('input, select, button').forEach((control) => { if (inherited()) control.disabled = true; });
-        };
-        channelSelect.addEventListener('change', () => {
-          if (!commit()) { channelSelect.value = channel; return; }
-          channel = channelSelect.value; drawProfile();
-        });
-        inherit.addEventListener('change', () => {
-          if (inherit.checked) {
-            if (!commit()) { inherit.checked = false; return; }
-            shelved.set(channel, draft.channels[channel]);
-            delete draft.channels[channel];
-          } else {
-            draft.channels[channel] = shelved.get(channel) || clone(draft.general);
-            shelved.delete(channel);
-          }
-          const option = [...channelSelect.options].find((item) => item.value === channel);
-          if (option) option.textContent = inherited() ? channel : `${channel}（专属）`;
-          setDirty(true);
-          drawProfile();
-        });
-        form.addEventListener('input', () => setDirty(true));
-        form.addEventListener('change', (event) => {
-          setDirty(true);
-          const row = event.target.closest('[data-feature-row]');
-          if (!row) return;
-          // 就地更新，不重画表单（重画会丢焦点）：取值方式决定哪些输入框可用；特征值改名同步到匹配规则的下拉。
-          if (event.target.matches('[data-fv="separator"]')) {
-            const partial = event.target.value === options.partialSeparator;
-            row.querySelector('[data-fv="partialStart"]').disabled = !partial;
-            for (const name of ['length', 'letterPrefixCount', 'digitsOnly']) row.querySelector(`[data-fv="${name}"]`).disabled = partial;
-          } else if (event.target.matches('[data-fv="name"]')) {
-            const option = [...form.querySelector('[data-field="feature-id"]').options].find((item) => item.value === row.dataset.id);
-            if (option) option.textContent = event.target.value.trim() || '（未命名）';
-          }
-        });
-        form.addEventListener('click', (event) => {
-          const button = event.target.closest('[data-action]');
-          if (!button || inherited() || !commit()) return;
-          const precise = profile().precise;
-          const groupIndex = button.closest('[data-group]') ? Number(button.closest('[data-group]').dataset.group) : -1;
-          const action = button.dataset.action;
-          if (action === 'add-feature') {
-            featureSeq += 1;
-            precise.featureValues.push({ id: `fv-${Date.now().toString(36)}-${featureSeq}`, name: '', sourceField: '', separator: '', partialStart: null,
-              length: null, letterPrefixCount: null, digitsOnly: false, sample: '' });
-          } else if (action === 'remove-feature') {
-            const id = button.closest('[data-feature-row]').dataset.id;
-            precise.featureValues = precise.featureValues.filter((feature) => feature.id !== id);
-            if (precise.featureValueMatchRule && precise.featureValueMatchRule.featureValueId === id) precise.featureValueMatchRule.featureValueId = '';
-          } else if (action === 'add-group') precise.customRules.push({ conditions: [{ field: '', operator: options.operators[0], otherField: '' }] });
-          else if (action === 'remove-group') precise.customRules.splice(groupIndex, 1);
-          else if (action === 'add-condition') precise.customRules[groupIndex].conditions.push({ field: '', operator: options.operators[0], otherField: '' });
-          else if (action === 'remove-condition') precise.customRules[groupIndex].conditions.splice(Number(button.closest('[data-condition]').dataset.condition), 1);
-          else return;
-          setDirty(true);
-          drawProfile();
-        });
-        footer.querySelector('[data-action="save"]').addEventListener('click', () => saveConfig(() => (commit() ? draft : null)));
-        drawProfile();
-      }
       // 保存本功能自己的配置。read() 返回要保存的配置，没填完时为 null。
       const saveConfig = (read) => runManagerAction(async () => {
         const config = read();
@@ -1332,7 +1274,7 @@
         if (!succeeded(fresh)) { showLoadError(failureText(fresh, '读取失败')); return; }
         content.innerHTML = `
           <div class="position-recon-form wide">
-            <label class="position-recon-check"><input type="checkbox" data-field="keep-originals"${state.view.keepOriginals ? ' checked' : ''} /><span>存储原始导入文件${labelTipsHtml(feature.keepOriginalsTips)}</span></label>
+            <label class="position-recon-check"><input type="checkbox" data-field="keep-originals"${state.view.keepOriginals ? ' checked' : ''} /><span>存储原始导入文件${labelTipsHtml(`${feature.keepOriginalsTips}这个设置${sharedText()}`)}</span></label>
             ${inputTableHtml}
           </div>`;
         const keep = content.querySelector('[data-field="keep-originals"]');
@@ -1354,7 +1296,7 @@
           const button = event.target.closest('[data-delete-kind]');
           if (!button) return;
           runManagerAction(async () => {
-            const warning = await freshDiscardWarning({ action: '删除', shared: isSharedInput(button.dataset.deleteKind) });
+            const warning = await freshDiscardWarning({ action: '删除', shared: isSharedInput(button.dataset.deleteKind), kind: button.dataset.deleteKind });
             if (warning === null || !current(version)) return;
             drawRows();
             const item = inputOf(button.dataset.deleteKind);
@@ -1534,8 +1476,8 @@
         loadPage();
       }
 
-      // 各功能自己那一栏配置要用的东西（见 renderer-position-fund-nature.js）。
-      const page = Object.freeze({ modal, content, footer, current, setDirty, saveConfig, fetchOrError, showLoadError, footerHtml, saveButtonHtml });
+      // 各功能自己那一栏配置要用的东西。
+      const page = Object.freeze({ modal, content, footer, toolbar, current, setDirty, saveConfig, fetchOrError, showLoadError, footerHtml, saveButtonHtml });
 
       function draw() {
         const version = ++renderVersion;
@@ -1557,7 +1499,7 @@
           if (manager.section === 'assignment') return drawAssignment(version);
           if (manager.section === 'period') return drawPeriod();
           if (manager.section === 'imports') return drawImports(version);
-          return feature.config.draw ? feature.config.draw(page, version) : drawWriteoff(version);
+          return feature.config.draw(page, version);
         })();
         Promise.resolve(done).catch((error) => { if (current(version)) showLoadError(error && error.message ? error.message : String(error)); });
       }
@@ -1584,17 +1526,16 @@
     // —— 各功能 ——
 
     // 已开放的功能各一份描述，公共流程里因功能而异的地方都从这里取：
-    //   api：主进程接口；peerLabel：共用渠道分工、账期与两张输入表的另一个功能；importTips / keepOriginalsTips：弹窗里的说明；
-    //   pendingHint / confirmedHint：待确认、已确认时主面板的提示；runNote：运行完成时另要说的；configName、autoResult：提示里的称呼；
-    //   summaryHtml：结果确认框的内容；config：配置里自己的一栏（draw 不给时是本文件的销账处理）；data：数据管理的栏目与文案。
-    //   可以不给的：staleText、readyHint、runBlocked、unresolvedNote、importVerb、inputNote、clearedText、data.batchNote（见 renderer-position-fund-nature.js）。
-    const FUND_LABEL = '平盘资金性质校验';
+    //   api：主进程接口；label：名称；pendingHint / confirmedHint：待确认、已确认时主面板的提示；runNote：运行完成时另要说的；
+    //   configName、autoResult：提示里的称呼；summaryHtml：结果确认框的内容；config：配置里自己的一栏；data：数据管理的栏目与文案。
+    //   有自己的输入表的：importTips / keepOriginalsTips（弹窗里的说明）；
+    //   没有的：importHint（【导入文件】在没有待确认的结果时说明数据从哪里来）。
+    //   可以不给的：staleText、readyHint、runBlocked、confirmAgain、exportNotes、importVerb、inputNote、clearedText、data.batchNote（见另外两个功能的文件）。
     const writeoffFeature = Object.freeze({
       api,
       label: '平盘订单销账处理',
-      peerLabel: FUND_LABEL,
-      importTips: `运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。标「共用」的表与「${FUND_LABEL}」是同一份，换掉后两个功能未确认的结果都会作废。`,
-      keepOriginalsTips: `勾选后，导入的四张表与回导的待确认表各存一份原文件，可在「数据管理 → 原始文件」导出。换掉或删除后没有批次用到的会自动删除；取消勾选只影响之后的导入。这个设置与「${FUND_LABEL}」共用。`,
+      importTips: `运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。${SHARED_INPUT_TIPS}`,
+      keepOriginalsTips: '勾选后，导入的四张表与回导的待确认表各存一份原文件，可在「数据管理 → 原始文件」导出。换掉或删除后没有批次用到的会自动删除；取消勾选只影响之后的导入。',
       pendingHint: (stats) => `${coverageText(stats)}待销账 ${stats.participated} 行：精准命中 ${stats.precise} 行，模糊命中 ${stats.fuzzy} 行，${stats.manual ? `人工调整 ${stats.manual} 行，` : ''}未命中 ${stats.missed} 行。${sharedLinkText(stats)}`,
       confirmedHint: (batch) => `批次 ${batch.batchNo} 已确认，销账 ${batch.stats.writtenOff} 行。可点击【导出文件】导出平盘订单销账表，到差错中心导入销账。`,
       runNote: ({ emptyChannels = [], undated = 0 }) => `${emptyChannels.length ? `全量表里没有这些渠道的数据：${emptyChannels.join('、')}。` : ''}${undated
@@ -1602,7 +1543,7 @@
       configName: '销账处理配置',
       autoResult: WRITEOFF_ADJUST.autoResult,
       summaryHtml: writeoffSummaryHtml,
-      config: { id: 'writeoff', label: '平盘订单销账处理' },
+      config: { id: 'writeoff', label: '平盘订单销账处理', draw: drawWriteoff },
       data: {
         sections: { writeoff: '销账数据', matching: '对账单匹配表' },
         channelFilter: true,
@@ -1612,34 +1553,17 @@
         contents: '销账数据、对账单匹配表'
       }
     });
-    // 资金性质校验与销账走同一组主进程接口，请求里带上 feature 区分；销账的不带。
-    const fundRequest = (payload) => ({ ...payload, feature: 'fund-nature' });
-    const fundApi = Object.freeze({
-      getState: () => api.getState(fundRequest()),
-      importFile: (payload) => api.importFile(fundRequest(payload)),
-      cancel: () => api.cancel(fundRequest()),
-      getAssignment: () => api.getAssignment(fundRequest()),
-      saveAssignment: (payload) => api.saveAssignment(fundRequest(payload)),
-      savePeriod: (payload) => api.savePeriod(fundRequest(payload)),
-      getConfig: () => api.getConfig(fundRequest()),
-      saveConfig: (payload) => api.saveConfig(fundRequest(payload)),
-      saveImportOptions: (payload) => api.saveImportOptions(fundRequest(payload)),
-      run: (payload) => api.run(fundRequest(payload)),
-      importAdjustments: () => api.importAdjustments(fundRequest()),
-      confirm: (payload) => api.confirm(fundRequest(payload)),
-      exportFile: (payload) => api.exportFile(fundRequest(payload)),
-      exportOriginal: (payload) => api.exportOriginal(fundRequest(payload)),
-      listOriginals: () => api.listOriginals(fundRequest()),
-      deleteData: (payload) => api.deleteData(fundRequest(payload)),
-      listData: () => api.listData(fundRequest()),
-      listRows: (payload) => api.listRows(fundRequest(payload))
-    });
+    // 各功能走同一组主进程接口，请求里带上 feature 区分；销账的不带。
+    const apiFor = (feature) => {
+      const call = (name) => (payload) => api[name]({ ...payload, feature });
+      return Object.freeze(Object.fromEntries(['getState', 'importFile', 'cancel', 'getAssignment', 'saveAssignment', 'savePeriod', 'getConfig', 'saveConfig', 'saveImportOptions', 'run', 'importAdjustments',
+        'confirm', 'exportFile', 'exportOriginal', 'listOriginals', 'deleteData', 'listData', 'listRows'].map((name) => [name, call(name)])));
+    };
+    const tools = { state, succeeded, clone, escapeHtml, optionsHtml, labelTipsHtml, listHtml, mountDialog, confirmDialog, showMessage, adjustFileHtml, noAdjustmentText };
     const features = new Map([
       [WRITEOFF_FUNCTION, writeoffFeature],
-      [FUND_FUNCTION, global.__positionFundNature.createFundNatureFeature({
-        api: fundApi, peerLabel: writeoffFeature.label, state, succeeded, clone, escapeHtml, optionsHtml, labelTipsHtml, listHtml, mountDialog, confirmDialog, showMessage,
-        openImportDialog, importInput, cancelImport, startRun, adjustFileHtml, noAdjustmentText
-      })]
+      [FUND_FUNCTION, global.__positionFundNature.createFundNatureFeature({ ...tools, api: apiFor('fund-nature'), sharedInputTips: SHARED_INPUT_TIPS, openImportDialog, importInput, cancelImport, startRun })],
+      [MATCH_FUNCTION, global.__positionDataMatching.createDataMatchingFeature({ ...tools, api: apiFor('data-matching'), configForm })]
     ]);
     state.feature = selectedFeature() || writeoffFeature;
 
@@ -1652,7 +1576,7 @@
         return showMessage('敬请期待', `「${functionLabel()}」将在后续版本开放，敬请期待。目前可使用${[...features.values()].map((feature) => `「${feature.label}」`).join('')}。`);
       };
     }
-    // 换到另一个已开放的功能：两边共用渠道分工、账期与两张输入表，离开期间可能改过，重新读状态（之前没读到的也再读一次）。
+    // 换到另一个已开放的功能：几个功能共用渠道分工、账期与部分输入表，依据的批次也可能有了新的，离开期间可能改过，重新读状态（之前没读到的也再读一次）。
     // 换到还没开放的只换提示。
     function handleFunctionChange() {
       ++intentSeq;
@@ -1668,9 +1592,11 @@
         else setStatus(`状态读取失败：${failureText(result, '请稍后再试')}`, 'error');
       });
     }
-    function handleExport() {
+    async function handleExport() {
       if (state.busy) return null;
-      return exportFile();
+      const outcome = await exportFile();
+      if (outcome && outcome.result && outcome.result.status === 'choose' && live() && !state.busy && !modalHost.getTop()) openExportChoices(outcome.result);
+      return outcome;
     }
 
     // —— 生命周期 ——

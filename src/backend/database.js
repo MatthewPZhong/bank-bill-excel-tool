@@ -6,6 +6,7 @@ const {
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,
   ensurePositionFundSupport,
+  ensurePositionMatchSupport,
   ensureTableFileProcessingSupport,
   ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,
@@ -523,6 +524,8 @@ class AppDatabase {
       this.ensurePositionReconSupport();
       // v3.2.37：平盘资金性质校验的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensurePositionFundSupport();
+      // v3.2.38：平盘对账数据匹配的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensurePositionMatchSupport();
       // v3.2.33：表格文件数据处理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureTableFileProcessingSupport();
       // v3.2.33：线下调拨单制作的模板、原始账单目录与调拨单行（幂等 CREATE IF NOT EXISTS，纯新增）
@@ -1893,12 +1896,18 @@ class AppDatabase {
     return ensurePositionFundSupport(this.db);
   }
 
-  // v3.2.34：平盘对账（重做）两个功能的目录表仓储（见 position-recon-repository.js）：writeoff 是平盘订单销账处理（数据在
-  //   run-data/position-recon/），fund 是 v3.2.37 起的平盘资金性质校验（run-data/position-fund-nature/）。两边共用的输入表登记在
-  //   writeoff 里，换掉时同一个事务作废两边未确认的结果。
+  ensurePositionMatchSupport() {
+    return ensurePositionMatchSupport(this.db);
+  }
+
+  // v3.2.34：平盘对账（重做）三个功能的目录表仓储（见 position-recon-repository.js）：writeoff 是平盘订单销账处理（数据在
+  //   run-data/position-recon/），fund 是 v3.2.37 起的平盘资金性质校验（run-data/position-fund-nature/），match 是 v3.2.38 起的
+  //   平盘对账数据匹配（run-data/position-data-matching/）。writeoff 与 fund 共用的输入表登记在 writeoff 里，换掉时同一个事务
+  //   作废这两边未确认的结果。
   positionReconCatalogs() {
     const fund = createPositionReconRepository(this.db, { prefix: 'position_fund' });
-    return { writeoff: createPositionReconRepository(this.db, { peer: { catalog: fund, kinds: [...SHARED_INPUT_KINDS] } }), fund };
+    return { writeoff: createPositionReconRepository(this.db, { peer: { catalog: fund, kinds: [...SHARED_INPUT_KINDS] } }), fund,
+      match: createPositionReconRepository(this.db, { prefix: 'position_match' }) };
   }
 
   ensureOfflineAllocationSupport() {

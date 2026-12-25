@@ -67,6 +67,7 @@
 | 活动日志 | `logs/{YYYY-MM}/{MM-DD}/{error,warning,info}.log`（JSON Lines；`app_activity_log.txt` 自 v2.1.12 起不再写入） |
 | 平盘订单销账处理的输入、运行结果、批次与原始导入文件 | `{userData}/run-data/position-recon/{inputs,runs,batches,originals}/`；目录、设置与原始文件归属在主 SQLite |
 | 平盘资金性质校验的同类数据 | `{userData}/run-data/position-fund-nature/{inputs,runs,batches,originals}/`；目录与设置在主 SQLite，与销账共用的两张表仍在上一行的目录里 |
+| 平盘对账数据匹配的运行结果、批次与原始文件 | `{userData}/run-data/position-data-matching/{runs,batches,originals}/`；目录与设置在主 SQLite，没有自己的输入表 |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
 | Billflow 自动化日志 / 任务账本 / 被任务覆盖的原余额记录 | `automation/automation_activity_log.txt` / `automation/ledger.json` / `automation/restore/` |
 | AI助手 的命令行工作目录 | `{userData}/ai-assistant/workdir`（专用空目录；设置与密文 Key 在主 SQLite，对话内容不落盘）|
@@ -95,8 +96,9 @@
 - [表格文件数据处理](src/main-process/table-file-processing/README.md)：流程（合并 / 拆分 / 合并 → 拆分）、单遍分流与行数守恒、字段格式与数透表口径、输出文件夹与执行记录、IPC 登记与验证入口。
 - [线下调拨单制作](src/main-process/offline-allocation/README.md)：模板与 20 列映射、整批不生成与仅提示的口径、原始账单存放、数据管理两栏、IPC 登记与验证入口。
 - [应用后台、托盘与开机自启动](src/main-process/app-background/README.md)：设置 → 通用设置的两个勾选框、点 × 隐藏到托盘的判定、不启用的运行方式、与 main.js 的接缝。
-- [平盘对账数据处理 · 平盘订单销账处理](src/main-process/position-recon/README.md)：重做的第一阶段；四张输入表、渠道分工与账期、配对与回填口径、待确认表与调整、批次、原始导入文件与删除、自管的 run-data 目录、IPC 登记与验证入口。两个功能共用的服务外壳、任务通道、输入表与作废规则也在这里。
+- [平盘对账数据处理 · 平盘订单销账处理](src/main-process/position-recon/README.md)：重做的第一阶段；四张输入表、渠道分工与账期、配对与回填口径、待确认表与调整、批次、原始导入文件与删除、自管的 run-data 目录、IPC 登记与验证入口。各功能共用的服务外壳、任务通道、输入表与作废规则也在这里。
 - [平盘对账数据处理 · 平盘资金性质校验](src/main-process/position-recon/fund-nature/README.md)：重做的第二步；换汇判定与回填口径、调拨平盘对账单、买入方流水补导、待确认与强行确认、批次、自管的 run-data 目录与验证入口。
+- [平盘对账数据处理 · 平盘对账数据匹配](src/main-process/position-recon/data-matching/README.md)：重做的第三步；依据前两步的哪个批次、归笔与分轮配对、主对账ID、沿用以前批次、不平表与人工归组、四个导出文件、自管的 run-data 目录与验证入口。
 - [AI助手浮窗](src/main-process/ai-assistant/README.md)：仅聊天的边界与固定命令行参数、设置键、浮窗与对话的结构、两种接入、内存准入与验证入口。
 
 - G7 执行与归档静态装配：[execution-descriptors/README.md](src/main-process/execution-descriptors/README.md)。

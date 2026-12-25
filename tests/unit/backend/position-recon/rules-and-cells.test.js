@@ -245,6 +245,22 @@ test('读回已保存的配置：从未保存用默认值；读不出来、缺�
   }
 });
 
+test('已存下的销账配置读回来一字不变：两种取法的特征值、特征值匹配、自定义规则、渠道专属配置', () => {
+  // 照抄 v3.2.34 存下的文本，不由 normalizeConfig 现生成：键的先后、补的默认值变了，用户存过的配置就会在读回时被判为不完整。
+  const stored = ['{"general":{"backfill":{"平盘交易单":{"writeoffType":"交易对冲","linkIdField":"业务主键"},"渠道账单":{"writeoffType":"其他","linkIdField":"订单号"}},',
+    '"precise":{"featureValueMatchEnabled":true,"featureValues":[',
+    '{"id":"fv-1","name":"参考号","sourceField":"备注","separator":"space","length":8,"letterPrefixCount":2,"digitsOnly":true,"sample":"FX123456","partialStart":null},',
+    '{"id":"fv-2","name":"尾号","sourceField":"关联原单号","separator":"partial","partialStart":5,"length":null,"letterPrefixCount":null,"digitsOnly":false,"sample":""}],',
+    '"featureValueMatchRule":{"targetField":"扩展信息","operator":"包含","featureValueId":"fv-1"},',
+    '"customRules":[{"conditions":[{"field":"备注","operator":"包含","otherField":"订单号"},{"field":"卖出金额","operator":"等于","otherField":"买入金额"}]}]},',
+    '"fuzzy":{"dateTolerance":2}},',
+    '"channels":{"FX-SCB":{"backfill":{"平盘交易单":{"writeoffType":"交易对冲","linkIdField":"业务主键"},"渠道账单":{"writeoffType":"资金关联销账","linkIdField":"业务主键"}},',
+    '"precise":{"featureValueMatchEnabled":false,"featureValues":[',
+    '{"id":"fv-3","name":"批次","sourceField":"扩展信息","separator":"","length":null,"letterPrefixCount":null,"digitsOnly":true,"sample":"","partialStart":null}],',
+    '"featureValueMatchRule":null,"customRules":[]},"fuzzy":{"dateTolerance":null}}}}'].join('');
+  assert.equal(JSON.stringify(parseStoredConfig(stored)), stored);
+});
+
 test('配置：缺省值与规范化', () => {
   const config = normalizeConfig(undefined);
   assert.deepEqual(config, defaultConfig());

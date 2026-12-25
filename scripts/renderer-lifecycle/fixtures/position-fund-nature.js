@@ -16,7 +16,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await reset(`<div id="modalRoot"></div>
       <section id="fixturePositionPanel">
         <select id="positionReconciliationFunctionSelect">
-          ${[['position-order-writeoff', '平盘订单销账处理'], ['position-fund-nature-check', '平盘资金性质校验'], ['position-data-matching', '平盘对账数据匹配']]
+          ${[['position-order-writeoff', '平盘订单销账处理'], ['position-fund-nature-check', '平盘资金性质校验'], ['position-diff-confirm', '平盘对账差异确认']]
     .map(([value, label]) => `<option value="${value}"${value === functionId ? ' selected' : ''}>${label}</option>`).join('')}
         </select>
         <button id="positionReconciliationRunBtn">开始运行</button><button id="positionReconciliationTableManagerBtn">导入文件</button>
@@ -32,7 +32,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         defer() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; },
         tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
         imported: new Map(${JSON.stringify(unset('missing-inputs') ? (imported || ['assignment']) : (imported || D.REQUIRED_KINDS))}.map((kind) => [kind, 12])),
-        needed: ${JSON.stringify({ inbound: 0, outbound: 0, payout: 0, account: 0, ...needed })}, skippedRows: {}, accounts: false, peerRun: false, staleRun: false,
+        needed: ${JSON.stringify({ inbound: 0, outbound: 0, payout: 0, account: 0, ...needed })}, skippedRows: {}, accounts: false, peerRuns: [], staleRun: false,
         selection: ${JSON.stringify(unset('missing-inputs', 'need-assignment') ? null : { column: '现有分工', value: 'Alex' })},
         period: ${JSON.stringify(unset('missing-inputs', 'need-assignment', 'need-period') ? null : '2026-12')},
         // 我发起的调拨缺的买入方流水；补导一次少一组，跳过的留在结果里。
@@ -56,12 +56,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         const ready = inputs.every((item) => !item.required || pf.imported.has(item.kind));
         const stage = !ready ? 'missing-inputs' : !pf.selection ? 'need-assignment' : !pf.period ? 'need-period' : pf.run ? 'pending-confirm' : pf.confirmed ? 'confirmed' : 'ready';
         return { status: 'success', busy: null, stage, configError: null, selection: pf.selection, channels: pf.selection ? ['FX-A', 'FX-B'] : [], period: pf.period,
-          run: pf.run, staleRun: pf.staleRun, latestBatch: pf.batches[0] || null, missedImport: null, keepOriginals: true, peerRun: pf.peerRun,
+          run: pf.run, staleRun: pf.staleRun, latestBatch: pf.batches[0] || null, missedImport: null, keepOriginals: true, peerRuns: pf.peerRuns,
           inputs: inputs.map((item) => { const rowCount = pf.imported.get(item.kind); const has = rowCount !== undefined;
             return { ...item, imported: has, fileName: has ? item.label + '.xlsx' : null, rowCount: has ? rowCount : null, importedAt: has ? '2026-12-24T18:00:00.000Z' : null, warning: '', ...pf.needOf(item.kind) }; }),
           accounts: { label: '清结算银行账户表（设置 → 账户管理）', imported: pf.accounts, fileName: pf.accounts ? '账户表.xlsx' : null, ...pf.needOf('account') } };
       };
-      pf.writeoffView = () => ({ status: 'success', busy: null, stage: 'pending-confirm', configError: null, selection: pf.selection, channels: ['FX-A'], period: pf.period, latestBatch: null, missedImport: null, keepOriginals: true, peerRun: Boolean(pf.run),
+      pf.writeoffView = () => ({ status: 'success', busy: null, stage: 'pending-confirm', configError: null, selection: pf.selection, channels: ['FX-A'], period: pf.period, latestBatch: null, missedImport: null, keepOriginals: true, peerRuns: pf.run ? [{ label: '平盘资金性质校验', inputs: ['assignment', 'repair'] }] : [],
         run: { period: pf.period, channels: ['FX-A'], stats: { rows: 6, participated: 6, writtenOff: 4, precise: 2, fuzzy: 2, manual: 0, missed: 2, perChannel: [] }, adjustments: null, revision: 'writeoff-1' },
         inputs: [['assignment', '平盘渠道分工表', true], ['repair', '账单修复表', true], ['statement', '平盘交易对账单', false], ['source', '差错中心(平盘交易资金流)导出全量表', false]]
           .map(([kind, label, shared]) => ({ kind, label, shared, imported: true, fileName: label + '.xlsx', rowCount: 9, importedAt: '2026-12-24T18:00:00.000Z', warning: null })) });
@@ -78,14 +78,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         importFile: ({ kind }) => { const runDiscarded = pf.discard();
           if (kind === 'buyer') pf.lacking = pf.lacking.slice(1);
           if (kind === 'bank') pf.imported.delete('buyer');
-          if (['assignment', 'repair'].includes(kind)) pf.peerRun = false;
+          pf.peerRuns = pf.peerRuns.filter((item) => !item.inputs.includes(kind));
           pf.imported.set(kind, 12);
           return { status: 'success', kind, rowCount: 12, runDiscarded, message: '已导入「' + labelOf(kind) + '」，共 12 行' }; },
         cancel: () => ({ status: 'success' }),
         getAssignment: () => ({ status: 'success', imported: true, fileName: '平盘渠道分工表.xlsx', importedAt: '2026-12-24T18:00:00.000Z', rowCount: 2,
           options: [{ column: '现有分工', values: [{ value: 'Alex', channels: ['FX-A', 'FX-B'] }, { value: 'Blake', channels: ['FX-C'] }] }], selection: pf.selection, channels: ['FX-A', 'FX-B'] }),
-        saveAssignment: ({ column, value }) => { pf.selection = { column, value }; pf.peerRun = false; pf.discard(); return { status: 'success', selection: pf.selection, channels: ['FX-A', 'FX-B'], message: '渠道分工已保存，共 2 个换汇渠道' }; },
-        savePeriod: ({ period }) => { pf.period = period; pf.peerRun = false; pf.discard(); return { status: 'success', period, message: '对账账期已设为 ' + period }; },
+        saveAssignment: ({ column, value }) => { pf.selection = { column, value }; pf.peerRuns = []; pf.discard(); return { status: 'success', selection: pf.selection, channels: ['FX-A', 'FX-B'], message: '渠道分工已保存，共 2 个换汇渠道' }; },
+        savePeriod: ({ period }) => { pf.period = period; pf.peerRuns = []; pf.discard(); return { status: 'success', period, message: '对账账期已设为 ' + period }; },
         getConfig: () => ({ status: 'success', config: pf.config, configError: null, channels: ['FX-A', 'FX-B'], options: ${JSON.stringify({
     fundTypes: skipOptions([]), fields: [...D.BANK_HEADERS], operators: [...RULE_OPERATORS], conclusions: Object.values(CONCLUSION).map((value) => ({ value, label: CONCLUSION_LABELS[value] })),
     maxGroups: MAX_GROUPS, maxConditions: MAX_CONDITIONS, valueMax: VALUE_MAX })} }),
@@ -143,7 +143,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       if (${JSON.stringify(stage)} === 'pending-confirm') pf.run = pf.newRun();
       if (${JSON.stringify(stage)} === 'confirmed') { pf.batches.unshift(pf.newBatch(pf.newRun())); pf.confirmed = true; }
       void 0;`);
-    for (const file of ['src/renderer/multi-select.js', 'src/renderer-position-fund-nature.js', 'src/renderer-position-reconciliation.js']) await load(file);
+    for (const file of ['src/renderer/multi-select.js', 'src/renderer-position-config-form.js', 'src/renderer-position-fund-nature.js', 'src/renderer-position-data-matching.js', 'src/renderer-position-reconciliation.js']) await load(file);
     await js(`pf.ui = window.__positionReconciliation.createPositionReconciliationUI({
       api: pf.api, panel: document.getElementById('fixturePositionPanel'), modalHost: window.__rendererModalHost }); void 0;`);
     await js(`${before}; pf.ui.enter().then(() => void 0)`);
@@ -195,20 +195,20 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       await pf.press('LinkedTableManagerBtn');
       await pf.press('TableManagerBtn'); out.dialog = pf.text(pf.top().querySelector('tbody')).includes('网关原始调拨订单'); await pf.click('return');
       const calls = pf.calls.length;
-      await pf.change('position-data-matching'); out.soon = pf.status();
+      await pf.change('position-diff-confirm'); out.soon = pf.status();
       await pf.press('RunBtn'); out.soonText = pf.text(pf.top().querySelector('.position-recon-message')); await pf.click('confirm');
       await pf.change('position-fund-nature-check'); out.back = { status: pf.status(), quiet: pf.calls.length === calls };
       pf.results.getState = [{ status: 'error', message: '数据库不可用' }];
       await pf.change('position-order-writeoff'); out.failed = { status: pf.status(), tone: pf.tone(), disabled: pf.disabled() };
-      await pf.change('position-data-matching'); await pf.change('position-order-writeoff'); out.recovered = pf.status();`);
+      await pf.change('position-diff-confirm'); await pf.change('position-order-writeoff'); out.recovered = pf.status();`);
     assert.match(result.writeoff.status, /待销账 6 行/);
     assert.deepEqual(result.writeoff.disabled, [false, false, false, false, false]);
     assert.deepEqual(result.reading, { status: '正在读取当前状态，请稍候…', disabled: [false, false, true, false, true] });
     assert.match(result.fund.status, /共 2 个换汇渠道，对账账期 2026-12，可点击【开始运行】。/);
     assert.deepEqual([result.fund.disabled, result.fund.reads], [[false, false, true, false, true], ['', 'fund-nature']]);
     assert.equal(result.dialog, true);
-    assert.equal(result.soon, '「平盘对账数据匹配」将在后续版本开放，敬请期待。');
-    assert.equal(result.soonText, '「平盘对账数据匹配」将在后续版本开放，敬请期待。目前可使用「平盘订单销账处理」「平盘资金性质校验」。');
+    assert.equal(result.soon, '「平盘对账差异确认」将在后续版本开放，敬请期待。');
+    assert.equal(result.soonText, '「平盘对账差异确认」将在后续版本开放，敬请期待。目前可使用「平盘订单销账处理」「平盘资金性质校验」「平盘对账数据匹配」。');
     assert.deepEqual(result.back, { status: result.fund.status, quiet: true });
     assert.deepEqual(result.failed, { status: '状态读取失败：数据库不可用', tone: 'error', disabled: [false, false, true, false, true] });
     assert.match(result.recovered, /待销账 6 行/, '没读到的功能换回来时再读一次');
@@ -367,7 +367,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   await test('平盘资金性质校验 会作废未确认的结果时先问：共用的表与设置另说销账那边的；换掉或删除银行对账单另说补导的一并清空；第一次导入按需的表也问', async () => {
-    await setup({ stage: 'pending-confirm', imported: [...D.REQUIRED_KINDS, 'buyer'], before: 'pf.peerRun = true' });
+    await setup({ stage: 'pending-confirm', imported: [...D.REQUIRED_KINDS, 'buyer'], before: `pf.peerRuns = [{ label: '平盘订单销账处理', inputs: ['assignment', 'repair'] }, { label: '平盘对账数据匹配', inputs: ['assignment'] }]` });
     const result = await run(`
       const ask = async (kind) => { pf.top().querySelector('[data-kind="' + kind + '"]').click(); await pf.settle(); const seen = [pf.title(), pf.text(pf.top().querySelector('.position-recon-warning'))]; await pf.click('cancel'); return seen; };
       await pf.press('TableManagerBtn');
@@ -389,6 +389,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pf.top().querySelector('[data-kind="mapping"]').click(); await pf.settle(); out.direct = pf.last('importFile');`);
     const own = '当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。';
     const both = `${own}「平盘订单销账处理」尚未确认的运行结果也会作废，需要重新运行。`;
+    // 分工、账期三个功能都用；账单修复表数据匹配用不到。
+    const all = `${own}「平盘订单销账处理」「平盘对账数据匹配」尚未确认的运行结果也会作废，需要重新运行。`;
     const cleared = '补导过的「买入方银行对账单」会一并清空。';
     assert.deepEqual([result.buyerRow[0], result.buyerRow.at(-1)], ['买入方银行对账单买入方银行对账单.xlsx继续补导会与已有的合并，只增加流水；要换成更正过的，请先在【配置/数据管理】的「导入文件」里删除它', '继续补导']);
     assert.deepEqual(result.bank, ['重新导入', `${cleared}${own}`]);
@@ -396,12 +398,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.inbound, ['导入', own]);
     assert.deepEqual(result.buyer, ['继续补导', own]);
     assert.equal(result.imports, 0);
-    assert.deepEqual([result.assignment, result.period], [both, both]);
+    assert.deepEqual([result.assignment, result.period], [all, all]);
     assert.deepEqual(result.config, ['确认保存平盘资金性质校验配置？', own]);
     assert.deepEqual(result.deletable, [...D.REQUIRED_KINDS, 'buyer']);
     const removed = '删除后不能恢复，没有批次用到的原始文件会一起删除。';
-    assert.deepEqual([result.deleteBank, result.deleteShared, result.deletes], [`${removed}${cleared}${own}`, `${removed}${both}`, 0]);
-    assert.deepEqual(result.peerOnly, ['重新导入', '「平盘订单销账处理」尚未确认的运行结果会作废，需要重新运行。']);
+    assert.deepEqual([result.deleteBank, result.deleteShared, result.deletes], [`${removed}${cleared}${own}`, `${removed}${all}`, 0]);
+    assert.deepEqual(result.peerOnly, ['重新导入', '「平盘订单销账处理」「平盘对账数据匹配」尚未确认的运行结果会作废，需要重新运行。']);
     assert.deepEqual(result.direct, { kind: 'mapping', feature: 'fund-nature' });
     assert.deepEqual(result.errors, []);
   });
@@ -588,7 +590,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('平盘资金性质校验 说明在 Tips 里：导入弹窗、缺买入方流水的标题，配置两处标签', async () => {
     await setup({ layout: { width: 1320, height: 900 } });
-    const importTips = '按需的表，在银行对账单里有对应的资金性质、又没有设为不校验时才用到。标「共用」的表与「平盘订单销账处理」是同一份，换掉后两个功能未确认的结果都会作废。仅支持 .xlsx，表头须与模板一致。';
+    const importTips = '按需的表，在银行对账单里有对应的资金性质、又没有设为不校验时才用到。标「共用」的表，别的功能用的也是这一份，换掉后它们未确认的结果会一起作废。仅支持 .xlsx，表头须与模板一致。';
     await js("pf.press('TableManagerBtn').then(() => void 0)");
     await tipsCheck.checkTitleTips('pf.top()', '导入文件', importTips);
     await js("pf.click('return').then(() => { pf.lacking = [pf.group('DB-US', 2)]; return pf.press('RunBtn'); }).then(() => void 0)");

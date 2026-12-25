@@ -1,7 +1,8 @@
 'use strict';
 
 // 平盘资金性质校验·随机造一组互相有关联的输入（只给测试用）：大多数对得上，其余随机弄错一处。渠道、单号、金额均为虚构。
-const { bankRow, transferRow, repairRow, inboundRow, outboundRow, payoutRow } = require('./position-fund-nature');
+const D = require('../../src/backend/position-recon/fund-nature/definitions');
+const { num, bankRow, transferRow, repairRow, inboundRow, outboundRow, payoutRow } = require('./position-fund-nature');
 
 function randomizer(seed) {
   let state = seed >>> 0;
@@ -217,4 +218,31 @@ function denseTables(seed, { clusters = 12 } = {}) {
   return { bank, buyer, transfer, repair, inbound: [], outbound: [], payout: [], accounts: [], prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
 }
 
-module.exports = { randomizer, randomTables, denseTables };
+// 把一部分流水各拆成两三行已合并的子账单：发生额拆开，手续费（含认不出的）只留在第一行。单号、渠道、方向、币种相同的几行只拆其中一行，
+// 不然会合到一起。返回 { tables, partsOf: Map(原来的 BizId → 拆出来的各 BizId) }；以前的批次里归过的单，拆出来的每行都照样归过。
+function splitIntoBills(tables, seed, share = 0.4) {
+  const { chance, pick } = randomizer(seed ^ 0x5bd1e995);
+  const { bizId, reconId, channel, region, currency, credit, debit, extraFee, mergeStatus } = D.B;
+  const partsOf = new Map();
+  const taken = new Set();
+  const split = new Map();
+  for (const row of [...tables.bank, ...tables.buyer]) {
+    const side = row[credit] && !row[debit] ? credit : row[debit] && !row[credit] ? debit : null;
+    if (side === null || !row[reconId] || !row[currency] || split.has(row[bizId]) || !chance(share)) continue;
+    const key = [row[reconId], side, row[currency] === 'CNH' ? 'CNY' : row[currency], row[channel], row[region]].join('|');
+    if (taken.has(key)) continue;
+    taken.add(key);
+    const total = Math.round(row[side].v * 100);
+    const count = pick([2, 2, 3]);
+    const rest = Array.from({ length: count - 1 }, () => Math.max(1, Math.floor(total / count) - pick([0, 7, 100])));
+    const amounts = [total - rest.reduce((sum, value) => sum + value, 0), ...rest];
+    const rows = amounts.map((amount, index) => row.map((cell, at) => (at === side ? num(amount / 100) : at === bizId ? `${cell}#${index}` : at === extraFee && index ? null : at === mergeStatus ? pick(['已合并', '已合并状态']) : cell)));
+    split.set(row[bizId], rows);
+    partsOf.set(row[bizId], rows.map((item) => item[bizId]));
+  }
+  const spread = (rows) => rows.flatMap((row) => split.get(row[bizId]) || [row]);
+  return { partsOf, tables: { ...tables, bank: spread(tables.bank), buyer: spread(tables.buyer),
+    prior: tables.prior.map((claims) => claims.flatMap((claim) => (partsOf.get(claim.bizId) || [claim.bizId]).map((id) => ({ ...claim, bizId: id })))) } };
+}
+
+module.exports = { randomizer, randomTables, denseTables, splitIntoBills };

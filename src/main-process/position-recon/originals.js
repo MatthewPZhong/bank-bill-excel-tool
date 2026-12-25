@@ -71,4 +71,17 @@ async function runExportOriginal({ sourcePath, sha256, targetPath, expectedTarge
   }, expectedTarget);
 }
 
-module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, batchFailure, isReadFailure, stageOriginal, runExportOriginal };
+// 登记在销账那边的共用表：原始文件复制一份进这个批次，以后换了表仍能导出。存放的文件读不出来（丢失、没有权限等）或被改动过的复制不了，记下来由服务提示，
+// 不拦着确认；写不下去的、取消的照常报错。sharedOriginals：[{ sourcePath, sha256 }]。返回 { originals, lost }，都是 [{ sha256 }]，originals 已复制到 staging。
+async function stageShared(sharedOriginals, { stagingDir, checkCancel }) {
+  const originals = [];
+  const lost = [];
+  for (const [sha256, { sourcePath }] of new Map(sharedOriginals.map((item) => [item.sha256, item]))) {
+    let staged = null;
+    try { staged = await stageOriginal(sourcePath, { stagingDir, expected: sha256, checkCancel, writeFailure: batchFailure }); } catch (error) { if (!isReadFailure(error)) throw error; }
+    (staged ? originals : lost).push({ sha256 });
+  }
+  return { originals, lost };
+}
+
+module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, batchFailure, stageOriginal, stageShared, runExportOriginal };

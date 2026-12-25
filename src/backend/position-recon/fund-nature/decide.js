@@ -21,6 +21,7 @@ const REASON_LABELS = Object.freeze({
   [REASON.TAKEN]: '调拨单已经对上别的流水，这一行可能重复',
   [REASON.BANK]: '渠道与调拨单的付款 / 收款银行不一致',
   [REASON.TYPE]: '对上了调拨单，但 FundType 不是对应方向的调拨',
+  [REASON.MERGED]: '已合并的子账单 FundType 不一致',
   [REASON.MIXED]: '几张调拨单共用一行流水，结论不同',
   [REASON.MULTIPLE]: '主对账Id 对上不止一行流水',
   [REASON.NETTING]: '轧差合并，未自动处理',

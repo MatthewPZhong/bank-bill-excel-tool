@@ -13,7 +13,9 @@ const positionRenderer = fs.readFileSync(
   path.join(ROOT, 'src', 'renderer-position-reconciliation.js'),
   'utf8'
 );
-const fundRenderer = fs.readFileSync(path.join(ROOT, 'src', 'renderer-position-fund-nature.js'), 'utf8');
+// 各功能自己的部分与共用的配置表单，先后与 index.html 一致，都要先于主文件装载。
+const PARTS = ['renderer-position-config-form.js', 'renderer-position-fund-nature.js', 'renderer-position-data-matching.js'];
+const partSources = PARTS.map((name) => fs.readFileSync(path.join(ROOT, 'src', name), 'utf8'));
 const preload = fs.readFileSync(path.join(ROOT, 'src', 'preload.js'), 'utf8');
 const previews = fs.readFileSync(path.join(ROOT, 'src', 'renderer-previews.js'), 'utf8');
 const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -44,7 +46,7 @@ function createHarness({ closeOwnerStatus = 'closed', functionId = 'position-ord
   const control = () => {
     const listeners = new Set();
     return {
-      listeners, disabled: false, textContent: '', value: functionId, options: [{ textContent: '平盘对账数据匹配' }], selectedIndex: 0,
+      listeners, disabled: false, textContent: '', value: functionId, options: [{ textContent: '平盘对账差异确认' }], selectedIndex: 0,
       addEventListener(_type, listener) { listeners.add(listener); },
       removeEventListener(_type, listener) { listeners.delete(listener); }
     };
@@ -55,9 +57,8 @@ function createHarness({ closeOwnerStatus = 'closed', functionId = 'position-ord
   const calls = [];
   const closedOwners = [];
   const window = {};
-  // 两个文件同一个 window，先后与 index.html 一致。
   const context = vm.createContext({ window });
-  vm.runInContext(fundRenderer, context);
+  for (const source of partSources) vm.runInContext(source, context);
   vm.runInContext(positionRenderer, context);
   const ui = window.__positionReconciliation.createPositionReconciliationUI({
     api: { getState: async (payload) => { calls.push(payload ? `getState:${payload.feature}` : 'getState'); return getState ? getState(payload) : state; } },
@@ -67,7 +68,7 @@ function createHarness({ closeOwnerStatus = 'closed', functionId = 'position-ord
   return { controls, calls, closedOwners, statusText, ui, exported: window.__positionReconciliation };
 }
 
-test.describe('平盘对账数据处理：前端主面板（平盘订单销账处理、平盘资金性质校验）', () => {
+test.describe('平盘对账数据处理：前端主面板（平盘订单销账处理、平盘资金性质校验、平盘对账数据匹配）', () => {
   test('模块 ID、显示名和面板显隐接线完整，只保留主面板预览', () => {
     assert.match(renderer, /positionReconciliation:\s*\{\s*id:\s*'position-reconciliation-process',\s*name:\s*'平盘对账数据处理'/);
     assert.match(renderer, /entry\(MODULES\.positionReconciliation,\s*elements\.positionReconciliationModulePanel,/);
@@ -92,11 +93,11 @@ test.describe('平盘对账数据处理：前端主面板（平盘订单销账�
       { value: 'position-data-matching', attrs: '', label: '平盘对账数据匹配' },
       { value: 'position-diff-confirm', attrs: '', label: '平盘对账差异确认' }
     ]);
-    // 前两项接了流程，其余两项由控制器提示后续开放。
+    // 前三项接了流程，最后一项由控制器提示后续开放。
     assert.match(positionRenderer, /const WRITEOFF_FUNCTION = 'position-order-writeoff';/);
     assert.match(positionRenderer, /const FUND_FUNCTION = 'position-fund-nature-check';/);
-    // 资金性质校验自己的部分、多选下拉都要先于主文件装载。
-    const order = ['./src/renderer/tips.js', './src/renderer/multi-select.js', './src/renderer-position-fund-nature.js', './src/renderer-position-reconciliation.js', './src/renderer.js']
+    assert.match(positionRenderer, /const MATCH_FUNCTION = 'position-data-matching';/);
+    const order = ['./src/renderer/tips.js', './src/renderer/multi-select.js', ...PARTS.map((name) => `./src/${name}`), './src/renderer-position-reconciliation.js', './src/renderer.js']
       .map((file) => html.indexOf(`<script src="${file}"></script>`));
     assert.ok(order.every((position) => position > 0), String(order));
     assert.deepEqual([...order].sort((left, right) => left - right), order);
@@ -158,15 +159,14 @@ test.describe('平盘对账数据处理：前端主面板（平盘订单销账�
     assert.deepEqual(methods.sort(), ['cancel', 'confirm', 'deleteData', 'exportFile', 'exportOriginal', 'getAssignment', 'getConfig', 'getState', 'importAdjustments', 'importFile',
       'listData', 'listOriginals', 'listRows', 'run', 'saveAssignment', 'saveConfig', 'saveImportOptions', 'savePeriod']);
     // 渲染文件只用传入的 api，不直接碰 desktopApi；用到的方法都在上面的清单里。
-    for (const source of [positionRenderer, fundRenderer]) {
+    for (const source of [positionRenderer, ...partSources]) {
       assert.doesNotMatch(source, /desktopApi/);
       const used = new Set([...source.matchAll(/\bapi\.(\w+)\(/g)].map((match) => match[1]));
       assert.deepEqual([...used].filter((name) => !methods.includes(name)), []);
     }
-    // 资金性质校验的每个请求都带 feature（不带就会被当成销账），18 个方法一个不少。
-    const wrapped = [...positionRenderer.matchAll(/^\s+(\w+): \((?:payload)?\) => api\.(\w+)\(fundRequest\((?:payload)?\)\),?$/gm)];
-    assert.ok(wrapped.every((match) => match[1] === match[2]));
-    assert.deepEqual(wrapped.map((match) => match[1]).sort(), methods);
+    // 另外两个功能的每个请求都带 feature（不带就会被当成销账），18 个方法一个不少。
+    const [, names] = positionRenderer.match(/const call = \(name\) => \(payload\) => api\[name\]\(\{ \.\.\.payload, feature \}\);\s+return Object\.freeze\(Object\.fromEntries\(\[([^\]]+)\]/);
+    assert.deepEqual([...names.matchAll(/'(\w+)'/g)].map((match) => match[1]).sort(), methods);
     const harness = createHarness();
     assert.deepEqual(Object.keys(harness.exported), ['createPositionReconciliationUI']);
     assert.deepEqual(Object.keys(harness.ui).sort(), ['commands', 'dispose', 'enter', 'invalidate', 'leave']);
@@ -188,25 +188,28 @@ test.describe('平盘对账数据处理：前端主面板（平盘订单销账�
     assert.equal(failing.statusText.textContent, '状态读取失败：数据库不可用');
   });
 
-  test('按功能读状态：资金性质校验的请求带 feature；进入时选的是未开放的项读销账的，切换到已开放的项重新读', async () => {
+  test('按功能读状态：另外两个功能的请求带 feature；进入时选的是未开放的项读销账的，切换到已开放的项重新读', async () => {
     const fund = createHarness({ functionId: 'position-fund-nature-check' });
     assert.deepEqual({ ...(await fund.ui.enter()) }, { status: 'ready' });
     assert.deepEqual(fund.calls, ['getState:fund-nature']);
     assert.equal(fund.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
+    const match = createHarness({ functionId: 'position-data-matching', state: { status: 'success', stage: 'need-assignment', inputs: [], blocked: '还没有平盘渠道分工表' } });
+    assert.deepEqual({ ...(await match.ui.enter()) }, { status: 'ready' });
+    assert.deepEqual([match.calls, match.statusText.textContent], [['getState:data-matching'], '还没有平盘渠道分工表。']);
 
-    const harness = createHarness({ functionId: 'position-data-matching' });
+    const harness = createHarness({ functionId: 'position-diff-confirm' });
     const select = harness.controls.get('positionReconciliationFunctionSelect');
     const change = (value) => { select.value = value; for (const listener of select.listeners) listener(); };
     await harness.ui.enter();
     assert.deepEqual(harness.calls, ['getState']);
-    assert.equal(harness.statusText.textContent, '「平盘对账数据匹配」将在后续版本开放，敬请期待。');
+    assert.equal(harness.statusText.textContent, '「平盘对账差异确认」将在后续版本开放，敬请期待。');
     change('position-fund-nature-check');
     assert.equal(harness.statusText.textContent, '正在读取当前状态，请稍候…');
     await new Promise((resolve) => { setImmediate(resolve); });
     assert.deepEqual(harness.calls, ['getState', 'getState:fund-nature']);
     assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
     // 换到未开放的项不读主进程；再换回同一个功能也不用重读。
-    change('position-data-matching');
+    change('position-diff-confirm');
     change('position-fund-nature-check');
     assert.deepEqual(harness.calls.length, 2);
     assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');

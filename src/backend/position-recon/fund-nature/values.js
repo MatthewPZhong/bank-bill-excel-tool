@@ -1,10 +1,10 @@
 'use strict';
 
 // 平盘资金性质校验·比较用的币种、金额与流水的检索列（🔴 资金口径）。只用来比较，表里的原值不改。
-const { textOf, amountOf, sameDataValue } = require('../cells');
+const { textOf, amountOf, dayOf, sameDataValue } = require('../cells');
 const { absoluteDecimal, addCanonicalDecimals, compareCanonicalDecimals } = require('../../../main-process/financial-decimal');
 const { DIRECTION } = require('./fund-types');
-const { B } = require('./definitions');
+const { B, MERGED_MARK } = require('./definitions');
 
 // CNY 与 CNH 按相同币种算（spec D12），不分大小写。
 function currencyKey(value) {
@@ -64,7 +64,8 @@ function bankColumns(cells) {
   return {
     channel: textOf(cells[B.channel]), region: textOf(cells[B.region]), fundType: textOf(cells[B.fundType]), direction,
     currency: currencyKey(textOf(cells[B.currency])), currencyText: textOf(cells[B.currency]), amount, amountWithFee, reconId: textOf(cells[B.reconId]), orderNo: textOf(cells[B.orderNo]),
-    customerRef: textOf(cells[B.customerRef]), merchantId: textOf(cells[B.merchantId]), bizId: textOf(cells[B.bizId]), fxChannel: textOf(cells[B.fxChannel])
+    customerRef: textOf(cells[B.customerRef]), merchantId: textOf(cells[B.merchantId]), bizId: textOf(cells[B.bizId]), fxChannel: textOf(cells[B.fxChannel]),
+    billDate: dayOf(cells[B.billDate]), valueDate: dayOf(cells[B.valueDate]), merged: textOf(cells[B.mergeStatus]).includes(MERGED_MARK)
   };
 }
 

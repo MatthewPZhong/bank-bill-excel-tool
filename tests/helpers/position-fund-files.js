@@ -67,9 +67,8 @@ async function runTables(dir, { bank, buyer = null, transfer = [], repair = [], 
   }
   const resultPath = path.join(staging, 'result.sqlite');
   const { mapping = [], assigned = [], mine = [], config } = payload;
-  const context = { bankPath: files.bank, buyerPath: files.buyer || null, mapping, assigned, mine, config };
-  const outcome = runFundNature({ transferPath: files.transfer, repairPath: files.repair, orderPaths: { inbound: files.inbound, outbound: files.outbound, payout: files.payout },
-    ...payload, ...context, resultPath }, idle);
+  const context = { bankPath: files.bank, buyerPath: files.buyer || null, orderPaths: { inbound: files.inbound, outbound: files.outbound, payout: files.payout }, mapping, assigned, mine, config };
+  const outcome = runFundNature({ transferPath: files.transfer, repairPath: files.repair, ...payload, ...context, resultPath }, idle);
   const query = queryFile(resultPath);
   return { outcome, dir: staging, resultPath, files, context, query, ...(outcome.status === 'success' ? { rows: query('SELECT * FROM results ORDER BY src, seq') } : {}) };
 }

@@ -3,7 +3,7 @@
 
   // v3.2.37：平盘对账重做 · 第二步「平盘资金性质校验」界面上自己的部分：主面板提示、缺表与缺买入方流水的处理、
   //   结果确认框的内容、配置里的「平盘资金性质校验」一栏、数据管理的栏目与文案。
-  //   弹窗、任务、导入表格、渠道分工、账期与配置 / 数据管理的外壳由 renderer-position-reconciliation.js 提供，与销账共用。
+  //   弹窗、任务、导入表格、渠道分工、账期与配置 / 数据管理的外壳由 renderer-position-reconciliation.js 提供，几个功能共用。
   //   判定都在主进程，这里只做交互；口径见 changes/v3.2.37/feat/position-fund-nature-check/spec.md。
   const LABEL = '平盘资金性质校验';
   // 每行流水的去向。前两种总是显示，其余没有时不显示。
@@ -21,7 +21,7 @@
   const NO_TABLE_HINT = `手上没有的，可以在【配置/数据管理】的「${LABEL}」里把对应的资金性质设为不校验。`;
 
   // 参数是 renderer-position-reconciliation.js 里的公共件；返回本功能的描述（各项的含义见那边的「各功能」）。
-  function createFundNatureFeature({ api, peerLabel, state, succeeded, clone, escapeHtml, optionsHtml, labelTipsHtml, listHtml, mountDialog, confirmDialog, showMessage,
+  function createFundNatureFeature({ api, sharedInputTips, state, succeeded, clone, escapeHtml, optionsHtml, labelTipsHtml, listHtml, mountDialog, confirmDialog, showMessage,
     openImportDialog, importInput, cancelImport, startRun, adjustFileHtml, noAdjustmentText }) {
     // 其他渠道或补导进来的、由我作为发起方回填的流水（outside）另计。
     const bothOf = (stats, outcome) => stats.counts[outcome] + stats.outside[outcome];
@@ -260,9 +260,8 @@
     return Object.freeze({
       api,
       label: LABEL,
-      peerLabel,
-      importTips: `按需的表，在银行对账单里有对应的资金性质、又没有设为不校验时才用到。标「共用」的表与「${peerLabel}」是同一份，换掉后两个功能未确认的结果都会作废。仅支持 .xlsx，表头须与模板一致。`,
-      keepOriginalsTips: `勾选后，导入的各张表与回导的待确认表各存一份原文件，可在「数据管理 → 原始文件」导出。换掉或删除后没有批次用到的会自动删除；取消勾选只影响之后的导入。这个设置与「${peerLabel}」共用。`,
+      importTips: `按需的表，在银行对账单里有对应的资金性质、又没有设为不校验时才用到。${sharedInputTips}仅支持 .xlsx，表头须与模板一致。`,
+      keepOriginalsTips: '勾选后，导入的各张表与回导的待确认表各存一份原文件，可在「数据管理 → 原始文件」导出。换掉或删除后没有批次用到的会自动删除；取消勾选只影响之后的导入。',
       staleText: STALE_TEXT,
       readyHint,
       pendingHint,
@@ -271,7 +270,8 @@
       runBlocked: Object.freeze({ 'missing-orders': askMissingOrders, 'missing-buyers': openMissingBuyers }),
       configName: '平盘资金性质校验配置',
       autoResult: ADJUST.autoResult,
-      unresolvedNote: '仍然确认的话，这些行保持对账单上的原值，不写进导出的结果，列在「数据管理 → 未处理清单」里。',
+      confirmAgain: Object.freeze({ unresolved: ({ count, reasons }) => ({ title: '还有待确认的流水', message: `还有 ${count} 行待确认没有处理：`, detailLines: reasons.map((item) => `${item.label}：${item.count} 行`),
+        warning: '仍然确认的话，这些行保持对账单上的原值，不写进导出的结果，列在「数据管理 → 未处理清单」里。' }) }),
       summaryHtml,
       importVerb: (item) => (item.kind === 'buyer' ? (item.imported ? '继续补导' : '补导') : ''),
       inputNote(item) {

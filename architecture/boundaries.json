@@ -1011,6 +1011,8 @@
         "ARCH-RENDERER-SCOPE"
       ],
       "entrypoints": [
+        "src/renderer-position-config-form.js",
+        "src/renderer-position-data-matching.js",
         "src/renderer-position-fund-nature.js",
         "src/renderer-position-reconciliation.js"
       ],

@@ -11,20 +11,15 @@ const { MISSING_LABELS } = require('../../../backend/position-recon/fund-nature/
 const { REASON_LABELS } = require('../../../backend/position-recon/fund-nature/decide');
 const { openResult, rowsSql, changesOf } = require('../../../backend/position-recon/fund-nature/result-rows');
 const { RUN_MARK_PREFIX } = require('../../../backend/position-recon/definitions');
+const { NOTE_MAX } = require('../../../backend/position-recon/cells');
 const { canonicalizeDecimal } = require('../../financial-decimal');
 const { buildHitDetail, YELLOW_FILL } = require('../../exceljs-writer');
-const { setText, setStored, resumable, noRecords, writeSheet, writeExport } = require('../workbook-export');
+const { setText, setStored, setNote, resumable, noRecords, writeSheet, writeExport } = require('../workbook-export');
 
-const NOTE_MAX = 30000;
 const ALL_ROWS = -1;
 // 我的范围以外、由我作为发起方回填的行（scope 1）从哪来的。补导进来的也可能就在我的渠道里。
 const outsideNote = ({ src }) => `${src === 0 ? '不在我的渠道里' : '在补导的买入方对账单里'}，由我作为发起方回填`;
 
-// 程序拼出来的说明：长得超出一格放得下的，截断并写明（不能因为一格写不下就整份导不出来）。
-function setNote(cell, value) {
-  const text = String(value);
-  if (text) setText(cell, text.length > NOTE_MAX ? `${text.slice(0, NOTE_MAX)}…（太长，后面的没有写出）` : text);
-}
 // 命中明细：buildHitDetail 的结果已经按写盘要求编码过，直接写。
 function setChanges(cell, changes) {
   const text = buildHitDetail(changes);

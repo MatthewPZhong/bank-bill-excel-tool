@@ -9,6 +9,8 @@
 // v3.2.37：「平盘资金性质校验」另有一套同结构的表（prefix 为 position_fund，见 migrations.ensurePositionFundSupport）。
 //   平盘渠道分工表、账单修复表两个功能共用，只登记在销账这一套（position_recon）里。销账这套给了 peer 时：换掉、删掉、丢失共用的表，
 //   或改了共用的设置（分工、账期），在同一个事务里一并取走对方未确认的运行结果，用 peerStaleFiles 交出对方数据目录下的文件。
+// v3.2.38：「平盘对账数据匹配」又一套（prefix 为 position_match，见 migrations.ensurePositionMatchSupport）。它没有自己的输入表，
+//   依据变了靠运行结果里的输入指纹判断过期，不在 peer 里。
 
 const INPUT_SELECT = `kind, file_name AS fileName, sha256, row_count AS rowCount, file_rel_path AS fileRelPath,
   data_json AS dataJson, imported_at AS importedAt`;
@@ -45,7 +47,7 @@ function transaction(db, work) {
   }
 }
 function tablesOf(prefix) {
-  if (!['position_recon', 'position_fund'].includes(prefix)) throw new TypeError('目录表前缀无效');
+  if (!['position_recon', 'position_fund', 'position_match'].includes(prefix)) throw new TypeError('目录表前缀无效');
   return { inputs: `${prefix}_inputs`, runs: `${prefix}_runs`, batches: `${prefix}_batches`, versions: `${prefix}_versions`, refs: `${prefix}_original_refs` };
 }
 

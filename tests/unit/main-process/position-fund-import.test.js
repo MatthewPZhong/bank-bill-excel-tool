@@ -29,14 +29,15 @@ function query(filePath, sql, ...params) {
   const db = openReadonly(filePath);
   try { return db.prepare(sql).all(...params).map((row) => ({ ...row })); } finally { db.close(); }
 }
+const day = (text) => Date.parse(`${text}T00:00:00Z`) / 86400000;
 const messages = (outcome) => (outcome.errors || []).map((item) => `${item.row ?? ''}|${item.message}`);
 
 test('银行对账单：检索列、46 列原值、字典与各渠道各 FundType 的行数', async (t) => {
   const { load } = setup(t);
   const outcome = await load('bank', [
     bankRow({ biz: 'B1', type: 'FundTransfer-out', debit: 1000, fee: 5, recon: 'REF1' }),
-    bankRow({ biz: 'B2', type: 'Inbound', credit: 7.5, currency: 'CNH', channel: 'UBS', region: 'LU', fx: 'FX-UBS', ChannelOrderNo: 'CO2', CustomerRef: 'CR2' }),
-    bankRow({ biz: 'B3', type: 'Inbound', credit: 10, debit: 10, channel: 'UBS', region: 'LU' })
+    bankRow({ biz: 'B2', type: 'Inbound', credit: 7.5, currency: 'CNH', channel: 'UBS', region: 'LU', fx: 'FX-UBS', ChannelOrderNo: 'CO2', CustomerRef: 'CR2', ValueDate: '2026/12/3 09:30', 合并状态: '已合并' }),
+    bankRow({ biz: 'B3', type: 'Inbound', credit: 10, debit: 10, channel: 'UBS', region: 'LU', BillDate: '下周', 合并状态: '未合并' })
   ]);
   assert.deepEqual([outcome.status, ...messages(outcome)], ['success']);
   assert.deepEqual([outcome.rowCount, outcome.channelCount], [3, 2]);
@@ -53,7 +54,9 @@ test('银行对账单：检索列、46 列原值、字典与各渠道各 FundTyp
     // 借贷两列都有金额：方向判不出，也没有可比的发生额。
     { seq: 4, channel: 'UBS-LU', type: 'Inbound', dir: 3, cur: 'USD', amt: null, amtFee: null, recon: '', orderNo: '', customerRef: '', biz: 'B3', fx: '' }
   ]);
-  assert.deepEqual(query(outcome.filePath, 'SELECT ch, ft, n FROM bank_counts ORDER BY ch, ft'), [{ ch: 1, ft: 1, n: 1 }, { ch: 2, ft: 2, n: 2 }]);
+  assert.deepEqual(query(outcome.filePath, 'SELECT ch, ft, fx, n FROM bank_counts ORDER BY ch, ft, fx'), [{ ch: 1, ft: 1, fx: '', n: 1 }, { ch: 2, ft: 2, fx: '', n: 1 }, { ch: 2, ft: 2, fx: 'FX-UBS', n: 1 }]);
+  // 日期存成日序号，认不出的为空；合并状态含「已合并」的记下来。
+  assert.deepEqual(query(outcome.filePath, 'SELECT bill_date AS bill, value_date AS value, merged FROM bank ORDER BY seq').map((row) => [row.bill, row.value, row.merged]), [[day('2026-12-01'), null, 0], [day('2026-12-01'), day('2026-12-03'), 1], [null, null, 0]]);
   const [cells] = query(outcome.filePath, 'SELECT cells FROM bank_cells WHERE seq = 2').map((row) => JSON.parse(row.cells));
   assert.deepEqual([cells.length, cells[D.B.debit].v, cells[D.B.debit].t, cells[D.B.bizId]], [46, 1000, '1000', 'B1']);
 });
@@ -157,14 +160,14 @@ test('网关原始调拨订单：每行一条，除三列外都相同的摘要�
 
 test('网关入账、出账、中台出金：按单号聚簇存判定用的列，单号为空的只计数', async (t) => {
   const { load } = setup(t);
-  const inbound = await load('inbound', [inboundRow({ recon: 'R2', origin: 'EUR' }), inboundRow({ recon: '' }), inboundRow({ recon: 'R1' })]);
+  const inbound = await load('inbound', [inboundRow({ recon: 'R2', origin: 'EUR', amount: 500, originAmount: '460.50' }), inboundRow({ recon: '' }), inboundRow({ recon: 'R1' })]);
   assert.deepEqual([inbound.status, inbound.withoutNo, inbound.noField], ['success', 1, 'reconId']);
   assert.deepEqual(query(inbound.filePath, 'SELECT no, seq, fields FROM order_rows'), [
-    { no: 'R1', seq: 4, fields: '["IN-R1","Inbound-VA","NET001","USD","USD"]' }, { no: 'R2', seq: 2, fields: '["IN-R2","Inbound-VA","NET001","USD","EUR"]' }]);
-  const outbound = await load('outbound', [outboundRow({ recon: 'R3', origin: 'EUR', originAmount: 0, diff: 1.5 })]);
-  assert.deepEqual(query(outbound.filePath, 'SELECT fields FROM order_rows'), [{ fields: '["OUT-R3","Outbound","NET001","USD","EUR","zero","","","nonzero"]' }]);
-  const payout = await load('payout', [payoutRow({ recon: 'R4', target: 'EUR' })]);
-  assert.deepEqual(query(payout.filePath, 'SELECT fields FROM order_rows'), [{ fields: '["PAY-R4","付款成功","USD","EUR"]' }]);
+    { no: 'R1', seq: 4, fields: '["IN-R1","Inbound-VA","NET001","USD","USD","",""]' }, { no: 'R2', seq: 2, fields: '["IN-R2","Inbound-VA","NET001","USD","EUR","500","460.5"]' }]);
+  const outbound = await load('outbound', [outboundRow({ recon: 'R3', origin: 'EUR', originAmount: 0, diff: 1.5, amount: -20, debitAmount: 21 })]);
+  assert.deepEqual(query(outbound.filePath, 'SELECT fields FROM order_rows'), [{ fields: '["OUT-R3","Outbound","NET001","USD","EUR","zero","","","nonzero","20","","21"]' }]);
+  const payout = await load('payout', [payoutRow({ recon: 'R4', target: 'EUR', sourceAmount: 10, targetAmount: 9 })]);
+  assert.deepEqual(query(payout.filePath, 'SELECT fields FROM order_rows'), [{ fields: '["PAY-R4","付款成功","USD","EUR","10","9"]' }]);
 });
 
 test('换汇渠道映射配置：只留清结算渠道映射 + 启用的行，缺渠道名或换汇渠道的跳过并计数，同一渠道两个换汇渠道的计为冲突', async (t) => {

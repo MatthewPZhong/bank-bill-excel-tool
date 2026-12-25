@@ -9,6 +9,7 @@ const { MISSING, numbersOfRule, isPayer, wantersOf, allotKept, allotFilled } = r
 const { REASON_LABELS, isFx } = require('./decide');
 const { KEPT } = require('./adjustments');
 const { sumAmounts } = require('./values');
+const { groupBills, sumBills } = require('../merged-bills');
 const { readMeta } = require('../files');
 
 const inconsistent = (message) => Object.assign(new Error(message), { code: 'POSITION_RECON_DATA_FILE_INVALID' });
@@ -37,27 +38,42 @@ function prepareMissing(db) {
 //   原来算到流水上的收款，人工认定不是的，重新算缺（spec I42）：流水改成了别的资金性质、标为由发起方回填，或待确认而保持原值、原值又没有填好；
 //   几张单共用单号、人工填的是另一张缺着的单的换汇渠道的，也从这一张换到那一张。没有否掉的流水正好还是其中哪一笔的，那一笔照样算到了；
 //   填好了、没有算到收款上的（或原来算的几笔不成立了，空出来的），单号、渠道对得上，就抵掉一笔缺的，一行只抵一笔（spec I36）
+// 已合并的子账单（open_flows.grp 相同的）合成一行再算（spec I44）：有一行人工认定不是的，整笔就不是；各行都填好、填的换汇渠道也相同，才算填好；其余当作没有动过。
+function mergeBill(rows) {
+  const denied = rows.filter((row) => row.isDenied);
+  const isFilled = !denied.length && rows.every((row) => row.isFilled && row.fxChannel === rows[0].fxChannel);
+  return { ...rows[0], ...sumBills(rows), bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0, isPlainIn: !denied.length && !isFilled };
+}
+function mergeBills(rows) {
+  const bills = new Map(groupBills(rows, (row) => row.grp || null).flatMap((group) => { const bill = mergeBill(group); return group.map((row) => [row, bill]); }));
+  return bills.size ? [...new Set(rows.map((row) => bills.get(row) || row))] : rows;
+}
 function settleReceipts(db) {
   db.prepare('DELETE FROM missing_buyers WHERE status = ?').run(MISSING.REJECTED); // 上一次调整留下的
   db.exec('DELETE FROM moved_claims');
   const isExpected = db.prepare('SELECT 1 FROM open_numbers WHERE no = ? AND dir = ? AND cur = ? LIMIT 1');
-  const columns = 'o.no AS reconId, o.channel AS channelKey, o.cur AS currency, o.amt AS amount, o.amt_fee AS amountWithFee, o.unit, o.dir';
-  const rows = db.prepare(`SELECT ${columns}, a.biz_id AS bizId, a.outcome, a.new_type AS fundType, a.new_fx AS fxChannel, r.outcome AS auto
+  const columns = 'o.no AS reconId, o.channel AS channelKey, o.cur AS currency, o.amt AS amount, o.amt_fee AS amountWithFee, o.unit, o.dir, o.grp';
+  const adjusted = db.prepare(`SELECT ${columns}, a.biz_id AS bizId, a.outcome, a.new_type AS fundType, a.new_fx AS fxChannel, r.outcome AS auto
     FROM adjustments a JOIN open_flows o ON o.src = a.src AND o.seq = a.seq LEFT JOIN results r ON r.src = a.src AND r.seq = a.seq ORDER BY o.unit, a.src, a.seq`).all().map((row) => {
     const { family, state } = classifyType(row.fundType);
     const isIn = transferDirection(family) === DIRECTION.CREDIT;
     const isFilled = [OUTCOME.CHANGED, KEPT].includes(row.outcome) && isIn && isFx(state);
     const isDenied = row.outcome === KEPT ? row.auto === OUTCOME.PENDING && !isFilled : !(row.outcome === OUTCOME.CHANGED && isIn);
-    return { ...row, isFilled, isDenied, isPlainIn: isIn && !isFilled && !isDenied, currencyFits: Boolean(isExpected.get(row.reconId, DIRECTION.CREDIT, row.currency)) };
+    return { ...row, bizIds: [row.bizId], isFilled, isDenied, isPlainIn: isIn && !isFilled && !isDenied, currencyFits: Boolean(isExpected.get(row.reconId, DIRECTION.CREDIT, row.currency)) };
   });
+  // 动过一行的合并账单，同一笔里没有动过的各行也取来，合成一行。
+  const bills = new Set(adjusted.filter((row) => row.grp).map((row) => row.grp));
+  const isUntouched = 'NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.src = o.src AND a.seq = o.seq)';
+  const restOfBills = bills.size ? db.prepare(`SELECT ${columns} FROM open_flows o WHERE o.grp IN (SELECT value FROM json_each(?)) AND ${isUntouched} ORDER BY o.src, o.seq`).all(JSON.stringify([...bills])) : [];
+  const rows = mergeBills([...adjusted, ...restOfBills]);
   const withRule = (row) => ({ ...row, rule: JSON.parse(row.rule) });
   const needs = db.prepare('SELECT id, order_no AS orderNo, amount, rule FROM missing_buyers ORDER BY id').all().map(withRule);
   const receipts = 'SELECT unit, order_no AS orderNo, channel AS channelLabel, pay_channel AS payLabel, currency, amount, rule FROM receipts';
   const receiptsOf = db.prepare(`${receipts} WHERE unit = ? ORDER BY n`);
-  const units = new Map(); // 动过的各组 → { receipts, adjusted: 其中动过的流水 }
+  const units = new Map(); // 动过的各组 → { receipts, changed: 其中动过的流水 }
   for (const row of rows) {
-    if (row.unit && !units.has(row.unit)) units.set(row.unit, { receipts: receiptsOf.all(row.unit).map(withRule), adjusted: [] });
-    if (row.unit) units.get(row.unit).adjusted.push(row);
+    if (row.unit && !units.has(row.unit)) units.set(row.unit, { receipts: receiptsOf.all(row.unit).map(withRule), changed: [] });
+    if (row.unit) units.get(row.unit).changed.push(row);
   }
   const free = rows.filter((row) => row.isFilled && !row.unit);
   // 没有否掉、可能正好还是其中哪一笔的：没动过的，有同一组的其余各行，和还在待确认里、没有算到收款上的（样样相同的一行在待确认里就不算缺，spec §4.4）；
@@ -65,10 +81,12 @@ function settleReceipts(db) {
   const numbers = new Set([...units.values()].flatMap((item) => item.receipts.flatMap(({ rule }) => numbersOfRule(rule))));
   const kept = rows.filter((row) => row.isPlainIn && row.dir === DIRECTION.CREDIT && numbers.has(row.reconId));
   if (numbers.size) {
-    for (const row of db.prepare(`SELECT ${columns} FROM open_flows o WHERE (o.unit > 0 OR o.dir = ?) AND NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.src = o.src AND a.seq = o.seq)
+    const others = [];
+    for (const row of db.prepare(`SELECT ${columns} FROM open_flows o WHERE (o.unit > 0 OR o.dir = ?) AND ${isUntouched}
       AND (o.unit > 0 OR EXISTS (SELECT 1 FROM results r WHERE r.src = o.src AND r.seq = o.seq AND r.outcome = ?)) ORDER BY o.src, o.seq`).iterate(DIRECTION.CREDIT, OUTCOME.PENDING)) {
-      if (numbers.has(row.reconId) && (!row.unit || units.has(row.unit))) kept.push(row);
+      if (numbers.has(row.reconId) && (!row.unit || units.has(row.unit)) && !bills.has(row.grp)) others.push(row);
     }
+    kept.push(...mergeBills(others));
   }
   // 一组不成立了，空出来的那几笔又可能是别的组里哪一行的：反复看，直到没有新的。
   const moved = new Set(); // 换到别的单上的流水
@@ -79,15 +97,16 @@ function settleReceipts(db) {
   for (let again = units.size > 0; again;) {
     again = false;
     const wanters = wantersOf(lacking);
-    for (const [unit, { receipts: own, adjusted }] of units) {
+    for (const [unit, { receipts: own, changed }] of units) {
       const isMoved = (row) => row.isFilled && !own.some(({ rule }) => isPayer(row, rule)) && wanters.some(row);
-      const gone = adjusted.filter((row) => row.isDenied || isMoved(row));
+      const gone = changed.filter((row) => row.isDenied || isMoved(row));
       if (!gone.length) continue;
       again = true;
       units.delete(unit);
-      const note = `原来算作这一笔的流水 ${gone.slice(0, 3).map((row) => row.bizId).join('、')}${gone.length > 3 ? ` 等 ${gone.length} 行` : ''}，人工认定不是`;
+      const goneIds = gone.flatMap((row) => row.bizIds);
+      const note = `原来算作这一笔的流水 ${goneIds.slice(0, 3).join('、')}${goneIds.length > 3 ? ` 等 ${goneIds.length} 行` : ''}，人工认定不是`;
       opened.push(...own.map((receipt) => ({ ...receipt, note })));
-      free.push(...adjusted.filter((row) => row.isFilled));
+      free.push(...changed.filter((row) => row.isFilled));
       for (const row of gone) if (!row.isDenied) moved.add(row);
     }
     stillHere = allotKept(opened, [...free.filter((row) => row.unit), ...kept]);
@@ -116,7 +135,7 @@ function settleReceipts(db) {
   const takenBy = new Map();
   for (const [need, row] of filled) if (moved.has(row)) takenBy.set(row, [...(takenBy.get(row) || []), need]);
   const wanters = wantersOf(lacking);
-  for (const row of moved) for (const { orderNo } of takenBy.get(row) || wanters.all(row)) insertMoved.run(row.bizId, orderNo);
+  for (const row of moved) for (const { orderNo } of takenBy.get(row) || wanters.all(row)) for (const bizId of row.bizIds) insertMoved.run(bizId, orderNo);
 }
 
 // meta.base：{ total, verified, none, … }（verified、none：不在 results 里的行数；其余是运行时就定下来的说明，原样带出）。

@@ -110,12 +110,13 @@ module.exports = { referencePairRows };
 
 // 最终销账行、匹配表状态与统计的对照实现：改成整表 SQL 生成之前的逐行做法，只算不写。
 // db：结果文件（writeoff_rows、adjustments、statement_rows 已写好）。返回 { final: Map(seq → 行), matching: Map(seq → 状态), stats }。
-const { HIT_LABELS, PROCESS_STATUS, CONFIRM_STATUS } = require('../../src/backend/position-recon/definitions');
+const { STATEMENT_HEADERS, HIT_LABELS, PROCESS_STATUS, CONFIRM_STATUS } = require('../../src/backend/position-recon/definitions');
+const { textOf } = require('../../src/backend/position-recon/cells');
 const { applyAdjustments } = require('../../src/backend/position-recon/adjustments');
 const { buildRowView } = require('../../src/backend/position-recon/pairing');
 
 function referenceResultTables(db, { confirmed }) {
-  const rows = db.prepare('SELECT seq, channel, order_no AS orderNo, participated, hit, pair_no AS pairNo, partner_seq AS partnerSeq, '
+  const rows = db.prepare('SELECT seq, channel, biz_key AS bizKey, order_no AS orderNo, participated, hit, pair_no AS pairNo, partner_seq AS partnerSeq, '
     + 'writeoff_type AS writeoffType, link_id AS linkId FROM writeoff_rows ORDER BY seq').all();
   const bySeq = new Map(rows.map((row) => [row.seq, row]));
   const outcomes = new Map(rows.filter((row) => row.hit).map((row) => [row.seq, row]));
@@ -150,14 +151,29 @@ function referenceResultTables(db, { confirmed }) {
       orderHits.set(source.orderNo, hits);
     }
   }
+  // 该看的行：这个订单号里业务主键与平盘单 BizId 相同的那几行，没有的看这个订单号的全部行。都处理过了、又没有一行是这次销掉的，才是以前已处理。
+  const orderRows = Map.groupBy(rows.filter((row) => row.orderNo), (row) => row.orderNo);
+  const bizIdIndex = STATEMENT_HEADERS.indexOf('BizId');
+  const handledBefore = (orderNo, bizId) => {
+    const all = orderRows.get(orderNo) || [];
+    const own = all.filter((row) => row.bizKey === bizId);
+    const looked = own.length ? own : all;
+    return looked.length > 0 && looked.every((row) => finalRows.has(row.seq) || !row.participated) && !looked.some((row) => finalRows.has(row.seq));
+  };
   const matching = new Map();
   // 确认状态按整批算：确认后每一行都是已确认，与有没有销账无关。
   const confirmStatus = confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED;
   let matchingRows = 0;
   let matchingHit = 0;
-  for (const row of db.prepare('SELECT seq, channel, order_no AS orderNo FROM statement_rows ORDER BY seq').iterate()) {
+  let matchingProcessed = 0;
+  for (const row of db.prepare('SELECT seq, channel, order_no AS orderNo, cells FROM statement_rows ORDER BY seq').iterate()) {
     const hits = row.orderNo ? orderHits.get(row.orderNo) : null;
     matchingRows += 1;
+    if (row.orderNo && handledBefore(row.orderNo, textOf(JSON.parse(row.cells)[bizIdIndex]))) {
+      matchingProcessed += 1;
+      matching.set(row.seq, { seq: row.seq, channel: row.channel, processStatus: PROCESS_STATUS.PRIOR, hitLabel: '', confirmStatus });
+      continue;
+    }
     if (!hits) {
       matching.set(row.seq, { seq: row.seq, channel: row.channel, processStatus: PROCESS_STATUS.PENDING, hitLabel: '', confirmStatus });
       continue;
@@ -185,7 +201,7 @@ function referenceResultTables(db, { confirmed }) {
   const perChannel = [...channels.values()].map((stats) => ({ ...stats, missed: stats.participated - stats.writtenOff }));
   const sum = (key) => perChannel.reduce((total, stats) => total + stats[key], 0);
   return { final: finalRows, matching, stats: { rows: rows.length, participated: sum('participated'), writtenOff: final.size, precise: sum('precise'), fuzzy: sum('fuzzy'),
-    manual: sum('manual'), missed: sum('participated') - final.size, adjustments: adjustments.length, matchingRows, matchingHit,
+    manual: sum('manual'), missed: sum('participated') - final.size, adjustments: adjustments.length, matchingRows, matchingHit, matchingProcessed,
     sharedLinkIds: [...linkCounts.values()].filter((count) => count > 2).length, unbalancedLinkIds, perChannel } };
 }
 module.exports.referenceResultTables = referenceResultTables;

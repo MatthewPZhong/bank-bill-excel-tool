@@ -148,14 +148,14 @@ test('可替换范围固定为 19 个有导入契约的模板（含清结算银�
 });
 
 // v3.2.32：平盘重做用的 10 个模板按主面板三个入口分组，后端重做前「未启用」、不可替换；旧的平盘专用模板删除。
-// v3.2.34：平盘订单销账处理启用其中 3 个并新增 2 个；v3.2.37：平盘资金性质校验再启用 5 个（见下方 POSITION_RECON_TEMPLATES），其余 2 个仍未启用。
+// v3.2.34：平盘订单销账处理启用其中 3 个并新增 2 个；v3.2.37：平盘资金性质校验再启用 5 个；v3.2.38：平盘对账数据匹配再启用 1 个
+//   （见下方 POSITION_RECON_TEMPLATES），剩下 1 个仍未启用。
 //   每个文件只有一张工作表，工作表名与文件名相同（用户 2026-12-17 要求，附件原来的名称如「1481185756244019202」「Sheet1」已改掉）。
 const POSITION_REDO_TEMPLATES = Object.freeze([
-  ['position-order-repair', '平盘订单修复表', 'output', '导出文件', 15],
   ['position-fx-channel-config', '换汇渠道配置', 'config', '配置/数据管理', 12]
 ]);
 
-// 已启用的 10 个：导入按程序内置表头校验（结构参考）、销账表由程序生成，都不可替换。
+// 已启用的 11 个：导入按程序内置表头校验（结构参考）、销账表与订单修复表由程序生成，都不可替换。
 const POSITION_RECON_TEMPLATES = Object.freeze([
   ['position-gateway-inbound', '网关原始入账订单', 'input', 'sample', '导入文件 · 平盘资金性质校验 · 导入结构参考', '仅作导入结构参考，替换不会生效', 41],
   ['position-gateway-outbound', '网关原始出账订单', 'input', 'sample', '导入文件 · 平盘资金性质校验 · 导入结构参考', '仅作导入结构参考，替换不会生效', 37],
@@ -165,11 +165,12 @@ const POSITION_RECON_TEMPLATES = Object.freeze([
   ['position-bill-repair', '账单修复表', 'input', 'sample', '导入文件 · 平盘订单销账处理、平盘资金性质校验 · 导入结构参考', '仅作导入结构参考，替换不会生效', 27],
   ['position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', '导入文件 · 平盘订单销账处理 · 导入结构参考', '仅作导入结构参考，替换不会生效', 24],
   ['position-order-writeoff', '平盘订单销账表', 'output', 'generated', '导出文件 · 平盘订单销账处理 · 销账表列结构', '输出由程序生成，替换不会生效', 24],
+  ['position-order-repair', '平盘订单修复表', 'output', 'generated', '导出文件 · 平盘对账数据匹配 · 修复表列结构', '输出由程序生成，替换不会生效', 15],
   ['position-fx-channel-mapping', '换汇渠道映射配置', 'config', 'sample', '配置/数据管理 · 平盘资金性质校验 · 导入结构参考', '仅作导入结构参考，替换不会生效', 14],
   ['position-channel-assignment', '平盘渠道分工表', 'config', 'sample', '配置/数据管理 · 渠道分工 · 导入结构参考', '仅作导入结构参考，替换不会生效', 7]
 ]);
 
-test('平盘模板：2 个未启用、10 个已启用，都不可替换，表头取自随包文件；旧平盘专用模板不在清单中', async () => {
+test('平盘模板：1 个未启用、11 个已启用，都不可替换，表头取自随包文件；旧平盘专用模板不在清单中', async () => {
   // 平盘的使用方另有三个共用模板：清结算银行账户表（与账户管理共用）、银行对账单（导入识别结构）与 FundType 枚举值。
   const position = TEMPLATE_RESOURCES.filter((item) => item.bindings.some((binding) => binding.moduleId === 'position-reconciliation-process'));
   assert.deepEqual(position.map((item) => item.id).sort(),
