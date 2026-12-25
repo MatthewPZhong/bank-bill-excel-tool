@@ -8,8 +8,8 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const D = require('../../../src/backend/position-recon/fund-nature/definitions');
 const { STAGES } = require('../../../src/main-process/position-recon/service');
-const { UBS, fxTransfer, bankRow, repairRow, mappingRow, inboundRow } = require('../../helpers/position-fund-nature');
-const { writeAdjustments, readSheets, valuesOf } = require('../../helpers/position-fund-files');
+const { UBS, fxTransfer, bankRow, transferRow, repairRow, mappingRow, inboundRow } = require('../../helpers/position-fund-nature');
+const { writeTable, writeAdjustments, readSheets, valuesOf } = require('../../helpers/position-fund-files');
 const { ASSIGNMENT_ROWS, account, mappingRows, setupFeatures, prepareFund, prepareWriteoff } = require('../../helpers/position-fund-service');
 
 const T1 = fxTransfer();
@@ -46,7 +46,7 @@ test('从头到尾：缺表 → 缺订单表 → 缺买入方流水 → 补导�
   assert.equal(fund.getState().accounts.neededRows, 0);
 
   const missing = await fund.run();
-  assert.deepEqual([missing.status, missing.missing], ['missing-buyers', { count: 1, groups: [{ channel: 'UBS-LU', situation: '有这个渠道，但没有这一笔', currency: 'HKD', count: 1, amount: '7800', present: false }] }]);
+  assert.deepEqual([missing.status, missing.missing], ['missing-buyers', { count: 1, groups: [{ channel: 'UBS-LU', situation: '有这个渠道，但没有这一笔', currency: 'HKD', count: 1, amount: '7800', mismatch: false, skipped: false }] }]);
   assert.deepEqual([fund.getState().stage, list('fund', 'runs'), list('fund', 'staging')], [STAGES.READY, [], []]);
   ok(await load(fund, 'buyer', [bankRow({ biz: 'U1', type: 'FundTransfer-in', credit: 1, currency: 'HKD', recon: 'ZZ', ...UBS })], { name: '买入方1.xlsx' }));
   assert.equal((await fund.run()).status, 'missing-buyers');
@@ -146,12 +146,119 @@ test('换过账户表：未确认的结果不能再调整、确认、导出，�
   useAccounts([account('100200300', 'USD'), account('555666777', 'USD', '客资')]);
   const state = fund.getState();
   assert.deepEqual([state.stage, state.run, state.staleRun], [STAGES.READY, null, true]);
-  assert.match((await fund.confirm({ revision: ran.run.revision })).message, /运行之后输入或设置变过（例如账户管理里换了账户表）/);
+  assert.match((await fund.confirm({ revision: ran.run.revision })).message, /运行之后输入或设置变过（例如账户管理里换了账户表，/);
   assert.match((await fund.importAdjustments({ filePath: await writeAdjustments(file('a.xlsx'), []) })).message, /请重新运行/);
   assert.equal((await fund.exportFile({ targetPath: file('p.xlsx'), mode: 'pending' })).status, 'error');
-  assert.match(fund.resolveExport().message, /运行之后输入或设置变过（例如账户管理里换了账户表）/, '点导出时说的是结果不能用了，不是“还没有结果”');
+  assert.match(fund.resolveExport().message, /运行之后输入或设置变过（例如账户管理里换了账户表，/, '点导出时说的是结果不能用了，不是“还没有结果”');
   assert.deepEqual(ok(await fund.run()).run.stats.counts, { verified: 1, changed: 0, initiator: 0, pending: 0, missed: 0, none: 0, kept: 0 });
   assert.deepEqual([fund.getState().staleRun, ok(await fund.confirm({ revision: fund.getState().run.revision })).message], [false, '已确认，批次 2026-12v1：改动 0 行']);
+  // 确认之后又换了：点导出时说批次在哪里导、要按现在的输入核对怎么办。
+  assert.equal(fund.resolveExport().mode, 'result');
+  useAccounts([account('100200300', 'USD')]);
+  assert.match(fund.resolveExport().message, /^批次 2026-12v1 确认之后输入或设置变过。要导出这个批次，请到【配置\/数据管理】的「校验结果」；要按现在的输入核对，请重新点击【开始运行】$/);
+});
+
+test('确认期间换了账户表：不生成批次，也不留文件；重新运行后可以确认', async (t) => {
+  const context = setupFeatures(t);
+  const { ok, make, useAccounts, list } = context;
+  const { fund } = make();
+  useAccounts([account('100200300', 'USD')]);
+  await prepareFund(context, fund, { bank: [OUT, IN], ...T1 });
+  const { revision } = ok(await fund.run()).run;
+  const confirming = fund.confirm({ revision });
+  assert.equal(fund.getState().busy, 'confirm');
+  useAccounts([account('100200300', 'EUR')]);
+  const outcome = await confirming;
+  assert.deepEqual([outcome.status, /请重新运行$/.test(outcome.message), list('fund', 'batches'), list('fund', 'staging'), fund.listData().batches], ['error', true, [], [], []]);
+  ok(await fund.run());
+  assert.equal(ok(await fund.confirm({ revision: fund.getState().run.revision })).batch.batchNo, '2026-12v1');
+});
+
+test('共用两张表存下的原始文件已经丢失：照常确认，写明哪个文件没有存进批次', async (t) => {
+  const context = setupFeatures(t);
+  const { ok, make, root, logs } = context;
+  const { fund } = make();
+  await prepareFund(context, fund, { bank: [OUT, IN], ...T1 });
+  ok(await fund.run());
+  const repair = fund.listOriginals().files.find((item) => item.kind === 'repair');
+  fs.rmSync(path.join(root('writeoff'), 'originals', `${repair.sha256}.xlsx`));
+  const confirmed = ok(await fund.confirm({ revision: fund.getState().run.revision }));
+  assert.equal(confirmed.warning, `「账单修复表」的原始文件「${repair.fileName}」已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出它`);
+  assert.deepEqual(logs.filter((entry) => /结果已确认/.test(entry.message)).map((entry) => [entry.level, entry.details.includes('lostOriginals=1')]), [['warning', true]]);
+  const ofBatch = fund.listOriginals().files.filter((item) => item.batches.length).map((item) => [item.kind, item.stored]);
+  assert.deepEqual([ofBatch.find(([kind]) => kind === 'repair'), ofBatch.find(([kind]) => kind === 'assignment')], [['repair', false], ['assignment', true]]);
+});
+
+test('数据文件在应用开着时丢了：说明是哪一份、怎么办，不在原处留下空文件；照着做以后可以接着用', async (t) => {
+  const context = setupFeatures(t);
+  const { ok, load, list, root, make, db } = context;
+  const { fund, writeoff } = make();
+  const fileOf = (feature, kind) => path.join(root(feature), db.prepare(`SELECT file_rel_path AS rel FROM ${feature === 'fund' ? 'position_fund' : 'position_recon'}_inputs WHERE kind = ?`).get(kind).rel);
+  await prepareFund(context, fund, { bank: [OUT, IN], ...T1 });
+  ok(await fund.run());
+  const batch = ok(await fund.confirm({ revision: fund.getState().run.revision })).batch;
+  fs.rmSync(path.join(root('fund'), 'batches', list('fund', 'batches')[0]));
+  assert.equal((await fund.run()).message, '批次 2026-12v1 的数据文件已丢失，不能核对流水在这个批次里归了哪张调拨单。请到【配置/数据管理】的「校验结果」里删除这个批次，再重新运行');
+  assert.equal(fund.listRows({ source: 'batch', batchId: batch.id, section: 'result' }).message, '数据文件已丢失，请重新导入或重新运行');
+  assert.deepEqual([list('fund', 'batches'), list('fund', 'runs')], [[], []], '不留下空文件');
+  ok(await fund.deleteData({ target: 'batch', batchId: batch.id }));
+  ok(await fund.run());
+  // 输入表丢了：说明是哪一张。两个功能都一样。
+  fs.rmSync(fileOf('fund', 'transfer'));
+  assert.equal((await fund.run()).message, '「网关原始调拨订单」的数据文件已丢失，请重新导入');
+  await prepareWriteoff(context, writeoff);
+  fs.rmSync(fileOf('writeoff', 'statement'));
+  assert.equal((await writeoff.run()).message, '「平盘交易对账单」的数据文件已丢失，请重新导入');
+  assert.deepEqual([fs.existsSync(fileOf('fund', 'transfer')), fs.existsSync(fileOf('writeoff', 'statement'))], [false, false]);
+  ok(await load(fund, 'transfer', T1.transfer));
+  ok(await load(fund, 'buyer', [bankRow({ biz: 'U-1', type: 'FundTransfer-in', credit: 1, currency: 'HKD', recon: 'ZZ', ...UBS })]));
+  ok(await fund.run());
+  // 看结果、导出、确认时也一样说明。
+  fs.rmSync(fileOf('fund', 'buyer'));
+  const lostBuyer = '「买入方银行对账单」的数据文件已丢失，请重新导入';
+  assert.deepEqual([fund.listRows({ source: 'run', section: 'result' }).message, (await fund.confirm({ revision: fund.getState().run.revision, force: true })).message], [lostBuyer, lostBuyer]);
+  assert.equal(fs.existsSync(fileOf('fund', 'buyer')), false);
+  // 只剩一个空文件的，重启时同样算丢失，空文件一并删掉。
+  const bank = fileOf('fund', 'bank');
+  fs.writeFileSync(bank, '');
+  const { fund: again } = make();
+  assert.deepEqual([inputOf(again, 'bank').imported, fs.existsSync(bank), again.getState().stage], [false, false, STAGES.MISSING]);
+});
+
+test('补导过的买入方原始文件丢了：仍列出来并标明没有存；再补导之后每个文件各是一行', async (t) => {
+  const context = setupFeatures(t);
+  const { ok, load, root, file, make } = context;
+  const { fund } = make();
+  const other = (biz) => bankRow({ biz, type: 'FundTransfer-in', credit: 1, currency: 'HKD', recon: 'ZZ', ...UBS });
+  await prepareFund(context, fund, { bank: [OUT], ...T1 });
+  for (const name of ['A', 'B']) ok(await load(fund, 'buyer', [other(`U-${name}`)], { name: `${name}.xlsx` }));
+  fs.rmSync(path.join(root('fund'), 'originals', `${sha(file('A.xlsx'))}.xlsx`));
+  const { fund: again } = make();
+  const buyers = () => again.listOriginals().files.filter((item) => item.kind === 'buyer').map((item) => [item.fileName, item.stored, item.current, item.batches]).sort();
+  assert.deepEqual(buyers(), [['A.xlsx', false, true, []], ['B.xlsx', true, true, []]]);
+  ok(await again.run({ skipMissingBuyers: true }));
+  ok(await again.confirm({ revision: again.getState().run.revision, force: true }));
+  ok(await load(again, 'buyer', [other('U-C')], { name: 'C.xlsx' }));
+  assert.deepEqual(buyers(), [['A.xlsx', false, true, ['2026-12v1']], ['B.xlsx', true, true, ['2026-12v1']], ['C.xlsx', true, true, []]]);
+});
+
+test('导入做完时窗口已经关掉：结果只在发起它的那个功能的界面里补上；共用的表按从哪边导入的算', async (t) => {
+  const context = setupFeatures(t);
+  const { ok, file, make } = context;
+  const { fund, writeoff } = make();
+  await prepareFund(context, fund, { bank: [OUT, IN], ...T1 });
+  const closed = () => false;
+  const missed = () => [fund, writeoff].map((service) => { const item = service.getState().missedImport; if (!item) return null; const { id, ...rest } = item; return [typeof id, rest]; });
+  const bank = await writeTable(file('窗口.xlsx'), 'bank', [OUT, IN]);
+  ok(await fund.run());
+  const own = ok(await fund.importFile({ kind: 'bank', filePath: bank, isDelivered: closed }));
+  assert.match(own.message, /；原运行结果已作废/);
+  assert.deepEqual(missed(), [['string', own], null]);
+  const repair = await writeTable(file('窗口修复.xlsx'), 'repair', T1.repair);
+  const viaFund = ok(await fund.importFile({ kind: 'repair', filePath: repair, isDelivered: closed }));
+  assert.deepEqual(missed(), [['string', viaFund], null]);
+  const viaWriteoff = ok(await writeoff.importFile({ kind: 'repair', filePath: repair, isDelivered: closed }));
+  assert.deepEqual(missed(), [null, ['string', viaWriteoff]]);
 });
 
 test('批次各留一份共用表的原始文件：换表、删批次都互不影响；换掉银行对账单时补导的买入方一并清空', async (t) => {
@@ -208,8 +315,18 @@ test('一条流水在以前的批次里归了另一张调拨单：这张单两�
   const again = ok(await fund.run());
   assert.deepEqual([again.run.stats.counts.pending, again.run.stats.outside.pending, again.run.stats.reasons], [1, 1, [{ label: '在以前的批次里归了另一张调拨单', count: 2 }]]);
   assert.match(fund.listRows({ source: 'run', section: 'unresolved' }).rows[0][1], /2026-12v1/);
+  // 删掉核对过归属的批次：现有的待确认结果还是按它判的，不能再用，重新运行后可以。
   ok(await fund.deleteData({ target: 'batch', batchId: fund.getState().latestBatch.id }));
+  const state = fund.getState();
+  assert.deepEqual([state.stage, state.run, state.staleRun], [STAGES.READY, null, true]);
+  assert.match((await fund.confirm({ revision: again.run.revision, force: true })).message, /或删除了核对过归属的批次），之前的结果不能再用，请重新运行$/);
   assert.equal(ok(await fund.run()).run.stats.counts.verified, 1);
+  ok(await fund.confirm({ revision: fund.getState().run.revision }));
+  // 与这次的流水无关的批次，删了不影响。
+  ok(await load(fund, 'bank', [bankRow({ biz: 'Z', type: 'FX-buy', credit: 1 })]));
+  ok(await fund.run());
+  ok(await fund.deleteData({ target: 'batch', batchId: fund.getState().latestBatch.id }));
+  assert.deepEqual([fund.getState().stage, fund.getState().staleRun], [STAGES.PENDING, false]);
 });
 
 test('买入方对账单有更正：一次说全哪几行、要怎么换；照着删除后重新补导就能对上；原来导入的几个文件一直各列一行', async (t) => {
@@ -222,7 +339,7 @@ test('买入方对账单有更正：一次说全哪几行、要怎么换；照�
   ok(await load(fund, 'buyer', [wrong, other('U1')], { name: 'A.xlsx' }));
   ok(await load(fund, 'buyer', [other('U2')], { name: 'B.xlsx' }));
   const near = await fund.run();
-  assert.deepEqual([near.status, near.missing.groups.map((group) => [group.situation, group.present])], ['missing-buyers', [['有这一笔，但金额、币种或方向不符', true]]]);
+  assert.deepEqual([near.status, near.missing.groups.map((group) => [group.situation, group.mismatch])], ['missing-buyers', [['有单号相同的，但金额、币种或方向不符', true]]]);
   const clash = await load(fund, 'buyer', [IN, other('U1')], { name: '更正.xlsx' });
   assert.deepEqual([clash.status, clash.errorCount, clash.errors[0].message], ['rejected', 1, 'BizId「IN」与之前导入的同一笔流水内容不同（Credit Amount）']);
   assert.equal(clash.message, '「买入方银行对账单」有 1 处不合格，未导入；补导只能增加流水，不能改之前导入过的。要换成更正过的对账单，请先在【配置/数据管理】的「导入文件」里删除「买入方银行对账单」，再重新补导');
@@ -255,6 +372,18 @@ test('按需的表分别给出要核对的行数与各 FundType 的行数；设�
   const ran = ok(await fund.run());
   assert.match(ran.message, /；按设置没有校验 3 行（outbound 2、Ach Return 1）/);
   assert.deepEqual(ran.run.stats.skipped, [{ name: 'outbound', rows: 2 }, { name: 'Ach Return', rows: 1 }]);
+  // 单号对得上、但按设置不校验的收款：说的是设置，不是没有导入。
+  ok(await load(fund, 'transfer', [transferRow({ no: 'S1', recv: 'SCB-GB' })]));
+  ok(await load(fund, 'repair', [repairRow({ no: 'S1', side: 'out', ref: 'RO' }), repairRow({ no: 'S1', side: 'in', ref: 'RI' })]));
+  ok(await load(fund, 'bank', [OUT, flow('S', 'outbound', { debit: null, credit: 7800, currency: 'HKD', recon: 'RI', channel: 'SCB', region: 'GB' })]));
+  assert.deepEqual((await fund.run()).missing.groups, [{ channel: 'SCB-GB', situation: '有单号相同的，但 FundType 设为不校验', currency: 'HKD', count: 1, amount: '7800', mismatch: false, skipped: true }]);
+  ok(await load(fund, 'bank', [flow('B1', 'outbound'), flow('B2', 'outbound'), flow('B3', 'Ach Return')]));
+  // 有几种列几种，不省略。
+  const many = ['Inbound', 'Wire Return', 'outbound', 'Ach Return', 'Test', 'Others', 'Revenue Clear', 'Reversal&FX'];
+  ok(await load(fund, 'bank', many.map((type, index) => flow(`N${index}`, type))));
+  ok(await fund.saveConfig({ config: { skipCheck: { enabled: true, types: many }, customRules: [] } }));
+  assert.match(ok(await fund.run()).message, new RegExp(`；按设置没有校验 8 行（${many.map((type) => `${type} 1`).join('、')}）`));
+  ok(await load(fund, 'bank', [flow('B1', 'outbound'), flow('B2', 'outbound'), flow('B3', 'Ach Return')]));
   // 勾选取消后又都要核对；所选的保留着。
   ok(await fund.saveConfig({ config: { skipCheck: { enabled: false, types: ['outbound', 'Ach Return'] }, customRules: [] } }));
   assert.deepEqual(need('outbound'), [3, ['Ach Return 1', 'outbound 2'], 0]);
@@ -271,13 +400,14 @@ test('跳过缺的买入方流水：没有待确认的行时，未处理清单�
   const page = (source) => fund.listRows({ ...source, section: 'unresolved' });
   assert.deepEqual([page({ source: 'run' }).total, page({ source: 'run' }).note], [1, '另有 2 笔调拨缺买入方流水，列在「未处理清单」导出文件的「缺买入方流水」页']);
   assert.equal(fund.listRows({ source: 'run', section: 'result' }).note, '');
+  assert.equal(ok(await fund.exportFile({ targetPath: file('待确认.xlsx'), mode: 'pending' })).message, `已导出 3 行、缺买入方流水 2 笔：${file('待确认.xlsx')}`);
   ok(await fund.importAdjustments({ filePath: await writeAdjustments(file('调整.xlsx'), [{ biz: 'NEAR', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }]) }));
   const confirmed = ok(await fund.confirm({ revision: fund.getState().run.revision }));
   assert.equal(confirmed.message, '已确认，批次 2026-12v1：改动 3 行；1 笔调拨缺买入方流水，列在「未处理清单」导出文件的「缺买入方流水」页');
   const batch = { source: 'batch', batchId: confirmed.batch.id };
   assert.deepEqual([page(batch).total, page(batch).note], [0, '另有 1 笔调拨缺买入方流水，列在「未处理清单」导出文件的「缺买入方流水」页']);
   const { mode } = fund.resolveExport({ ...batch, section: 'unresolved' });
-  ok(await fund.exportFile({ targetPath: file('未处理.xlsx'), mode, ...batch }));
+  assert.equal(ok(await fund.exportFile({ targetPath: file('未处理.xlsx'), mode, ...batch })).message, `已导出 0 行、缺买入方流水 1 笔：${file('未处理.xlsx')}`);
   const sheets = await readSheets(file('未处理.xlsx'));
   assert.deepEqual([sheets.未处理清单.length, valuesOf(sheets.缺买入方流水).slice(1).map((row) => row[2])], [1, ['T1']]);
 });

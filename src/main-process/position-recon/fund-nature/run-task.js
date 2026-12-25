@@ -10,25 +10,24 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { B, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
-const { SOURCE, FAMILY_BY_KEY, typeKey, classifyType, isTransfer } = require('../../../backend/position-recon/fund-nature/fund-types');
+const { SOURCE, typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { OWNER, OWNER_LABELS, channelLabel, buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
-const { REASON, repairColumns, buildOrder, numbersOf, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
+const { repairColumns, buildOrder, numbersOf, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
 const { judgeOrder, combineOrders } = require('../../../backend/position-recon/fund-nature/orders');
 const { buildAccountIndex, judgeAccounts } = require('../../../backend/position-recon/fund-nature/accounts');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
-const { isFx, decideFlow, decideOwed } = require('../../../backend/position-recon/fund-nature/decide');
+const { isFx, decideFlow } = require('../../../backend/position-recon/fund-nature/decide');
 const { currencyKey } = require('../../../backend/position-recon/fund-nature/values');
 const { FORMAT, DDL } = require('../../../backend/position-recon/fund-nature/files');
 const { summarizeMissing, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { locateSeq, attach, attachScratch, createFile, writeMeta, assertMeta, fsyncFile } = require('../../../backend/position-recon/files');
+const { locateSeq, lostInput, attach, attachScratch, createFile, writeMeta, assertMeta, fsyncFile } = require('../../../backend/position-recon/files');
 
 const ORDER_KINDS = Object.freeze([INPUT_KINDS.INBOUND, INPUT_KINDS.OUTBOUND, INPUT_KINDS.PAYOUT]);
 // 一个单号被（订单数 × 流水数）这么多对共用，或者单是一边就有这么多行时，多半是“-”之类的占位值：逐对核对没有意义，也跑不完、放不进内存。
 const MAX_SHARED_PAIRS = 5000000;
 const MAX_SHARED_ROWS = 20000;
 const SAMPLE_LIMIT = 20;
-const TRANSFER_IN = FAMILY_BY_KEY.get('transfer-in');
 
 const SCRATCH_DDL = `CREATE TABLE scratch.repairs (order_no TEXT NOT NULL, seq INTEGER NOT NULL, dir INTEGER NOT NULL, reference TEXT NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY (order_no, seq)) WITHOUT ROWID;
@@ -157,7 +156,7 @@ function groupOrders(db, count) {
 function collectPriorClaims(db, batches) {
   db.exec('COMMIT'); // 挂接、解除挂接都不能在事务里做
   for (const { batchPath, batchNo } of batches) {
-    attach(db, 'prior', batchPath);
+    attach(db, 'prior', batchPath, `批次 ${batchNo} 的数据文件已丢失，不能核对流水在这个批次里归了哪张调拨单。请到【配置/数据管理】的「校验结果」里删除这个批次，再重新运行`);
     assertMeta(db, { kind: 'batch', batchNo }, 'prior', FORMAT);
     db.prepare(`INSERT OR IGNORE INTO scratch.prior_claims (biz_id, order_no, batch_no) SELECT c.biz_id, c.order_no, ? FROM scratch.flows f
       CROSS JOIN prior.claims c WHERE c.biz_id = f.biz_id AND NOT EXISTS (SELECT 1 FROM scratch.prior_claims p WHERE p.biz_id = f.biz_id AND p.batch_no <> ?)`).run(batchNo, batchNo);
@@ -166,46 +165,50 @@ function collectPriorClaims(db, batches) {
   db.exec('BEGIN');
 }
 
-// 逐批找流水。我的渠道里的结论先存着，按行号扫描时再用；范围外由我回填的在这里就定下来。
+// 逐批找流水。我的渠道里的结论先存着，按行号扫描时再用；范围外由我处理的在这里就定下来。
 function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const membersOf = db.prepare('SELECT o.data FROM scratch.members m JOIN scratch.orders o ON o.id = m.id WHERE m.batch = ? ORDER BY m.id');
   const priorOf = db.prepare('SELECT order_no AS orderNo, batch_no AS batchNo FROM scratch.prior_claims WHERE biz_id = ? ORDER BY order_no');
   const absentRows = db.prepare('SELECT order_no AS orderNo FROM scratch.absent WHERE reference = ? AND dir = ? ORDER BY order_no');
   const insertVerdict = db.prepare('INSERT INTO scratch.verdicts (seq, data) VALUES (?, ?)');
   const insertClaim = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
-  const insertMissing = db.prepare('INSERT INTO missing_buyers (order_no, status, channel, pay_channel, currency, amount, refs, main_ids, note, candidates) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, amt, amt_fee, counted) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, order_no) VALUES (?, ?)');
+  const insertMissing = db.prepare('INSERT INTO missing_buyers (order_no, status, channel, pay_channel, currency, amount, refs, main_ids, rule, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const present = new Set(dictionaries.flatMap(({ channels }) => [...channels.values()].map((channel) => channel.key)));
   for (const [batch, rows] of groupRows(db.prepare('SELECT n.batch, f.* FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id ORDER BY n.batch, f.src, f.seq').iterate(), (row) => row.batch)) {
     checkCancel();
     const flows = rows.map((row) => {
       const { channels, types } = dictionaries[row.src];
       const channel = channels.get(row.ch);
+      const type = types.get(row.ft);
+      const own = row.src === 0 && channel.inScope;
       return { src: row.src, seq: row.seq, bizId: row.biz_id, reconId: row.recon_id, direction: row.dir, currency: currencyKey(row.cur), currencyText: row.cur, amount: row.amt,
-        amountWithFee: row.amt_fee, channelKey: channel.key, channelLabel: channel.label, isTransfer: isTransfer(types.get(row.ft).type.family), prior: priorOf.all(row.biz_id), type: types.get(row.ft), fxChannel: row.fx, channel };
+        amountWithFee: row.amt_fee, channelKey: channel.key, channelLabel: channel.label, typeDirection: transferDirection(type.type.family), skip: own && type.skip, prior: priorOf.all(row.biz_id),
+        own, type, fxChannel: row.fx, channel };
     });
-    const { verdicts, claims, missing } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
+    const { verdicts, claims, missing, counted, ordersOf } = matchTransfers({ orders: membersOf.all(batch).map((row) => JSON.parse(row.data)), flows, resolveOwner: index.resolve,
       channelPresent: (key) => present.has(key), absentOf: (reference, direction) => absentRows.all(reference, direction).map((row) => row.orderNo) });
-    // 只登记这次由我处理的流水：我的渠道里的（不校验的不看调拨单，除外），与由我作为发起方回填的。别人的流水这次没有列出来，
-    // 登记了会盖掉以前批次里的归属，或让那边以后无故待确认（spec I16）。
+    // 只处理、只登记由我处理的流水：我的渠道里的，与由我作为发起方回填的（不在我的渠道里也列出来，好在待确认表里直接处理，spec I21）。别人的流水这次
+    // 没有列出来，登记了会盖掉以前批次里的归属，或让那边以后无故待确认（spec I16）。
     const handled = new Set();
-    for (const [flow, verdict] of verdicts) {
-      const { matched, mineOrder, owed, kind, reason, fxChannel, basis } = verdict;
-      const { name, type, skip } = flow.type;
-      if (flow.src === 0 && flow.channel.inScope) {
+    const openNumbers = new Set();
+    for (const flow of flows) {
+      const verdict = verdicts.get(flow);
+      if (!flow.own && !(verdict && verdict.mine)) continue;
+      if (flow.own && verdict) {
+        const { matched, owed, kind, reason, fxChannel, basis } = verdict;
         insertVerdict.run(flow.seq, JSON.stringify({ matched, owed, kind, reason, fxChannel, basis }));
-        if (!skip) handled.add(flow);
-      } else if (matched && mineOrder) {
-        handled.add(flow);
-        insertResult(flow, 1, decideFlow({ flow: { type, fundType: name, direction: flow.direction, fxChannel: flow.fxChannel, skip: false }, owner: flow.channel, transfer: verdict, outside: true }));
-      } else if (owed && (type.family === TRANSFER_IN || reason === REASON.MULTIPLE)) {
-        // 由我作为发起方回填的收款没对上：不在我的渠道里也列出来，好在待确认表里直接处理（spec I21）。
-        insertResult(flow, 1, decideOwed({ type, fundType: name }, verdict));
+      } else if (verdict) {
+        insertResult(flow, 1, decideFlow({ flow: { type: flow.type.type, fundType: flow.type.name, direction: flow.direction, fxChannel: flow.fxChannel, skip: false }, owner: flow.channel, transfer: verdict, outside: true }));
       }
+      if (verdict && verdict.matched) handled.add(flow);
+      else { insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.amount, flow.amountWithFee, counted.has(flow) ? 1 : 0); openNumbers.add(flow.reconId); }
     }
     for (const claim of claims) if (handled.has(claim.flow)) insertClaim.run(claim.flow.bizId, claim.orderNo, claim.direction);
+    for (const no of openNumbers) for (const orderNo of ordersOf(no)) insertNumber.run(no, orderNo);
     for (const item of missing) {
-      insertMissing.run(item.orderNo, item.status, item.channelLabel, item.payLabel, item.currency, item.amount, item.references.join('/'), item.mainIds.join('/'), item.note,
-        item.candidates.every((flows) => flows.length) ? JSON.stringify(item.candidates.map((flows) => flows.map((flow) => [flow.src, flow.seq]))) : '');
+      insertMissing.run(item.orderNo, item.status, item.channelLabel, item.payLabel, item.currency, item.amount, item.references.join('/'), item.mainIds.join('/'), JSON.stringify(item.rule), item.note);
     }
   }
 }
@@ -227,15 +230,16 @@ function matchOrders(db, { kinds, dictionaries, maxSharedPairs, maxSharedRows, c
     let no = null;
     let seq = 0;
     let pairs = 0;
+    let flowCount = 0; // 当前这个单号有几行流水
     let orderCount = 0; // 当前这一行流水对上几张单
     let used = new Map(); // 订单行号 → { flows, results }
     const close = () => { for (const [oseq, item] of used) if (item.flows > 1) insertShared.run(kind, no, oseq, item.flows, item.results.size > 1 ? 1 : 0); };
     for (const row of rows) {
-      if (row.no !== no) { close(); no = row.no; used = new Map(); pairs = 0; seq = 0; checkCancel(); }
-      if (row.seq !== seq) { seq = row.seq; orderCount = 0; }
+      if (row.no !== no) { close(); no = row.no; used = new Map(); pairs = 0; flowCount = 0; seq = 0; checkCancel(); }
+      if (row.seq !== seq) { seq = row.seq; orderCount = 0; flowCount += 1; }
       pairs += 1;
       orderCount += 1;
-      if (pairs > maxSharedPairs || orderCount > maxSharedRows) {
+      if (pairs > maxSharedPairs || orderCount > maxSharedRows || flowCount > maxSharedRows) {
         const { orders } = db.prepare(`SELECT COUNT(*) AS orders FROM ${kind}.order_rows WHERE no = ?`).get(no);
         const { flows } = db.prepare('SELECT COUNT(*) AS flows FROM scratch.nos WHERE kind = ? AND no = ?').get(kind, no);
         throw sharedNumberError(INPUT_LABELS[kind], no, orders, flows);
@@ -338,14 +342,14 @@ function runFundNature(payload, { checkCancel }) {
   const db = createFile(resultPath);
   let stats;
   try {
-    attach(db, 'bank', bankPath);
+    attach(db, 'bank', bankPath, lostInput(INPUT_LABELS[INPUT_KINDS.BANK]));
     const bankMeta = assertMeta(db, { kind: INPUT_KINDS.BANK }, 'bank', FORMAT);
-    if (buyerPath) { attach(db, 'buyer', buyerPath); assertMeta(db, { kind: INPUT_KINDS.BUYER }, 'buyer', FORMAT); }
-    attach(db, 'transfer', transferPath);
+    if (buyerPath) { attach(db, 'buyer', buyerPath, lostInput(INPUT_LABELS[INPUT_KINDS.BUYER])); assertMeta(db, { kind: INPUT_KINDS.BUYER }, 'buyer', FORMAT); }
+    attach(db, 'transfer', transferPath, lostInput(INPUT_LABELS[INPUT_KINDS.TRANSFER]));
     assertMeta(db, { kind: INPUT_KINDS.TRANSFER }, 'transfer', FORMAT);
-    attach(db, 'repair', repairPath);
+    attach(db, 'repair', repairPath, lostInput(INPUT_LABELS[INPUT_KINDS.REPAIR]));
     assertMeta(db, { kind: INPUT_KINDS.REPAIR }, 'repair');
-    for (const kind of kinds) { attach(db, kind, orderPaths[kind]); assertMeta(db, { kind }, kind, FORMAT); }
+    for (const kind of kinds) { attach(db, kind, orderPaths[kind], lostInput(INPUT_LABELS[kind])); assertMeta(db, { kind }, kind, FORMAT); }
     attachScratch(db, 'scratch', scratchPath);
     const dictionaries = [readDictionaries(db, 'bank', index, compiled), ...(buyerPath ? [readDictionaries(db, 'buyer', index, compiled)] : [])];
     const [{ channels, types }] = dictionaries;
@@ -377,7 +381,9 @@ function runFundNature(payload, { checkCancel }) {
     const channelNotes = writeChannels(db, { index, bankChannels: channels, rowsOf });
     // runId：这一次运行的标识，回导调整、结果确认复制文件时原样带着。bankFiles / buyerFiles：换了输入以后仍能由行号查到出自哪个文件。
     writeMeta(db, { format: FORMAT, kind: 'run', runId: randomUUID(), bankFiles: bankMeta.files || '[]', buyerFiles: JSON.stringify(buyerFiles),
-      base: JSON.stringify({ total, verified, none, transfers, channels: channelNotes, ruleConflicts, skipped: skippedTypes(db, types) }) });
+      // priorBatches：归属核对用到了哪些以前的批次。其中有批次被删掉的，这份结果就不能再用了（service.js currentRun）。
+      base: JSON.stringify({ total, verified, none, transfers, channels: channelNotes, ruleConflicts, skipped: skippedTypes(db, types),
+        priorBatches: db.prepare('SELECT DISTINCT batch_no AS batchNo FROM scratch.prior_claims ORDER BY batch_no').all().map((row) => row.batchNo) }) });
     stats = summarizeResults(db);
     db.exec('COMMIT; CREATE INDEX results_outcome ON results (outcome, src, seq)');
   } finally {

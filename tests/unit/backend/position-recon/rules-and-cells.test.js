@@ -52,6 +52,9 @@ test('Excel 存盘的 17 位小数：默认照文件里的写法按文本写出�
   assert.deepEqual(read('8.1999999999999993'), { v: '8.1999999999999993', f: '@', t: '8.1999999999999993' });
   assert.deepEqual(read('8.1999999999999993', on), { v: 8.2, f: null, t: '8.2' });
   assert.deepEqual(read('1234.5699999999999', on, '#,##0.00'), { v: 1234.57, f: '#,##0.00', t: '1234.57' });
+  // 最短写法本来就有 16 位的（0.1 + 0.7）：程序导出的写法与 Excel 存盘的写法是同一个值。
+  for (const lexical of ['0.7999999999999999', '0.79999999999999993']) assert.deepEqual(read(lexical, on), { v: 0.1 + 0.7, f: null, t: '0.7999999999999999' }, lexical);
+  assert.equal(read('0.7999999999999999').f, '@');
   for (const lexical of ['2026122400000000001', '12345678901234567890', '8.2000000000000001', '12345678901234.567']) {
     const stored = read(lexical, on);
     assert.deepEqual([stored, stored.f, stored.t], [read(lexical), '@', lexical], lexical);

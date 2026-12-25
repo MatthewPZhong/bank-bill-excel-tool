@@ -37,7 +37,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         period: ${JSON.stringify(unset('missing-inputs', 'need-assignment', 'need-period') ? null : '2026-12')},
         // 我发起的调拨缺的买入方流水；补导一次少一组，跳过的留在结果里。
         lacking: [], run: null, batches: [], originals: [], config: { skipCheck: { enabled: false, types: [] }, customRules: [] }, left: 0 };
-      pf.group = (channel, count, present = false) => ({ channel, situation: present ? '有这一笔，但金额、币种或方向不符' : '对账单里没有这个渠道', currency: 'EUR', count, amount: '1,234.56', present });
+      // kind：mismatch 有单号相同但对不上的，skipped 有单号相同但设为不校验的，不给就是对账单里没有。
+      pf.group = (channel, count, kind = '') => ({ channel, situation: { mismatch: '有单号相同的，但金额、币种或方向不符', skipped: '有单号相同的，但 FundType 设为不校验' }[kind] || '对账单里没有这个渠道',
+        currency: 'EUR', count, amount: '1,234.56', mismatch: kind === 'mismatch', skipped: kind === 'skipped' });
       pf.missing = () => ({ count: pf.lacking.reduce((sum, item) => sum + item.count, 0), groups: pf.lacking });
       pf.stats = (extra = {}) => ({ total: 20, counts: counts({ verified: 6, changed: 5, initiator: 2, pending: pf.left ? 3 : 0, missed: 4, none: pf.left ? 0 : 3 }), outside: counts({ changed: 1, pending: pf.left ? 1 : 0 }),
         reasons: pf.left ? [{ label: '调拨单号对得上，但金额、币种或方向不符', count: 3 }, { label: '轧差合并，未自动处理', count: 1 }] : [], missing: pf.missing(),
@@ -276,16 +278,19 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.errors, []);
   });
 
-  await test('平盘资金性质校验 缺买入方流水：对账单里已经有、只是金额不符的，说明再导入没有用；只有这一种时默认按钮是跳过', async () => {
-    await setup({ before: `pf.lacking = [pf.group('DB-US', 2), pf.group('UBS-LU', 1, true)]` });
+  await test('平盘资金性质校验 缺买入方流水：有单号相同却对不上的、设为不校验的，分别说明怎么处理；没有要导入的时默认按钮是跳过', async () => {
+    await setup({ before: `pf.lacking = [pf.group('DB-US', 2), pf.group('UBS-LU', 1, 'mismatch'), pf.group('SCB-GB', 1, 'skipped')]` });
     const result = await run(`
-      const read = () => ({ message: pf.text(pf.top().querySelector('.position-recon-message')), present: pf.text(pf.top().querySelector('[data-role="present"]')), focus: document.activeElement.textContent });
+      const read = () => ({ message: pf.text(pf.top().querySelector('.position-recon-message')), notes: ['mismatch', 'skipped-type'].map((role) => pf.top().querySelector('[data-role="' + role + '"]')).map((node) => (node ? pf.text(node) : null)), focus: document.activeElement.textContent });
       await pf.press('RunBtn'); out.mixed = read();
-      await pf.click('cancel'); pf.lacking = [pf.group('UBS-LU', 1, true)];
-      await pf.press('RunBtn'); out.only = read(); await pf.click('skip'); out.modals = pf.root.children.length;`);
-    assert.deepEqual(result.mixed, { message: '有 3 笔由我发起的调拨，在银行对账单里找不到买入方的入账流水，请导入这些渠道的银行对账单：', focus: '导入',
-      present: '其中 1 笔在对账单里已经有，只是金额、币种或方向不符，再导入也对不上。请【跳过】，运行后在待确认表里核对处理。' });
-    assert.deepEqual(result.only, { message: '有 1 笔由我发起的调拨，买入方的入账流水没有对上：', focus: '跳过', present: '这几笔在对账单里已经有，只是金额、币种或方向不符，再导入也对不上。请【跳过】，运行后在待确认表里核对处理。' });
+      await pf.click('cancel'); pf.lacking = [pf.group('UBS-LU', 1, 'mismatch')];
+      await pf.press('RunBtn'); out.only = read(); await pf.click('cancel'); pf.lacking = [pf.group('SCB-GB', 2, 'skipped')];
+      await pf.press('RunBtn'); out.skippedOnly = read(); await pf.click('skip'); out.modals = pf.root.children.length;`);
+    const mismatch = '在对账单里有单号相同的流水，只是金额、币种或方向不符。如果是后面还有几行没到，可以补导；不是的话再导入也对不上，请【跳过】，运行后在待确认表里核对处理。';
+    const skipped = '在对账单里有单号相同的流水，但 FundType 按设置不校验，没有拿来核对。要核对请【取消】，到【配置/数据管理】改「平盘资金性质校验」的设置再运行；也可以【跳过】，之后在「调整资金性质」里按 BizId 填写。';
+    assert.deepEqual(result.mixed, { message: '有 4 笔由我发起的调拨，在银行对账单里找不到买入方的入账流水，请导入这些渠道的银行对账单：', focus: '导入', notes: [`其中 1 笔${mismatch}`, `其中 1 笔${skipped}`] });
+    assert.deepEqual(result.only, { message: '有 1 笔由我发起的调拨，买入方的入账流水没有对上：', focus: '跳过', notes: [`这几笔${mismatch}`, null] });
+    assert.deepEqual(result.skippedOnly, { message: '有 2 笔由我发起的调拨，买入方的入账流水没有对上：', focus: '跳过', notes: [null, `这几笔${skipped}`] });
     assert.equal(result.modals, 0);
     assert.deepEqual(result.errors, []);
   });
@@ -309,7 +314,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('平盘资金性质校验 结果确认：分我的渠道与其他渠道列各去向的行数、原因与要核对的渠道；回导调整后重画；还有待确认的再问一次才强行确认', async () => {
     await setup({ stage: 'pending-confirm', before: `pf.left = 4; pf.run = pf.newRun();
       Object.assign(pf.run.stats, { channels: { withoutMapping: ['FX-Z'], withoutRows: ['SCB-SG'], conflicts: [{ label: 'UBS-LU', fxChannels: ['FX-A', 'FX-C'] }], unmapped: 8 }, ruleConflicts: { count: 2, samples: ['BIZ-1', 'BIZ-2'] },
-        skipped: [{ name: 'outbound', rows: 2 }, { name: 'Ach Return', rows: 1 }] })` });
+        skipped: [{ name: 'outbound', rows: 2 }, ...['Ach Return', 'Inbound', 'Wire Return', 'Test', 'Others'].map((name) => ({ name, rows: 1 }))] })` });
+    const kinds = 'outbound 2、Ach Return 1、Inbound 1、Wire Return 1、Test 1、Others 1';
     const result = await run(`
       out.status = pf.status();
       await pf.press('ExportBtn');
@@ -323,8 +329,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pf.discard(); pf.left = 4; pf.run = pf.newRun(); await pf.ui.invalidate();
       await pf.press('ExportBtn'); await pf.click('import-adjustments'); out.adjusted = { ...table(), text: pf.text(), reasons: Boolean(pf.top().querySelector('[data-role="reasons"]')) };
       await pf.click('confirm'); out.confirmed = { modals: pf.root.children.length, payload: pf.last('confirm') };`);
-    assert.match(result.status, /^我的渠道共 20 行流水：已改 5 行，待确认 3 行，由发起方回填 2 行，未命中 4 行，已核对 6 行。另有其他渠道、由我作为发起方回填的流水：已改 1 行，待确认 1 行。按设置没有校验 3 行：outbound 2、Ach Return 1。可点击【导出文件】导出待确认表核对，确认无误后点击【结果确认】。$/);
-    assert.equal(result.dialog.skipped, '按设置没有校验 3 行：outbound 2、Ach Return 1。要校验的话，请到【配置/数据管理】改「平盘资金性质校验」的设置，再重新运行。');
+    assert.match(result.status, /^我的渠道共 20 行流水：已改 5 行，待确认 3 行，由发起方回填 2 行，未命中 4 行，已核对 6 行。另有其他渠道、由我作为发起方回填的流水：已改 1 行，待确认 1 行。按设置没有校验 7 行：.+。可点击【导出文件】导出待确认表核对，确认无误后点击【结果确认】。$/);
+    assert.ok(result.status.includes(`按设置没有校验 7 行：${kinds}。`), '有几种列几种，不写“等 N 个”');
+    assert.equal(result.dialog.skipped, `按设置没有校验 7 行：${kinds}。要校验的话，请到【配置/数据管理】改「平盘资金性质校验」的设置，再重新运行。`);
     assert.deepEqual(result.dialog.head, ['流水', '合计', '已改', '待确认', '由发起方回填', '未命中', '已核对']);
     assert.deepEqual(result.dialog.rows, [['我的渠道', '20', '5', '3', '2', '4', '6'], ['其他渠道（由我回填）', '2', '1', '1', '0', '0', '0']]);
     assert.equal(result.dialog.message, '账期 2026-12，2 个换汇渠道。确认后，已改的 6 行写进导出的结果，待确认的 4 行保持原样、不写进去。');
@@ -344,6 +351,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.match(result.adjusted.text, /已读入调整「待确认表\.xlsx」共 4 行：改值 2 行，保持原值 1 行，由发起方回填 1 行。/);
     assert.equal(result.adjusted.reasons, false);
     assert.deepEqual([result.confirmed.modals, result.confirmed.payload.force], [0, undefined], '没有待确认的不再问');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘资金性质校验 确认成功、但有原始文件没能存进批次：状态框里一并说明，按警告显示', async () => {
+    await setup({ stage: 'pending-confirm' });
+    const warning = '「账单修复表」的原始文件「账单修复表.xlsx」已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出它';
+    const result = await run(`
+      const batch = pf.newBatch(pf.run); pf.results.confirm = [{ status: 'success', batch, warning: '${warning}', message: '已确认，批次 ' + batch.batchNo + '：改动 6 行' }];
+      await pf.press('ExportBtn'); await pf.click('confirm'); out.done = { modals: pf.root.children.length, status: pf.status(), tone: pf.tone() };`);
+    assert.equal(result.done.modals, 0);
+    assert.ok(result.done.status.startsWith(`已确认，批次 2026-12v1：改动 6 行。${warning}。`), result.done.status);
+    assert.equal(result.done.tone, 'warning');
     assert.deepEqual(result.errors, []);
   });
 
@@ -501,7 +520,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.exported, { source: 'batch', batchId: 1, section: 'result', feature: 'fund-nature' });
     assert.deepEqual([result.empty, result.emptyExport, result.transfers], [true, true, 'transfers']);
     assert.deepEqual([result.note, result.noteExport], [['另有 2 笔调拨缺买入方流水，列在「未处理清单」导出文件的「缺买入方流水」页。', false, false], 'unresolved'], '没有未处理的行、但有缺买入方流水的，说明在哪里并能导出');
-    assert.match(result.asked, /2 个换汇渠道，改动 6 行.*校验结果、未处理清单、调拨平盘对账单，以及只有这个批次用到的原始文件会一起删除/);
+    assert.match(result.asked, /2 个换汇渠道，改动 6 行.*校验结果、未处理清单、调拨平盘对账单，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。这个批次记下的流水归属也一并删除：以后运行不再核对流水是不是已经归了它里面的调拨单；现有的待确认结果核对时用到了它的，要重新运行。/);
     assert.deepEqual([result.deleted.target, result.deleted.batchId, result.deleted.feature], ['batch', 1, 'fund-nature']);
     assert.equal(result.none, '还没有校验结果。运行并确认后，数据按账期、批次保存在这里。');
     assert.deepEqual(result.errors, []);
@@ -510,7 +529,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('平盘资金性质校验 运行之后换了账户表：不能再确认，主面板说明要重新运行', async () => {
     await setup({ before: 'pf.staleRun = true' });
     const result = await run(`out.hint = pf.status(); out.disabled = pf.disabled(); await pf.press('RunBtn'); out.ran = pf.status();`);
-    assert.match(result.hint, /对账账期 2026-12。运行之后输入或设置变过（例如换了账户管理里的账户表），之前的结果不能再用，请重新点击【开始运行】。$/);
+    assert.match(result.hint, /对账账期 2026-12。运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新点击【开始运行】。$/);
     assert.deepEqual(result.disabled, [false, false, true, false, true]);
     assert.match(result.ran, /^运行完成。/);
     assert.deepEqual(result.errors, []);
@@ -518,7 +537,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await setup({ stage: 'pending-confirm' });
     const late = await run(`pf.discard(); pf.staleRun = true; await pf.press('ExportBtn'); out.text = pf.text(pf.top().querySelector('.position-recon-message')); await pf.click('confirm');
       out.after = { modals: pf.root.children.length, status: pf.status(), disabled: pf.disabled() };`);
-    assert.equal(late.text, '运行之后输入或设置变过（例如换了账户管理里的账户表），之前的结果不能再用，请重新点击【开始运行】。');
+    assert.equal(late.text, '运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新点击【开始运行】。');
     assert.equal(late.after.modals, 0);
     assert.match(late.after.status, /对账账期 2026-12。运行之后输入或设置变过/);
     assert.deepEqual(late.after.disabled, [false, false, true, false, true]);
@@ -536,7 +555,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   for (const [theme, width] of [['light', 1320], ['dark', 1240], ['light', 900]]) await test(`平盘资金性质校验 排版：导入、缺买入方、结果确认、配置在窗口里放得下，表格不用横向滚动（${theme}，宽 ${width}）`, async () => {
     const long = 'STANDARD CHARTERED BANK-SG';
     await setup({ stage: 'pending-confirm', needed: { outbound: 123456, account: 9 }, layout: { width, height: 800, theme, productionMinimum: width >= 1080 },
-      before: `pf.left = 4; pf.skippedRows = { inbound: 123456 }; pf.lacking = [{ ...pf.group('${long}', 12), amount: '123,456,789.12' }, pf.group('DB-US', 1, true)]; pf.run = pf.newRun();
+      before: `pf.left = 4; pf.skippedRows = { inbound: 123456 }; pf.lacking = [{ ...pf.group('${long}', 12), amount: '123,456,789.12' }, pf.group('DB-US', 1, 'mismatch'), pf.group('SCB-GB', 1, 'skipped')]; pf.run = pf.newRun();
         Object.assign(pf.run.stats, { channels: { withoutMapping: ['FX-Z'], withoutRows: ['${long}'], conflicts: [], unmapped: 8 }, skipped: [{ name: 'Inbound', rows: 123456 }, { name: 'Ach Return', rows: 1 }] })` });
     const check = async (name) => {
       for (const font of ['', '-windows']) {
@@ -577,7 +596,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js("pf.click('cancel').then(() => pf.open('config', 'fund-nature')).then(() => void 0)");
     await tipsCheck.checkLabelTips("pf.top().querySelector('.position-recon-manager-content')", [
       ['不开启换汇资金性质校验', '勾选后，选中的 FundType 不做资金性质校验：普通值不改也不填，换汇值（带 &FX 的，以及 FX-buy、FX-sell）只回填换汇渠道。调拨类（FundTransfer-in、FundTransfer-out）始终校验，不在选项里。\n这个设置一直有效，直到改掉它；每次运行后会列出因此没有校验的行数。'],
-      ['自定义命中规则', '按对账单这一行自己的字段判定。同一组的条件全部满足才命中，满足任意一组即可；命中的几组结论相反时列入待确认。\n只用于调拨单、订单、账户都没对上的流水；与它们的结论相反时以它们为准，并在结果里提示。对上了却判不出是否换汇的，列入待确认，规则的结论作为建议值。']
+      ['自定义命中规则', '按对账单这一行自己的字段判定，日期按 2026-12-01 的写法比。同一组的条件全部满足才命中，满足任意一组即可；命中的几组结论相反时列入待确认。\n只用于调拨单、订单、账户都没对上的流水；与它们的结论相反时以它们为准，并在结果里提示。对上了却判不出是否换汇的，列入待确认，规则的结论作为建议值。']
     ], { evidence: 'position-fund-config-tips' });
   });
 

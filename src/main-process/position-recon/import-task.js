@@ -224,18 +224,20 @@ function createTableWriter({ spec, stagingDir, checkCancel, fileNames, payload }
       const { overflow } = physical;
       if (!overflow.length && !physical.cells.some(hasContent)) return;
       if (row.rowIndex >= SEQ_FILE_STRIDE) throw new Error('工作表的行号超出 Excel 的行数上限');
-      const cells = layout.sourceIndex ? layout.sourceIndex.map((index) => (index >= 0 ? physical.cells[index] : undefined)) : physical.cells;
       rowCount += 1;
       fileRows += 1;
       if (rowCount % 1024 === 0) checkCancel();
       const problems = [];
       if (overflow.length) problems.push(`第 ${overflow.join('、')} 列超出模板列数`);
-      cells.forEach((cell, index) => {
+      // 模板当前版本比内置的多出来的列不存，也一样校验。
+      physical.cells.forEach((cell, index) => {
         if (!cell) return;
-        if (cell.hasFormula) problems.push(`${headers[index]}含公式，请提供原始值`);
-        else if (cell.cellType === 'error') problems.push(`${headers[index]}含 Excel 错误值`);
-        else if (rawText(cell).includes('\u0000')) problems.push(`${headers[index]}含空字符（U+0000）`);
+        const name = layout.headers[index];
+        if (cell.hasFormula) problems.push(`${name}含公式，请提供原始值`);
+        else if (cell.cellType === 'error') problems.push(`${name}含 Excel 错误值`);
+        else if (rawText(cell).includes('\u0000')) problems.push(`${name}含空字符（U+0000）`);
       });
+      const cells = layout.sourceIndex ? layout.sourceIndex.map((index) => (index >= 0 ? physical.cells[index] : undefined)) : physical.cells;
       const stored = cells.map((cell) => encodeCell(cell, encoding));
       const { record, problem } = sink.check(stored);
       if (problem) problems.push(problem);

@@ -2,7 +2,7 @@
 
 // 平盘资金性质校验·一行流水的去向（🔴 资金口径，spec §4.6–§4.8）。证据由调用方给：调拨（transfers.js）、订单（orders.js）、
 // 账户（accounts.js）、自定义规则（config.js）；这里只按先后取用并定出写什么。
-//   先后：不校验 → 对上的调拨单 → 不认识的换汇写法 → FX-buy / FX-sell → 借贷方向 → 调拨单号相同但没对上 → 订单、账户 → 自定义规则 → 都没有
+//   先后：不校验 → 对上的调拨单 → 是调拨单的流水、但没有对上 → 不认识的换汇写法 → FX-buy / FX-sell → 借贷方向 → 订单、账户 → 自定义规则 → 都没有
 const { OUTCOME } = require('./definitions');
 const { SOURCE, STATE, FAMILY_BY_KEY, DIRECTION, isTransfer } = require('./fund-types');
 const { OWNER } = require('./channels');
@@ -52,16 +52,12 @@ const isFx = (state) => state === STATE.FX || state === STATE.UNKNOWN_FX;
 const notJudged = ({ family, state }) => !isFx(state) && (!family || family.source === SOURCE.NONE);
 
 // flow：{ type（classifyType 的结果）, fundType, direction, fxChannel, skip }
-// owner：流水所在渠道的归属（channels.js resolve）；transfer：matchTransfers 给这一行的结论，没有为 undefined
+// owner：流水所在渠道的归属（channels.js resolve）；transfer：matchTransfers 给这一行的结论，不是调拨单的流水为 undefined
 // evidence()：订单或账户的结论 { kind, reason, text }，用到时才算；rules()：命中的自定义规则，没有为 null
 // absent()：账单修复表里用这一行的单号、却不在调拨单里的订单号（只用于说明）
 // outside：不在我的范围内、由我作为发起方回填的流水，只看调拨单。
 // 返回 { outcome, reason, newType, newFx, basis, ruleConflict }；待确认、由发起方回填的 newType / newFx 是建议值，定不下来为空。
-// 没对上、像是由我作为发起方回填的那笔收款：待确认，建议值是付款渠道的换汇渠道，不是这一行自己渠道的（spec I21）。
 const TRANSFER_IN = FAMILY_BY_KEY.get('transfer-in');
-const decideOwed = ({ type, fundType }, { reason, basis, owed }) => ({ outcome: OUTCOME.PENDING, reason, basis: `${basis}。${owed.text}`,
-  newType: type.family === TRANSFER_IN && isFx(type.state) ? fundType : TRANSFER_IN.fx, newFx: owed.fxChannel, ruleConflict: false });
-
 function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [], outside = false }) {
   const { family, state } = flow.type;
   const result = (outcome, reason, basis, newType = '', newFx = '') => ({ outcome, reason, basis, newType, newFx, ruleConflict: false });
@@ -112,10 +108,15 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
     if (transfer.kind === 'plain') return noteRule(toPlain(transfer.basis), CONCLUSION.NO_FX);
     if (transfer.kind === 'fx') return noteRule(toFx(transfer.fxChannel, transfer.basis), CONCLUSION.FX);
     // 发起方是别人：已经填好且一致的算核对过，填了别的值的列出来，其余等发起方填。
-    const settled = toFx(transfer.fxChannel, transfer.basis);
+    const settled = noteRule(toFx(transfer.fxChannel, transfer.basis), CONCLUSION.FX);
     return settled.outcome === OUTCOME.CHANGED ? { ...settled, outcome: OUTCOME.INITIATOR } : settled;
   }
-  if (outside) return result(OUTCOME.NONE, '', '');
+  if (transfer) {
+    const basis = isTransfer(family) ? transfer.basis : `${transfer.basis}。FundType 是「${flow.fundType || '空'}」，不是调拨`;
+    // 像是由我作为发起方回填的收款：建议值是付款渠道的换汇渠道，不是这一行自己渠道的；定不下来就不给（spec I21）。
+    const { text, fxChannel } = transfer.owed || {};
+    return pending(transfer.reason, text ? `${basis}。${text}` : basis, ...(fxChannel ? [family === TRANSFER_IN ? fxType() : TRANSFER_IN.fx, fxChannel] : []));
+  }
 
   if (state === STATE.UNKNOWN_FX) return pending(REASON.UNKNOWN_TYPE, `不认识「${flow.fundType}」`);
   if (family && family.source === SOURCE.SELF) return toOwnFx(`「${flow.fundType}」本身就是换汇，填本渠道`);
@@ -123,7 +124,6 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
   if (judged && family.directions && !family.directions.includes(flow.direction)) {
     return pending(REASON.DIRECTION, `「${flow.fundType}」应${DIRECTION_TEXT[family.directions[0]]} 的流水，这一行按金额${DIRECTION_TEXT[flow.direction]}`);
   }
-  if (isTransfer(family) && transfer) return transfer.owed && family === TRANSFER_IN ? decideOwed(flow, transfer) : pending(transfer.reason, transfer.basis);
 
   let why = '';
   if (isTransfer(family)) {
@@ -139,7 +139,7 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
   }
 
   // 只有订单、账户都没对上的才按自定义规则定（spec D11）。
-  const unknownInitiator = family && family.key === 'transfer-in';
+  const unknownInitiator = family === TRANSFER_IN;
   const rule = rules();
   if (rule) {
     const basis = `${why ? `${why}；` : ''}自定义规则第 ${rule.groups.join('、')} 组`;
@@ -160,4 +160,4 @@ function decideFlow({ flow, owner, transfer, evidence, rules, absent = () => [],
 // 不在 results 里的流水（没有要写的、也不用列出来的）是“不判定”还是“已核对”：回导调整动到它们时，按这个改行数。
 const isUnjudged = (flow, rules) => (flow.skip ? !isFx(flow.type.state) : notJudged(flow.type) && !rules());
 
-module.exports = { REASON, REASON_LABELS, isFx, decideFlow, decideOwed, isUnjudged };
+module.exports = { REASON, REASON_LABELS, isFx, decideFlow, isUnjudged };

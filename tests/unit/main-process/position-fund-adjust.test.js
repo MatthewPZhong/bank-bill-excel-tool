@@ -96,7 +96,7 @@ test('结果确认：批次自带改动行与未处理行的 46 列；没处理�
   const shared = [await writeTable(file('repair-original.xlsx'), 'repair', []), file('gone.xlsx')];
   const sha256 = createHash('sha256').update(fs.readFileSync(shared[0])).digest('hex');
   const batch = await confirmRun(adjusted, { sharedOriginals: [{ sourcePath: shared[0], sha256 }, { sourcePath: shared[0], sha256 }, { sourcePath: shared[1], sha256: 'f'.repeat(64) }] });
-  assert.deepEqual(batch.outcome, { stats: adjusted.outcome.stats, originals: [{ sha256 }] });
+  assert.deepEqual(batch.outcome, { stats: adjusted.outcome.stats, originals: [{ sha256 }], lost: [{ sha256: 'f'.repeat(64) }] });
   assert.ok(fs.existsSync(path.join(batch.stagingDir, 'originals', `${sha256}.xlsx`)));
   const meta = Object.fromEntries(batch.query('SELECT key, value FROM meta').map((row) => [row.key, row.value]));
   assert.deepEqual([meta.kind, meta.format, meta.batchNo, meta.period, meta.version], ['batch', 'fund-1', '2026-12v1', '2026-12', '1']);
@@ -109,8 +109,8 @@ test('结果确认：批次自带改动行与未处理行的 46 列；没处理�
   assert.equal(JSON.parse(saved[0].cells)[D.BANK_HEADERS.indexOf('Payment Detail')], '补导的原文');
 });
 
-test('金额不符的买入方流水人工填好以后，这张单不再算缺；应有两笔的要两笔都填好；没有单号对得上的填什么都还缺', async (t) => {
-  // NEAR：收款有一行、金额不符。SPLIT：1对多，两笔 Reference，两行都金额不符。GONE：对账单里没有。
+test('金额不符的买入方流水人工填好以后，这一笔不再算缺；1对多拆成两笔的要两笔都填好；没有单号对得上的填什么都还缺', async (t) => {
+  // NEAR：收款有一行、金额不符。SPLIT：1对多，两笔 Reference，两行都金额不符，逐笔算。GONE：对账单里没有。
   const credit = (biz, recon, amount) => bankRow({ biz, type: 'FundTransfer-in', credit: amount, currency: 'HKD', recon, ...UBS });
   const nos = ['NEAR', 'SPLIT', 'GONE'];
   const { adjust, run } = await setup(t, { skipMissingBuyers: true, transfer: nos.map((no) => transferRow({ no })),
@@ -118,7 +118,7 @@ test('金额不符的买入方流水人工填好以后，这张单不再算缺�
       repairRow({ no: 'SPLIT', side: 'in', ref: 'RI-S1', type: '1对多', amount: 5000 }), repairRow({ no: 'SPLIT', side: 'in', ref: 'RI-S2', type: '1对多', amount: 2800 })],
     bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), credit('N1', 'RI-NEAR', 7000), credit('S1', 'RI-S1', 1), credit('S2', 'RI-S2', 2)] });
   const missingOf = ({ outcome }) => [outcome.stats.missing.count, outcome.stats.missing.groups.map((group) => [group.status, group.count])];
-  assert.deepEqual(missingOf(run), [3, [['row-absent', 1], ['mismatch', 2]]]);
+  assert.deepEqual(missingOf(run), [4, [['row-absent', 1], ['mismatch', 3]]]);
   const fill = (biz) => ({ biz, type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' });
   const one = await adjust([fill('N1'), fill('S1')]);
   assert.deepEqual(missingOf(one), [2, [['row-absent', 1], ['mismatch', 1]]]);
@@ -129,7 +129,7 @@ test('金额不符的买入方流水人工填好以后，这张单不再算缺�
   assert.deepEqual(missingOf(await adjust([{ action: '保持原值', biz: 'N1' }], {}, both)), missingOf(run));
   // 待确认表照旧列全（运行时的结果），批次的未处理清单只列还缺的。
   const names = async (result, mode, sheet) => (await exportRun(result, mode)).sheets[0][sheet].slice(1).map((row) => row[2].value).sort();
-  assert.deepEqual(await names(both, 'pending', '缺买入方流水'), ['GONE', 'NEAR', 'SPLIT']);
+  assert.deepEqual(await names(both, 'pending', '缺买入方流水'), ['GONE', 'NEAR', 'SPLIT', 'SPLIT']);
   const batch = await confirmRun(both);
   assert.deepEqual([batch.outcome.stats.missing.count, await names(batch, 'unresolved', '缺买入方流水')], [1, ['GONE']]);
 });
@@ -185,4 +185,65 @@ test('跨批次、换了分工：中间隔着别人的批次仍认得出改了�
   const later = await go(theirs, { transfer: [transferRow({ no: 'X2', pay: 'UBS-LU', recv: 'UBS-LU' })], repair: [repairRow({ no: 'X2', side: 'in', ref: 'RI' })],
     bank: [flow('FAR', 'FundTransfer-in', { credit: 7800, currency: 'HKD', recon: 'RI', ...UBS })] });
   assert.deepEqual(later, { FAR: ['changed', ''] });
+});
+
+test('原来就填好的买入方流水定为保持原值：这一笔也不再算缺；归属按最后的去向登记', async (t) => {
+  // 收款差 5，对账单里已经是换汇值、换汇渠道也填了：自动判定待确认，人工核对后认为没错。
+  const near = bankRow({ biz: 'IN', type: 'Fundtransfer-in&FX', credit: 7795, currency: 'HKD', recon: 'RI', fx: 'FX-HSBC', ...UBS });
+  const { run, adjust } = await setup(t, { skipMissingBuyers: true, bank: [BANK[0], near], inbound: null });
+  assert.deepEqual([run.outcome.stats.missing.count, finalOf(run).IN], [1, ['pending', 'Fundtransfer-in&FX', 'FX-HSBC', 0]]);
+  const kept = await adjust([{ action: '保持原值', biz: 'IN' }]);
+  assert.deepEqual([kept.outcome.stats.missing.count, kept.outcome.stats.outside.kept], [0, 1]);
+  assert.deepEqual((await confirmRun(kept)).query('SELECT biz_id FROM claims').map((row) => row.biz_id), ['OUT'], '待确认而保持原值的不登记归属');
+  // 改了别的值（换汇渠道另填一个）也算填好，并登记归属。
+  const changed = await adjust([{ biz: 'IN', type: 'Fundtransfer-in&FX', fx: 'FX-UBS' }]);
+  assert.equal(changed.outcome.stats.missing.count, 0);
+  assert.deepEqual((await confirmRun(changed)).query('SELECT biz_id, order_no, dir FROM claims ORDER BY biz_id'), [{ biz_id: 'IN', order_no: 'T1', dir: 1 }, { biz_id: 'OUT', order_no: 'T1', dir: 2 }]);
+});
+
+test('几张单共用主对账Id 只到一行：人工填好那一行只抵一张单的；另一张仍缺', async (t) => {
+  const nos = ['T1', 'T2'];
+  const { run, adjust } = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: nos.map((no) => transferRow({ no, main: 'M1' })), repair: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
+    bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), bankRow({ biz: 'IN', type: 'FundTransfer-in', credit: 7790, currency: 'HKD', recon: 'M1', ...UBS })] });
+  const missing = ({ outcome }) => outcome.stats.missing.groups.map((group) => [group.status, group.count]);
+  assert.deepEqual(missing(run), [['row-absent', 1], ['mismatch', 1]]);
+  const filled = await adjust([{ biz: 'IN', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }]);
+  assert.deepEqual([missing(filled), filled.query('SELECT order_no, filled FROM missing_buyers ORDER BY id')], [[['row-absent', 1]], [{ order_no: 'T1', filled: 1 }, { order_no: 'T2', filled: 0 }]]);
+  // 分不出是哪一张的，两张都登记：以后的批次不会因为归了其中一张就算成改了归属。
+  assert.deepEqual((await confirmRun(filled)).query("SELECT order_no FROM claims WHERE biz_id = 'IN' ORDER BY order_no").map((row) => row.order_no), nos);
+});
+
+test('还在待确认、但已经算到某一笔收款上的流水：人工填好了也不能再抵别的缺口', async (t) => {
+  // 三张单共用主对账Id，收款只到两行、金额都相同：分不清是哪两张的，都待确认；缺一笔。
+  const nos = ['T1', 'T2', 'T3'];
+  const { run, adjust } = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: nos.map((no) => transferRow({ no, main: 'M1' })), repair: nos.map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
+    bank: [...nos.map((no) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: 1000, recon: `RO-${no}` })), ...['IN1', 'IN2'].map((biz) => bankRow({ biz, type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...UBS }))] });
+  assert.deepEqual([run.outcome.stats.outside.pending, run.outcome.stats.missing.count], [2, 1]);
+  const filled = await adjust(['IN1', 'IN2'].map((biz) => ({ biz, type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' })));
+  assert.deepEqual([filled.outcome.stats.outside.pending, filled.outcome.stats.missing.count], [0, 1]);
+});
+
+test('设为不校验的流水：不进合计、不登记归属；人工按 BizId 填成调拨换汇的，抵掉缺的那一笔并登记归属；改成别的资金性质的不登记', async (t) => {
+  const skipped = (extra) => bankRow({ biz: 'S', type: 'Inbound', credit: 7800, currency: 'HKD', recon: 'RI', channel: 'SCB', region: 'GB', ...extra });
+  const { run, adjust } = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: [transferRow({ no: 'T1', recv: 'SCB-GB' })], bank: [BANK[0], skipped()], config: { skipCheck: { enabled: true, types: ['Inbound'] }, customRules: [] } });
+  assert.deepEqual([run.outcome.stats.missing.groups.map((group) => group.status), Object.keys(finalOf(run)), run.query('SELECT biz_id FROM claims')], [['skipped'], ['OUT'], [{ biz_id: 'OUT' }]]);
+  const filled = await adjust([{ biz: 'S', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }]);
+  assert.deepEqual([filled.outcome.stats.missing.count, filled.outcome.stats.counts.none], [0, 0]);
+  assert.deepEqual((await confirmRun(filled)).query('SELECT biz_id, order_no, dir FROM claims ORDER BY biz_id'), [{ biz_id: 'OUT', order_no: 'T1', dir: 2 }, { biz_id: 'S', order_no: 'T1', dir: 1 }]);
+  const typed = await adjust([{ biz: 'S', type: 'Inbound&FX', fx: 'FX-SCB' }, { biz: 'OUT', type: 'HX-in', fx: '' }]);
+  assert.deepEqual([typed.outcome.stats.missing.count, (await confirmRun(typed)).query('SELECT biz_id FROM claims')], [1, []], '原来对上了、人工改成别的资金性质的，不再归那张单');
+});
+
+test('由我作为发起方回填的收款不能标「由发起方回填」：自动填好的、已核对的、建议值是我的都一样；发起方不明的可以', async (t) => {
+  // 收款都落在我的另一个渠道 SCB-GB。DONE：已核对；AUTO：已改；NEAR：金额不符，建议填我的；LOST：没找到调拨单；THEIRS：别人发起的。
+  const nos = ['DONE', 'AUTO', 'NEAR', 'THEIRS'];
+  const credit = (biz, extra = {}) => bankRow({ biz, type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: `RI-${biz}`, channel: 'SCB', region: 'GB', ...extra });
+  const { run, adjust } = await setup(t, { skipMissingBuyers: true, inbound: null, transfer: nos.map((no) => transferRow({ no, recv: 'SCB-GB', ...(no === 'THEIRS' ? { pay: 'UBS-LU' } : {}) })), repair: nos.map((no) => repairRow({ no, side: 'in', ref: `RI-${no}` })),
+    bank: [credit('DONE', { type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }), credit('AUTO'), credit('NEAR', { credit: 7790 }), credit('THEIRS', { credit: 7790 }), credit('LOST', { type: 'Fundtransfer-in&FX' })] });
+  assert.deepEqual([run.outcome.stats.counts.verified, Object.keys(finalOf(run)).sort()], [1, ['AUTO', 'LOST', 'NEAR', 'THEIRS']]);
+  for (const biz of ['DONE', 'AUTO', 'NEAR']) {
+    const refused = await adjust([{ action: '由发起方回填', biz }]);
+    assert.deepEqual([refused.outcome.status, refused.outcome.errors], ['rejected', [{ row: 2, message: `BizId「${biz}」由你作为发起方回填，不能标「由发起方回填」` }]]);
+  }
+  assert.deepEqual((await adjust([{ action: '由发起方回填', biz: 'THEIRS' }, { action: '由发起方回填', biz: 'LOST' }])).outcome.summary.initiator, 2);
 });

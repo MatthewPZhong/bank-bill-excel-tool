@@ -78,6 +78,10 @@ test('银行对账单：认模板文件当前版本的列序；少了要用到�
   const outcome = await load('bank', [shuffled], { headers, payload: { bankHeaders: headers } });
   assert.deepEqual([outcome.status, ...messages(outcome)], ['success']);
   assert.deepEqual(JSON.parse(query(outcome.filePath, 'SELECT cells FROM bank_cells')[0].cells).map((cell) => cell && (cell.t ?? cell)), row.map((cell) => cell && (cell.t ?? cell)), '按内置列序存放');
+  // 多出来的列不存，也一样校验：含公式、错误值的说明是哪一列。
+  for (const [value, message] of [[{ formula: 'A1', result: 'x' }, '2|新增列含公式，请提供原始值'], [{ error: '#N/A' }, '2|新增列含 Excel 错误值']]) {
+    assert.deepEqual(messages(await load('bank', [[...shuffled.slice(0, -1), { v: value }]], { headers, payload: { bankHeaders: headers } })), [message]);
+  }
   // 内置 46 列仍然接受。
   assert.equal((await load('bank', [bankRow({ biz: 'B2' })], { payload: { bankHeaders: headers } })).status, 'success');
   const missing = D.BANK_HEADERS.filter((header) => header !== 'fxChannel');
@@ -106,18 +110,18 @@ test('买入方对账单：分次补导合并，内容相同的跳过、同 BizI
 
 test('Excel 另存过的对账单：金额仍按数值存，买入方再补导同一份时认得是同一笔', async (t) => {
   const { file, staging } = setup(t);
-  const amounts = [8.2, 1234.57, 0.1, 7];
+  const amounts = [8.2, 1234.57, 0.1, 7, 0.1 + 0.7];
   const rows = amounts.map((credit, index) => bankRow({ biz: `Y${index}`, credit, fee: 0.3, 'Credit Amount': { v: credit, f: '#,##0.00', t: String(credit) } }));
   const original = await writeTable(file('原件.xlsx'), 'buyer', rows);
   const resaved = await resaveLikeExcel(await writeTable(file('另存.xlsx'), 'buyer', [...rows, bankRow({ biz: 'NEW', credit: 5.55 })]));
   const cellsOf = (outcome) => query(outcome.filePath, 'SELECT cells FROM bank_cells ORDER BY seq').map((row) => JSON.parse(row.cells)[D.B.credit]);
   const direct = await importTable(staging, 'bank', resaved);
-  assert.deepEqual(cellsOf(direct).slice(0, 4), amounts.map((credit) => ({ v: credit, f: '#,##0.00', t: String(credit) })), '不会变成带尾差的文本');
+  assert.deepEqual(cellsOf(direct).slice(0, 5), amounts.map((credit) => ({ v: credit, f: '#,##0.00', t: String(credit) })), '不会变成带尾差的文本');
   for (const [first, second, added] of [[original, resaved, 1], [resaved, original, 0]]) {
     const before = await importTable(staging, 'buyer', first);
     const again = await importTable(staging, 'buyer', second, { existing: before.filePath, slots: 1 });
-    if (added) assert.deepEqual([again.status, again.added, again.skipped], ['success', 1, 4]);
-    else assert.deepEqual(messages(again), ['|这 4 行流水之前都已经导入过，没有新的']);
+    if (added) assert.deepEqual([again.status, again.added, again.skipped], ['success', 1, 5]);
+    else assert.deepEqual(messages(again), ['|这 5 行流水之前都已经导入过，没有新的']);
   }
 });
 

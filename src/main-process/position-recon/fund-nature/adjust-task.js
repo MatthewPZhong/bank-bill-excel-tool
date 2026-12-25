@@ -6,10 +6,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { B, INPUT_KINDS, PENDING_SHEETS, DETAIL_LEAD_HEADERS, DETAIL_HEADERS, OUTCOME, OUTCOME_LABELS } = require('../../../backend/position-recon/fund-nature/definitions');
 const { FORMAT, COLUMNS, DDL } = require('../../../backend/position-recon/fund-nature/files');
-const { typeKey, classifyType } = require('../../../backend/position-recon/fund-nature/fund-types');
+const { typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
-const { REASON_LABELS, isUnjudged } = require('../../../backend/position-recon/fund-nature/decide');
+const { REASON_LABELS, isFx, isUnjudged } = require('../../../backend/position-recon/fund-nature/decide');
 const { KEPT, parseAdjustments } = require('../../../backend/position-recon/fund-nature/adjustments');
 const { markFilled, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { attachInputs, openResult } = require('../../../backend/position-recon/fund-nature/result-rows');
@@ -22,18 +22,24 @@ const at = (index) => DETAIL_LEAD_HEADERS.length + index;
 const ADJUSTED_TEXT = Object.freeze({ [OUTCOME.CHANGED]: '人工调整', [KEPT]: '人工定为保持原值', [OUTCOME.INITIATOR]: '人工标为由发起方回填' });
 
 // 按 BizId 认行：我的范围内的在本次对账单里（多数不在结果里，要逐行查），由我回填的范围外流水在结果里。返回 Map(BizId → 这一行)。
-function findFlows(db, bizIds, index) {
+// byMe：范围内的，自动判定（或建议）填的是我的换汇渠道（mine）；只有调拨入账用得到，它填的是发起方的换汇渠道。
+function findFlows(db, bizIds, index, mine) {
+  const own = new Set(mine);
   db.exec('CREATE TEMP TABLE adjust_keys (biz_id TEXT PRIMARY KEY) WITHOUT ROWID');
   const addKey = db.prepare('INSERT OR IGNORE INTO temp.adjust_keys (biz_id) VALUES (?)');
   for (const bizId of bizIds) if (bizId) addKey.run(bizId);
   const flows = new Map();
-  for (const row of db.prepare(`SELECT b.seq, b.biz_id AS bizId, b.fx, t.name AS fundType, c.name, c.region FROM temp.adjust_keys k CROSS JOIN bank.bank b ON b.biz_id = k.biz_id
-    JOIN bank.bank_types t ON t.id = b.ft JOIN bank.bank_channels c ON c.id = b.ch`).iterate()) {
-    if (index.resolve(row.name, row.region).inScope) flows.set(row.bizId, { src: 0, seq: row.seq, scope: 0, fundType: row.fundType, fxChannel: row.fx });
+  for (const row of db.prepare(`SELECT b.seq, b.biz_id AS bizId, b.fx, t.name AS fundType, c.name, c.region, r.new_type AS newType, r.new_fx AS newFx
+    FROM temp.adjust_keys k CROSS JOIN bank.bank b ON b.biz_id = k.biz_id JOIN bank.bank_types t ON t.id = b.ft JOIN bank.bank_channels c ON c.id = b.ch
+    LEFT JOIN results r ON r.src = 0 AND r.seq = b.seq`).iterate()) {
+    if (!index.resolve(row.name, row.region).inScope) continue;
+    // 不在结果里的是已核对、不判定，现有的值就是自动判定的。
+    const [autoType, autoFx] = row.newType === null ? [row.fundType, row.fx] : [row.newType, row.newFx];
+    flows.set(row.bizId, { src: 0, seq: row.seq, scope: 0, fundType: row.fundType, fxChannel: row.fx, byMe: own.has(autoFx) && isFx(classifyType(autoType).state) });
   }
   for (const row of db.prepare(`SELECT src, seq, biz_id AS bizId, old_type AS fundType, old_fx AS fxChannel FROM results
     WHERE scope = 1 AND biz_id IN (SELECT biz_id FROM temp.adjust_keys)`).iterate()) {
-    if (!flows.has(row.bizId)) flows.set(row.bizId, { src: row.src, seq: row.seq, scope: 1, fundType: row.fundType, fxChannel: row.fxChannel });
+    if (!flows.has(row.bizId)) flows.set(row.bizId, { src: row.src, seq: row.seq, scope: 1, fundType: row.fundType, fxChannel: row.fxChannel, byMe: true });
   }
   return flows;
 }
@@ -60,7 +66,7 @@ async function runFundAdjust(payload, { checkCancel }) {
   try {
     assertMeta(current, { kind: 'run' }, 'main', FORMAT);
     source = markSource(sheet.runMark, meta.runId);
-    const flows = findFlows(current, rows.map((row) => row.bizId), index);
+    const flows = findFlows(current, rows.map((row) => row.bizId), index, mine);
     parsed = parseAdjustments(rows, { flowOf: (bizId) => flows.get(bizId) || null, enumValues, channels: new Set([...assigned, ...mapping.map((row) => row.fxChannel)]) });
     if (!parsed.ok) return { status: 'rejected', errorCount: parsed.errorCount, errors: parsed.errors };
     // 每条调整的依据写明原来判成什么；动到的行原来不在结果里（已核对、不判定只计数）的，记下从哪一项里减。
@@ -108,25 +114,39 @@ async function runFundAdjust(payload, { checkCancel }) {
     summary: { rows: parsed.adjustments.length, changed: count(OUTCOME.CHANGED), kept: count(KEPT), initiator: count(OUTCOME.INITIATOR), source } };
 }
 
-// 登记在销账那边的两张共用表：原始文件复制一份进这个批次，以后换了表仍能导出。存放的文件已经丢失或被改动过的跳过（本来也导不出来）。
-// 返回复制到 staging 的 [{ sha256 }]。
+// 登记在销账那边的两张共用表：原始文件复制一份进这个批次，以后换了表仍能导出。存放的文件已经丢失或被改动过的复制不了，记下来由服务提示。
+// 返回 { originals, lost }，都是 [{ sha256 }]，originals 已复制到 staging。
 async function stageShared(sharedOriginals, { stagingDir, checkCancel }) {
-  const staged = [];
-  for (const { sourcePath, sha256 } of sharedOriginals) {
-    if (staged.some((item) => item.sha256 === sha256)) continue;
-    if (!fs.existsSync(sourcePath)) continue;
-    if (await stageOriginal(sourcePath, { stagingDir, expected: sha256, checkCancel, writeFailure: batchFailure })) staged.push({ sha256 });
+  const originals = [];
+  const lost = [];
+  for (const [sha256, { sourcePath }] of new Map(sharedOriginals.map((item) => [item.sha256, item]))) {
+    const staged = fs.existsSync(sourcePath) && await stageOriginal(sourcePath, { stagingDir, expected: sha256, checkCancel, writeFailure: batchFailure });
+    (staged ? originals : lost).push({ sha256 });
   }
-  return staged;
+  return { originals, lost };
+}
+
+// 流水归属（claims）供以后的批次核对（spec I16）。自动对上调拨单的，运行时已经登记，这里按最后的去向改：
+//   没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属；人工改成别的资金性质的，不再归那张单；
+//   人工改成调拨、之前没有对上的，按它的单号登记可能归的全部调拨单
+function settleClaims(db) {
+  db.prepare(`DELETE FROM claims WHERE biz_id IN (SELECT biz_id FROM final_rows WHERE outcome = ?
+    UNION SELECT a.biz_id FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.outcome = ? AND r.outcome = ?)`).run(OUTCOME.PENDING, KEPT, OUTCOME.PENDING);
+  const remove = db.prepare('DELETE FROM claims WHERE biz_id = ?');
+  const insert = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) SELECT ?, order_no, ? FROM open_numbers WHERE no = ?');
+  for (const { bizId, newType, no } of db.prepare(`SELECT a.biz_id AS bizId, a.new_type AS newType, o.no FROM adjustments a LEFT JOIN open_flows o ON o.src = a.src AND o.seq = a.seq
+    WHERE a.outcome = ? ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED)) {
+    const direction = transferDirection(classifyType(newType).family);
+    if (!direction) remove.run(bizId); else if (no !== null) insert.run(bizId, direction, no);
+  }
 }
 
 // 结果确认：把运行结果复制成批次文件，另存改动行与未处理行的 46 列（以后不再依赖输入文件），写入批次号。
-// 流水归属（claims）供以后的批次核对：没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属（spec I16）。
 // payload：{ runPath, bankPath, buyerPath, batchPath, stagingDir, batchNo, period, version, sharedOriginals: [{ sourcePath, sha256 }] }。
-// 返回 { stats, originals: [{ sha256 }] }。
+// 返回 { stats, originals, lost }，后两项见 stageShared。
 async function runFundConfirm(payload, { checkCancel }) {
   const { runPath, bankPath, buyerPath = null, batchPath, stagingDir, batchNo, period, version, sharedOriginals = [] } = payload;
-  const originals = await stageShared(sharedOriginals, { stagingDir, checkCancel });
+  const { originals, lost } = await stageShared(sharedOriginals, { stagingDir, checkCancel });
   const db = copyForRewrite(runPath, batchPath);
   let stats;
   try {
@@ -138,8 +158,7 @@ async function runFundConfirm(payload, { checkCancel }) {
         WHERE r.src = ? AND r.outcome IN (?, ?) ORDER BY r.seq`).run(src, OUTCOME.CHANGED, OUTCOME.PENDING);
       checkCancel();
     });
-    db.prepare(`DELETE FROM claims WHERE biz_id IN (SELECT biz_id FROM final_rows WHERE outcome = ?
-      UNION SELECT a.biz_id FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.outcome = ? AND r.outcome = ?)`).run(OUTCOME.PENDING, KEPT, OUTCOME.PENDING);
+    settleClaims(db);
     writeMeta(db, { format: FORMAT, kind: 'batch', batchNo, period, version });
     stats = summarizeResults(db);
     const wanted = [stats.counts, stats.outside].reduce((sum, counts) => sum + counts[OUTCOME.CHANGED] + counts[OUTCOME.PENDING], 0);
@@ -150,7 +169,7 @@ async function runFundConfirm(payload, { checkCancel }) {
     db.close();
   }
   fsyncFile(batchPath);
-  return { stats, originals };
+  return { stats, originals, lost };
 }
 
 module.exports = { runFundAdjust, runFundConfirm };

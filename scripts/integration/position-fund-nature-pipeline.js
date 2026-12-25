@@ -173,7 +173,7 @@ async function run() {
       ok(await fund.importFile({ kind: 'inbound', filePath: await writeSheet(file('入账.xlsx'), 'Sheet1', headers.inbound, [inbound]) }));
       await importAccounts('账户.xlsx', 'HKD');
       const missing = await fund.run();
-      assert.deepEqual([missing.status, missing.missing], ['missing-buyers', { count: 1, groups: [{ channel: 'UBS-LU', currency: 'HKD', count: 1, amount: '7800', situation: '有这个渠道，但没有这一笔', present: false }] }]);
+      assert.deepEqual([missing.status, missing.missing], ['missing-buyers', { count: 1, groups: [{ channel: 'UBS-LU', currency: 'HKD', count: 1, amount: '7800', situation: '有这个渠道，但没有这一笔', mismatch: false, skipped: false }] }]);
       ok(await fund.importFile({ kind: 'buyer', filePath: await writeSheet(file('买入方A.xlsx'), 'Sheet1', headers.bank, [bank('U02', 'FundTransfer-in', { 'Credit Amount': 1, Currency: 'HKD', ReconciliationId: 'ELSE', ...UBS })]) }));
       assert.equal((await fund.run()).status, 'missing-buyers');
       ok(await fund.importFile({ kind: 'buyer', filePath: await writeSheet(file('买入方B.xlsx'), 'Sheet1', headers.bank, [BUYER_ROW]) }));

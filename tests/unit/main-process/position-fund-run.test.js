@@ -68,14 +68,17 @@ test('缺买入方流水：没有选择跳过时只返回清单；补导后对�
   assert.deepEqual(byBiz(typed.rows).IN, ['pending', 'not-transfer-type', 'Fundtransfer-in&FX', 'FX-HSBC', 1]);
 });
 
-test('单号对得上、金额不符的买入方流水：仍算缺，同时列出那一行供发起方处理', async (t) => {
+test('单号对得上、金额不符的买入方流水：仍算缺，同时列出那几行供发起方处理；FundType 不是调拨的，渠道、方向、币种都相同才算', async (t) => {
   const run = setup(t);
-  const { outcome, rows } = await run({ ...T1, skipMissingBuyers: true, bank: [bankRow({ biz: 'OUT', type: 'FundTransfer-out', debit: 1000, recon: 'RO' }),
-    bankRow({ biz: 'NEAR', type: 'FundTransfer-in', credit: 7000, currency: 'HKD', recon: 'RI', ...UBS }), bankRow({ biz: 'NOT', type: 'Inbound', credit: 1, currency: 'HKD', recon: 'RI', ...UBS })] });
+  const near = (biz, type, credit, extra = {}) => bankRow({ biz, type, credit, currency: 'HKD', recon: 'RI', ...UBS, ...extra });
+  const { outcome, rows } = await run({ ...T1, skipMissingBuyers: true, bank: [bankRow({ biz: 'OUT', type: 'FundTransfer-out', debit: 1000, recon: 'RO' }), near('NEAR', 'FundTransfer-in', 7000), near('TYPED', 'Inbound', 1),
+    near('OTHER-CUR', 'Inbound', 2, { currency: 'EUR' }), near('OTHER-CH', 'Inbound', 2, { region: 'SG' })] });
   assert.deepEqual(outcome.stats.missing.groups.map((group) => group.status), ['mismatch']);
-  assert.deepEqual(byBiz(rows), { OUT: ['changed', '', 'Fundtransfer-out&FX', 'FX-HSBC', 0], NEAR: ['pending', 'transfer-mismatch', 'Fundtransfer-in&FX', 'FX-HSBC', 1] });
-  assert.match(rows.find((row) => row.biz_id === 'NEAR').basis, /Reference RI：调拨单 T1 合计 7800，流水 2 行合计 7001，差 799。调拨单 T1 的收款由你作为发起方回填/);
-  assert.deepEqual(outcome.stats.reasons, [{ reason: 'transfer-mismatch', count: 1 }]);
+  const owed = ['pending', 'transfer-mismatch', 'Fundtransfer-in&FX', 'FX-HSBC', 1];
+  assert.deepEqual(byBiz(rows), { OUT: ['changed', '', 'Fundtransfer-out&FX', 'FX-HSBC', 0], NEAR: owed, TYPED: owed });
+  const total = 'Reference RI：调拨单 T1 合计 7800，流水 2 行合计 7001，差 799';
+  assert.deepEqual(['NEAR', 'TYPED'].map((biz) => rows.find((row) => row.biz_id === biz).basis.split(total)[1]), ['。调拨单 T1 的收款由你作为发起方回填', '。FundType 是「Inbound」，不是调拨。调拨单 T1 的收款由你作为发起方回填']);
+  assert.deepEqual(outcome.stats.reasons, [{ reason: 'transfer-mismatch', count: 2 }]);
 });
 
 test('由我回填的收款没对上、落在我自己的另一个渠道里：建议值是付款渠道的换汇渠道；别人发起的不给建议值', async (t) => {
@@ -104,12 +107,12 @@ test('买入方流水没有自动处理的（主对账Id 对上两行、轧差�
   });
   assert.equal(outcome.status, 'success');
   assert.deepEqual(query('SELECT * FROM missing_buyers'), []);
-  const pending = (reason, type = 'Fundtransfer-in&FX') => ['pending', reason, type, 'FX-HSBC', 1];
+  const pending = (reason, type = 'Fundtransfer-in&FX', fx = 'FX-HSBC') => ['pending', reason, type, fx, 1];
   const done = ['changed', '', 'Fundtransfer-out&FX', 'FX-HSBC', 0];
-  assert.deepEqual(byBiz(rows), { 'OUT-TWO': done, 'OUT-NET': done, 'NET-IN': pending('netting'), 'LATE-IN': pending('transfer-mismatch'), 'TWO-A': pending('main-id-multiple'), 'TWO-B': pending('main-id-multiple'),
+  assert.deepEqual(byBiz(rows), { 'OUT-TWO': done, 'OUT-NET': done, 'NET-IN': pending('netting', '', ''), 'LATE-IN': pending('transfer-mismatch'), 'TWO-A': pending('main-id-multiple'), 'TWO-B': pending('main-id-multiple'), 'TWO-C': pending('transfer-mismatch'),
     'BAD-IN': pending('repair-issue', 'Fundtransfer-in&FX-split'), 'DUP-IN': pending('order-problem') });
   assert.match(rows.find((row) => row.biz_id === 'NET-IN').basis, /轧差合并，未自动处理：调拨单 NET。调拨单 NET 的收款由你作为发起方回填/);
-  assert.deepEqual(outcome.stats.outside.pending, 6);
+  assert.deepEqual(outcome.stats.outside.pending, 7);
 });
 
 test('同一份输入运行两次，结果逐行相同；只有运行标识不同', async (t) => {
@@ -132,7 +135,11 @@ test('单号是占位的值（被许多张单、许多行流水共用）时运�
     shared(/^单号「-」被「网关原始调拨订单」里的 3 张单与 4 行流水共用，多半是占位的值/));
   await assert.rejects(run({ bank: flows('Inbound'), inbound: rows(3, (index) => inboundRow({ recon: '-', no: `N${index}` })), maxSharedPairs: 11 }), shared(/^单号「-」被「网关原始入账订单」里的 3 张单与 4 行流水共用/));
   assert.equal((await run({ bank: flows('Inbound'), inbound: rows(3, (index) => inboundRow({ recon: '-', no: `N${index}` })), maxSharedPairs: 12 })).outcome.status, 'success');
-  // 只有一边很多行也不行：整批要放进内存。占位值来自账单修复表的 Reference 时点名账单修复表。
+  // 只有一边很多行也不行：整批要放进内存。订单多、流水多都算。
+  await assert.rejects(run({ bank: flows('Inbound'), inbound: [inboundRow({ recon: '-' })], maxSharedRows: 3 }), shared(/^单号「-」被「网关原始入账订单」里的 1 张单与 4 行流水共用/));
+  await assert.rejects(run({ bank: flows('FundTransfer-in'), transfer: [transferRow({ no: 'S0', main: '-' })], maxSharedRows: 3 }), shared(/^单号「-」被「网关原始调拨订单」里的 1 张单与 4 行流水共用/));
+  assert.equal((await run({ bank: flows('Inbound'), inbound: [inboundRow({ recon: '-' })], maxSharedRows: 4 })).outcome.status, 'success');
+  // 占位值来自账单修复表的 Reference 时点名账单修复表。
   await assert.rejects(run({ bank: flows('Inbound'), inbound: rows(3, (index) => inboundRow({ recon: '-', no: `N${index}` })), maxSharedRows: 2 }), shared(/「网关原始入账订单」里的 3 张单与 4 行流水/));
   const fromRepair = { transfer: rows(3, (index) => transferRow({ no: `S${index}`, main: index ? '' : '-' })), repair: rows(2, (index) => repairRow({ no: `S${index + 1}`, side: 'in', ref: '-', type: '多对1' })) };
   await assert.rejects(run({ bank: flows('FundTransfer-in'), ...fromRepair, maxSharedRows: 3 }), shared(/^单号「-」被「网关原始调拨订单」「账单修复表」里的 3 张单与 4 行流水共用/));

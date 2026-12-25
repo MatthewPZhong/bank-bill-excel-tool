@@ -136,7 +136,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
           rowCount: item ? item.rowCount : null, importedAt: item ? item.importedAt : null, warning: repeatedWarning(item) };
       }),
       selection: snap.selection, channels: snap.channels, period: snap.period, configError: snap.configError,
-      run: runView(run), latestBatch: batchView(latest), missedImport: lane.missedImport, keepOriginals: keepOriginals(),
+      run: runView(run), latestBatch: batchView(latest), missedImport: runtime.missedImport(), keepOriginals: keepOriginals(),
       // 另一个功能有没有还没确认的结果：换共用的表、改分工或账期会让它一起作废，动手前要提示。
       peerRun: Boolean(peer && peer.hasRun()) };
   }
@@ -334,7 +334,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       const outcome = await lane.runWorker('export', { dbPath: store.resolveRel(target.fileRelPath), targetPath, expectedTarget, mode, channel: String(channel || ''),
         ...(exportPartRows ? { partRows: exportPartRows } : {}) });
       log({ level: 'info', message: `${FEATURE_NAME}：导出文件`, details: { mode, source: target.kind, rows: outcome.rows, files: outcome.files.length, elapsedMs: Date.now() - started } });
-      return runtime.exportedResult(outcome, targetPath, mode === 'pending' ? '；调整填在其中任意一个文件的「调整销账订单」里，回导填了的那一个' : '');
+      return runtime.exportedResult(outcome, targetPath, { partsNote: mode === 'pending' ? '；调整填在其中任意一个文件的「调整销账订单」里，回导填了的那一个' : '' });
     });
   }
 

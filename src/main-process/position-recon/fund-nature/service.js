@@ -11,7 +11,7 @@ const {
 } = require('../../../backend/position-recon/fund-nature/definitions');
 const { SHARED_INPUT_KINDS, batchNo: formatBatchNo } = require('../../../backend/position-recon/definitions');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { openReadonly } = require('../../../backend/position-recon/files');
+const { lostInput, openReadonly } = require('../../../backend/position-recon/files');
 const { SOURCE, classifyType, typeKey, skipOptions } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { accountOf } = require('../../../backend/position-recon/fund-nature/accounts');
@@ -49,15 +49,16 @@ function inputWarning(item) {
 }
 // 界面用的统计：原因、缺买入方流水的情况换成名称。
 const statsView = ({ reasons, missing, ...stats }) => ({ ...stats, reasons: reasons.map(({ reason, count }) => ({ label: REASON_LABELS[reason], count })), missing: missingView(missing) });
-// present：对账单里有单号对得上的流水，只是没对上，再导入对账单没有用。
-const missingView = ({ count, groups }) => ({ count, groups: groups.map(({ status, ...group }) => ({ ...group, situation: MISSING_LABELS[status], present: status === MISSING.MISMATCH })) });
+// mismatch：对账单里有单号相同、但对不上的流水；skipped：有单号相同、但按设置不校验的。其余是对账单里没有，要导入。
+const missingView = ({ count, groups }) => ({ count, groups: groups.map(({ status, ...group }) => ({ ...group, situation: MISSING_LABELS[status], mismatch: status === MISSING.MISMATCH, skipped: status === MISSING.SKIPPED })) });
 const missingNote = ({ missing }) => `${missing.count} 笔调拨缺买入方流水，列在「未处理清单」导出文件的「${PENDING_SHEETS.MISSING}」页`;
 const pendingOf = (stats) => stats.counts[OUTCOME.PENDING] + stats.outside[OUTCOME.PENDING];
 const changedOf = (stats) => stats.counts[OUTCOME.CHANGED] + stats.outside[OUTCOME.CHANGED];
 function resultNote(stats) {
   const { counts, outside, missing, channels, ruleConflicts, skipped } = stats;
   const parts = [
-    skipped.length ? `按设置没有校验 ${sumRows(skipped)} 行（${listed(skipped.map((item) => `${item.name} ${item.rows}`))}）` : '',
+    // 有几种就列几种：是用户自己选的，要能逐项核对（spec I37）。
+    skipped.length ? `按设置没有校验 ${sumRows(skipped)} 行（${skipped.map((item) => `${item.name} ${item.rows}`).join('、')}）` : '',
     outside[OUTCOME.CHANGED] || outside[OUTCOME.PENDING] ? `另有不在我的渠道里、由我作为发起方回填的流水 ${outside[OUTCOME.CHANGED]} 行已改、${outside[OUTCOME.PENDING]} 行待确认` : '',
     missing.count ? `有 ${missing.count} 笔调拨缺买入方流水` : '',
     channels.withoutMapping.length ? `换汇渠道 ${listed(channels.withoutMapping)} 没有清结算渠道映射` : '',
@@ -102,13 +103,15 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     createdAt: run.createdAt, revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version, channels: batch.channels, stats: statsView(batch.stats),
     confirmedAt: batch.confirmedAt } : null);
-  // 只判断、不删除（见 ../service.js currentRun）。运行之后换了账户表时不会当场作废，靠指纹不同认出来。
+  // 只判断、不删除（见 ../service.js currentRun）。运行之后换了账户表、删了归属核对用到的批次时不会当场作废，在这里认出来。
   function currentRun(snap) {
     const run = catalog.getRun();
-    return run && run.inputFingerprint === snap.fingerprint ? run : null;
+    if (!run || run.inputFingerprint !== snap.fingerprint) return null;
+    const batches = new Set(catalog.listBatches().map((batch) => batch.batchNo));
+    return run.stats.priorBatches.every((batchNo) => batches.has(batchNo)) ? run : null;
   }
   const rewritingRun = () => Boolean(lane.active) && lane.active.feature === FEATURE_ID && ['run', 'confirm', 'adjust'].includes(lane.active.kind);
-  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后输入或设置变过（例如账户管理里换了账户表），之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
+  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后输入或设置变过（例如账户管理里换了账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
 
   // 渠道归属要用的三项：映射、分工表里的全部换汇渠道、我的。
   const scopeOf = (snap) => ({ mapping: snap.inputs.get(INPUT_KINDS.MAPPING).data.rows, assigned: [...new Set(snap.assignment.rows.map((row) => row.channel))], mine: snap.channels });
@@ -118,7 +121,7 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
   let counted = { file: '', rows: [] };
   function bankCounts(item) {
     if (counted.file === item.fileRelPath) return counted.rows;
-    const db = openReadonly(store.resolveRel(item.fileRelPath));
+    const db = openReadonly(store.resolveRel(item.fileRelPath), lostInput(INPUT_LABELS[INPUT_KINDS.BANK]));
     try {
       counted = { file: item.fileRelPath, rows: db.prepare(`SELECT c.name, c.region, t.name AS fundType, n.n FROM bank_counts n
         JOIN bank_channels c ON c.id = n.ch JOIN bank_types t ON t.id = n.ft`).all() };
@@ -168,7 +171,7 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
       }),
       accounts: { label: ACCOUNT_LABEL, imported: Boolean(snap.accounts), fileName: snap.accounts ? snap.accounts.fileName : null, ...needOf(SOURCE.ACCOUNT) },
       selection: snap.selection, channels: snap.channels, period: snap.period, configError: snap.configError,
-      run: runView(run), staleRun: !rewriting && !run && Boolean(catalog.getRun()), latestBatch: batchView(latest), missedImport: lane.missedImport, keepOriginals: shared.keepOriginals(),
+      run: runView(run), staleRun: !rewriting && !run && Boolean(catalog.getRun()), latestBatch: batchView(latest), missedImport: runtime.missedImport(), keepOriginals: shared.keepOriginals(),
       // 销账那边有没有还没确认的结果：换共用的表、改分工或账期会让它一起作废，动手前要提示。
       peerRun: shared.hasRun() };
   }
@@ -183,12 +186,11 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     return {
       payload: { existing: existing ? store.resolveRel(existing.fileRelPath) : null, slots: before.length },
       entryOf(outcome, stamp) {
-        const files = [...before, ...outcome.files.map((file) => ({ fileName: file.name, sha256: file.sha256, rowCount: file.rows, importedAt: stamp, stored: outcome.originals.length > 0 }))];
-        // 已有的排在前面、先后不变：原始文件一览按（导入时间，第几个文件）认同一个文件，换了位置就会列成两行。
+        const files = [...before, ...outcome.files.map((file) => ({ fileName: file.name, sha256: file.sha256, rowCount: file.rows, importedAt: stamp }))];
+        // 序号是第几个合进来的文件，之前存下的原样不变：原始文件一览按（导入时间，序号）认同一个文件，序号变了就会列成两行。
         const kept = catalog.listOriginalRefs().filter((ref) => ref.owner === 'input' && ref.kind === INPUT_KINDS.BUYER)
-          .sort((left, right) => left.ordinal - right.ordinal)
-          .map((ref) => ({ name: ref.fileName, sha256: ref.sha256, sizeBytes: ref.sizeBytes, rows: ref.rowCount, importedAt: ref.importedAt }));
-        return { fileName: nameOf(files), data: { files }, originals: [...kept, ...outcome.originals] };
+          .map((ref) => ({ name: ref.fileName, sha256: ref.sha256, sizeBytes: ref.sizeBytes, rows: ref.rowCount, importedAt: ref.importedAt, ordinal: ref.ordinal }));
+        return { fileName: nameOf(files), data: { files }, originals: [...kept, ...outcome.originals.map((item, index) => ({ ...item, ordinal: before.length + index }))] };
       },
       noteOf: ({ added, skipped }) => (before.length || skipped ? `（这次新增 ${added} 行${skipped ? `，跳过之前导入过的 ${skipped} 行` : ''}）` : ''),
       rejectedNote: ({ changedRows }) => (changedRows ? `；补导只能增加流水，不能改之前导入过的。要换成更正过的对账单，请先在【配置/数据管理】的「导入文件」里删除「${INPUT_LABELS[INPUT_KINDS.BUYER]}」，再重新补导` : '')
@@ -323,8 +325,10 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
         const fileName = `${randomUUID()}.sqlite`;
         // 共用两张表的原始文件存在销账那边，换了表就会删掉：复制一份归这个批次。
         const refs = shared.originalRefs();
-        const { stats, originals } = await lane.runWorker('fund-confirm', { runPath: store.resolveRel(run.fileRelPath), bankPath: pathOf(snap, INPUT_KINDS.BANK), buyerPath: pathOf(snap, INPUT_KINDS.BUYER),
+        const { stats, originals, lost } = await lane.runWorker('fund-confirm', { runPath: store.resolveRel(run.fileRelPath), bankPath: pathOf(snap, INPUT_KINDS.BANK), buyerPath: pathOf(snap, INPUT_KINDS.BUYER),
           batchPath: path.join(stagingDir, fileName), stagingDir, batchNo, period: run.period, version, sharedOriginals: refs.map(({ sha256 }) => ({ sourcePath: shared.originalPath(sha256), sha256 })) });
+        // 账户管理里换账户表不经过这里的任务通道：确认期间换了的，这份结果就不对应现在的输入了，不登记。
+        if (snapshot().fingerprint !== snap.fingerprint) return noRun();
         store.placeOriginals(stagingDir, originals, batchFailure);
         const copied = new Set(originals.map((item) => item.sha256));
         const saved = store.commitFile(stagingDir, fileName, 'batches', (fileRelPath) => catalog.confirmBatch({ period: run.period, version, batchNo, channels: run.channels, stats,
@@ -334,8 +338,11 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
             return { kind, fileName: name, sha256, rowCount, ...(kind === INPUT_KINDS.BUYER ? { files: data.files } : {}) };
           }) }, now().toISOString()));
         store.removeRels([saved.runFile]);
-        log({ level: 'info', message: `${FEATURE_NAME}：结果已确认`, details: { batchNo, changed: changedOf(stats), pending: pendingOf(stats), missingBuyers: stats.missing.count, adjusted: stats.adjusted } });
-        return { status: 'success', batch: batchView(saved.batch), message: `已确认，批次 ${batchNo}：改动 ${changedOf(stats)} 行${pendingOf(stats)
+        const gone = refs.filter((ref) => lost.some((item) => item.sha256 === ref.sha256));
+        const warning = gone.length ? `${[...new Set(gone.map((ref) => `「${INPUT_LABELS[ref.kind]}」的原始文件「${ref.fileName}」`))].join('、')}已丢失或被改动过，没有存进这个批次，以后不能从这个批次导出它` : '';
+        log({ level: warning ? 'warning' : 'info', message: `${FEATURE_NAME}：结果已确认${warning ? '，有原始文件没有存进批次' : ''}`,
+          details: { batchNo, changed: changedOf(stats), pending: pendingOf(stats), missingBuyers: stats.missing.count, adjusted: stats.adjusted, ...(warning ? { lostOriginals: gone.length } : {}) } });
+        return { status: 'success', batch: batchView(saved.batch), warning, message: `已确认，批次 ${batchNo}：改动 ${changedOf(stats)} 行${pendingOf(stats)
           ? `；${pendingOf(stats)} 行待确认没有处理，保持原样，列在「未处理清单」里` : ''}${stats.missing.count ? `；${missingNote(stats)}` : ''}` };
       });
     });
@@ -367,7 +374,10 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     if (latest && stageOf(snap, null, latest) === STAGES.CONFIRMED) {
       return { status: 'success', mode: 'result', batchId: latest.id, defaultFileName: `${SECTION_NAMES.result}_${latest.batchNo}.xlsx` };
     }
-    return catalog.getRun() ? noRun() : { status: 'error', message: '还没有可导出的结果，请先点击【开始运行】' };
+    if (catalog.getRun()) return noRun();
+    const last = catalog.latestBatch();
+    return { status: 'error', message: last ? `批次 ${last.batchNo} 确认之后输入或设置变过。要导出这个批次，请到【配置/数据管理】的「校验结果」；要按现在的输入核对，请重新点击【开始运行】`
+      : '还没有可导出的结果，请先点击【开始运行】' };
   }
   function exportFile({ targetPath, mode, source, batchId }) {
     return runtime.exportTo(targetPath, async (expectedTarget) => {
@@ -377,7 +387,8 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
       const started = Date.now();
       const outcome = await lane.runWorker('fund-export', { ...target.paths, targetPath, expectedTarget, mode, ...(exportPartRows ? { partRows: exportPartRows } : {}) });
       log({ level: 'info', message: `${FEATURE_NAME}：导出文件`, details: { mode, source: target.kind, rows: outcome.rows, files: outcome.files.length, elapsedMs: Date.now() - started } });
-      return runtime.exportedResult(outcome, targetPath, mode === 'pending' ? '；调整填在其中任意一个文件的「调整资金性质」里，回导填了的那一个' : '');
+      return runtime.exportedResult(outcome, targetPath, { extra: outcome.missing ? `、缺买入方流水 ${outcome.missing} 笔` : '',
+        partsNote: mode === 'pending' ? '；调整填在其中任意一个文件的「调整资金性质」里，回导填了的那一个' : '' });
     });
   }
 

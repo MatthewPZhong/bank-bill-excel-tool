@@ -86,7 +86,7 @@ test('借贷方向：一列非 0、另一列为空或 0；金额取绝对值；�
   assert.deepEqual(columns({ credit: 995, fee: 5 }), ['995', '1000']);
   assert.deepEqual(columns({ credit: 995, fee: 0 }), ['995', null]);
   assert.deepEqual(columns({ credit: 995, fee: -5 }), ['995', '990']);
-  assert.deepEqual(columns({ credit: 5, fee: -10 }), ['5', null]);
+  assert.deepEqual([columns({ credit: 5, fee: -10 }), columns({ credit: 5, fee: 'abc' })], [['5', ''], ['5', '']], '有手续费但不能用');
   assert.deepEqual(columns({ credit: 995 }), ['995', null]);
   assert.equal(currencyKey(' cnh '), 'CNY');
   assert.equal(currencyKey('cny'), 'CNY');
@@ -296,7 +296,7 @@ test('去向·FX-buy / FX-sell 填本渠道；不校验的只回填换汇渠道�
 });
 
 test('去向·调拨：发起方是我填付款渠道的，是别人标由发起方回填，不换汇改回普通值', () => {
-  const transfer = (kind, extra = {}) => ({ matched: true, mineOrder: kind === 'fx', kind, reason: '', fxChannel: kind === 'plain' ? '' : 'FX-PAY', basis: '调拨单 T1', ...extra });
+  const transfer = (kind, extra = {}) => ({ matched: true, mine: kind === 'fx', kind, reason: '', fxChannel: kind === 'plain' ? '' : 'FX-PAY', basis: '调拨单 T1', ...extra });
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('fx') }), ['changed', '', 'Fundtransfer-in&FX', 'FX-PAY']);
   assert.deepEqual(brief('FundTransfer-out', { transfer: transfer('fx'), direction: DIRECTION.DEBIT }), ['changed', '', 'Fundtransfer-out&FX', 'FX-PAY']);
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('initiator') }), ['initiator', '', 'Fundtransfer-in&FX', 'FX-PAY']);
@@ -308,10 +308,16 @@ test('去向·调拨：发起方是我填付款渠道的，是别人标由发起
   assert.deepEqual(brief('Inbound', { transfer: transfer('fx') }), ['pending', REASON.TYPE, 'Fundtransfer-in&FX', 'FX-PAY']);
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('fx'), direction: DIRECTION.DEBIT })[1], REASON.TYPE, '方向与 FundType 相反');
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('pending', { reason: REASON.BANK }) })[1], REASON.BANK);
-  // 只有单号相同的：调拨类待确认，别的资金性质照自己的来源核对。
-  const near = { matched: false, kind: 'pending', reason: REASON.MISMATCH, fxChannel: '', basis: '差 5' };
-  assert.deepEqual(brief('FundTransfer-in', { transfer: near })[1], REASON.MISMATCH);
-  assert.deepEqual(brief('Wire Return', { transfer: near, evidence: { kind: 'plain' } })[0], 'verified');
+  // 是调拨单的流水但没对上的：不论 FundType 是不是调拨都待确认，不去查订单（算不算这张单的由 transfers.js 定）。由我回填的收款才有建议值。
+  const near = (owed = null) => ({ matched: false, kind: 'pending', reason: REASON.MISMATCH, fxChannel: '', basis: '差 5', owed });
+  assert.deepEqual(brief('FundTransfer-in', { transfer: near() }), ['pending', REASON.MISMATCH, '', '']);
+  assert.deepEqual(brief('FX-buy', { transfer: near() }), ['pending', REASON.MISMATCH, '', '']);
+  assert.equal(decide('FX-buy', { transfer: near() }).basis, '差 5。FundType 是「FX-buy」，不是调拨');
+  const owed = (fundType, fxChannel) => decide(fundType, { transfer: near({ text: '由你回填', fxChannel }) });
+  for (const [fundType, wanted] of [['FundTransfer-in', 'Fundtransfer-in&FX'], ['fundtransfer-in & fx', 'fundtransfer-in & fx'], ['Inbound', 'Fundtransfer-in&FX'], ['HX-in', 'Fundtransfer-in&FX']]) {
+    assert.deepEqual([owed(fundType, 'FX-PAY').newType, owed(fundType, 'FX-PAY').newFx], [wanted, 'FX-PAY'], fundType);
+  }
+  assert.deepEqual([owed('FundTransfer-in', '').newType, owed('FundTransfer-in', '').newFx, owed('FundTransfer-in', '').basis], ['', '', '差 5。由你回填'], '定不下来的不给建议值');
   // 范围外由我回填的：只看调拨单，设了不校验也一样。
   assert.deepEqual(brief('FundTransfer-in', { transfer: transfer('fx'), outside: true, skip: true }), ['changed', '', 'Fundtransfer-in&FX', 'FX-PAY']);
   assert.deepEqual(brief('Inbound', { transfer: transfer('fx'), outside: true, skip: true })[1], REASON.TYPE);
@@ -346,6 +352,9 @@ test('去向·自定义规则：只处理没有结论的；与订单相反时以
   const agreed = decide('Inbound', { evidence: { kind: 'fx' }, rule: RULE('fx') });
   assert.deepEqual([agreed.outcome, agreed.ruleConflict], ['changed', false]);
   assert.match(decide('Inbound', { evidence: { kind: 'fx' }, rule: RULE('no-fx') }).basis, /自定义规则第 1 组的结论相反/);
+  // 由别人发起的调拨入账同样标出：等发起方填的、已经填好的都算。
+  const theirs = (fundType, conclusion, fx = '') => { const { outcome, ruleConflict } = decide(fundType, { fx, transfer: { matched: true, kind: 'initiator', reason: '', fxChannel: 'FX-PAY', basis: '调拨单 T1' }, rule: RULE(conclusion) }); return [outcome, ruleConflict]; };
+  assert.deepEqual([theirs('FundTransfer-in', 'no-fx'), theirs('Fundtransfer-in&FX', 'no-fx', 'FX-PAY'), theirs('FundTransfer-in', 'fx')], [['initiator', true], ['verified', true], ['initiator', false]]);
   assert.equal(brief('Inbound', { skip: true, rule: RULE('fx') })[0], 'none', '不校验的不看自定义规则');
   assert.equal(brief('FX-buy', { rule: RULE('no-fx') })[0], 'changed', 'FX-buy 不看自定义规则');
 });
@@ -377,8 +386,9 @@ test('去向·每个待确认原因都有名称；不判定与已核对能事后
 test('回导调整：按 BizId 认行；看不出意图的、填不合格的整份不接受', () => {
   const flows = new Map(Object.entries({
     B1: { src: 0, seq: 2, scope: 0, fundType: 'Inbound', fxChannel: '' }, B2: { src: 0, seq: 3, scope: 0, fundType: 'inbound & fx', fxChannel: '' },
-    B3: { src: 0, seq: 4, scope: 0, fundType: 'FundTransfer-in', fxChannel: '' }, B4: { src: 1, seq: 5, scope: 1, fundType: 'FundTransfer-in', fxChannel: '' },
-    B5: { src: 0, seq: 6, scope: 0, fundType: 'Inbound', fxChannel: 'FX-A' }, B6: { src: 0, seq: 7, scope: 0, fundType: '', fxChannel: '' }
+    B3: { src: 0, seq: 4, scope: 0, fundType: 'FundTransfer-in', fxChannel: '' }, B4: { src: 1, seq: 5, scope: 1, fundType: 'FundTransfer-in', fxChannel: '', byMe: true },
+    B5: { src: 0, seq: 6, scope: 0, fundType: 'Inbound', fxChannel: 'FX-A' }, B6: { src: 0, seq: 7, scope: 0, fundType: '', fxChannel: '' },
+    B7: { src: 0, seq: 8, scope: 0, fundType: 'FundTransfer-in', fxChannel: '', byMe: true }, B8: { src: 0, seq: 9, scope: 0, fundType: 'Payment&FX', fxChannel: '' }
   }));
   const parse = (...rows) => parseAdjustments(rows.map(([bizId, action, fundType, fxChannel], index) => ({ rowNumber: index + 2, bizId, action, fundType, fxChannel })),
     { flowOf: (bizId) => flows.get(bizId) || null, enumValues: ['HX-in'], channels: new Set(['FX-A', 'FX-B']) });
@@ -390,7 +400,8 @@ test('回导调整：按 BizId 认行；看不出意图的、填不合格的整�
     [['', '', 'Inbound', ''], /BizId 不能为空/], [['B9', '', 'Inbound', ''], /不在本次运行的范围内/], [['B1', '改', 'Inbound', ''], /处理方式「改」不认识/],
     [['B1', '', 'Inbound', ''], /都与原值相同/], [['B1', '', '', ''], /FundType 不能为空/], [['B1', '', '不存在', ''], /不认识 FundType/], [['B1', '', 'Inbound&FX', ''], /须填 fxChannel/],
     [['B1', '', 'Inbound&FX', 'FX-Q'], /都没有换汇渠道/], [['B5', '', 'Wire Return', 'FX-A'], /fxChannel 须留空/], [['B2', '保持原值', '', ''], /不能保持原值/],
-    [['B1', '由发起方回填', '', ''], /只有调拨入账/], [['B4', '由发起方回填', '', ''], /由你作为发起方回填/]]) {
+    [['B1', '由发起方回填', '', ''], /只有调拨入账/], [['B4', '由发起方回填', '', ''], /由你作为发起方回填/], [['B7', '由发起方回填', '', ''], /由你作为发起方回填/],
+    [['B8', '', 'Payment&FX', 'FX-A'], /不认识 FundType「Payment&FX」/]]) {
     const result = parse(row);
     assert.equal(result.ok, false, String(message));
     assert.match(result.errors[0].message, message);

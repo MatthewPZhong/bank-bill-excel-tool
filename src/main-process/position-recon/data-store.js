@@ -78,7 +78,8 @@ function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) 
     let unreadable = 0;
     for (const entry of entries) {
       if (!REL_PATH.test(entry.fileRelPath)) { lost.push(entry); continue; }
-      try { fs.statSync(resolveRel(entry.fileRelPath)); } catch (error) {
+      // 空文件也是丢失：数据文件写好后才改名到位，不会是空的。
+      try { if (!fs.statSync(resolveRel(entry.fileRelPath)).size) lost.push(entry); } catch (error) {
         if (error && error.code === 'ENOENT') lost.push(entry);
         else unreadable += 1;
       }
@@ -86,7 +87,7 @@ function createDataStore({ root, catalog, label, log, onPeerStale = () => {} }) 
     if (unreadable) log({ level: 'warning', message: `${label}：${unreadable} 个数据文件暂时无法读取，已保留` });
     if (lost.length) {
       const { staleFiles, peerStaleFiles = [] } = catalog.removeEntries(lost);
-      removeRels(staleFiles);
+      removeRels([...lost.map((entry) => entry.fileRelPath), ...staleFiles]);
       onPeerStale(peerStaleFiles);
       log({ level: 'warning', message: `${label}：${lost.length} 个数据文件已丢失，已从列表移除`, details: {
         inputs: lost.filter((entry) => entry.kind === 'input').length, runs: lost.filter((entry) => entry.kind === 'run').length,

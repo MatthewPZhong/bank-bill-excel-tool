@@ -884,7 +884,7 @@
         if (succeeded(result)) {
           // 主面板立即换成“已确认”，不等随后的状态刷新（刷新失败时不能还提示去点【结果确认】）。
           if (state.view) state.view = { ...state.view, stage: 'confirmed', run: null, latestBatch: result.batch };
-          return { result, note: { text: `${result.message}。`, tone: 'success' } };
+          return { result, note: { text: `${result.message}。${result.warning ? `${result.warning}。` : ''}`, tone: result.warning ? 'warning' : 'success' } };
         }
         // 还有待确认的行没处理：由下面再问一次。
         if (result && result.status === 'unresolved') return { result, silent: true };
@@ -1524,7 +1524,7 @@
             detailLines: [`${target.channels.length} 个换汇渠道，${data.rowsText(target.stats)}${target.confirmedAt ? `，${localTime(target.confirmedAt)} 确认` : ''}`,
               ...(view.channel ? [`删除的是全部换汇渠道的数据，不只是当前筛选的「${view.channel}」`] : [])],
             warning: isRun ? `${data.contents}与已读入的调整会一起删除，不能恢复，需要重新运行。`
-              : `${data.contents}，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。`,
+              : `${data.contents}，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。${data.batchNote || ''}`,
             confirmText: '删除', danger: true, focusCancel: true });
           if (!agreed || !current(version)) return;
           await deleteData(isRun ? { target: 'run', revision: target.revision } : { target: 'batch', batchId: target.batchId });
@@ -1587,7 +1587,7 @@
     //   api：主进程接口；peerLabel：共用渠道分工、账期与两张输入表的另一个功能；importTips / keepOriginalsTips：弹窗里的说明；
     //   pendingHint / confirmedHint：待确认、已确认时主面板的提示；runNote：运行完成时另要说的；configName、autoResult：提示里的称呼；
     //   summaryHtml：结果确认框的内容；config：配置里自己的一栏（draw 不给时是本文件的销账处理）；data：数据管理的栏目与文案。
-    //   可以不给的：staleText、readyHint、runBlocked、unresolvedNote、importVerb、inputNote、clearedText（见 renderer-position-fund-nature.js）。
+    //   可以不给的：staleText、readyHint、runBlocked、unresolvedNote、importVerb、inputNote、clearedText、data.batchNote（见 renderer-position-fund-nature.js）。
     const FUND_LABEL = '平盘资金性质校验';
     const writeoffFeature = Object.freeze({
       api,

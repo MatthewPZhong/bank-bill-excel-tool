@@ -55,12 +55,13 @@ function rereadNumberText(value, format) {
 const roundTripSafe = (stored) => (typeof stored.v !== 'number' || rereadNumberText(stored.v, stored.f) === stored.t
   ? stored : { v: stored.t, f: '@', t: stored.t });
 
-// Excel 存盘时小数按 17 位有效数字写：8.2 会写成 8.1999999999999993，两种写法是同一个双精度数。text（规范十进制写法）是这样写出来的
-// 就返回最短的写法，否则返回 null。没有小数的不算：十几位的长编号末几位不能变。
+// 小数在文件里有两种写法：Excel 存盘按 17 位有效数字写（8.2 写成 8.1999999999999993），程序导出的按最短写法写（0.1 + 0.7 写成 0.7999999999999999），都是同一个双精度数。
+// text（规范十进制写法）是其中一种就返回最短的写法，否则返回 null。没有小数的不算：十几位的长编号末几位不能变。
 function shortestDecimal(text) {
   if (!text.includes('.')) return null;
   const value = Number(text);
-  return canonicalNumberText(value.toPrecision(17)) === text ? canonicalNumberText(String(value)) : null;
+  const shortest = canonicalNumberText(String(value));
+  return shortest === text || canonicalNumberText(value.toPrecision(17)) === text ? shortest : null;
 }
 
 // 数值单元格。只有日历日期（格式是日期、数值也确实落在日期范围内）才按日期存取并做 1904 → 1900 的换算；

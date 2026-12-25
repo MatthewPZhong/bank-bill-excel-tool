@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
 
 const D = require('../../src/backend/position-recon/fund-nature/definitions');
-const { classifyType, isTransfer, skipOptions } = require('../../src/backend/position-recon/fund-nature/fund-types');
+const { classifyType, transferDirection, skipOptions } = require('../../src/backend/position-recon/fund-nature/fund-types');
 const { bankColumns } = require('../../src/backend/position-recon/fund-nature/values');
 const { buildChannelIndex, channelLabel, OWNER } = require('../../src/backend/position-recon/fund-nature/channels');
 const { transferColumns, repairColumns, buildOrder, matchTransfers } = require('../../src/backend/position-recon/fund-nature/transfers');
@@ -34,7 +34,7 @@ function judge({ transfers, repairs = [], bank, evidence = { kind: 'none', reaso
     return { src: 0, seq: index + 2, bizId: columns.bizId, reconId: columns.reconId, direction: columns.direction, currency: columns.currency, currencyText: String(cells[D.B.currency] ?? ''),
       amount: columns.amount, amountWithFee: columns.amountWithFee, channelKey: identityKey(columns.channel, columns.region), channelLabel: channelLabel(columns.channel, columns.region),
       prior: [], owner: channels.resolve(columns.channel, columns.region), fundType: String(cells[D.B.fundType] ?? ''), fxChannel: String(cells[D.B.fxChannel] ?? ''),
-      isTransfer: isTransfer(classifyType(String(cells[D.B.fundType] ?? '')).family) };
+      typeDirection: transferDirection(classifyType(String(cells[D.B.fundType] ?? '')).family), skip: false };
   });
   const present = new Set(flows.map((flow) => flow.channelKey));
   const { verdicts, missing } = matchTransfers({ orders, flows, resolveOwner: channels.resolve, channelPresent: (key) => present.has(key), absentOf: () => [] });
@@ -93,6 +93,11 @@ function runPositionFundNatureSmokeTests() {
   check('P4.3 付款在、入账不在 → 缺买入方 1 笔', lonely.missing, 1);
   const netted = judge({ transfers: [transferRow({ no: 'T1' })], repairs: [repairRow({ no: 'T1', side: 'out', ref: 'RO' }), repairRow({ no: 'T1', side: 'in', ref: 'RN', type: '多对1（轧差合并）' })], bank: [pay('A', 'RO', 1000)] });
   check('P4.4 轧差合并的一边不算缺买入方', [netted.outcomes.A[0], netted.missing], ['changed', 0]);
+  const shared = judge({ transfers: ['T1', 'T2'].map((no) => transferRow({ no, main: 'M1' })), repairs: ['T1', 'T2'].map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
+    bank: [pay('A', 'RO-T1', 1000), pay('B', 'RO-T2', 1000), receive('C', 'M1', 7800)] });
+  check('P4.5 两张单共用主对账Id、只到一行 → 只算一张单的，另一张仍算缺', [shared.outcomes.C[0], shared.missing], ['changed', 1]);
+  const extra = judge({ transfers: [transferRow({ no: 'T1' })], repairs: pair('T1', 'RO', 'RI'), bank: [pay('A', 'RO', 1000), receive('B', 'RI', 7800), receive('C', 'RI', 7800)] });
+  check('P4.6 同一笔到账来了两行：合计对不上，都待确认，不算缺', [extra.outcomes.B[0], extra.outcomes.C[0], extra.missing], ['pending', 'pending', 0]);
 
   // P5：订单与账户。判不出的不填；没有订单而原来就是换汇值的填本渠道。
   const order = (kind, familyKey, cells) => combineOrders(kind, { familyKey, currencyText: 'USD', merchantId: 'NET001' }, [{ ...orderColumns(kind, cells), flows: 1, mixed: false }]).kind;

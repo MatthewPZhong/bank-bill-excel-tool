@@ -4,8 +4,9 @@
 // 已核对、不判定的流水不写进 results，只有运行时数出来的行数（meta.base）；其余各去向从 final_rows（叠加调整之后）数。
 // 我的范围内每行只有一个去向，相加须等于对账单里这些渠道的行数；不等说明哪里算漏或算重了，不出结果。
 const { OUTCOME } = require('./definitions');
-const { MISSING } = require('./transfers');
-const { REASON_LABELS } = require('./decide');
+const { classifyType } = require('./fund-types');
+const { MISSING, allotFilled } = require('./transfers');
+const { REASON_LABELS, isFx } = require('./decide');
 const { KEPT } = require('./adjustments');
 const { sumAmounts } = require('./values');
 const { readMeta } = require('../files');
@@ -27,13 +28,15 @@ function summarizeMissing(db) {
   return { count, groups: [...groups.values()].sort((left, right) => left.channel.localeCompare(right.channel, 'zh-Hans-CN') || order.indexOf(left.status) - order.indexOf(right.status)
     || left.currency.localeCompare(right.currency)) };
 }
-// 回导调整之后：单号对得上的流水人工填好了换汇的（还缺几笔的，每一笔都填好），这张单不再算缺买入方流水。
+// 回导调整之后：收款渠道里单号对得上的流水，人工填成了调拨换汇（或原来就填好、定为保持原值），就抵掉一笔缺的买入方流水。一行只抵一笔（spec I36）。
 function markFilled(db) {
-  const filled = new Set(db.prepare("SELECT src, seq FROM adjustments WHERE outcome = ? AND new_fx <> ''").all(OUTCOME.CHANGED).map((row) => `${row.src}|${row.seq}`));
+  const rows = db.prepare(`SELECT o.no AS reconId, o.channel AS channelKey, o.amt AS amount, o.amt_fee AS amountWithFee, a.new_type AS fundType FROM adjustments a
+    JOIN open_flows o ON o.src = a.src AND o.seq = a.seq WHERE o.counted = 0 AND a.new_fx <> '' AND a.outcome IN (?, ?) ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED, KEPT)
+    .filter(({ fundType }) => { const { family, state } = classifyType(fundType); return Boolean(family) && family.key === 'transfer-in' && isFx(state); });
+  const needs = db.prepare('SELECT id, amount, rule FROM missing_buyers ORDER BY id').all().map((row) => ({ ...row, rule: JSON.parse(row.rule) }));
+  const filled = allotFilled(needs, rows);
   const update = db.prepare('UPDATE missing_buyers SET filled = ? WHERE id = ?');
-  for (const { id, candidates } of db.prepare("SELECT id, candidates FROM missing_buyers WHERE candidates <> ''").all()) {
-    update.run(JSON.parse(candidates).every((flows) => flows.some((flow) => filled.has(flow.join('|')))) ? 1 : 0, id);
-  }
+  for (const need of needs) update.run(filled.has(need) ? 1 : 0, need.id);
 }
 
 // meta.base：{ total, verified, none, … }（verified、none：不在 results 里的行数；其余是运行时就定下来的说明，原样带出）。

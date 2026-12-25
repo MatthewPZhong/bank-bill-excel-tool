@@ -46,6 +46,8 @@ function classifyType(value) {
   return BY_TYPE.get(key) || (key.includes('&fx') ? UNKNOWN_FX : OTHER);
 }
 const isTransfer = (item) => Boolean(item) && item.source === SOURCE.TRANSFER;
+// FundType 说的是调拨的哪一边：调拨入 1、调拨出 2，不是调拨为 0。
+const transferDirection = (item) => (isTransfer(item) ? item.directions[0] : 0);
 
 // “不开启校验”下拉的选项：枚举模板的值与各性质的普通值、换汇值；同一个值的两种写法合成一项，用资金对账的写法。调拨类始终校验，不列出。
 function skipOptions(enumValues) {
@@ -67,4 +69,4 @@ function canonicalType(value, enumValues) {
   return typeKey(value) && known ? String(known).trim() : null;
 }
 
-module.exports = { SOURCE, DIRECTION, STATE, FAMILIES, FAMILY_BY_KEY, typeKey, classifyType, isTransfer, skipOptions, canonicalType };
+module.exports = { SOURCE, DIRECTION, STATE, FAMILIES, FAMILY_BY_KEY, typeKey, classifyType, isTransfer, transferDirection, skipOptions, canonicalType };

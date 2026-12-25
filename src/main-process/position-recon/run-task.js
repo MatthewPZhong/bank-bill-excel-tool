@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
+const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS, INPUT_LABELS } = require('../../backend/position-recon/definitions');
 const { textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig, compileProfile } = require('../../backend/position-recon/match-rules');
 const {
@@ -15,7 +15,7 @@ const { rebuildResultTables } = require('../../backend/position-recon/result-tab
 const { readAdjustSheet, markSource } = require('./adjust-sheet');
 const { sha256File, stageOriginal } = require('./originals');
 const {
-  DDL, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
+  DDL, lostInput, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
 } = require('../../backend/position-recon/files');
 
 // 两个按 seq 升序的数组并成一个。
@@ -47,8 +47,8 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
   // 待销账的行里账单日期认不出来的行数：模糊命中按日期就近取候选、日期差额边界，对这些行都不起作用，要让人知道。
   let undated = 0;
   try {
-    attach(db, 'src', sourcePath);
-    attach(db, 'st', statementPath);
+    attach(db, 'src', sourcePath, lostInput(INPUT_LABELS[INPUT_KINDS.SOURCE]));
+    attach(db, 'st', statementPath, lostInput(INPUT_LABELS[INPUT_KINDS.STATEMENT]));
     attachScratch(db, 'scratch', scratchPath);
     const sourceMeta = assertMeta(db, { kind: INPUT_KINDS.SOURCE }, 'src');
     const statementMeta = assertMeta(db, { kind: INPUT_KINDS.STATEMENT }, 'st');

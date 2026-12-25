@@ -75,12 +75,12 @@ function createPositionReconRepository(db, { prefix = 'position_recon', peer = n
     db.prepare(`DELETE FROM ${T.refs} WHERE owner = 'batch' AND owner_id = ?`).run(old.fileRelPath);
     return old.fileRelPath;
   };
-  // originals：[{ name, sha256, sizeBytes, rows, importedAt? }]，按文件的先后。importedAt：这个文件自己的导入时间
-  // （分几次导入合成一份的表，每个文件各记各的）；不给则用这一次的。
+  // originals：[{ name, sha256, sizeBytes, rows, importedAt?, ordinal? }]，按文件的先后。importedAt、ordinal：这个文件自己的导入时间与序号
+  // （分几次导入合成一份的表，每个文件各记各的）；不给则用这一次的时间、按先后排号。
   const addOriginals = (owner, ownerId, kind, originals, importedAt) => {
     const insert = db.prepare(`INSERT INTO ${T.refs} (owner, owner_id, kind, ordinal, file_name, sha256, size_bytes, row_count, imported_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    (originals || []).forEach((item, index) => insert.run(owner, ownerId, kind, index, item.name, item.sha256, item.sizeBytes, item.rows,
+    (originals || []).forEach((item, index) => insert.run(owner, ownerId, kind, item.ordinal ?? index, item.name, item.sha256, item.sizeBytes, item.rows,
       item.importedAt || importedAt));
   };
   // 共用的输入表或设置变了：对方未确认的运行结果也作废。没有 peer 时返回空对象，调用方的返回值与原来相同。

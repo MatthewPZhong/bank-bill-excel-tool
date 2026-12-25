@@ -2,17 +2,17 @@
 
 // 平盘资金性质校验·读取一份结果文件（导出、回导、数据管理共用）。46 列原值：运行结果的在输入文件里（银行对账单、买入方对账单），
 // 批次的在自己的 final_cells 里，不再依赖输入文件。
-const { attach, assertMeta, openReadonly } = require('../files');
-const { B, BANK_HEADERS, INPUT_KINDS, OUTCOME } = require('./definitions');
+const { lostInput, attach, assertMeta, openReadonly } = require('../files');
+const { B, BANK_HEADERS, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('./definitions');
 const { FORMAT } = require('./files');
 
 const fromInput = (schema) => `(SELECT c.cells FROM ${schema}.bank_cells c WHERE c.seq = r.seq)`;
 // 把运行结果用到的对账单挂到 db 上，返回取别名 r 那一行 46 列原值的 SQL。
 function attachInputs(db, { bankPath, buyerPath = null }) {
-  attach(db, INPUT_KINDS.BANK, bankPath);
+  attach(db, INPUT_KINDS.BANK, bankPath, lostInput(INPUT_LABELS[INPUT_KINDS.BANK]));
   assertMeta(db, { kind: INPUT_KINDS.BANK }, INPUT_KINDS.BANK, FORMAT);
   if (!buyerPath) return fromInput(INPUT_KINDS.BANK);
-  attach(db, INPUT_KINDS.BUYER, buyerPath);
+  attach(db, INPUT_KINDS.BUYER, buyerPath, lostInput(INPUT_LABELS[INPUT_KINDS.BUYER]));
   assertMeta(db, { kind: INPUT_KINDS.BUYER }, INPUT_KINDS.BUYER, FORMAT);
   return `CASE r.src WHEN 0 THEN ${fromInput(INPUT_KINDS.BANK)} ELSE ${fromInput(INPUT_KINDS.BUYER)} END`;
 }

@@ -71,7 +71,7 @@ const revisionOf = (run) => path.basename(run.fileRelPath, '.sqlite');
 // 原始文件一览：存下来的每个文件一行（同一次导入的同一个文件，当前与各批次都用到时并成一行）；当前与各批次用到、
 // 却没有存原始文件的（升级前导入的，或导入时没有勾选）也列出来，stored 为 false。
 //   kinds / labels：各类文件的先后与名称；refs：有效的归属登记；inputs：当前的输入表；run：待确认的运行结果；batches：已确认批次。
-//   inputs 里 files 不为空的（分几次导入合成一份的表）按各次导入的文件列，没有存的那几个也列出来。
+//   inputs 里 files 不为空的（分几次导入合成一份的表）按各次导入的文件列，没有存的、存的那份已经丢失的也列出来。
 //   adjustedRows(stats)：批次统计里读入的调整有多少行。
 function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjustedRows }) {
   const items = new Map();
@@ -83,14 +83,15 @@ function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjusted
   };
   const storedFor = new Set();
   for (const ref of refs) {
-    storedFor.add(`${ref.owner}|${ref.batchId || ''}|${ref.kind}`);
+    const owner = `${ref.owner}|${ref.batchId || ''}|${ref.kind}`;
+    storedFor.add(owner).add(`${owner}|${ref.importedAt}|${ref.sha256}`);
     add(`${ref.kind}|${ref.importedAt}|${ref.ordinal}|${ref.sha256}`, { kind: ref.kind, stored: true, fileName: ref.fileName, sha256: ref.sha256,
       sizeBytes: ref.sizeBytes, rowCount: ref.rowCount, importedAt: ref.importedAt, ordinal: ref.ordinal }, ref);
   }
   const addUnstored = (kind, item, usage) => add(`${kind}|${item.sha256 || ''}|${item.fileName || ''}`, { kind, stored: false, fileName: item.fileName || '',
     sizeBytes: null, rowCount: item.rowCount ?? null, importedAt: item.importedAt || '', ordinal: 0 }, usage);
   const addInput = (item, key, usage) => {
-    if (Array.isArray(item.files)) { for (const file of item.files) if (!file.stored) addUnstored(item.kind, file, usage); } else if (!storedFor.has(key)) addUnstored(item.kind, item, usage);
+    if (Array.isArray(item.files)) { for (const file of item.files) if (!storedFor.has(`${key}|${file.importedAt}|${file.sha256}`)) addUnstored(item.kind, file, usage); } else if (!storedFor.has(key)) addUnstored(item.kind, item, usage);
   };
   for (const item of inputs) addInput(item, `input||${item.kind}`, { owner: 'input' });
   if (run && run.adjustments && !storedFor.has(`run||${ADJUSTMENT_KIND}`)) {
@@ -194,7 +195,14 @@ function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], la
       return { status: 'success', kind, rowCount: outcome.rowCount, fileCount: paths.length, runDiscarded: hadRun, warning: warningOf(outcome),
         message: `已导入「${tableLabel}」，${paths.length > 1 ? `${paths.length} 个文件` : ''}共 ${outcome.rowCount} 行${noteOf(outcome)}${discardNote({ own: hadRun, peerRun, viewer }, '，请重新运行')}` };
     }));
-    if (!['busy', 'cancelled'].includes(result.status) && !isDelivered()) lane.missedImport = { id: randomUUID(), ...result };
+    if (!['busy', 'cancelled'].includes(result.status) && !isDelivered()) lane.missedImport = { id: randomUUID(), viewer, ...result };
+    return result;
+  }
+  // 没能显示的导入结果：只在发起它的那个功能的界面补上，不然会把“原运行结果已作废”说成别的功能的。
+  function missedImport() {
+    const missed = lane.missedImport;
+    if (!missed || missed.viewer !== id) return null;
+    const { viewer: _viewer, ...result } = missed;
     return result;
   }
 
@@ -205,12 +213,12 @@ function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], la
       return problem || work(expectedTarget);
     });
   }
-  // partsNote：拆成多个文件时接在说明后面的话。
-  function exportedResult(outcome, targetPath, partsNote = '') {
+  // partsNote：拆成多个文件时接在说明后面的话；extra：接在行数后面的话（附表里的另计）。
+  function exportedResult(outcome, targetPath, { partsNote = '', extra = '' } = {}) {
     const names = outcome.files.map((item) => path.basename(item));
     return { status: 'success', filePath: outcome.files[0], files: outcome.files, rows: outcome.rows, message: outcome.files.length === 1
-      ? `已导出 ${outcome.rows} 行：${targetPath}`
-      : `已导出 ${outcome.rows} 行。行数超过单个文件的上限，拆成了 ${names.length} 个文件：${names[0]} … ${names[names.length - 1]}（在 ${path.dirname(targetPath)}）${partsNote}` };
+      ? `已导出 ${outcome.rows} 行${extra}：${targetPath}`
+      : `已导出 ${outcome.rows} 行${extra}。行数超过单个文件的上限，拆成了 ${names.length} 个文件：${names[0]} … ${names[names.length - 1]}（在 ${path.dirname(targetPath)}）${partsNote}` };
   }
 
   // 原始文件：files() 给出当前的一览（listOriginalFiles 的结果）；sourceOf(item) 给出它存在哪里。
@@ -289,7 +297,7 @@ function createFeatureRuntime({ id, label, catalog, root, dataRoots = [root], la
     });
   }
 
-  return Object.freeze({ id, label, log, store, initialize, busy, exclusive, importTable, exportTo, exportedResult, resolveOriginal, exportOriginal,
+  return Object.freeze({ id, label, log, store, initialize, busy, exclusive, importTable, missedImport, exportTo, exportedResult, resolveOriginal, exportOriginal,
     saveSetting, deleteData });
 }
 

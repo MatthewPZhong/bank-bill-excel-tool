@@ -15,9 +15,9 @@
   const SKIP_TIPS = '勾选后，选中的 FundType 不做资金性质校验：普通值不改也不填，换汇值（带 &FX 的，以及 FX-buy、FX-sell）只回填换汇渠道。'
     + '调拨类（FundTransfer-in、FundTransfer-out）始终校验，不在选项里。\n'
     + '这个设置一直有效，直到改掉它；每次运行后会列出因此没有校验的行数。';
-  const RULE_TIPS = '按对账单这一行自己的字段判定。同一组的条件全部满足才命中，满足任意一组即可；命中的几组结论相反时列入待确认。\n'
+  const RULE_TIPS = '按对账单这一行自己的字段判定，日期按 2026-12-01 的写法比。同一组的条件全部满足才命中，满足任意一组即可；命中的几组结论相反时列入待确认。\n'
     + '只用于调拨单、订单、账户都没对上的流水；与它们的结论相反时以它们为准，并在结果里提示。对上了却判不出是否换汇的，列入待确认，规则的结论作为建议值。';
-  const STALE_TEXT = '运行之后输入或设置变过（例如换了账户管理里的账户表），之前的结果不能再用，请重新点击【开始运行】。';
+  const STALE_TEXT = '运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新点击【开始运行】。';
   const NO_TABLE_HINT = `手上没有的，可以在【配置/数据管理】的「${LABEL}」里把对应的资金性质设为不校验。`;
 
   // 参数是 renderer-position-reconciliation.js 里的公共件；返回本功能的描述（各项的含义见那边的「各功能」）。
@@ -26,8 +26,8 @@
     // 不在我的渠道里、由我作为发起方回填的流水（outside）另计。
     const bothOf = (stats, outcome) => stats.counts[outcome] + stats.outside[outcome];
     const names = (list) => (list.length > 5 ? `${list.slice(0, 5).join('、')} 等 ${list.length} 个` : list.join('、'));
-    // 各 FundType 的行数 [{ name, rows }]，如「outbound 2、Ach Return 1」。
-    const typesText = (types) => names(types.map((item) => `${item.name} ${item.rows}`));
+    // 各 FundType 的行数 [{ name, rows }]，如「outbound 2、Ach Return 1」。有几种列几种：要逐项核对、据此决定要不要设为不校验（spec I37）。
+    const typesText = (types) => types.map((item) => `${item.name} ${item.rows}`).join('、');
     const needText = (rows, types) => `${rows} 行流水要用它核对（${typesText(types)}）`;
     const skippedText = ({ skipped }) => (skipped.length ? `按设置没有校验 ${skipped.reduce((total, item) => total + item.rows, 0)} 行：${typesText(skipped)}。` : '');
 
@@ -85,20 +85,24 @@
         </div>`;
     // 我发起的调拨找不到买入方流水：补导、跳过或取消。补导成功后接着运行，还缺的会再列一次。
     function openMissingBuyers({ missing }) {
-      // 对账单里已经有、只是没对上的（present），再导入也没有用。
-      const present = missing.groups.filter((group) => group.present).reduce((total, group) => total + group.count, 0);
+      const countOf = (flag) => missing.groups.filter((group) => group[flag]).reduce((total, group) => total + group.count, 0);
+      const mismatch = countOf('mismatch'); // 有单号相同的流水，但对不上
+      const skipped = countOf('skipped'); // 有单号相同的流水，但 FundType 按设置不校验
+      const absent = missing.count - mismatch - skipped;
+      const which = (count) => (count === missing.count ? '这几笔' : `其中 ${count} 笔`);
       const modal = mountDialog({
         title: '缺买入方流水',
         titleTips: '只检查付款流水确实在本次银行对账单里的调拨单。补导的对账单只用来找买入方流水，可以分几次导，与之前补导的合并。',
         parent: null,
         className: 'position-recon-confirm-card',
-        initialFocusSelector: present === missing.count ? '[data-action="skip"]' : '[data-action="import"]',
+        initialFocusSelector: absent ? '[data-action="import"]' : '[data-action="skip"]',
         canClose: () => !state.busy,
         contentHtml: `
         <div class="position-recon-dialog-body">
-          <p class="position-recon-message">有 ${escapeHtml(missing.count)} 笔由我发起的调拨，${present === missing.count
-  ? '买入方的入账流水没有对上：' : '在银行对账单里找不到买入方的入账流水，请导入这些渠道的银行对账单：'}</p>${missingTableHtml(missing)}${present ? `
-          <p class="position-recon-warning" data-role="present">${present === missing.count ? '这几笔' : `其中 ${present} 笔`}在对账单里已经有，只是金额、币种或方向不符，再导入也对不上。请【跳过】，运行后在待确认表里核对处理。</p>` : ''}
+          <p class="position-recon-message">有 ${escapeHtml(missing.count)} 笔由我发起的调拨，${absent
+  ? '在银行对账单里找不到买入方的入账流水，请导入这些渠道的银行对账单：' : '买入方的入账流水没有对上：'}</p>${missingTableHtml(missing)}${mismatch ? `
+          <p class="position-recon-warning" data-role="mismatch">${which(mismatch)}在对账单里有单号相同的流水，只是金额、币种或方向不符。如果是后面还有几行没到，可以补导；不是的话再导入也对不上，请【跳过】，运行后在待确认表里核对处理。</p>` : ''}${skipped ? `
+          <p class="position-recon-warning" data-role="skipped-type">${which(skipped)}在对账单里有单号相同的流水，但 FundType 按设置不校验，没有拿来核对。要核对请【取消】，到【配置/数据管理】改「${LABEL}」的设置再运行；也可以【跳过】，之后在「${ADJUST.sheet}」里按 BizId 填写。</p>` : ''}
           <p class="position-recon-note">也可以【跳过】先运行：没有对上的入账流水不回填，结果确认时会再列出来。</p>
         </div>
         <div class="dialog-actions right">
@@ -289,7 +293,8 @@
         empty: '还没有校验结果。运行并确认后，数据按账期、批次保存在这里。',
         emptyRows: Object.freeze({ result: '没有改动的行', unresolved: '没有未处理的行', transfers: '没有付款、收款币种不同的调拨单' }),
         rowsText: (stats) => `改动 ${bothOf(stats, 'changed')} 行`,
-        contents: '校验结果、未处理清单、调拨平盘对账单'
+        contents: '校验结果、未处理清单、调拨平盘对账单',
+        batchNote: '这个批次记下的流水归属也一并删除：以后运行不再核对流水是不是已经归了它里面的调拨单；现有的待确认结果核对时用到了它的，要重新运行。'
       })
     });
   }

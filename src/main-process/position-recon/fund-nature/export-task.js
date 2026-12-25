@@ -94,23 +94,25 @@ function channelsSheet(db) {
   }, { limit }) };
 }
 
-// 每种导出给出 { total, write(session, limit) }，含义见 workbook-export.js writeExport。rows 是明细行数（不含缺买入方流水等附表）。
+// 每种导出给出 { total, write(session, limit) }，含义见 workbook-export.js writeExport。rows 是明细行数，不含附表；missing 是附表里缺买入方流水的笔数。
 function pendingPlan({ db, meta, cells }) {
   const details = [[PENDING_SHEETS.PENDING, OUTCOME.PENDING], [PENDING_SHEETS.CHANGED, OUTCOME.CHANGED], [PENDING_SHEETS.MISSED, OUTCOME.MISSED], [PENDING_SHEETS.INITIATOR, OUTCOME.INITIATOR]]
     .map(([name, outcome]) => ({ name, records: detailRows(db, cells, 'results', outcome) }));
   const counts = db.prepare('SELECT outcome, COUNT(*) AS n FROM results GROUP BY outcome').all().map((row) => row.n);
-  const extras = [missingSheet(db), transfersSheet(db), channelsSheet(db)];
+  const missingBuyers = missingSheet(db);
+  const extras = [transfersSheet(db), channelsSheet(db)];
   const lead = DETAIL_LEAD_HEADERS.length;
   return {
-    total: Math.max(0, ...counts, ...extras.map((sheet) => sheet.total)),
+    total: Math.max(0, ...counts, ...[missingBuyers, ...extras].map((sheet) => sheet.total)),
     async write(session, limit) {
       let rows = 0;
       for (const { name, records } of details) rows += await writeSheet(session, name, DETAIL_HEADERS, records, fillDetail, { limit });
+      const missing = await missingBuyers.write(session, limit);
       for (const sheet of extras) await sheet.write(session, limit);
       // 运行标识写在表头行、规定的列之后那一格：把整行贴过来时不会被盖掉。
       await writeSheet(session, PENDING_SHEETS.ADJUST, DETAIL_HEADERS, noRecords(), () => {}, { textColumns: [0, lead + B.bizId, lead + B.fundType, lead + B.fxChannel],
         headerMark: { column: DETAIL_HEADERS.length + 1, text: `${RUN_MARK_PREFIX}${meta.runId}` } });
-      return { rows };
+      return { rows, missing };
     }
   };
 }
@@ -134,8 +136,7 @@ function unresolvedPlan({ db, cells }) {
     total: Math.max(db.prepare('SELECT COUNT(*) AS n FROM final_rows WHERE outcome = ?').get(OUTCOME.PENDING).n, missing.total),
     async write(session, limit) {
       const rows = await writeSheet(session, UNRESOLVED_SHEET_NAME, DETAIL_HEADERS, records, fillDetail, { limit });
-      await missing.write(session, limit);
-      return { rows };
+      return { rows, missing: await missing.write(session, limit) };
     }
   };
 }
