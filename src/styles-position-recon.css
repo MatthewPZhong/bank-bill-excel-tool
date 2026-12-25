@@ -4,8 +4,8 @@
 
 /* Windows：换用上下边距统一的一组字体（见 fonts.css 末尾），按钮、下拉框、文本框、勾选框旁的文字才都落在控件中线上。
    字形与全局的 Windows 字体相同；弹窗大标题照旧用比例字体。 */
-body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board),
-body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board) :not(.dialog-title, .dialog-title *) {
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board, .position-recon-floating),
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board, .position-recon-floating) :not(.dialog-title, .dialog-title *) {
   font-family: "Courier New Centered", "Noto Sans SC Centered", "Courier New", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
 }
 
@@ -331,6 +331,36 @@ select.position-recon-input.compact {
   color: var(--warning, #946000);
 }
 
+/* 按需的表，当前用不到：不标成待办 */
+.position-recon-state[data-state="idle"] {
+  background: var(--chip-bg, #f0f4f9);
+  color: var(--muted, #5f6368);
+}
+
+/* 表名后的「共用」 */
+.position-recon-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--line, #e3e3e3);
+  border-radius: var(--pill, 999px);
+  color: var(--muted, #5f6368);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+/* 输入表分段的小标题：必需、按需 */
+.position-recon-table-wrap .position-recon-group-row th {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft, #ececec);
+  background: var(--bg-soft, #f8fafd);
+  color: var(--muted, #5f6368);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+
 .position-recon-row-actions .text-action {
   color: var(--primary, #0b57d0);
 }
@@ -601,6 +631,33 @@ select.position-recon-input.compact {
   border-top: 1px dashed var(--line-soft, #ececec);
 }
 
+/* 勾选框与右侧的多选下拉同一行，放不下时下拉换到下一行 */
+.position-recon-skip-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.position-recon-skip-line .position-recon-check {
+  margin-bottom: 0;
+}
+
+.position-recon-skip-types {
+  flex: 1 1 240px;
+  min-width: 0;
+  max-width: 480px;
+}
+
+.position-recon-skip-types .multi-select {
+  width: 100%;
+}
+
+.position-recon-subhead h4 {
+  margin: 0;
+}
+
 .position-recon-subhead {
   display: flex;
   align-items: center;
@@ -625,6 +682,17 @@ select.position-recon-input.compact {
 
 .position-recon-rule-line .position-recon-input.narrow {
   width: 96px;
+}
+
+/* 选项是对账单的 46 个字段名，按 Windows 字体下最长的一个留宽 */
+.position-recon-rule-line .position-recon-input.field {
+  width: 228px;
+}
+
+.position-recon-rule-line .position-recon-input.wide {
+  flex: 1 1 220px;
+  width: auto;
+  max-width: 420px;
 }
 
 .position-recon-rule-group {

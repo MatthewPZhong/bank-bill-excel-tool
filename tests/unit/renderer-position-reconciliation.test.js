@@ -13,6 +13,7 @@ const positionRenderer = fs.readFileSync(
   path.join(ROOT, 'src', 'renderer-position-reconciliation.js'),
   'utf8'
 );
+const fundRenderer = fs.readFileSync(path.join(ROOT, 'src', 'renderer-position-fund-nature.js'), 'utf8');
 const preload = fs.readFileSync(path.join(ROOT, 'src', 'preload.js'), 'utf8');
 const previews = fs.readFileSync(path.join(ROOT, 'src', 'renderer-previews.js'), 'utf8');
 const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -38,11 +39,12 @@ const BUTTONS = [
 
 // 以假按钮与假弹窗宿主驱动生产工厂：只核对监听的增删、离开与销毁；弹窗与流程在真实 DOM 里验证
 // （scripts/renderer-lifecycle/fixtures/position-recon.js）。
-function createHarness({ closeOwnerStatus = 'closed', state = { status: 'success', stage: 'missing-inputs', inputs: [{ label: '平盘交易对账单', imported: false }] } } = {}) {
+function createHarness({ closeOwnerStatus = 'closed', functionId = 'position-order-writeoff', getState = null,
+  state = { status: 'success', stage: 'missing-inputs', inputs: [{ label: '平盘交易对账单', imported: false }] } } = {}) {
   const control = () => {
     const listeners = new Set();
     return {
-      listeners, disabled: false, textContent: '', value: 'position-order-writeoff',
+      listeners, disabled: false, textContent: '', value: functionId, options: [{ textContent: '平盘对账数据匹配' }], selectedIndex: 0,
       addEventListener(_type, listener) { listeners.add(listener); },
       removeEventListener(_type, listener) { listeners.delete(listener); }
     };
@@ -53,16 +55,19 @@ function createHarness({ closeOwnerStatus = 'closed', state = { status: 'success
   const calls = [];
   const closedOwners = [];
   const window = {};
-  vm.runInNewContext(positionRenderer, { window });
+  // 两个文件同一个 window，先后与 index.html 一致。
+  const context = vm.createContext({ window });
+  vm.runInContext(fundRenderer, context);
+  vm.runInContext(positionRenderer, context);
   const ui = window.__positionReconciliation.createPositionReconciliationUI({
-    api: { getState: async () => { calls.push('getState'); return state; } },
+    api: { getState: async (payload) => { calls.push(payload ? `getState:${payload.feature}` : 'getState'); return getState ? getState(payload) : state; } },
     panel: { ownerDocument: {}, querySelector: (selector) => controls.get(selector.slice(1)) || null },
     modalHost: { closeOwner(owner, reason) { closedOwners.push([owner, reason]); return { status: closeOwnerStatus }; } }
   });
   return { controls, calls, closedOwners, statusText, ui, exported: window.__positionReconciliation };
 }
 
-test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段：平盘订单销账处理）', () => {
+test.describe('平盘对账数据处理：前端主面板（平盘订单销账处理、平盘资金性质校验）', () => {
   test('模块 ID、显示名和面板显隐接线完整，只保留主面板预览', () => {
     assert.match(renderer, /positionReconciliation:\s*\{\s*id:\s*'position-reconciliation-process',\s*name:\s*'平盘对账数据处理'/);
     assert.match(renderer, /entry\(MODULES\.positionReconciliation,\s*elements\.positionReconciliationModulePanel,/);
@@ -87,8 +92,14 @@ test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段
       { value: 'position-data-matching', attrs: '', label: '平盘对账数据匹配' },
       { value: 'position-diff-confirm', attrs: '', label: '平盘对账差异确认' }
     ]);
-    // 只有第一项接了流程，其余三项由控制器提示后续开放。
+    // 前两项接了流程，其余两项由控制器提示后续开放。
     assert.match(positionRenderer, /const WRITEOFF_FUNCTION = 'position-order-writeoff';/);
+    assert.match(positionRenderer, /const FUND_FUNCTION = 'position-fund-nature-check';/);
+    // 资金性质校验自己的部分、多选下拉都要先于主文件装载。
+    const order = ['./src/renderer/tips.js', './src/renderer/multi-select.js', './src/renderer-position-fund-nature.js', './src/renderer-position-reconciliation.js', './src/renderer.js']
+      .map((file) => html.indexOf(`<script src="${file}"></script>`));
+    assert.ok(order.every((position) => position > 0), String(order));
+    assert.deepEqual([...order].sort((left, right) => left - right), order);
   });
 
   test('五个按钮文本和原槽位结构固定，页面不显示场景标签', () => {
@@ -147,9 +158,15 @@ test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段
     assert.deepEqual(methods.sort(), ['cancel', 'confirm', 'deleteData', 'exportFile', 'exportOriginal', 'getAssignment', 'getConfig', 'getState', 'importAdjustments', 'importFile',
       'listData', 'listOriginals', 'listRows', 'run', 'saveAssignment', 'saveConfig', 'saveImportOptions', 'savePeriod']);
     // 渲染文件只用传入的 api，不直接碰 desktopApi；用到的方法都在上面的清单里。
-    assert.doesNotMatch(positionRenderer, /desktopApi/);
-    const used = new Set([...positionRenderer.matchAll(/\bapi\.(\w+)\(/g)].map((match) => match[1]));
-    assert.deepEqual([...used].filter((name) => !methods.includes(name)), []);
+    for (const source of [positionRenderer, fundRenderer]) {
+      assert.doesNotMatch(source, /desktopApi/);
+      const used = new Set([...source.matchAll(/\bapi\.(\w+)\(/g)].map((match) => match[1]));
+      assert.deepEqual([...used].filter((name) => !methods.includes(name)), []);
+    }
+    // 资金性质校验的每个请求都带 feature（不带就会被当成销账），18 个方法一个不少。
+    const wrapped = [...positionRenderer.matchAll(/^\s+(\w+): \((?:payload)?\) => api\.(\w+)\(fundRequest\((?:payload)?\)\),?$/gm)];
+    assert.ok(wrapped.every((match) => match[1] === match[2]));
+    assert.deepEqual(wrapped.map((match) => match[1]).sort(), methods);
     const harness = createHarness();
     assert.deepEqual(Object.keys(harness.exported), ['createPositionReconciliationUI']);
     assert.deepEqual(Object.keys(harness.ui).sort(), ['commands', 'dispose', 'enter', 'invalidate', 'leave']);
@@ -169,6 +186,48 @@ test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段
     const failing = createHarness({ state: { status: 'error', message: '数据库不可用' } });
     assert.deepEqual({ ...(await failing.ui.enter()) }, { status: 'error' });
     assert.equal(failing.statusText.textContent, '状态读取失败：数据库不可用');
+  });
+
+  test('按功能读状态：资金性质校验的请求带 feature；进入时选的是未开放的项读销账的，切换到已开放的项重新读', async () => {
+    const fund = createHarness({ functionId: 'position-fund-nature-check' });
+    assert.deepEqual({ ...(await fund.ui.enter()) }, { status: 'ready' });
+    assert.deepEqual(fund.calls, ['getState:fund-nature']);
+    assert.equal(fund.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
+
+    const harness = createHarness({ functionId: 'position-data-matching' });
+    const select = harness.controls.get('positionReconciliationFunctionSelect');
+    const change = (value) => { select.value = value; for (const listener of select.listeners) listener(); };
+    await harness.ui.enter();
+    assert.deepEqual(harness.calls, ['getState']);
+    assert.equal(harness.statusText.textContent, '「平盘对账数据匹配」将在后续版本开放，敬请期待。');
+    change('position-fund-nature-check');
+    assert.equal(harness.statusText.textContent, '正在读取当前状态，请稍候…');
+    await new Promise((resolve) => { setImmediate(resolve); });
+    assert.deepEqual(harness.calls, ['getState', 'getState:fund-nature']);
+    assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
+    // 换到未开放的项不读主进程；再换回同一个功能也不用重读。
+    change('position-data-matching');
+    change('position-fund-nature-check');
+    assert.deepEqual(harness.calls.length, 2);
+    assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
+  });
+
+  test('读状态的时候又换了功能：先回来的旧状态不会盖到新功能上', async () => {
+    const pending = [];
+    const harness = createHarness({ getState: (payload) => new Promise((resolve) => { pending.push({ feature: payload ? payload.feature : '', resolve }); }) });
+    const select = harness.controls.get('positionReconciliationFunctionSelect');
+    const answer = (index, label) => {
+      pending[index].resolve({ status: 'success', stage: 'missing-inputs', inputs: [{ label, imported: false }] });
+      return new Promise((resolve) => { setImmediate(resolve); });
+    };
+    const entering = harness.ui.enter();
+    select.value = 'position-fund-nature-check';
+    for (const listener of select.listeners) listener();
+    assert.deepEqual(pending.map((item) => item.feature), ['', 'fund-nature']);
+    await answer(1, '换汇渠道映射配置');
+    await answer(0, '平盘交易对账单');
+    assert.deepEqual({ ...(await entering) }, { status: 'ready' });
+    assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：换汇渠道映射配置。');
   });
 
   test('重复进入不累积监听；离开时关闭本模块弹窗，被拒绝则留在当前页；销毁后解除监听', async () => {

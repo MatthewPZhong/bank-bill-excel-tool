@@ -14,6 +14,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         <select id="positionReconciliationFunctionSelect">
           <option value="position-order-writeoff" selected>平盘订单销账处理</option>
           <option value="position-fund-nature-check">平盘资金性质校验</option>
+          <option value="position-data-matching">平盘对账数据匹配</option>
         </select>
         <button id="positionReconciliationRunBtn">开始运行</button><button id="positionReconciliationTableManagerBtn">导入文件</button>
         <button id="positionReconciliationLinkedTableManagerBtn">导出文件</button><button id="positionReconciliationConfigBtn">配置/数据管理</button>
@@ -119,7 +120,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pr.press = (name) => document.getElementById('positionReconciliation' + name).click();
       pr.settle = async () => { for (let index = 0; index < 8; index += 1) await pr.tick(); };
       void 0;`);
-    await load('src/renderer-position-reconciliation.js');
+    for (const file of ['src/renderer/multi-select.js', 'src/renderer-position-fund-nature.js', 'src/renderer-position-reconciliation.js']) await load(file);
     await js(`pr.ui = window.__positionReconciliation.createPositionReconciliationUI({
       api: pr.api, panel: document.getElementById('fixturePositionPanel'), modalHost: window.__rendererModalHost }); void 0;`);
     await js(`${before}; pr.ui.enter().then(() => void 0)`);
@@ -401,6 +402,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
+  const SHARED = '与「平盘资金性质校验」共用，改了两边都变。';
   for (const [theme, width] of [['light', 1320], ['dark', 1320], ['light', 900]]) await test(`平盘订单销账处理 配置：说明在标签旁的 Tips 里悬停显示，不被配置区裁掉也不撑大它，页面只留当前状态（${theme}，宽 ${width}）`, async () => {
     await setup({ layout: { width, height: 900, theme } });
     await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
@@ -409,12 +411,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const notes = () => js(`[...${content}.querySelectorAll('.position-recon-note')].map((note) => note.firstChild.textContent)`);
     const scrollBox = `[${content}.scrollWidth, ${content}.scrollHeight]`;
     const assignmentNote = await js(`${content}.querySelector('.position-recon-note').firstChild.textContent`);
-    assert.match(assignmentNote, /^当前分工表：.+个换汇渠道）。$/);
+    assert.match(assignmentNote, new RegExp(`^当前分工表：.+个换汇渠道）。${SHARED}$`));
     assert.equal((await notes()).length, 1);
     await tipsCheck.checkLabelTips(content, [[assignmentNote, '左侧为分工表里名称带“分工”的列，右侧为该列的取值；运行时只处理所选分工对应换汇渠道的数据。']]);
     await open('period');
-    assert.deepEqual(await notes(), ['当前账期：2026-12。']);
-    await tipsCheck.checkLabelTips(content, [['当前账期：2026-12。', PERIOD_TIPS]]);
+    assert.deepEqual(await notes(), [`当前账期：2026-12。${SHARED}`]);
+    await tipsCheck.checkLabelTips(content, [[`当前账期：2026-12。${SHARED}`, PERIOD_TIPS]]);
     await open('writeoff');
     assert.deepEqual(await notes(), []);
     const before = await js(scrollBox);
@@ -542,14 +544,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await setup({ stage: 'need-assignment', layout: { width: 1320, height: 900, theme } });
     await js("pr.press('TableManagerBtn'); pr.settle().then(() => void 0)");
     assert.deepEqual(await js("[...pr.top().querySelectorAll('.position-recon-note')].map((note) => note.textContent)"), ['重新导入会整表替换原有数据。']);
-    await tipsCheck.checkTitleTips('pr.top()', '导入文件', '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。', { evidence: `position-import-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '导入文件', '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。标「共用」的表与「平盘资金性质校验」是同一份，换掉后两个功能未确认的结果都会作废。', { evidence: `position-import-tips-${theme}` });
     await js("pr.click('return'); pr.settle().then(() => { pr.press('RunBtn'); return pr.settle(); }).then(() => void 0)");
     assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
-    await tipsCheck.checkTitleTips('pr.top()', '选择渠道分工', '选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。', { evidence: `position-assignment-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '选择渠道分工', `选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。\n${SHARED}`, { evidence: `position-assignment-tips-${theme}` });
     await setup({ stage: 'need-period', layout: { width: 1320, height: 900, theme } });
     await js("pr.press('RunBtn'); pr.settle().then(() => void 0)");
     assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
-    await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', PERIOD_TIPS, { evidence: `position-period-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', `${PERIOD_TIPS}\n${SHARED}`, { evidence: `position-period-tips-${theme}` });
   });
 
   await test('平盘订单销账处理 配置：渠道已有专属配置时，勾选「使用通用配置」再取消，恢复原来的专属配置（含未保存的修改），不换成通用配置', async () => {
@@ -622,12 +624,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
       const out = {};
       let gate = pr.hold.getState = pr.defer();
-      pr.press('RunBtn'); change('position-fund-nature-check');
+      pr.press('RunBtn'); change('position-data-matching');
       delete pr.hold.getState; gate.resolve(); await pr.settle();
       out.switched = { runs: pr.count('run'), status: pr.status() };
       change('position-order-writeoff');
       gate = pr.hold.getState = pr.defer();
-      pr.press('RunBtn'); change('position-fund-nature-check'); change('position-order-writeoff');
+      pr.press('RunBtn'); change('position-data-matching'); change('position-order-writeoff');
       delete pr.hold.getState; gate.resolve(); await pr.settle();
       out.back = pr.count('run');
       // 状态还没返回时又点了【配置/数据管理】：以后点的为准，不会一边开着配置一边开始运行。
@@ -660,7 +662,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
       const out = {};
       let gate = pr.hold.getAssignment = pr.defer();
-      pr.press('RunBtn'); await pr.settle(); change('position-fund-nature-check');
+      pr.press('RunBtn'); await pr.settle(); change('position-data-matching');
       delete pr.hold.getAssignment; gate.resolve(); await pr.settle();
       out.switched = { modals: pr.root.children.length, status: pr.status() };
       change('position-order-writeoff');
@@ -1179,11 +1181,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const result = await js(`(async () => {
       const out = { statesAfterEnter: pr.count('getState') };
       const select = document.getElementById('positionReconciliationFunctionSelect');
-      select.value = 'position-fund-nature-check'; select.dispatchEvent(new Event('change', { bubbles: true }));
+      select.value = 'position-data-matching'; select.dispatchEvent(new Event('change', { bubbles: true }));
       out.soon = { status: pr.status(), disabled: pr.disabled() };
       const before = pr.calls.length;
       out.dialogs = [];
-      for (const name of pr.ids) { pr.press(name); await pr.settle(); out.dialogs.push([pr.title(), pr.text().includes('「平盘资金性质校验」将在后续版本开放'), window.__rendererModalHost.getTop().owner]); pr.click('confirm'); await pr.settle(); }
+      for (const name of pr.ids) { pr.press(name); await pr.settle(); out.dialogs.push([pr.title(), pr.text().includes('「平盘对账数据匹配」将在后续版本开放，敬请期待。目前可使用「平盘订单销账处理」「平盘资金性质校验」。'), window.__rendererModalHost.getTop().owner]); pr.click('confirm'); await pr.settle(); }
       out.noCalls = pr.calls.length === before;
       select.value = 'position-order-writeoff'; select.dispatchEvent(new Event('change', { bubbles: true }));
       out.back = pr.status();
@@ -1206,7 +1208,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       return out;
     })()`);
     assert.equal(result.statesAfterEnter, 1);
-    assert.match(result.soon.status, /「平盘资金性质校验」将在后续版本开放，敬请期待。/);
+    assert.match(result.soon.status, /「平盘对账数据匹配」将在后续版本开放，敬请期待。/);
     assert.deepEqual(result.soon.disabled, [false, false, false, false, false]);
     assert.deepEqual(result.dialogs, Array(5).fill(['敬请期待', true, 'position-reconciliation-process']));
     assert.equal(result.noCalls, true);

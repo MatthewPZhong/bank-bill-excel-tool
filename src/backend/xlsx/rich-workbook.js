@@ -61,7 +61,9 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
     const registry = createSourceStyleRegistryFromOoxml({ sourceRegistryId: `rich-${randomUUID()}`,
       stylesXml: styles ? await metadata(styles, 'styles.xml', limits.styles) : '',
       themeXml: theme ? await metadata(theme, 'theme', limits.theme) : '',
-      requireStylesXml: !!styles, requireThemeXml: !!theme });
+      requireStylesXml: !!styles, requireThemeXml: !!theme,
+      // 默认不传：样式表里登记的条目数与实际不符就拒绝。
+      allowStyleCountMismatch: options.allowStyleCountMismatch === true });
     const sharedStringsEntry = related('sharedStrings', 'xl/sharedStrings.xml');
     // options.spilledSharedStrings：同一文件已由另一个线程载入并写到临时文件的共享字符串（见 describeSharedStringsSpill）。
     const spilled = options.spilledSharedStrings;

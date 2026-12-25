@@ -298,6 +298,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张输入表、保存渠道分工 / 账期 / 配置、运行、回导调整、结果确认
   //   （主库目录表与设置、run-data/position-recon/ 下的数据文件）；导出待确认表、销账表、匹配表为用户另存的 Excel。
+  //   v3.2.37 起「平盘资金性质校验」共用这一组通道（请求带 feature），数据在 run-data/position-fund-nature/，性质相同。
   Object.freeze({
     channel: 'positionRecon:import',
     kind: 'support-action',

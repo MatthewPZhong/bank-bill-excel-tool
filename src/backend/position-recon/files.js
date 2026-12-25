@@ -88,10 +88,10 @@ function readMeta(db, schema = 'main') {
   if (!/^[a-z]+$/.test(schema)) throw new TypeError('挂接名无效');
   return Object.fromEntries(db.prepare(`SELECT key, value FROM ${schema}.meta`).all().map((row) => [row.key, row.value]));
 }
-// 读前核对文件身份：目录表与文件内记录不一致时拒绝使用。
-function assertMeta(db, expected, schema = 'main') {
+// 读前核对文件身份：目录表与文件内记录不一致时拒绝使用。format：这个功能的数据文件用的格式版本。
+function assertMeta(db, expected, schema = 'main', format = FORMAT_VERSION) {
   const meta = readMeta(db, schema);
-  if (meta.format !== FORMAT_VERSION) throw invalidFile('数据文件格式不受支持');
+  if (meta.format !== format) throw invalidFile('数据文件格式不受支持');
   for (const [key, value] of Object.entries(expected)) {
     if (meta[key] !== String(value)) throw invalidFile('数据文件与目录记录不一致');
   }

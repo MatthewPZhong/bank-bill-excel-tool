@@ -46,6 +46,19 @@ test('单元格存取：文本原样，数值保留十进制写法与格式，�
   assert.equal(dayOf(dateTime), dayOf('2026-12-01'));
 });
 
+test('Excel 存盘的 17 位小数：默认照文件里的写法按文本写出；打开 excelDecimals 后仍是数值、比较用最短写法。长编号与真有这么多位的小数两种都不动', () => {
+  const read = (lexical, options, sourceFormat = 'General') => encodeCell(cell('number', { rawLexicalValue: lexical, sourceFormat }), options);
+  const on = { excelDecimals: true };
+  assert.deepEqual(read('8.1999999999999993'), { v: '8.1999999999999993', f: '@', t: '8.1999999999999993' });
+  assert.deepEqual(read('8.1999999999999993', on), { v: 8.2, f: null, t: '8.2' });
+  assert.deepEqual(read('1234.5699999999999', on, '#,##0.00'), { v: 1234.57, f: '#,##0.00', t: '1234.57' });
+  for (const lexical of ['2026122400000000001', '12345678901234567890', '8.2000000000000001', '12345678901234.567']) {
+    const stored = read(lexical, on);
+    assert.deepEqual([stored, stored.f, stored.t], [read(lexical), '@', lexical], lexical);
+  }
+  for (const lexical of ['8.2', '1234.50', '7']) assert.deepEqual(read(lexical, on), read(lexical), lexical);
+});
+
 test('数值单元格按规范十进制文本比较：同一个数的不同写法读成同一个值，与写出后再读回的一致', () => {
   // 单号、业务主键存成数值时，文件里可以写成 123、123.0、1.23E2：都得是同一个标识，否则去重、关联原单号、回导调整会认错行。
   for (const lexical of ['123', '123.0', '123.000', '1.23E2']) {

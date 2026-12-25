@@ -55,9 +55,18 @@ function rereadNumberText(value, format) {
 const roundTripSafe = (stored) => (typeof stored.v !== 'number' || rereadNumberText(stored.v, stored.f) === stored.t
   ? stored : { v: stored.t, f: '@', t: stored.t });
 
+// Excel 存盘时小数按 17 位有效数字写：8.2 会写成 8.1999999999999993，两种写法是同一个双精度数。text（规范十进制写法）是这样写出来的
+// 就返回最短的写法，否则返回 null。没有小数的不算：十几位的长编号末几位不能变。
+function shortestDecimal(text) {
+  if (!text.includes('.')) return null;
+  const value = Number(text);
+  return canonicalNumberText(value.toPrecision(17)) === text ? canonicalNumberText(String(value)) : null;
+}
+
 // 数值单元格。只有日历日期（格式是日期、数值也确实落在日期范围内）才按日期存取并做 1904 → 1900 的换算；
 // 其余一律是普通数值：原数值不动（套了日期格式的金额、时刻、时长在 1904 工作簿里也不加 1462），位数超出浮点精度的按文本写出。
-function encodeNumber(cell) {
+// excelDecimals：位数超出只是因为 Excel 按 17 位存盘的，仍按数值存。
+function encodeNumber(cell, { excelDecimals = false }) {
   const sourceFormat = cell.sourceFormat || 'General';
   const lexical = cell.rawLexicalValue;
   const written = hasCalendarFormat(lexical, sourceFormat) ? serialToDateText(lexical, cell.sourceDateSystem === 1904) : null;
@@ -75,17 +84,22 @@ function encodeNumber(cell) {
   const projected = projectOutputCell(dateLike ? { ...cell, sourceFormat: 'General', sourceDateSystem: 1900 } : cell);
   // 规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2。
   const text = canonicalNumberText(rawText(cell));
-  // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
-  if (typeof projected.value !== 'number') return { v: text, f: '@', t: text };
+  if (typeof projected.value !== 'number') {
+    const shortest = excelDecimals ? shortestDecimal(text) : null;
+    if (shortest !== null) return roundTripSafe({ v: Number(text), f: sourceFormat === 'General' ? null : sourceFormat, t: shortest });
+    // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
+    return { v: text, f: '@', t: text };
+  }
   const format = dateLike ? sourceFormat : (projected.numFmtOverride ?? (sourceFormat === 'General' ? null : sourceFormat));
   return roundTripSafe({ v: projected.value, f: format || null, t: text });
 }
 
 // 🔴 比较用文本 t 一律由实际写出的值推出：把导出的文件再读进来，得到的 t 与导入时相同（回导调整靠它按业务主键认行）。
-function encodeCell(cell) {
+// options.excelDecimals：见 encodeNumber；资金性质校验的各表打开，销账的不打开（超过 15 位的一律按文本写出）。
+function encodeCell(cell, options = {}) {
   if (!cell || cell.cellType === 'blank') return null;
   if (cell.cellType === 'text') return String(cell.decodedSemanticValue ?? '');
-  if (cell.cellType === 'number') return encodeNumber(cell);
+  if (cell.cellType === 'number') return encodeNumber(cell, options);
   const projected = projectOutputCell(cell);
   let value = projected.value && typeof projected.value === 'object' ? String(projected.value.error) : projected.value;
   let format = projected.numFmtOverride;

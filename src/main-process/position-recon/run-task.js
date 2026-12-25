@@ -4,24 +4,19 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
-const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, INPUT_KINDS } = require('../../backend/position-recon/definitions');
-const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
+const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
+const { textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig, compileProfile } = require('../../backend/position-recon/match-rules');
 const {
   MAX_SIDE_ROWS, CORE_FIELDS, buildRowView, pairable, describePart, matchFieldIndexes, pairBucket, tooLargeError
 } = require('../../backend/position-recon/pairing');
 const { parseAdjustments, checkWriteoffTypes, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
 const { rebuildResultTables } = require('../../backend/position-recon/result-tables');
-const { describeReadFailure, cellProblem, hasContent, mergedCellsProblem } = require('./import-task');
+const { readAdjustSheet, markSource } = require('./adjust-sheet');
 const { sha256File, stageOriginal } = require('./originals');
 const {
   DDL, attach, attachScratch, createFile, copyForRewrite, openReadonly, writeMeta, assertMeta, createResultTables, fsyncFile
 } = require('../../backend/position-recon/files');
-
-const MIB = 1024 * 1024;
-const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192,
-  rejectUppercaseXstringEscape: true });
 
 // 两个按 seq 升序的数组并成一个。
 function mergeBySeq(left, right) {
@@ -173,74 +168,12 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
 // writeoff_rows 的自动结果不动，待确认表照旧导出。
 // keepOriginals：把这份文件原样存进 staging（见 originals.js），返回的 originals 是 [{ name, sha256, sizeBytes, rows }]；不存时为空数组。
 async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOriginals = false }, { checkCancel }) {
-  const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
   const sha256 = keepOriginals ? await sha256File(filePath, checkCancel) : '';
-  const rows = [];
-  const structural = [];
-  let runMark = '';
-  let workbook = null;
-  try {
-    workbook = await openRichWorkbook(filePath, { ...READER_BUDGETS, cancelToken, sstTempRoot: path.join(stagingDir, `sst-${randomUUID()}`) });
-    // 只认名称正好是「调整销账订单」的工作表；名称去掉首尾空格后相同的不止一个时无从判断读哪个，整份不采用。
-    const candidates = workbook.sheets.map((sheet, index) => ({ index, name: String(sheet.name || '') }))
-      .filter((sheet) => sheet.name.trim() === PENDING_SHEETS.ADJUST);
-    if (!candidates.length) return { status: 'rejected', errorCount: 1, errors: [{ row: null, message: `文件里没有「${PENDING_SHEETS.ADJUST}」工作表，请导入本工具导出的待确认表` }] };
-    if (candidates.length > 1) return { status: 'rejected', errorCount: 1, errors: [{ row: null, message: `文件里有 ${candidates.length} 个名为「${PENDING_SHEETS.ADJUST}」的工作表（名称前后的空格不算），请只保留一个` }] };
-    const sheetIndex = candidates[0].index;
-    const width = WRITEOFF_HEADERS.length;
-    let headerSeen = false;
-    // 只留认行与销账用得到的三列（回导的调整可以有几十万行）。
-    const kept = [W.bizKey, W.writeoffType, W.linkId];
-    const scanned = await workbook.scanSheet(sheetIndex, (row) => {
-      const cells = new Array(width).fill(undefined);
-      for (const cell of row.cells) if (cell.columnIndex < width) cells[cell.columnIndex] = cell;
-      if (!headerSeen) {
-        headerSeen = true;
-        const formula = cells.findIndex((cell) => cellProblem(cell));
-        const bad = WRITEOFF_HEADERS.findIndex((header, index) => rawText(cells[index]) !== header);
-        if (row.rowIndex !== 1 || bad >= 0 || formula >= 0) {
-          structural.push({ row: row.rowIndex, message: formula >= 0 ? `表头第 ${formula + 1} 列${cellProblem(cells[formula])}`
-            : `「${PENDING_SHEETS.ADJUST}」的表头须与平盘订单销账表 24 列一致${bad >= 0 ? `（第 ${bad + 1} 列应为「${WRITEOFF_HEADERS[bad]}」）` : ''}` });
-          return;
-        }
-        const markCell = row.cells.find((cell) => cell.columnIndex === width + PENDING_AUX_HEADERS.length && !cell.hasFormula);
-        if (markCell && rawText(markCell).startsWith(RUN_MARK_PREFIX)) runMark = rawText(markCell).slice(RUN_MARK_PREFIX.length).trim();
-        // 表头行 24 列之后只能是从精准 / 模糊页一起复制过来的那 6 个辅助表头，和导出时写的运行标识；别的内容多半是把数据行错贴到了第一行的右边，
-        // 当成没看见的话整页会被读成“没有调整”。
-        const stray = row.cells.find((cell) => cell.columnIndex >= width && hasContent(cell) && !(runMark && cell === markCell)
-          && (cell.hasFormula || rawText(cell) !== PENDING_AUX_HEADERS[cell.columnIndex - width]));
-        if (stray) structural.push({ row: 1, message: `表头行第 ${stray.columnIndex + 1} 列有内容，请确认数据是从 A 列、第 2 行起粘贴的` });
-        return;
-      }
-      // 先查公式与错误值，再判断是否空行：没有保存计算结果的公式读出来是空的，不能当成空行略过。
-      if (structural.length) return;
-      if (!cells.some(hasContent)) {
-        // 前 24 列是空的、后面却有内容：多半是粘贴时起始列选错了。当成空行的话，整页会被读成“没有调整”而清空此前读入的调整。
-        if (row.cells.some((cell) => cell.columnIndex >= width && hasContent(cell))) {
-          structural.push({ row: row.rowIndex, message: `这一行的内容都在第 ${width} 列之后、前 ${width} 列是空的，请从 A 列开始粘贴整行` });
-        }
-        return;
-      }
-      const formula = cells.findIndex((cell) => cellProblem(cell));
-      if (formula >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[formula]}${cellProblem(cells[formula])}` }); return; }
-      // 空字符：SQLite 文本在它那里被截断，两个不同的关联ID 会存成同一个（导入三张表时同样不接受）。
-      const nul = cells.findIndex((cell) => cell && rawText(cell).includes('\u0000'));
-      if (nul >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[nul]}含空字符（U+0000）` }); return; }
-      const values = [];
-      for (const index of kept) values[index] = encodeCell(cells[index]);
-      rows.push({ rowNumber: row.rowIndex, cells: values });
-    });
-    if (!headerSeen) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」是空的，缺少表头` });
-    // 合并单元格：被盖住的销账类型、关联ID 读出来是空的，会被当成取消销账。
-    else if (!structural.length && mergedCellsProblem(scanned)) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」${mergedCellsProblem(scanned)}` });
-  } catch (error) {
-    if (error && error.code === 'POSITION_RECON_CANCELLED') throw error;
-    checkCancel();
-    return { status: 'rejected', errorCount: 1, errors: [describeReadFailure(error)] };
-  } finally {
-    if (workbook) await workbook.close();
-  }
-  if (structural.length) return { status: 'rejected', errorCount: structural.length, errors: structural.slice(0, 200) };
+  // 只留认行与销账用得到的三列。
+  const sheet = await readAdjustSheet({ filePath, stagingDir, sheetName: PENDING_SHEETS.ADJUST, headers: WRITEOFF_HEADERS, tableName: '平盘订单销账表',
+    auxHeaders: PENDING_AUX_HEADERS, kept: [W.bizKey, W.writeoffType, W.linkId] }, { checkCancel });
+  if (sheet.status === 'rejected') return sheet;
+  const { rows, runMark } = sheet;
 
   let parsed;
   let source = 'unknown';
@@ -249,7 +182,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath, keepOrigin
   try {
     const { runId } = assertMeta(current, { kind: 'run' });
     // 这份文件是不是当前这次运行导出的：same 是｜other 是另一次运行的｜unknown 文件里没有标识，看不出来。只说明、不拦截（spec I29）。
-    if (runMark && runId) source = runMark === runId ? 'same' : 'other';
+    source = markSource(runMark, runId);
     // 调整里出现的业务主键各是哪一行：只找这些键（待销账的行可以有上千万，不整表放进内存）。
     current.exec('CREATE TEMP TABLE adjust_keys (biz_key TEXT PRIMARY KEY) WITHOUT ROWID');
     const addKey = current.prepare('INSERT OR IGNORE INTO temp.adjust_keys (biz_key) VALUES (?)');

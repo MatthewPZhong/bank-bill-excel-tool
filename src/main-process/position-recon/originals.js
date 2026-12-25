@@ -20,12 +20,14 @@ async function sha256File(filePath, checkCancel) {
   return hash.digest('hex');
 }
 
-function saveFailure(error) {
+const failureWith = (message) => (error) => {
   const reason = { ENOSPC: '磁盘空间不足', EACCES: '没有写入权限', EPERM: '没有写入权限或文件被占用', EBUSY: '文件被占用' }[error && error.code]
     || (error && error.message ? error.message : String(error));
-  return Object.assign(new Error(`原始文件没能存下来（${reason}），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「配置 → 导入文件」取消勾选「存储原始导入文件」`),
-    { code: 'POSITION_RECON_ORIGINAL_SAVE_FAILED' });
-}
+  return Object.assign(new Error(message(reason)), { code: 'POSITION_RECON_ORIGINAL_SAVE_FAILED' });
+};
+// 写不下时给用户的说明：导入时的，与结果确认时（把共用表的原始文件复制进批次）的。
+const saveFailure = failureWith((reason) => `原始文件没能存下来（${reason}），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「配置 → 导入文件」取消勾选「存储原始导入文件」`);
+const batchFailure = failureWith((reason) => `共用表的原始文件没能复制进批次（${reason}），结果没有确认，请处理后再确认`);
 
 // 边读边写边算摘要：返回的摘要与大小就是写下去的内容的。writeFailure 把写入方的错误换成给用户看的说明（读取方的错误照原样抛）。
 async function copyWithDigest(sourcePath, targetPath, checkCancel, writeFailure) {
@@ -48,11 +50,11 @@ async function copyWithDigest(sourcePath, targetPath, checkCancel, writeFailure)
 }
 
 // 把 filePath 存进这次任务的 staging。expected：校验前读到的摘要；复制到的内容与它不符（导入期间文件被改动）时返回 null。
-async function stageOriginal(filePath, { stagingDir, expected, checkCancel }) {
+async function stageOriginal(filePath, { stagingDir, expected, checkCancel, writeFailure = saveFailure }) {
   const dir = path.join(stagingDir, STAGED_DIR);
-  try { fs.mkdirSync(dir, { recursive: true }); } catch (error) { throw saveFailure(error); }
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (error) { throw writeFailure(error); }
   const target = path.join(dir, originalName(expected));
-  const { sha256, sizeBytes } = await copyWithDigest(filePath, target, checkCancel, saveFailure);
+  const { sha256, sizeBytes } = await copyWithDigest(filePath, target, checkCancel, writeFailure);
   if (sha256 !== expected) { fs.rmSync(target, { force: true }); return null; }
   return { sha256, sizeBytes };
 }
@@ -68,4 +70,4 @@ async function runExportOriginal({ sourcePath, sha256, targetPath, expectedTarge
   }, expectedTarget);
 }
 
-module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, stageOriginal, runExportOriginal };
+module.exports = { ORIGINAL_NAME, STAGED_DIR, originalName, sha256File, saveFailure, batchFailure, stageOriginal, runExportOriginal };

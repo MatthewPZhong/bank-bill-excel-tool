@@ -104,7 +104,7 @@ async function run() {
   let tick = 0;
   let database = new AppDatabase(dbPath);
   database.init();
-  const makeService = () => createPositionReconService({ catalog: database.positionReconCatalog(),
+  const makeService = () => createPositionReconService({ catalog: database.positionReconCatalogs().writeoff,
     settings: { get: (key) => database.getSetting(key), set: (key, value) => database.setSetting(key, value) },
     userDataDir: userData, log: (entry) => logs.push(entry), now: () => new Date(2026, 11, 21, 9, 30, tick++) });
   let service = makeService();
@@ -322,7 +322,7 @@ async function run() {
     }],
     ['全量表、对账单分成多个 xlsx 一起导入，结果与单个文件相同；导出超过单个文件的行数上限时拆成多个文件', async () => {
       // 单个文件每个工作表至多 3 行（正式为 100 万行）。
-      const small = createPositionReconService({ catalog: database.positionReconCatalog(),
+      const small = createPositionReconService({ catalog: database.positionReconCatalogs().writeoff,
         settings: { get: (key) => database.getSetting(key), set: (key, value) => database.setSetting(key, value) },
         userDataDir: userData, log: (entry) => logs.push(entry), now: () => new Date(2026, 11, 21, 9, 30, tick++), exportPartRows: 3 });
       const split = async (name, headers, rows) => {

@@ -1011,6 +1011,7 @@
         "ARCH-RENDERER-SCOPE"
       ],
       "entrypoints": [
+        "src/renderer-position-fund-nature.js",
         "src/renderer-position-reconciliation.js"
       ],
       "allowedLocal": [

@@ -27,6 +27,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     void 0;`);
     await load('src/renderer/dialogs/toolbox.js');
     await load('src/renderer-dialogs.js');
+    await load('src/renderer-position-fund-nature.js');
     await load('src/renderer-position-reconciliation.js');
     await js(`fixture.dialogs = window.__createTestRendererDialogs({ state:{}, elements:{ modalRoot:document.getElementById('modalRoot') },
       desktopApi:window.desktopApi, modalBridge:window.__rendererModalBridge });

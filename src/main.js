@@ -106,8 +106,7 @@ const {
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
 const { createOfflineAllocationService } = require('./main-process/offline-allocation/service');
 const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
-const { createPositionReconService } = require('./main-process/position-recon/service');
-const { INPUT_LABELS: POSITION_RECON_INPUT_LABELS } = require('./backend/position-recon/definitions');
+const { createPositionReconFeatures } = require('./main-process/position-recon');
 const { createTableFileProcessingService } = require('./main-process/table-file-processing/service');
 const {
   createTaskLifecycle
@@ -6921,6 +6920,25 @@ async function assertManagedExportUsesBuiltinTemplate(resourceId) {
   }
 }
 
+// FundType 枚举（assets/FundType枚举值.xlsx）的当前取值。设置 → 模板文件启用了用户版本时用该版本导入时解析的取值（主进程不再解析用户文件）；
+//   路径解析：打包后用 app.getAppPath() 拼 assets（与 getBundledIconPath 同范式），开发期用 <repo>/assets/。
+//   降级：文件缺失、读取失败、用户版本不可用时返回空数组（不抛错），由调用方自行降级。
+async function currentFundTypeValues() {
+  try {
+    const current = await resolveTemplateResourceValues('fund-type-enum');
+    if (current.status === 'user') return current.values;
+    if (current.status === 'unavailable') return [];
+    const candidates = [
+      path.join(app.getAppPath(), 'assets', FUND_TYPE_ENUM_FILE_NAME),
+      path.join(__dirname, '..', 'assets', FUND_TYPE_ENUM_FILE_NAME)
+    ];
+    // 找到的显式传入（打包、开发都命中）；都不存在时传第一个候选，loadFundTypeEnum 内降级返空数组
+    return loadFundTypeEnum(candidates.find((item) => fs.existsSync(item)) || candidates[0]);
+  } catch (_error) {
+    return [];
+  }
+}
+
 // 设置 → 模板文件：查询、另存为、导入新版本、启用 / 恢复默认、删除版本与变更记录。
 function registerTemplateResourceHandlers() {
   ipcMain.handle('template-resources:list', () => getTemplateResourceService().list());
@@ -7336,21 +7354,28 @@ function registerBizOpCheckHandlers() {
   }));
 }
 
-let positionReconService = null;
+let positionReconFeatures = null;
 
-// 平盘对账（重做）· 平盘订单销账处理：主库只存目录表与设置，输入表、运行结果与已确认批次在
-//   {userData}/run-data/position-recon/ 下各自的 SQLite 文件；导入、运行、回导调整、确认、导出都在后台线程里做，同一时间只做一件事。
-function getPositionReconService() {
+// 平盘对账（重做）· 平盘订单销账处理与平盘资金性质校验：主库只存目录表与设置，输入表、运行结果与已确认批次在
+//   {userData}/run-data/ 的 position-recon/、position-fund-nature/ 下各自的 SQLite 文件；导入、运行、回导调整、确认、导出都在后台线程里做，
+//   两个功能合起来同一时间只做一件事。payload.feature 指明是哪个功能，不带就是销账。
+function getPositionReconService(payload) {
   if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
-  if (!positionReconService) {
-    positionReconService = createPositionReconService({
-      catalog: database.positionReconCatalog(),
+  if (!positionReconFeatures) {
+    positionReconFeatures = createPositionReconFeatures({
+      catalogs: database.positionReconCatalogs(),
       settings: { get: (key) => database.getSetting(key), set: (key, value) => database.setSetting(key, value) },
       userDataDir: path.dirname(database.dbPath),
-      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details }),
+      sources: {
+        fundTypes: currentFundTypeValues,
+        bankHeaders: async () => bankStatementSourceHeaders(await resolveBankStatementStructure(getTemplateResourceService())),
+        accountMeta: () => getBankAccountService().getSnapshotMeta(),
+        accountRows: () => getBankAccountService().listAccounts()
+      }
     });
   }
-  return positionReconService;
+  return positionReconFeatures.of((payload && payload.feature) || undefined);
 }
 
 // 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
@@ -7363,50 +7388,56 @@ function registerPositionReconHandlers() {
     });
     return !choice.canceled && Array.isArray(choice.filePaths) && choice.filePaths.length ? choice.filePaths : null;
   };
-  ipcMain.handle('positionRecon:state', () => getPositionReconService().getState());
-  ipcMain.handle('positionRecon:assignment:get', () => getPositionReconService().getAssignment());
-  ipcMain.handle('positionRecon:config:get', () => getPositionReconService().getConfig());
-  ipcMain.handle('positionRecon:data:list', () => getPositionReconService().listData());
-  ipcMain.handle('positionRecon:data:rows', (_event, payload) => getPositionReconService().listRows({
+  ipcMain.handle('positionRecon:state', (_event, payload) => getPositionReconService(payload).getState());
+  ipcMain.handle('positionRecon:assignment:get', (_event, payload) => getPositionReconService(payload).getAssignment());
+  ipcMain.handle('positionRecon:config:get', (_event, payload) => getPositionReconService(payload).getConfig());
+  ipcMain.handle('positionRecon:data:list', (_event, payload) => getPositionReconService(payload).listData());
+  ipcMain.handle('positionRecon:data:rows', (_event, payload) => getPositionReconService(payload).listRows({
     source: payload && payload.source, batchId: payload && payload.batchId, section: payload && payload.section,
     channel: payload && payload.channel, offset: payload && payload.offset, limit: payload && payload.limit
   }));
-  ipcMain.handle('positionRecon:originals:list', () => getPositionReconService().listOriginals());
-  ipcMain.handle('positionRecon:cancel', () => getPositionReconService().cancel());
+  ipcMain.handle('positionRecon:originals:list', (_event, payload) => getPositionReconService(payload).listOriginals());
+  ipcMain.handle('positionRecon:cancel', (_event, payload) => getPositionReconService(payload).cancel());
   supportIpcHandle('positionRecon:import', '导入平盘对账数据', async (event, payload) => {
-    const service = getPositionReconService();
+    const service = getPositionReconService(payload);
     const kind = payload && payload.kind;
-    if (!Object.hasOwn(POSITION_RECON_INPUT_LABELS, kind)) return { status: 'error', message: '导入类型无效' };
-    const multiple = kind !== 'assignment';
-    const filePaths = await pickXlsx(`选择${POSITION_RECON_INPUT_LABELS[kind]}${multiple ? '（分成多个文件的可一起选）' : ''}`, multiple);
+    const request = service.resolveImport({ kind });
+    if (request.status !== 'success') return request;
+    const filePaths = await pickXlsx(request.title, request.multiple);
     if (!filePaths) return { status: 'cancelled' };
     return service.importFile({ kind, filePaths, isDelivered: () => !event.sender.isDestroyed() });
   });
-  supportIpcHandle('positionRecon:assignment:save', '保存平盘渠道分工', (_event, payload) => getPositionReconService().saveAssignment({
+  supportIpcHandle('positionRecon:assignment:save', '保存平盘渠道分工', (_event, payload) => getPositionReconService(payload).saveAssignment({
     column: payload && payload.column, value: payload && payload.value
   }));
-  supportIpcHandle('positionRecon:period:save', '保存平盘对账账期', (_event, payload) => getPositionReconService().savePeriod({
+  supportIpcHandle('positionRecon:period:save', '保存平盘对账账期', (_event, payload) => getPositionReconService(payload).savePeriod({
     period: payload && payload.period
   }));
-  supportIpcHandle('positionRecon:config:save', '保存平盘订单销账处理配置', (_event, payload) => getPositionReconService().saveConfig({
+  supportIpcHandle('positionRecon:config:save', '保存平盘对账配置', (_event, payload) => getPositionReconService(payload).saveConfig({
     config: payload && payload.config
   }));
-  supportIpcHandle('positionRecon:import-options:save', '保存平盘对账导入设置', (_event, payload) => getPositionReconService().saveImportOptions({
+  supportIpcHandle('positionRecon:import-options:save', '保存平盘对账导入设置', (_event, payload) => getPositionReconService(payload).saveImportOptions({
     keepOriginals: payload && payload.keepOriginals
   }));
-  supportIpcHandle('positionRecon:run', '运行平盘订单销账处理', () => getPositionReconService().run());
-  supportIpcHandle('positionRecon:adjustments:import', '导入平盘销账调整', async () => {
-    const service = getPositionReconService();
-    const filePaths = await pickXlsx('选择填好「调整销账订单」的待确认表');
+  // skipMissingBuyers 只有资金性质校验用：缺买入方流水也继续运行。
+  supportIpcHandle('positionRecon:run', '运行平盘对账', (_event, payload) => getPositionReconService(payload).run({
+    skipMissingBuyers: Boolean(payload) && payload.skipMissingBuyers === true
+  }));
+  supportIpcHandle('positionRecon:adjustments:import', '导入平盘对账调整', async (_event, payload) => {
+    const service = getPositionReconService(payload);
+    const request = service.resolveImport({ kind: 'adjustment' });
+    const filePaths = await pickXlsx(request.title, request.multiple);
     if (!filePaths) return { status: 'cancelled' };
     return service.importAdjustments({ filePath: filePaths[0] });
   });
-  // revision 必带：确认的须是确认框里显示的那份运行结果。
-  supportIpcHandle('positionRecon:confirm', '确认平盘订单销账结果', (_event, payload) => getPositionReconService().confirm({
-    revision: String(payload && payload.revision !== undefined && payload.revision !== null ? payload.revision : '') }));
-  // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的销账表）；带 section：数据管理的一键导出。
+  // revision 必带：确认的须是确认框里显示的那份运行结果。force 只有资金性质校验用：还有待确认的行没处理也确认。
+  supportIpcHandle('positionRecon:confirm', '确认平盘对账结果', (_event, payload) => getPositionReconService(payload).confirm({
+    revision: String(payload && payload.revision !== undefined && payload.revision !== null ? payload.revision : ''),
+    force: Boolean(payload) && payload.force === true
+  }));
+  // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的结果）；带 section：数据管理的一键导出。
   supportIpcHandle('positionRecon:export', '导出平盘对账文件', async (_event, payload) => {
-    const service = getPositionReconService();
+    const service = getPositionReconService(payload);
     const request = payload && payload.section
       ? { section: payload.section, source: payload.source, batchId: payload.batchId, channel: payload.channel }
       : {};
@@ -7423,7 +7454,7 @@ function registerPositionReconHandlers() {
       channel: request.channel });
   });
   supportIpcHandle('positionRecon:originals:export', '导出平盘对账原始文件', async (_event, payload) => {
-    const service = getPositionReconService();
+    const service = getPositionReconService(payload);
     const id = String(payload && payload.id ? payload.id : '');
     const target = service.resolveOriginal({ id });
     if (target.status !== 'success') return target;
@@ -7436,7 +7467,7 @@ function registerPositionReconHandlers() {
     return service.exportOriginal({ id, targetPath: choice.filePath });
   });
   // 删除带着界面上那一份的标识（批次 id、运行结果标识、输入表导入时间），已经变了就不删。
-  supportIpcHandle('positionRecon:data:delete', '删除平盘对账数据', (_event, payload) => getPositionReconService().deleteData({
+  supportIpcHandle('positionRecon:data:delete', '删除平盘对账数据', (_event, payload) => getPositionReconService(payload).deleteData({
     target: payload && payload.target, batchId: payload && payload.batchId, revision: payload && payload.revision,
     kind: payload && payload.kind, importedAt: payload && payload.importedAt
   }));
@@ -7871,29 +7902,9 @@ function registerAppHandlers() {
   });
   // v2.1.11 T3（spec §4.5 / 决策 D-T3-2-src=xlsx / strict=a）：C2 FundType 字段值枚举
   //   - renderer 打开 C2 配置弹窗时拉取，条件行 value + 赋值行 value（field==='FundType'）渲染为严格下拉
-  //   - 路径解析：打包后用 app.getAppPath() 拼 assets（与 getBundledIconPath 同范式）；
-  //     dev 期传 undefined → fund-type-enum 模块用默认路径 <repo>/assets/
-  //   - 降级（文件缺失/读取失败）：loadFundTypeEnum 返空数组（不抛错）→ renderer 回退文本输入 + 一次性提示
+  //   - 取值与降级见 currentFundTypeValues：取不到时为空数组 → renderer 回退文本输入 + 一次性提示，不阻塞弹窗
   //   - 模块级缓存（按解析路径）：重复调用不反复读盘
-  ipcMain.handle('scenarios:fund-type-enum', async () => {
-    try {
-      // 设置 → 模板文件：启用了用户版本时使用该版本导入时解析的取值（主进程不再解析用户文件）；不可用时按原降级返回空数组。
-      const current = await resolveTemplateResourceValues('fund-type-enum');
-      if (current.status === 'user') return { status: 'ok', values: current.values };
-      if (current.status === 'unavailable') return { status: 'ok', values: [] };
-      const candidates = [
-        path.join(app.getAppPath(), 'assets', FUND_TYPE_ENUM_FILE_NAME),
-        path.join(__dirname, '..', 'assets', FUND_TYPE_ENUM_FILE_NAME)
-      ];
-      const found = candidates.find((p) => fs.existsSync(p));
-      // found 存在 → 显式传入（打包/dev 都命中）；都不存在 → 传第一个候选，loadFundTypeEnum 内降级返空数组
-      const values = loadFundTypeEnum(found || candidates[0]);
-      return { status: 'ok', values };
-    } catch (error) {
-      // 防御：任何异常也降级为空数组（renderer 据此回退文本输入），不阻塞弹窗
-      return { status: 'ok', values: [] };
-    }
-  });
+  ipcMain.handle('scenarios:fund-type-enum', async () => ({ status: 'ok', values: await currentFundTypeValues() }));
   // v2.1.15 W1（spec §3 / 决策 xlsx 为准、旧硬编码作废、存量不迁移）：C3「网关账单字段」枚举
   //   - renderer 打开 C3 配置弹窗时拉取，对账字段/条件行/赋值行的「网关账单字段」下拉用本枚举渲染
   //   - 路径解析：打包后用 app.getAppPath() 拼 assets（与 fund-type-enum handler 同范式）；

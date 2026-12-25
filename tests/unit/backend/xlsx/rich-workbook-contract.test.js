@@ -108,6 +108,25 @@ test('rich 不接受其他 workbook 的样式引用', async (t) => {
   } finally { await first.close(); await second.close(); }
 });
 
+// WPS 另存的文件，cellXfs 登记的条目数会比实际少 1，Excel、WPS 都照常打开。
+test('rich 样式表登记的条目数与实际不符：默认拒绝；allowStyleCountMismatch 打开后按实际条目读，越界的样式号仍拒绝', async (t) => {
+  const styles = (count) => `<styleSheet xmlns="${NS}"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.000"/></numFmts><cellXfs count="${count}"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>`;
+  const rows = '<row r="1"><c r="A1" s="1"><v>1.5</v></c></row>';
+  const read = async (options, { count = 1, body = rows } = {}) => {
+    const { file } = await writeFixture(t, { sheets: [{ name: '数据', rows: body }], styles: styles(count) });
+    const workbook = await openRichWorkbook(file, options);
+    const formats = [];
+    try { await workbook.scanSheet(0, (row) => { formats.push(...row.cells.map((cell) => cell.sourceFormat)); }); } finally { await workbook.close(); }
+    return formats;
+  };
+  assert.deepEqual(await read({}, { count: 2 }), ['0.000']);
+  await assert.rejects(read({}), /cellxfs\.count 与实际直属 xf 数量不一致/i);
+  await assert.rejects(read({ allowStyleCountMismatch: 'yes' }), /cellxfs\.count/i, '只认 true');
+  assert.deepEqual(await read({ allowStyleCountMismatch: true }), ['0.000']);
+  await assert.rejects(read({ allowStyleCountMismatch: true }, { body: '<row r="1"><c r="A1" s="2"><v>1.5</v></c></row>' }), '样式号越界的仍然拒绝');
+  await assert.rejects(read({ allowStyleCountMismatch: true }, { count: '-1' }), /非负整数/, '登记的数本身不成立的仍然拒绝');
+});
+
 test('rich 拒绝并发 scan、非法页和 close 后 scan，close 缓存同一 Promise', async (t) => {
   const { file } = await writeFixture(t);
   const workbook = await openRichWorkbook(file);
