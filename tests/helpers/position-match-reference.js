@@ -781,10 +781,13 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
   // 一边的日期：可用、没有被取消过、有日期的 Piece 里，先取以前配过的行最多的，再取最好的一个，连同用的是哪个 Piece；都没有的为 null。取定以后才看它在不在这一轮的范围内。
   // onlySingle：以前配过的行最多的那几个里，只要各行都有规则、都只指到一个订单号的；没有的为 null。
   const priorIn = ({ rows }) => rows.filter((row) => row.paid).length;
+  // 最后补的一遍（rest）：当作票里只有各行都有规则、都只指到一个订单号的 Piece。
+  let isSureOnly = false;
+  const isSure = ({ rows }) => rows.every((row) => row.rule && row.rule.single);
   function dateOf(entry, order, key, side, step, onlySingle = false, isPriorFirst = true) {
     const byRule = step === 'rule' && isPointed(entry.units[side]);
     const dayOf = (row) => (byRule ? dates.ruleGap(side, row, order, row.rule) : dates.rowGap(side, row, order) || (step === 'origin' ? dates.freeGap(side, row, order) : null));
-    const dated = usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order)).flatMap((piece) => {
+    const dated = usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order) && (!isSureOnly || isSure(piece))).flatMap((piece) => {
       const date = dates.combine(piece.rows.map(dayOf));
       const single = byRule && piece.rows.every((row) => row.rule.single);
       return date ? [{ gap: date.gap, exact: date.exact || single, piece, single }] : [];
@@ -970,7 +973,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
       ranges.forEach((range, round) => {
         // side 不为空的是只比一边、有两条限制的。有新配上的、又还有有先后的票没有配上，照样再求一次。
         const solve = (pass, choose, side = '', flags = {}) => {
-          const header = { step, stage, round, pass, single: false, exactOnly: false, ...flags };
+          const header = { step, stage, round, pass, single: false, exactOnly: false, rest: false, ...flags };
           const members = () => alone.filter((entry) => !entry.done && entry.keys.length && entry.stage === stage && (step === 'origin' || entry.home === step) && choose(entry));
           for (let isAgain = false; ; isAgain = true) {
             const allowed = edgesOf(members(), step, range, header.single, side ? freeOf(side) : undefined).filter((edge) => !header.exactOnly || edge.sides[0].date.exact);
@@ -981,17 +984,22 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
           }
         };
         const asTransfer = ({ ticket, bound }) => stage === 'four' && (ticket.transfer || bound !== null);
+        const mineOf = (side) => (entry) => !asTransfer(entry) && entry.keys[0].counts.includes(side);
         if (stage === 'four') {
-          matchBlocks({ step, stage, round, pass: 'block', single: false, exactOnly: false }, range);
+          matchBlocks({ step, stage, round, pass: 'block', single: false, exactOnly: false, rest: false }, range);
           solve('transfer', asTransfer);
         }
         for (const side of SIDES) {
-          const mine = (entry) => !asTransfer(entry) && entry.keys[0].counts.includes(side);
+          const mine = mineOf(side);
           if (stage === 'four' || step === 'origin') { solve(side, mine); continue; }
           if (step === 'rule') solve(side, mine, '', { single: true });
           solve(side, mine, side, { exactOnly: true });
           solve(side, mine, side);
         }
+        if (step !== 'rule' || stage !== 'one' || round < ranges.length - 1) return;
+        isSureOnly = true;
+        for (const side of SIDES) solve(side, mineOf(side), '', { single: true, rest: true });
+        isSureOnly = false;
       });
     }
   }
@@ -999,7 +1007,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
   if (ambiguous.length) on('ambiguous');
   return { pairs, ambiguous };
 }
-const nameOf = ({ step, stage, pass, single, exactOnly }) => `${step}/${stage}/${pass}${single ? '/single' : ''}${exactOnly ? '/exactOnly' : ''}`;
+const nameOf = ({ step, stage, pass, single, exactOnly, rest }) => `${step}/${stage}/${pass}${single ? '/single' : ''}${exactOnly ? '/exactOnly' : ''}${rest ? '/rest' : ''}`;
 
 function referenceMatch(input, on = nothing) {
   const trace = [];
@@ -1015,7 +1023,7 @@ function verifyMatch(input, result, on = nothing) {
   const fail = (where, expected, actual) => {
     throw new assert.AssertionError({ message: `${where}\n  期望 ${JSON.stringify(expected)}\n  实际 ${JSON.stringify(actual)}`, expected, actual, operator: 'verifyMatch' });
   };
-  const headerOf = ({ step, stage, round, pass, single, exactOnly }) => ({ step, stage, round, pass, single: Boolean(single), exactOnly: Boolean(exactOnly) });
+  const headerOf = ({ step, stage, round, pass, single, exactOnly, rest }) => ({ step, stage, round, pass, single: Boolean(single), exactOnly: Boolean(exactOnly), rest: Boolean(rest) });
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   // 一对都没有配上的不看；多对1 一个 Block 记一次。
   const trace = result.trace.filter((item) => item.pairs.length).map((entry) => ({ ...entry, pairs: [...entry.pairs] }));

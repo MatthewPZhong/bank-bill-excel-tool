@@ -126,11 +126,13 @@ function findShortBills(db, { dictionaries }) {
 }
 
 // 调拨：这一行归了哪几张单。自动对上的照登记的认；人工填出来的，单号只对得上一张的认那张，对得上几张的看金额（加不加手续费都算，已合并的按整笔）：
-// 合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。待确认、本次没有归到哪张单的，原值就是这个方向的调拨而定为保持原值，与人工填成同样的值一样认（spec §4.10）。
+// 合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。原来就填好而定为保持原值的，与人工填成同样的值一样认（spec §4.10）：本次对上、又换到另一张单的用换到的那几张；
+// 待确认、本次没有归到哪张单、原值又是这个方向的调拨的，按单号找。
 // 返回 { orders: [{ key, kind, no, sell, buy }], note }。
 function transferReader(db) {
   const claimsOf = db.prepare('SELECT order_no AS no FROM claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const autoOf = db.prepare('SELECT order_no AS no FROM scratch.auto_claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
+  const movedOf = db.prepare('SELECT order_no AS no FROM moved_claims WHERE biz_id = ? ORDER BY order_no');
   const sidesOf = db.prepare('SELECT out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
   const billOf = db.prepare('SELECT b.amt AS amount, b.amt_fee AS amountWithFee FROM open_flows o JOIN open_bills b ON b.grp = o.grp WHERE o.src = ? AND o.seq = ?');
   const numbersOf = db.prepare(`SELECT DISTINCT n.order_no AS no FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq JOIN open_flows o ON o.src = a.src AND o.seq = a.seq JOIN open_numbers n ON n.no = o.no
@@ -141,14 +143,16 @@ function transferReader(db) {
   };
   return (row) => {
     const auto = autoOf.all(row.bizId, row.dir);
-    const settled = row.pending ? auto : claimsOf.all(row.bizId, row.dir);
-    // 待确认而人工定为保持原值的（adjusted 为 0），归属不登记（settleClaims），单照旧沿用本次对上的（spec §4.10）；人工填了别的值而没有归属的，找得到单也没有认定是它的。
+    // 待确认而人工定为保持原值的（adjusted 为 0），归属不登记（settleClaims）：换到别的单上的用那几张，没有换的照旧沿用本次对上的（spec §4.10）；人工填了别的值而没有归属的，
+    // 找得到单也没有认定是它的。
+    const moved = row.pending || row.adjusted || !auto.length ? [] : movedOf.all(row.bizId);
+    const settled = row.pending ? auto : moved.length ? moved : claimsOf.all(row.bizId, row.dir);
     const known = settled.length || row.adjusted ? settled : auto;
     const isKept = !known.length && !row.adjusted && !row.pending && transferDirection(classifyType(row.type).family) === row.dir;
     const claims = isKept ? numbersOf.all(row.src, row.seq, KEPT, OUTCOME.PENDING, row.dir) : known;
     let orders = claims.map(load).filter(Boolean);
     if (!orders.length) return { orders, note: claims.length || auto.length ? UNLINKED.UNSURE : '' };
-    const isAuto = !isKept && (!row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no)));
+    const isAuto = !isKept && !moved.length && (!row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no)));
     if (!isAuto && claims.length > 1) {
       const side = row.dir === DIRECTION.DEBIT ? 'sell' : 'buy';
       const { amount, amountWithFee } = billOf.get(row.src, row.seq) || { amount: row.amt, amountWithFee: row.amtFee };

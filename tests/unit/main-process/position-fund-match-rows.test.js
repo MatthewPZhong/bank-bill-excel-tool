@@ -273,6 +273,7 @@ function expectedFlows(tables, batch, run) {
   const waiting = new Set(run.query("SELECT biz_id FROM results WHERE outcome = 'pending'").map((row) => row.biz_id));
   const kept = new Set(run.query("SELECT biz_id FROM adjustments WHERE outcome = 'kept'").map((row) => row.biz_id));
   const numbers = run.query('SELECT DISTINCT no, dir, order_no FROM open_numbers ORDER BY order_no');
+  const movedTo = Map.groupBy(run.query('SELECT biz_id, order_no FROM moved_claims ORDER BY order_no'), (row) => row.biz_id);
   const skipped = new Set((tables.config.skipCheck?.enabled ? tables.config.skipCheck.types : []).map(squash));
   const channelOf = ({ Channel, 地区 }) => new Set(tables.mapping.filter((row) => row.bank.toLowerCase() === Channel.toLowerCase() && row.region.toLowerCase() === 地区.toLowerCase()).map((row) => row.fxChannel));
   const seen = new Set();
@@ -290,12 +291,14 @@ function expectedFlows(tables, batch, run) {
     const auto = (before.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     const [was, now] = [familyOf(flow.FundType), familyOf(pending ? flow.FundType : type)];
     // 待确认、本次没有归到哪张单，原值就是这个方向的调拨而保持原值的：与人工填成同样的值一样，按单号认。
-    const isByNumber = !auto.length && kept.has(flow.BizId) && waiting.has(flow.BizId) && now === (direction === 1 ? 'fundtransfer-in' : 'fundtransfer-out');
-    const mine = isByNumber ? numbers.filter((row) => row.no === flow.ReconciliationId && row.dir === direction).map((row) => row.order_no)
+    // 本次对上、保持原值而从一张单换到另一张的：用换到的那几张。
+    const isMoved = !pending && final?.outcome === 'kept' && auto.length > 0 && movedTo.has(flow.BizId);
+    const isByNumber = !isMoved && !auto.length && kept.has(flow.BizId) && waiting.has(flow.BizId) && now === (direction === 1 ? 'fundtransfer-in' : 'fundtransfer-out');
+    const mine = isMoved ? movedTo.get(flow.BizId).map((row) => row.order_no) : isByNumber ? numbers.filter((row) => row.no === flow.ReconciliationId && row.dir === direction).map((row) => row.order_no)
       : pending || final?.outcome === 'kept' ? auto : (claims.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     let answer = null;
     if (pending || TRANSFER_TYPES.includes(now)) {
-      const isManual = isByNumber || (Boolean(final?.adjusted) && final.outcome === 'changed' && JSON.stringify(auto) !== JSON.stringify(mine));
+      const isManual = isMoved || isByNumber || (Boolean(final?.adjusted) && final.outcome === 'changed' && JSON.stringify(auto) !== JSON.stringify(mine));
       if (mine.length > 1 && isManual) answer = 'manual'; // 几张单的人工填写另有固定用例
       else if (mine.length) {
         const known = mine.map((no) => sides.get(no)).filter(Boolean);
@@ -312,6 +315,59 @@ function expectedFlows(tables, batch, run) {
   }
   return expected;
 }
+
+// 几张单共用单号、收款容易从一张换到另一张的小数据：X 的收款用 Reference 认，Y 由我发起、主对账Id 与它相同、付款多半到了；另有几张随便的。human 是人工动的收款 [BizId, 换汇渠道]。
+function crowdedTables(seed) {
+  const { chance, pick, int } = randomizer(Math.imul(seed, 0x9e3779b1));
+  const [PAYERS, AT_SCB] = [[['HSBC-SG', 'FX-HSBC', {}], ['SCB-GB', 'FX-SCB', { channel: 'SCB', region: 'GB' }], ['UBS-LU', 'FX-UBS', null]], { channel: 'SCB', region: 'GB' }];
+  const [transfer, repair, bank, wanted] = [[], [], [], []];
+  const amounts = [3000, pick([3000, 5000])];
+  const add = (no, payer, { amount = pick(amounts), usd = 380 + transfer.length, main = 'G1', isPlain = false, paid = 0.8 }) => {
+    const out = isPlain ? ['HKD', amount] : ['USD', usd];
+    transfer.push(transferRow({ no, ...(main ? { main } : {}), pay: payer[0], recv: 'SCB-GB', out, into: ['HKD', amount] }));
+    if (payer[2] && main && chance(paid)) bank.push(bankRow({ biz: `P-${no}`, type: 'FundTransfer-out', debit: out[1], currency: out[0], recon: main, ...payer[2] }));
+  };
+  const [amount] = amounts;
+  add('X', pick(PAYERS), { amount, main: pick(['', '', 'G3']), isPlain: chance(0.5) });
+  repair.push(repairRow({ no: 'X', side: 'in', ref: 'G1', amount }));
+  for (let index = 0, count = 1 + int(2); index < count; index += 1) { const payer = pick(PAYERS.slice(0, 2)); add(`Y${index}`, payer, { amount: chance(0.85) ? amount : pick(amounts), paid: 0.9 }); wanted.push(payer[1]); }
+  for (let index = 0, count = int(3); index < count; index += 1) {
+    add(`T${index}`, pick(PAYERS), { main: pick(['G1', 'G1', 'G2', '']), isPlain: chance(0.25) });
+    if (chance(0.4)) repair.push(repairRow({ no: `T${index}`, side: 'in', ref: pick(['G1', 'G2']), amount: pick(amounts) }));
+  }
+  const receipts = Array.from({ length: 1 + int(3) }, (_value, index) => {
+    const [recon, total, fx] = [pick(['G1', 'G1', 'G1', 'G2']), index ? pick(amounts) : amount, index && chance(0.2) ? null : pick([...wanted, ...wanted, 'FX-UBS'])];
+    return (chance(0.35) ? [[`B${index}a`, total - 1200, MERGED], [`B${index}b`, 1200, MERGED]] : [[`B${index}`, total, {}]]).map(([biz, value, more]) => ({ biz, value, fx, more: { recon, ...AT_SCB, ...more } }));
+  }).flat();
+  const rowOf = ({ biz, value, fx, more }, isFilled) => bankRow({ biz, type: 'FundTransfer-in', credit: value, currency: 'HKD', ...more, ...(fx && isFilled ? { type: 'Fundtransfer-in&FX', fx } : {}) });
+  return { human: receipts.filter(({ fx }) => fx).map(({ biz, fx }) => [biz, fx]), build: (isFilled) => ({ transfer, repair, bank: [...bank, ...receipts.map((item) => rowOf(item, isFilled))] }) };
+}
+
+test('随机数据 40 组：原来就填好而保持原值的，与原来没有填、人工填成同样的值的，缺口、换到哪张单、带给第③步的单都相同；归属只差待确认的不登记', async (t) => {
+  const { run, adjust } = setup(t);
+  const reached = new Map();
+  const on = (name) => reached.set(name, (reached.get(name) || 0) + 1);
+  for (let seed = 1; seed <= 40; seed += 1) {
+    const { human, build } = crowdedTables(seed);
+    const [kept, filled] = await Promise.all([true, false].map(async (isFilled) => {
+      const first = await run(build(isFilled));
+      const after = await adjust(first, human.map(([biz, fx]) => (isFilled ? { action: '保持原值', biz } : { biz, type: 'Fundtransfer-in&FX', fx })));
+      const batch = await confirmRun(after);
+      const idsOf = (text) => new Set(first.query(text).map((row) => row.biz_id));
+      return { waiting: idsOf("SELECT biz_id FROM results WHERE outcome = 'pending'"), claimed: idsOf('SELECT biz_id FROM claims'), moved: after.query("SELECT biz_id || '>' || order_no AS k FROM moved_claims ORDER BY k").map(({ k }) => k),
+        claims: batch.query("SELECT biz_id || '>' || order_no AS k FROM claims ORDER BY k").map(({ k }) => k), missing: after.query('SELECT order_no, status, amount, filled FROM missing_buyers ORDER BY order_no, id').map((row) => Object.values(row).join()), links: brief(flowsOf(batch)) };
+    }));
+    const label = `种子 ${seed}`;
+    for (const name of ['missing', 'moved', 'links']) assert.deepEqual(kept[name], filled[name], `${label}：${name}`);
+    // 人工填的都登记归属；保持原值的，待确认的、本来没有归属的不登记。
+    const ids = new Set(human.map(([biz]) => biz));
+    const isLeft = (text) => { const [biz] = text.split('>'); return ids.has(biz) && (kept.waiting.has(biz) || !kept.claimed.has(biz)); };
+    assert.deepEqual(kept.claims, filled.claims.filter((text) => !isLeft(text)), `${label}：归属`);
+    for (const text of kept.moved) on(kept.waiting.has(text.split('>')[0]) ? '换单：待确认的' : '换单：自动结论不是待确认的');
+    if (kept.moved.some((text) => /[ab]>/.test(text))) on('换单：合并账单');
+  }
+  for (const [name, least] of [['换单：待确认的', 10], ['换单：自动结论不是待确认的', 3], ['换单：合并账单', 3]]) assert.ok((reached.get(name) || 0) >= least, `${name}：走到 ${reached.get(name) || 0} 次`);
+});
 
 const SEEDS = Number(process.env.POSITION_FUND_SEEDS || 25);
 const START = Number(process.env.POSITION_FUND_SEED_START || 1);

@@ -596,7 +596,7 @@ test('结果的各个字段；没有要求时不记求解的经过', () => {
     { order: 1, ticket: 12, side: 'buy', rows: [12], exact: true, gap: 0, step: 'date', stage: 'four', many: true, block: null, identity: 'inbound:G12' },
     { order: 1, ticket: 11, side: 'sell', rows: [11], exact: false, gap: 1, step: 'date', stage: 'four', many: true, block: null, identity: 'outbound:G11' }];
   assert.deepEqual(matchGroup(input), { pairs, ambiguous: [], trace: [] });
-  const entry = { step: 'date', stage: 'four', round: 0, single: false, exactOnly: false };
+  const entry = { step: 'date', stage: 'four', round: 0, single: false, exactOnly: false, rest: false };
   assert.deepEqual(matchGroup({ ...input, withTrace: true }), { pairs, ambiguous: [], trace: [{ ...entry, pass: 'sell', pairs: [[1, 11]] }, { ...entry, pass: 'buy', pairs: [[1, 12]] }] });
   assert.deepEqual(matchGroup({ profile: defaultProfile(), orders: [], tickets: [] }), { pairs: [], ambiguous: [], trace: [] });
 });
@@ -682,6 +682,29 @@ test('只认一行时，以前配过的那一行与又来的一行各有合适�
   // 没有网关单的、出账单的也一样；没有以前配过的，照常挑最好的。
   for (const make of [pay, looseOut]) assert.deepEqual(choose([near, far], [make(11, [[[1, 128, { paid: true }]], [[2, 100]]])]), ['2 卖 11:1 0']);
   assert.deepEqual(choose([near, far], [transferOut(11, [[[1, 128]], [[2, 100]]])]), ['1 卖 11:2 0']);
+});
+
+test('只认一行时，以前配过的那一行按规则指到几张、最后还是配不上：又来的、规则只指到一个订单号的那一行照样配给它指的那张', () => {
+  const rule = (refs, single = false) => ({ rule: { refs, single, lateDays: 14, earlyDays: 14 } });
+  for (const [side, make, other] of [['sell', looseOut, 'buy'], ['buy', looseIn, 'sell']]) {
+    // 两张单这一边相同、另一边不同：1 是 k1，2 是 k2。行 1 以前配过，行 2 又来。
+    const target = (id, day, ref, more = {}) => order(id, day, { refs: [ref], pointed: { sell: side === 'sell', buy: side === 'buy' }, ...more });
+    const [one, two] = [target(1, 100, 'k1'), target(2, 100, 'k2', { [other]: '999' })];
+    const again = (first, second = rule(['k1'], true), day = 100) => make(13, [[[1, day, { paid: true, ...first }]], [[2, day, second]]]);
+    const choose = (orders, tickets, more) => run(orders, tickets, more).pairs.map(({ order: id, ticket, rows, step }) => `${id} ${ticket}:${rows.join('+')} ${step}`);
+    const wait = (item) => ({ shadows: [{ side, sell: { cur: item.sell.cur, amt: item.sell.amt }, buy: { cur: item.buy.cur, amt: item.buy.amt } }] });
+    // 行 1 指到两张，另一边不同、分不出是哪张。
+    assert.deepEqual(choose([one, two], [again(rule(['k1', 'k2']))]), ['1 13:2 rule'], side);
+    // 行 1 只指到 1，可 1 要留给第②步还没确认的那一笔；规则只指到一个订单号的不受这一条限制。
+    assert.deepEqual(choose([one], [again(rule(['k1', 'k9']))], wait(one)), ['1 13:2 rule'], side);
+    // 又来的一行也指到几张、或超出规则的天数，仍不配；以前那一行自己配得上的，还是认它。
+    assert.deepEqual(choose([one, two], [again(rule(['k1', 'k2']), rule(['k1']))]), [], side);
+    assert.deepEqual(choose([one, two], [again(rule(['k1', 'k2']), rule(['k1'], true), 115)]), [], side);
+    assert.deepEqual(choose([one, target(3, 100, 'k2')], [again(rule(['k1', 'k2']))]), ['1 13:1 rule'], side);
+    // 行 1 只够得着 1，到最后一轮 1 被更近的 14 配走；行 2 只指到 2，2 也要留给还没确认的。
+    const later = target(2, 110, 'k2', { [other]: '999' });
+    assert.deepEqual(choose([one, later], [again(rule(['k1']), rule(['k2'], true), 110), make(14, 109, { row: rule(['k1']) })], { ...wait(later), profile: { direction: 'either' } }), ['1 14:14 rule', '2 13:2 rule'], side);
+  }
 });
 
 test('多对1 里有一张单自己的收款来了两行、一行以前配过：几张单按那一行配得齐的，只这样配；配不齐才看又来的一行', () => {

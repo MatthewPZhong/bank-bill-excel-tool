@@ -186,6 +186,54 @@ test('混用 FundType 的一笔对上几张单里的两张：人工填好以后�
   assert.deepEqual(claimsOf(await confirmRun(await adjust(first, [fillIn('FX-HSBC')('B')]))), ['B>T1', 'B>T2']);
 });
 
+test('原来就填好、人工定为保持原值，收款从一张单换到另一张：归属、带给第③步的单都换过去，与人工填成同样的值一样；待确认的归属仍不登记', async (t) => {
+  const { run, adjust } = setup(t);
+  // TX 别人发起，收款用 Reference G1 认；TY 由我发起，主对账Id 也是 G1、付款到了、收款没到。两张都收 3000。A 原来就填着 TY 的换汇渠道。
+  const orders = (paid) => [transferRow({ no: 'TX', pay: 'UBS-LU', recv: 'SCB-GB', out: paid, into: ['HKD', 3000] }), transferRow({ no: 'TY', main: 'G1', recv: 'SCB-GB', out: ['USD', 384], into: ['HKD', 3000] })];
+  const repair = [repairRow({ no: 'TX', side: 'in', ref: 'G1', amount: 3000 })];
+  const got = (biz, amount, more = {}) => receipt(biz, amount, { recon: 'G1', ...AT_SCB, ...more });
+  const pay = (more = {}) => payment('PAY', 384, { recon: 'G1', ...more });
+  const [FILLED, keep, fill] = [{ type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }, (biz) => ({ action: '保持原值', biz }), fillIn('FX-HSBC')];
+  const settle = async (tables, human, outcome) => {
+    const first = await run({ transfer: orders(['USD', 385]), repair, ...tables });
+    assert.deepEqual([outcomesOf(first).A?.slice(0, 2), missingOf(first)], [outcome, [['TY', 'row-absent', '3000', 0]]]);
+    const adjusted = await adjust(first, human);
+    const batch = await confirmRun(adjusted);
+    return { batch, answer: [missingOf(adjusted)[0][3], claimsOf(batch).filter((text) => text[0] !== 'P'), batch.query("SELECT biz_id || '>' || link AS k FROM match_flows WHERE biz_id <> 'PAY' ORDER BY k").map(({ k }) => k)] };
+  };
+  // 待确认的：下个批次还可以归别的单，归属不登记。
+  const byHand = await settle({ bank: [pay(), got('A', 3000)] }, [fill('A')], ['initiator', '']);
+  assert.deepEqual(byHand.answer, [1, ['A>TY'], ['A>transfer:TY']]);
+  assert.deepEqual((await settle({ bank: [pay(), got('A', 3000, FILLED)] }, [keep('A')], ['pending', 'fx-channel-differs'])).answer, [1, [], ['A>transfer:TY']]);
+  // 自动结论不是待确认的（TX 两边同币种，要改成普通调拨）：归属也登记到 TY。
+  const plain = { transfer: orders(['HKD', 3000]) };
+  assert.deepEqual((await settle({ ...plain, bank: [pay(), got('A', 3000, FILLED)] }, [keep('A')], ['changed', ''])).answer, [1, ['A>TY'], ['A>transfer:TY']]);
+  assert.deepEqual((await settle({ ...plain, bank: [pay(), got('A', 3000)] }, [fill('A')])).answer, [1, ['A>TY'], ['A>transfer:TY']], '本来就是普通调拨，运行时没有结论');
+  // 合并账单一行人工填好、一行保持原值：两行带着同一张单。
+  const parts = [got('A', 1800, { ...MERGED, ...FILLED }), got('B', 1200, { ...MERGED, type: 'Inbound' })];
+  assert.deepEqual((await settle({ config: SKIP_INBOUND, bank: [pay(), ...parts] }, [keep('A'), fill('B')], ['pending', 'merged-types'])).answer, [1, ['B>TY'], ['A>transfer:TY', 'B>transfer:TY']]);
+  // 第一次人工填好并确认，对账单按结果更新后带着那个批次再跑：只能保持原值，单还是 TY。
+  const again = { bank: [pay({ type: 'Fundtransfer-out&FX', fx: 'FX-HSBC' }), got('A', 3000, FILLED)], batches: [{ batchPath: byHand.batch.resultPath, batchNo: '2026-12v1' }] };
+  assert.deepEqual((await settle(again, [keep('A')], ['pending', 'prior-batch'])).answer, [1, [], ['A>transfer:TY']]);
+});
+
+test('合并账单的判定依据按整笔写：主对账Id 对上几笔、可能重复、以前归过别的单的是哪一行', async (t) => {
+  const { run } = setup(t);
+  const TX = transferRow({ no: 'TX', main: 'M1', recv: 'SCB-GB', out: ['USD', 385], into: ['HKD', 3000] });
+  const at = (biz, amount, more = {}) => receipt(biz, amount, { ...AT_SCB, ...more });
+  const bill = (parts) => Object.entries(parts).map(([biz, amount]) => at(biz, amount, MERGED));
+  const basisOf = async (tables, names) => { const { query } = await run({ transfer: [TX], repair: [], ...tables }); return names.map((biz) => query('SELECT basis FROM results WHERE biz_id = ?', biz)[0].basis); };
+  const alike = await basisOf({ bank: [payment('PAY', 385), ...bill({ A: 1200, B: 1800 }), at('C', 3000)] }, ['A', 'B', 'C']);
+  for (const text of alike) assert.match(text, /^调拨单 TX 的主对账Id M1 对上 2 笔方向、币种、金额都相同的流水（A 等 2 行（已合并）合计 3000、C），分不出是哪一笔。/);
+  assert.match((await basisOf({ bank: [payment('PAY', 385), at('A', 3000), at('C', 3000)] }, ['A']))[0], /对上 2 行方向、币种、金额都相同的流水，分不出是哪一行。/, '都是单独一行的照旧');
+  const repeated = await basisOf({ repair: [repairRow({ no: 'TX', side: 'in', ref: 'R1', amount: 3000 })], bank: [payment('PAY', 385), at('P', 3000, { recon: 'R1' }), ...bill({ A: 1200, B: 1800 })] }, ['A', 'B']);
+  for (const text of repeated) assert.equal(text, '调拨单 TX 的收款 3000 HKD 已经对上流水 P，这一笔（流水 2 行（已合并）合计 3000）多出来，请核对是否重复');
+  // 只有 A 在以前的批次里归过 TOLD：两行都点名是 A。
+  const old = await confirmRun(await run({ transfer: [transferRow({ no: 'TOLD', main: 'G0', recv: 'SCB-GB', out: ['USD', 150], into: ['HKD', 1200] })], repair: [], bank: [payment('P0', 150, { recon: 'G0' }), at('A', 1200, { recon: 'G0' })] }));
+  const moved = await basisOf({ batches: [{ batchPath: old.resultPath, batchNo: '2026-12v1' }], bank: [payment('PAY', 385), ...bill({ A: 1200, B: 1700 })] }, ['A', 'B']);
+  for (const text of moved) assert.match(text, /。流水 A 在批次 2026-12v1 里归了调拨单 TOLD。/);
+});
+
 test('各行都设为不校验的一笔：没有动过时不算那笔收款，人工只动其中几行、或填的换汇渠道不同，也当作没有动过，缺的照样列出', async (t) => {
   const { run, adjust } = setup(t);
   // Z1、Z2 是另一笔合并账单，还在待确认里，与 S1–S3 无关。

@@ -260,17 +260,25 @@ const SCENES = [
   },
   // 同一笔钱来了三次，隔着一笔才连得起来：头一笔先到、配上；中间那一笔与它同一张网关单、最后一笔没有网关单而与中间那一笔同单号，或者倒过来（头一笔没有网关单）。另有一张一样的平盘单空着，不能配给最后一笔。
   // 有时其中一笔是已合并的两行，也许只有一行对着网关单；中间那一笔的两行，有时一行早就到了、单独配给过一张小额的，单号更正以后才合成一笔。有时头一笔那张平盘单后来改了金额，就不算配过了。
+  // 中间那一笔有时另对着一张别的网关单：金额不同的、两张都不同的、两张合起来才等于它的，或两张都与它相同、说不准的；那一张有时也有自己的一行。三笔有时都带手续费，网关单有的等于含手续费的，有的只等于发生额。
   ({ r: { chance, pick }, sides, order, gate, flow, later }) => {
-    const [side, link, byGate] = [pick(sides), [gate(SMALL)], chance(0.5)];
+    const [side, byGate] = [pick(sides), chance(0.5)];
     const [cur, total] = SMALL[side];
+    const worth = (amount) => gate({ ...SMALL, [side]: [cur, amount] });
+    const fee = pick([null, null, null, 5]);
+    const paid = total - (fee || 0);
+    const [mine, theirs] = pick([[total, null], [total, null], [total, null], [total, total - 10], [total, total - 10], [paid, total - 10], [paid, total], [total - 3, total - 10], [round(total * 0.6), round(total * 0.4)], [total, total]]);
+    const link = [worth(mine)];
+    const wide = theirs === null ? link : [...link, worth(theirs)];
+    if (theirs !== null && chance(0.4)) { order({ ...SMALL, [side]: [cur, theirs] }, { day: 33 }); flow(side, [cur, theirs], { bill: 33, link: [wide[1]], first: pick([0, 1, 2]) }); }
     const [target] = [order(SMALL, ON), order(SMALL, { day: 33 })];
-    const pieces = [{ bill: 31, link: byGate ? link : [], recon: 'L7' }, { bill: pick([33, 41]), link, recon: byGate ? 'L8' : 'L7', first: 1 }, { bill: 33, link: byGate ? [] : link, recon: byGate ? 'L8' : 'L6', first: pick([1, 1, 2]) }];
+    const pieces = [{ bill: 31, link: byGate ? link : [], recon: 'L7' }, { bill: pick([33, 41]), link: wide, recon: byGate ? 'L8' : 'L7', first: 1 }, { bill: 33, link: byGate ? [] : link, recon: byGate ? 'L8' : 'L6', first: pick([1, 1, 2]) }];
     const cut = pick([-1, -1, 0, 1, 2]);
     pieces.forEach((more, index) => {
-      if (index !== cut) { flow(side, [cur, total], more); return; }
-      const [small, isEarly] = [[cur, round(total * 0.4)], index === 1 && chance(0.4)];
+      if (index !== cut) { flow(side, [cur, paid], { ...more, fee }); return; }
+      const [small, isEarly] = [[cur, round(paid * 0.4)], index === 1 && chance(0.4)];
       const part = flow(side, small, { ...more, merged: true, ...(isEarly ? { recon: 'L5', first: 0, bill: 31 } : {}) });
-      flow(side, [cur, round(total * 0.6)], { ...more, link: pick([more.link, []]), merged: true });
+      flow(side, [cur, round(paid * 0.6)], { ...more, fee, link: pick([more.link, []]), merged: true });
       if (!isEarly) return;
       const own = order({ ...SMALL, [side]: small }, ON);
       later(1, () => { part.recon = more.recon; own[otherSide(side)] = [own[otherSide(side)][0], 270]; });
@@ -682,7 +690,20 @@ function paidBills(olds) {
   return [...olds.filter(({ merged }) => !merged).map((item) => [item]), ...Map.groupBy(subs, ({ batch }) => batch).values(), ...Map.groupBy(subs, ({ batch, id }) => JSON.stringify([batch, id])).values()]
     .map((list) => ({ list, isBill: list[0].merged, amt: addUp(list.map(({ amt }) => amt)), linked: list.some(({ linked }) => linked) }));
 }
-// 靠同一笔认出来的 [{ key: 网关单, side, list: 以前那一笔的各行, same: 与它单号、金额都相同的各行 }]：以前的一笔没有网关单，这次没有着落的一笔（不全是以前配过的）与它相同、各行都能自动配、合起来只对着一张，那一张也算以前那一笔用掉。
+// 一笔付的是它对着的哪几张网关单：只对着一张的就是它；几张合计正好等于它的，全部；其次恰好一张等于它的；有几张等于它的说不准，一张都不算；都不等的分不出，全部。每一步先看含手续费的合计，再看发生额合计。
+function gatesPaidBy(list) {
+  const [{ side, cur }] = list;
+  const gates = [...new Map(list.flatMap((row) => row.gates).map((gate) => [gate.key, gate])).values()];
+  if (gates.length < 2) return gates;
+  const amountAt = (gate) => (gate[side] && curOf(gate[side][0]) === cur ? textOf(gate[side][1]) : null);
+  const [plain, withFee] = amountsOf(list);
+  const mine = withFee === undefined ? [plain] : [withFee, plain];
+  const theirs = gates.map(amountAt);
+  if (theirs.every((amt) => amt !== null) && mine.includes(addUp(theirs))) return gates;
+  for (const amt of mine) if (theirs.includes(amt)) return theirs.indexOf(amt) === theirs.lastIndexOf(amt) ? [gates[theirs.indexOf(amt)]] : [];
+  return gates;
+}
+// 靠同一笔认出来的 [{ key: 网关单, side, list: 以前那一笔的各行, same: 与它单号、金额都相同的各行 }]：以前的一笔没有网关单，这次没有着落的一笔（不全是以前配过的）与它相同、各行都能自动配、对着网关单，它付的那几张也算以前那一笔用掉。
 // 只拿来认又来一行的；same 里的各行自己照单号判。
 function impliedUses(open, paid) {
   const uses = [];
@@ -690,10 +711,10 @@ function impliedUses(open, paid) {
     const bare = paidBills(paid.filter((item) => numberKey(item) === key)).filter(({ linked }) => !linked);
     const news = [...rows.filter(({ merged }) => !merged).map((row) => [row]), rows.filter(({ merged }) => merged)].filter(({ length }) => length).map((list) => ({ list, amt: addUp(list.map(({ amt }) => amt)) }));
     for (const { list, amt } of news) {
-      const faced = [...new Set(list.flatMap(({ gates }) => gates.map((gate) => gate.key)))];
-      if (faced.length !== 1 || list.some(({ bad }) => bad !== '') || list.every((row) => row.prior?.matched)) continue;
+      if (list.some(({ bad }) => bad !== '') || list.every((row) => row.prior?.matched)) continue;
+      const faced = gatesPaidBy(list);
       const same = new Set(news.filter((other) => other.amt === amt).flatMap((other) => other.list));
-      for (const old of bare) if (old.amt === amt) uses.push({ key: faced[0], side: list[0].side, list: old.list, same });
+      for (const old of bare) if (old.amt === amt) for (const { key: gate } of faced) uses.push({ key: gate, side: list[0].side, list: old.list, same });
     }
   }
   return uses;

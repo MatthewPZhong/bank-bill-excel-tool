@@ -163,16 +163,16 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }
     return combineGaps(piece.rows.map((row) => gaps.rowGap(side, row, days) ?? (step === ORIGIN ? gaps.freeGap(side, row, days) : null)));
   }
-  // 这一边用哪一行、相差几天；没有在范围内的为 null。以前配过的在前：又来的一行顶不掉它，只看规则指到一个订单号的（isSingle）那一遍也一样。
-  function bestOf(step, unit, order, key, isSingle = false) {
+  // 这一边用哪一行、相差几天；没有在范围内的为 null。以前配过的在前：又来的一行顶不掉它，只看规则指到一个订单号的（single）那一遍也一样；补的那一遍（rest）当作只有这样的行。
+  function bestOf(step, unit, order, key, { single = false, rest = false } = {}) {
     let best = null;
-    const isFirst = (piece, found) => (best.piece.paid - piece.paid || (isSingle ? best.piece.isSingle - piece.isSingle : 0) || better(found, best, direction) || compareBizIds(piece, best.piece)) < 0;
+    const isFirst = (piece, found) => (best.piece.paid - piece.paid || (single ? best.piece.isSingle - piece.isSingle : 0) || better(found, best, direction) || compareBizIds(piece, best.piece)) < 0;
     for (const piece of usable(step, unit, order, key)) {
-      if (isVetoed(order, piece)) continue;
+      if ((rest && !piece.isSingle) || isVetoed(order, piece)) continue;
       const found = pieceGap(step, unit, piece, order);
       if (found && (!best || isFirst(piece, found))) best = { exact: found.exact, gap: found.gap, piece };
     }
-    return best && isSingle && !best.piece.isSingle ? null : best;
+    return best && single && !best.piece.isSingle ? null : best;
   }
   const costOf = (order, side, { exact, gap, piece }) => ({ exact: exact ? 1 : 0, count: 1, days: gap === null ? MAX_DAYS : Math.min(Math.abs(gap), MAX_DAYS),
     raw: piece.rows.some((row) => row.raw !== order.order[side].raw) ? 1 : 0 });
@@ -197,7 +197,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     ticket.isDone = true;
     blockedBy.delete(ticket.id);
   }
-  const note = (entry, made) => { if (withTrace && made.length) trace.push({ single: false, exactOnly: false, ...entry, pairs: made }); };
+  const note = (entry, made) => { if (withTrace && made.length) trace.push({ single: false, exactOnly: false, rest: false, ...entry, pairs: made }); };
 
   // —— 只比一边的两条限制 ——
   const shadowed = new Set(shadows.map((shadow) => `${shadow.side} ${fourOf(shadow)}`));
@@ -259,7 +259,8 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
 
   // —— 一次求解 ——
   // 一对配上得到什么；不能配的为 null。key：用票的哪一项；sides：算上的各边用哪一行、相差几天。调拨单有一边在这一轮的范围内就行，另一边在日期范围内的一并算上。
-  function edgeOf({ step, round, pass, single, exactOnly }, ticket, order) {
+  function edgeOf(entry, ticket, order) {
+    const { step, round, pass, exactOnly } = entry;
     if (ticket.stage === 'one' && ticket.ticket.otherCur !== '' && order.order[otherSide(ticket.pass)].cur !== ticket.ticket.otherCur) return null;
     const key = keyFor(ticket, order);
     if (!key || !canTake(step, ticket, key, order)) return null;
@@ -267,7 +268,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const inRange = [];
     const later = [];
     for (const side of pass === TRANSFER ? key.counts : [pass]) {
-      const found = bestOf(step, ticket.units[side], order, key, single);
+      const found = bestOf(step, ticket.units[side], order, key, entry);
       if (isInRange(found) && (!exactOnly || found.exact)) inRange.push({ side, ...found }); else if (found) later.push({ side, ...found });
     }
     if (!inRange.length) return null;
@@ -468,6 +469,8 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
           runPass({ ...entry, pass }, parts, { rivals });
         }
       }
+      // 以前配过的那一行到这时都没有配上（留着的、分不出是哪张的不给它），不再挡着又来的、规则只指到一个订单号的那一行。
+      if (stage === 'one' && step === RULE) for (const pass of SIDES) runPass({ step, stage, round: rounds.length - 1, pass, single: true, rest: true }, parts);
     }
     for (const ticket of restore) if (!ticket.isDone) { ticket.keys = []; ticket.identity = ''; }
   }

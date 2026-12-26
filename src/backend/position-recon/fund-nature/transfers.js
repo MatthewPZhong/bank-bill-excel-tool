@@ -169,6 +169,7 @@ const maybeSame = (left, right) => !left || !right || left === right;
 const feeNote = (plain, fee, wanted) => (fee === plain ? '' : fee === wanted ? '（已加手续费）' : `（按原金额，${fee === null ? '手续费认不出，或加上后为负' : '未加手续费'}）`);
 // 流水的说法：已合并的写明几行合计，不然与每一行自己的金额对不上。
 const flowName = (flow) => (flow.rows ? `流水 ${flow.rows.length} 行（已合并）合计` : '流水');
+const thisFlow = (flow) => (flow.rows ? `这一笔（${flowName(flow)} ${flow.amount}）` : '这一行');
 const listOrders = (orders) => (orders.length > 3 ? `${orders.slice(0, 3).map((item) => item.orderNo).join('、')} 等 ${orders.length} 张` : orders.map((item) => item.orderNo).join('、'));
 const listFlows = (flows, text) => `${flows.slice(0, 3).map(text).join('、')}${flows.length > 3 ? ` 等 ${flows.length} 行` : ''}`;
 const pushTo = (map, key, value) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
@@ -489,11 +490,15 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
     }
     return amountsOf(flow).some((amount) => item.amounts.has(amount));
   };
-  const describeRepeat = (item) => {
+  const describeRepeat = (flow, item) => {
     const { state: { order }, leg, matched } = item;
     const amount = matched.size ? sumAmounts(leg.parts.filter((part) => matched.has(part.reference)).map((part) => part.amount)) : leg.amount; // 1对多 只算对上了的那几笔
-    return `调拨单 ${order.orderNo} 的${leg.direction === DIRECTION.DEBIT ? '付款' : '收款'} ${money(amount, leg.currencyText)} 已经对上流水 ${listFlows(foundRows(item), (row) => row.bizId)}，这一行多出来，请核对是否重复`;
+    return `调拨单 ${order.orderNo} 的${leg.direction === DIRECTION.DEBIT ? '付款' : '收款'} ${money(amount, leg.currencyText)} 已经对上流水 ${listFlows(foundRows(item), (row) => row.bizId)}，${thisFlow(flow)}多出来，请核对是否重复`;
   };
+  // 主对账Id 对上的不止一笔。有已合并的，点名是哪几笔、合计多少。
+  const alikeText = (found) => (found.some(({ rows }) => rows)
+    ? `${found.length} 笔方向、币种、金额都相同的流水（${found.slice(0, 3).map((flow) => (flow.rows ? `${flow.bizId}合计 ${flow.amount}` : flow.bizId)).join('、')}${found.length > 3 ? ' 等' : ''}），分不出是哪一笔`
+    : `${found.length} 行方向、币种、金额都相同的流水，分不出是哪一行`);
   for (const flow of flows) {
     const list = related.get(flow.reconId);
     if (flow.skip || !list || claims.has(flow)) continue;
@@ -509,12 +514,13 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
     if (!isTransferType(flow) && !repeats.length && !awaited.length && !netted.length) continue;
     // 以前的批次里归了别的单：单号相同、但说的不是这一行的单不算（比如它的付款用了这个 Reference）。
     const candidates = owed ? found : items.filter((item) => fits(flow, item));
-    const [before = null] = priorRowOf(flow, (orderNo) => candidates.some(({ state }) => state.order.orderNo === orderNo))?.prior || [];
+    const moved = priorRowOf(flow, (orderNo) => candidates.some(({ state }) => state.order.orderNo === orderNo));
+    const [before = null] = moved?.prior || [];
     // 可能是重复到账、可能是轧差合并后的净额，或以前的批次里归了别的单的，不给建议值：照着填就填错了（spec I7、I21、I33、I40）。
     const hint = owed && owed.fxChannel && (repeats.length || netted.length || before || amountsOf(flow).some((amount) => crowded.has(amount))) ? { ...owed, fxChannel: '' } : owed;
     const possible = [...found, ...repeats];
     const near = (reason, basis) => verdicts.set(flow, { matched: false, mine: Boolean(owed || myRepeat), byMe: possible.length > 0 && possible.every(({ state }) => state.solely), owed: hint, kind: 'pending', reason, fxChannel: '',
-      basis: [basis, netted.length && reason !== REASON.NETTING ? nettedText(netted) : '', before ? `这一行在批次 ${before.batchNo} 里归了调拨单 ${before.orderNo}` : ''].filter(Boolean).join('。') });
+      basis: [basis, netted.length && reason !== REASON.NETTING ? nettedText(netted) : '', before ? `${flow.rows ? `流水 ${moved.bizId} ` : '这一行'}在批次 ${before.batchNo} 里归了调拨单 ${before.orderNo}` : ''].filter(Boolean).join('。') });
     const problem = list.find((state) => state.order.problem);
     const ambiguous = ambiguousOf.get(flow);
     const shared = awaited.find((item) => item.main && item.state.order.mainIds.includes(flow.reconId) && isAmount(flow, item.leg.amount));
@@ -523,10 +529,10 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
     const unnamed = awaited.find((item) => item.leg.key === null && isAmount(flow, item.leg.amount));
     // 收款各份写得不一样、或认不出的，不知道该等哪一笔，没法查到没到：付款这边提醒一声，免得填好付款就以为都处理完了。
     if (problem) near(REASON.ORDER, `调拨单 ${problem.order.orderNo}：${problem.order.problem}${problem.payer && !owed && !hasReceipt(problem) ? '。它的收款也由你作为发起方回填，到没到这次没有核对：请更正这张单后重新运行，或自己核对' : ''}`);
-    else if (ambiguous) near(REASON.MULTIPLE, `调拨单 ${ambiguous.state.order.orderNo} 的主对账Id ${flow.reconId} 对上 ${ambiguous.ambiguous.length} 行方向、币种、金额都相同的流水，分不出是哪一行`);
+    else if (ambiguous) near(REASON.MULTIPLE, `调拨单 ${ambiguous.state.order.orderNo} 的主对账Id ${flow.reconId} 对上 ${alikeText(ambiguous.ambiguous)}`);
     // 几张单用主对账Id 对上同一行，那一行只够一张单：这一行是其余几张的，还是重复的，分不出来。
-    else if (shared) near(REASON.MULTIPLE, `调拨单 ${listOrders(claims.get(shared.main).items.map((item) => item.state.order))} 共用主对账Id ${flow.reconId}，方向、币种、金额都相同的流水 ${shared.main.bizId} 已经先对上，分不出这一行是哪一张的`);
-    else if (repeats.length) near(REASON.TAKEN, describeRepeat(myRepeat || repeats[0]));
+    else if (shared) near(REASON.MULTIPLE, `调拨单 ${listOrders(claims.get(shared.main).items.map((item) => item.state.order))} 共用主对账Id ${flow.reconId}，方向、币种、金额都相同的流水 ${shared.main.bizId} 已经先对上，分不出${thisFlow(flow)}是哪一张的`);
+    else if (repeats.length) near(REASON.TAKEN, describeRepeat(flow, myRepeat || repeats[0]));
     else if (named.some((item) => item.leg.netted) && !groups.has(groupKey(flow.direction, flow.reconId, flow.currency))) near(REASON.NETTING, `轧差合并，未自动处理：调拨单 ${listOrders(ordersOf(named.filter((item) => item.leg.netted)))}`);
     else if (issue) near(REASON.REPAIR, `调拨单 ${issue.state.order.orderNo} 的这一笔在账单修复表里${issue.leg.issue}，不能用 Reference 核对`);
     else if (unnamed) near(REASON.ACCOUNT_NAME, `单号 ${flow.reconId} 对得上，${accountNameText(unnamed)}，核对不了渠道`);

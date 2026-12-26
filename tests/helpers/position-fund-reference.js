@@ -653,17 +653,18 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
     };
   };
   // —— 确认后登记的归属（I16）——：按最后的去向。没处理的待确认、待确认而保持原值的都不登记；改成别的资金性质的去掉；改成调拨的，原来就归到这个方向的不变
-  // （从一张单换到另一张的，movedTo：登记换到的那几张），不然登记到这个方向上单号对得上的每一张单：Reference 只算它自己那一笔，主对账Id 两边都算，轧差合并的净额
+  // （从一张单换到另一张的，movedTo：登记换到的那几张；不是待确认而保持原值的也会换），不然登记到这个方向上单号对得上的每一张单：Reference 只算它自己那一笔，主对账Id 两边都算，轧差合并的净额
   // 方向可能相反，也都算。
   const settled = (adjusted, movedTo) => all.filter((flow) => flows.has(flow.id) || adjusted.some((item) => item.bizId === flow.id)).flatMap((flow) => {
     const change = adjusted.find((item) => item.bizId === flow.id);
     const auto = claims.filter((item) => item.startsWith(`${flow.id}|`));
     const waited = flows.has(flow.id) && flows.get(flow.id).outcome === 'pending';
-    if (!change || change.action === '保持原值') return waited ? [] : auto;
+    const movedOver = (side) => unique(movedTo.get(flow).map((need) => `${flow.id}|${need.order.no}|${side}`));
+    if (!change || change.action === '保持原值') return waited ? [] : auto.length && movedTo.has(flow) ? movedOver('C') : auto;
     if (change.action) return auto;
     const side = { in: 'C', out: 'D' }[natureOf(change.fundType).name];
     const kept = auto.filter((item) => item.endsWith(`|${side}`));
-    if (side && kept.length && movedTo.has(flow)) return unique(movedTo.get(flow).map((need) => `${flow.id}|${need.order.no}|${side}`));
+    if (side && kept.length && movedTo.has(flow)) return movedOver(side);
     if (!side || !flow.recon || kept.length) return kept;
     return orders.filter((order) => order.legs.some((leg) => leg.nets.includes(flow.recon) || (leg.side === side && leg.numbers.includes(flow.recon)))).map((order) => `${flow.id}|${order.no}|${side}`);
   });

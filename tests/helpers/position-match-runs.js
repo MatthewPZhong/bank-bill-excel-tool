@@ -350,7 +350,6 @@ function expectedAfter(run, adjustments) {
   for (const [key, members] of Map.groupBy(all.filter(({ id }) => id), (row) => `${row.channel} ${row.id}`)) {
     const [mine, theirs] = ['P', 'F'].map((type) => members.filter((row) => row.type === type));
     if (!touched.has(key)) { for (const { at, id } of mine) for (const { side, reason } of autoGaps.get(at) || []) (reason === 'manual-diff' ? diff : open).push(`${reason === 'manual-diff' ? id : at} ${side}`); continue; }
-    for (const row of members) row.isRegrouped = true;
     for (const row of members) [row.id, row.hit] = mine.length && theirs.length ? [row.id, 'manual'] : ['', ''];
     if (!mine.length || !theirs.length) continue;
     for (const side of JSON.parse(mine[0].sides)) {
@@ -365,14 +364,14 @@ function expectedAfter(run, adjustments) {
 }
 const linesOf = (all) => all.map((row) => `${row.type} ${row.at} ${row.id} ${row.hit}`).sort();
 // 取消过的配对：自动结果里配在一起、调整以后不在一组的。以前由人工归成一组、这次沿用下来的，明细里只是凑着写的几对，拆开时同一边的平盘单与流水两两都看。
-// 以前带过来的照旧，人工又归到一起的才解除；只是主对账ID 碰巧相同的不算。all 里 isRegrouped 是这次人工归成一组的。
+// 以前带过来的照旧，人工又归到一起的才解除：写着同一个主对账ID，而且至少有一行是这次才改成这个值的（all 里的 moved）；本来就相同、只是跟着组里别的行重算的不算。
 function cancelledIn(run, all) {
   const [orderOf, flowOf] = ['P', 'F'].map((type) => new Map(all.filter((row) => row.type === type).map((row) => [row.at, row])));
   const isTogether = (order, flow) => order.id !== '' && order.channel === flow.channel && order.id === flow.id;
   const pairs = readPairs(run, 'auto').map((pair) => ({ ...pair, order: orderOf.get(pair.order), flow: flowOf.get(pair.flow) }));
   const teams = Map.groupBy(pairs.filter(({ source }) => source === 'prior-manual'), ({ order, side }) => `${order.grp} ${side}`).values().map((list) => ['order', 'flow'].map((key) => [...new Set(list.map((pair) => pair[key]))]));
   const whole = [...teams].flatMap(([mine, theirs]) => mine.flatMap((order) => theirs.map((flow) => ({ order, flow }))));
-  const isBack = (pair) => all.some((order) => order.type === 'P' && order.biz === pair.order && order.isRegrouped && all.some((flow) => flow.type === 'F' && flow.biz === pair.flow && isTogether(order, flow)));
+  const isBack = (pair) => all.some((order) => order.type === 'P' && order.biz === pair.order && all.some((flow) => flow.type === 'F' && flow.biz === pair.flow && isTogether(order, flow) && (order.moved || flow.moved)));
   return [...new Set([...readVetoes(run, 'auto').filter((pair) => !isBack(pair)).map((pair) => `${pair.order} ${pair.flow}`), ...[...pairs, ...whole].filter(({ order, flow }) => !isTogether(order, flow)).map(({ order, flow }) => `${order.biz} ${flow.biz}`)])].sort();
 }
 function compareAdjusted(expected, run) {
