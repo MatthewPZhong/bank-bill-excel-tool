@@ -674,9 +674,15 @@ spawnTest('startTurn：被停止的轮次迟到的会话 ID 不回填', async (t
 });
 
 // 命令行只是启动器时：停止、超时、退出都要连它派生的进程一起结束
+//   文件刚建好、PID 还没写进去时读到的是空串，Number('') 为 0，而 process.kill(0, 'SIGKILL') 会结束整个进程组（连同跑测试的命令行），
+//   所以要等到读出有效的 PID；一直读不到就让用例失败，不把 0 交给后面的 process.kill。
 async function waitForFile(file) {
-  for (let attempt = 0; attempt < 300 && !fs.existsSync(file); attempt += 1) await pause(10);
-  return Number(fs.readFileSync(file, 'utf8'));
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    const pid = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0;
+    if (Number.isInteger(pid) && pid > 1) return pid;
+    await pause(10);
+  }
+  throw new Error(`没有读到派生进程的 PID：${file}`);
 }
 async function waitUntilDead(pid) {
   for (let attempt = 0; attempt < 100 && isProcessAlive(pid); attempt += 1) await pause(10);
