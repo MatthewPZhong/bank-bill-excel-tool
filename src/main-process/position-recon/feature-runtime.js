@@ -112,7 +112,7 @@ function listOriginalFiles({ kinds, labels, refs, inputs, run, batches, adjusted
     || (left.importedAt < right.importedAt ? 1 : left.importedAt > right.importedAt ? -1 : 0) || order(left) - order(right) || left.ordinal - right.ordinal);
 }
 
-// 确认时，这次用到的原始文件里哪些没有存进批次（v3.2.37 spec I39）。files：上面的一览；sourceOf(item)：它存在哪里。
+// 确认时，这次用到的原始文件里哪些没有存进批次（v3.2.36 spec I39）。files：上面的一览；sourceOf(item)：它存在哪里。
 // gone：登记过、但这时复制不了的共用原始文件。登记也没有的（软件关着的时候丢失，启动时已从登记里去掉；或导入时没有勾选「存储原始导入文件」），
 // 只在现在勾选着（keepOriginals）的时候说明：没有勾选的，本来就不打算存。返回 { count, warning }。
 function originalWarning({ gone, files, keepOriginals, labels, sourceOf }) {

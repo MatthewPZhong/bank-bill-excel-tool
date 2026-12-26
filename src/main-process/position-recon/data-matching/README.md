@@ -1,6 +1,6 @@
 # 平盘对账数据处理 · 平盘对账数据匹配
 
-v3.2.38 新增，是平盘对账总流程的第三步。前两步都确认以后，把同一换汇渠道的平盘单与银行流水按买卖币种、金额和日期配起来，配上的写同一个换汇主对账ID，配不上的进不平表。本期只做「逐笔核对」的对账方式。需求与决策见 [spec](../../../../changes/v3.2.38/feat/position-data-matching/spec.md)，技术方案见 [TechDoc](../../../../changes/v3.2.38/feat/position-data-matching/techdoc.md)。
+v3.2.36 新增，是平盘对账总流程的第三步。前两步都确认以后，把同一换汇渠道的平盘单与银行流水按买卖币种、金额和日期配起来，配上的写同一个换汇主对账ID，配不上的进不平表。本期只做「逐笔核对」的对账方式。需求与决策见 [spec](../../../../changes/v3.2.36/feat/position-data-matching/spec.md)，技术方案见 [TechDoc](../../../../changes/v3.2.36/feat/position-data-matching/techdoc.md)。
 
 与前两步共用的服务外壳、任务通道、分工与账期见 [../README.md](../README.md)「各功能怎么接在一起」。
 

@@ -522,9 +522,9 @@ class AppDatabase {
       this.ensureBizOpCheckSupport();
       // v3.2.34：平盘对账（重做）的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensurePositionReconSupport();
-      // v3.2.37：平盘资金性质校验的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      // v3.2.36：平盘资金性质校验的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensurePositionFundSupport();
-      // v3.2.38：平盘对账数据匹配的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      // v3.2.36：平盘对账数据匹配的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensurePositionMatchSupport();
       // v3.2.33：表格文件数据处理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureTableFileProcessingSupport();
@@ -1901,7 +1901,7 @@ class AppDatabase {
   }
 
   // v3.2.34：平盘对账（重做）三个功能的目录表仓储（见 position-recon-repository.js）：writeoff 是平盘订单销账处理（数据在
-  //   run-data/position-recon/），fund 是 v3.2.37 起的平盘资金性质校验（run-data/position-fund-nature/），match 是 v3.2.38 起的
+  //   run-data/position-recon/），fund 是 v3.2.36 起的平盘资金性质校验（run-data/position-fund-nature/），match 是 v3.2.36 起的
   //   平盘对账数据匹配（run-data/position-data-matching/）。writeoff 与 fund 共用的输入表登记在 writeoff 里，换掉时同一个事务
   //   作废这两边未确认的结果。
   positionReconCatalogs() {

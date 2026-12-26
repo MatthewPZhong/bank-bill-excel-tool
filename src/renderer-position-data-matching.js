@@ -1,11 +1,11 @@
 (function initPositionDataMatchingRenderer(global) {
   'use strict';
 
-  // v3.2.38：平盘对账重做 · 第三步「平盘对账数据匹配」界面上自己的部分：主面板提示、结果确认框的内容、
+  // v3.2.36：平盘对账重做 · 第三步「平盘对账数据匹配」界面上自己的部分：主面板提示、结果确认框的内容、
   //   配置里的「平盘对账数据匹配」一栏、数据管理的栏目与文案。
   //   弹窗、任务、渠道分工、账期与配置 / 数据管理的外壳由 renderer-position-reconciliation.js 提供，三个功能共用；
   //   「通用 / 渠道专属」的外壳与特征值表格在 renderer-position-config-form.js，与销账共用。
-  //   匹配都在主进程，这里只做交互；口径见 changes/v3.2.38/feat/position-data-matching/spec.md。
+  //   匹配都在主进程，这里只做交互；口径见 changes/v3.2.36/feat/position-data-matching/spec.md。
   const LABEL = '平盘对账数据匹配';
   // 调整填在待确认表的哪张 sheet、没有调整时的结果叫什么。
   const ADJUST = Object.freeze({ sheet: '调整匹配结果', autoResult: '自动匹配的结果' });

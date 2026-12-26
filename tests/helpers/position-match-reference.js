@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账数据匹配·归笔与配对的对照实现（只给测试用）：照 changes/v3.2.38/feat/position-data-matching/techdoc.md §5.1、§5.2、§5.4 的文字另写一份，求好懂、与文字一一对应，不求快。
+// 平盘对账数据匹配·归笔与配对的对照实现（只给测试用）：照 changes/v3.2.36/feat/position-data-matching/techdoc.md §5.1、§5.2、§5.4 的文字另写一份，求好懂、与文字一一对应，不求快。
 // 不引用正式实现（bundles、dates、solver、match）。两边对不上，不是有一边写错，就是文字有歧义；口径变了两边一起改。
 // 各函数最后的 on(情形) 只供 position-match-random.js 统计走到过哪些情形。
 const assert = require('node:assert/strict');

@@ -4094,14 +4094,14 @@ function ensurePositionReconSupport(db) {
   createPositionCatalogTables(db, 'position_recon', { inputKinds, refKinds: [...inputKinds, 'adjustment'] });
 }
 
-// v3.2.37：「平盘资金性质校验」的目录表，数据在 {userData}/run-data/position-fund-nature/ 下。纯新增，幂等；position_recon_* 不变。
+// v3.2.36：「平盘资金性质校验」的目录表，数据在 {userData}/run-data/position-fund-nature/ 下。纯新增，幂等；position_recon_* 不变。
 //   平盘渠道分工表、账单修复表登记在 position_recon_inputs，两个功能共用；它们的原始文件只在确认批次时记到这一边（refs 的 assignment、repair）。
 function ensurePositionFundSupport(db) {
   const inputKinds = ['mapping', 'bank', 'buyer', 'transfer', 'inbound', 'outbound', 'payout'];
   createPositionCatalogTables(db, 'position_fund', { inputKinds, refKinds: [...inputKinds, 'assignment', 'repair', 'adjustment'] });
 }
 
-// v3.2.38：「平盘对账数据匹配」的目录表，数据在 {userData}/run-data/position-data-matching/ 下。纯新增，幂等；前两套不变。
+// v3.2.36：「平盘对账数据匹配」的目录表，数据在 {userData}/run-data/position-data-matching/ 下。纯新增，幂等；前两套不变。
 //   没有自己的输入表：position_match_inputs 为了三套结构相同照样建，什么都存不进去（kind IN () 恒为假）。
 //   原始文件只有确认批次时记下的渠道分工表与回导的待确认表。
 function ensurePositionMatchSupport(db) {

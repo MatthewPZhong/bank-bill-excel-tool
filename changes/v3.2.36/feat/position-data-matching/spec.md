@@ -2,11 +2,11 @@
 
 > status: in-progress
 > created: 2026-12-25
-> 目标版本：v3.2.38（暂定，发版时按 weekly-release 调整）
+> 目标版本：v3.2.36
 > 适用分支：`feat/position-data-matching`
-> 分支基线：`feat/position-fund-nature-check` 末端 `7d8c3c56`（v3.2.37 暂定内容，尚未合入 release）
+> 分支基线：`feat/position-fund-nature-check` 末端 `7d8c3c56`（同版内容，当时尚未合入 release）
 > 依据：2026-12-24 用户需求「平盘对账数据匹配」与「新增一种匹配逻辑」（合并账单）、五轮澄清答复、对首版计划的五条意见、2026-12-25 已批准的实施计划，以及「渠道分工表-对账方式枚举值」
-> 参考：`changes/v3.2.34/feat/position-order-writeoff/spec.md`（下称销账 spec）、`changes/v3.2.37/feat/position-fund-nature-check/spec.md`（下称资金性质 spec）
+> 参考：`changes/v3.2.34/feat/position-order-writeoff/spec.md`（下称销账 spec）、`changes/v3.2.36/feat/position-fund-nature-check/spec.md`（下称资金性质 spec）
 
 ## 1. 背景
 

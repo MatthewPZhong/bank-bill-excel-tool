@@ -1,10 +1,10 @@
 (function initPositionFundNatureRenderer(global) {
   'use strict';
 
-  // v3.2.37：平盘对账重做 · 第二步「平盘资金性质校验」界面上自己的部分：主面板提示、缺表与缺买入方流水的处理、
+  // v3.2.36：平盘对账重做 · 第二步「平盘资金性质校验」界面上自己的部分：主面板提示、缺表与缺买入方流水的处理、
   //   结果确认框的内容、配置里的「平盘资金性质校验」一栏、数据管理的栏目与文案。
   //   弹窗、任务、导入表格、渠道分工、账期与配置 / 数据管理的外壳由 renderer-position-reconciliation.js 提供，几个功能共用。
-  //   判定都在主进程，这里只做交互；口径见 changes/v3.2.37/feat/position-fund-nature-check/spec.md。
+  //   判定都在主进程，这里只做交互；口径见 changes/v3.2.36/feat/position-fund-nature-check/spec.md。
   const LABEL = '平盘资金性质校验';
   // 每行流水的去向。前两种总是显示，其余没有时不显示。
   const OUTCOMES = Object.freeze([['changed', '已改'], ['pending', '待确认'], ['initiator', '由发起方回填'], ['missed', '未命中'], ['verified', '已核对'],

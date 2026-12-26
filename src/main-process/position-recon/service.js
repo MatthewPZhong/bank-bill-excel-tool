@@ -67,7 +67,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
   lane = createTaskLane({ workerFactory, workerPath: WORKER_PATH }) }) {
   const root = path.join(userDataDir, 'run-data', 'position-recon');
   const keepOriginals = () => settings.get(SETTING_KEYS.keepOriginals) !== 'false';
-  // 批次的数据文件丢了仍留在列表里（v3.2.38）：「平盘对账数据匹配」以这里的批次为依据，悄悄移除的话它会退回更早的批次，谁也不知道。
+  // 批次的数据文件丢了仍留在列表里（v3.2.36）：「平盘对账数据匹配」以这里的批次为依据，悄悄移除的话它会退回更早的批次，谁也不知道。
   const runtime = createFeatureRuntime({ id: FEATURE_ID, label: FEATURE_NAME, catalog, root, dataRoots, lane, log: writeLog, now, peer, keepOriginals, keepLostBatches: true });
   const { log, store, initialize, exclusive } = runtime;
 

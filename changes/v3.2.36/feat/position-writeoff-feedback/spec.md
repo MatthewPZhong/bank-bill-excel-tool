@@ -2,7 +2,7 @@
 
 > status: in-progress
 > created: 2026-12-24
-> 目标版本：v3.2.36（暂定，发版时按 weekly-release 调整）
+> 目标版本：v3.2.36
 > 适用分支：`feat/position-writeoff-feedback`
 > 分支基线：正式标签 `v3.2.35`（`c186400c`）
 > 依据：2026-12-24 用户测试 v3.2.35 后的四项反馈，及同日确认的四项决策

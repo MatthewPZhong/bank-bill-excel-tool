@@ -4258,7 +4258,7 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .shared-location-option:hover { background: var(--bg-soft); }
 .shared-location-option input { accent-color: var(--primary); }
 
-/* v3.2.37 多选下拉（src/renderer/multi-select.js）：收起时与单选下拉框同一外形；选项列挂在弹窗遮罩层上，不被可滚动的正文裁掉 */
+/* v3.2.36 多选下拉（src/renderer/multi-select.js）：收起时与单选下拉框同一外形；选项列挂在弹窗遮罩层上，不被可滚动的正文裁掉 */
 .multi-select {
   height: 36px;
   min-width: 0;

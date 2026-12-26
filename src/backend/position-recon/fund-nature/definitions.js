@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘资金性质校验的常量：各表表头、取值与工作表名。口径见 changes/v3.2.37/feat/position-fund-nature-check/spec.md。
+// 平盘资金性质校验的常量：各表表头、取值与工作表名。口径见 changes/v3.2.36/feat/position-fund-nature-check/spec.md。
 // 表头与 assets/平盘对账数据处理/ 下的随包模板逐列一致（单测核对）；银行对账单 46 列取 constants/bank-statement-fields.js。
 const { BANK_STATEMENT_FIELDS } = require('../../../constants/bank-statement-fields');
 const { INPUT_KINDS: SHARED_KINDS, INPUT_LABELS: SHARED_LABELS, REPAIR_HEADERS } = require('../definitions');

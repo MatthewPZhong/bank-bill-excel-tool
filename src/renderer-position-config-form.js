@@ -1,7 +1,7 @@
 (function initPositionConfigFormRenderer(global) {
   'use strict';
 
-  // v3.2.38：平盘对账各功能匹配配置表单共用的部分：「通用 / 按换汇渠道专属」的外壳，以及特征值表格。
+  // v3.2.36：平盘对账各功能匹配配置表单共用的部分：「通用 / 按换汇渠道专属」的外壳，以及特征值表格。
   //   「平盘订单销账处理」「平盘对账数据匹配」各自的字段、规则由它们自己画（renderer-position-reconciliation.js、renderer-position-data-matching.js）。
   const GENERAL = '';
 

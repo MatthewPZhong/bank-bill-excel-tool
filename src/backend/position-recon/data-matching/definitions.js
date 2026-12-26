@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账数据匹配的常量：取值、文案、各表表头与工作表名。口径见 changes/v3.2.38/feat/position-data-matching/spec.md。
+// 平盘对账数据匹配的常量：取值、文案、各表表头与工作表名。口径见 changes/v3.2.36/feat/position-data-matching/spec.md。
 const { STATEMENT_HEADERS } = require('../definitions');
 const { BANK_HEADERS, columnsOf } = require('../fund-nature/definitions');
 const { SOURCE: GATEWAY } = require('../fund-nature/fund-types');

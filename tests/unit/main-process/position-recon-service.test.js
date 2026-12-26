@@ -573,7 +573,7 @@ test('分工表的「平盘对账方式」可有可无：有就按行另存，�
   assert.match(twice.errors[0].message, /不止一个「平盘对账方式」列/);
   assert.equal(stored().rows.length, 3, '原分工表仍在');
 
-  // v3.2.38 之前导入、留在主库里的分工表没有这一项。
+  // v3.2.36 之前导入、留在主库里的分工表没有这一项。
   db.prepare("UPDATE position_recon_inputs SET data_json = ? WHERE kind = 'assignment'")
     .run(JSON.stringify({ columns: ['现有分工'], rows: [{ channel: 'JPM-US', values: ['Alex'] }] }));
   assert.deepEqual(service.getAssignment().options, [{ column: '现有分工', values: [{ value: 'Alex', channels: ['JPM-US'] }] }]);

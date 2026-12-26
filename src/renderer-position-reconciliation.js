@@ -2,11 +2,11 @@
   'use strict';
 
   // 平盘对账数据处理的主面板：五个入口按功能下拉选中的那一项分派。弹窗、任务、导入表格、渠道分工、账期与配置 / 数据管理的外壳
-  //   各功能共用；「平盘订单销账处理」（v3.2.34）自己的部分也在本文件，「平盘资金性质校验」（v3.2.37）、「平盘对账数据匹配」（v3.2.38）
+  //   各功能共用；「平盘订单销账处理」（v3.2.34）自己的部分也在本文件，「平盘资金性质校验」（v3.2.36）、「平盘对账数据匹配」（v3.2.36）
   //   自己的部分在 renderer-position-fund-nature.js、renderer-position-data-matching.js；匹配配置表单共用的部分在 renderer-position-config-form.js。
   //   功能下拉的最后一项仍提示后续开放。校验、配对、读写都在主进程的后台线程（main-process/position-recon/），这里只做交互。
-  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md、changes/v3.2.37/feat/position-fund-nature-check/spec.md、
-  //   changes/v3.2.38/feat/position-data-matching/spec.md；原始文件与删除见 changes/v3.2.36/feat/position-writeoff-feedback/spec.md。
+  //   口径见 changes/v3.2.34/feat/position-order-writeoff/spec.md、changes/v3.2.36/feat/position-fund-nature-check/spec.md、
+  //   changes/v3.2.36/feat/position-data-matching/spec.md；原始文件与删除见 changes/v3.2.36/feat/position-writeoff-feedback/spec.md。
   const OWNER = 'position-reconciliation-process';
   const WRITEOFF_FUNCTION = 'position-order-writeoff';
   const FUND_FUNCTION = 'position-fund-nature-check';

@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账数据匹配·接着以前的批次再跑：随机造一串运行，照 changes/v3.2.38/feat/position-data-matching/techdoc.md §5.6 的文字另写一份对照（只给测试用）。
+// 平盘对账数据匹配·接着以前的批次再跑：随机造一串运行，照 changes/v3.2.36/feat/position-data-matching/techdoc.md §5.6 的文字另写一份对照（只给测试用）。
 // 不看正式实现怎么预筛：以前的批次整份读进来；能放开的组照文字连成一群一群，每群先全放开，整个渠道重配，没有用着的收回来，再来一遍，直到不用再收。
 // 归笔、换着归照对照实现（position-match-reference.js）；配对用正式的纯函数、由对照核对没有配错（一样好的配法有几种时，对照不规定取哪一种）。渠道、单号、金额均为虚构；同一个种子结果相同。
 const { randomizer, randomProfile, numberTickets } = require('./position-match-random');

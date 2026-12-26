@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账（重做）· 第三步「平盘对账数据匹配」的服务（口径见 changes/v3.2.38/feat/position-data-matching/{spec,techdoc}.md）。
+// 平盘对账（重做）· 第三步「平盘对账数据匹配」的服务（口径见 changes/v3.2.36/feat/position-data-matching/{spec,techdoc}.md）。
 // 做法同 ../service.js、../fund-nature/service.js，共用的编排在 ../feature-runtime.js。方法名与前两步相同，IPC 按 feature 取其中一个。
 // 本步没有自己的输入表：平盘单、银行流水取前两步已确认的批次；平盘渠道分工表、渠道分工、账期与“是否存储原始文件”登记在销账那一边（writeoff），导入、修改都交给它做。
 const path = require('node:path');

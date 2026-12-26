@@ -1,6 +1,6 @@
 # 平盘对账数据处理 · 平盘资金性质校验
 
-v3.2.37 新增，是平盘对账总流程的第二步。逐行核对自己分工渠道里的银行流水是否涉及换汇：涉及的写上换汇的 FundType 和换汇渠道，不涉及而标错的改回来，定不下来的列入待确认；确认后导出一份只含改动行、写明改了什么的银行对账单。需求与决策见 [spec](../../../../changes/v3.2.37/feat/position-fund-nature-check/spec.md)，技术方案见 [TechDoc](../../../../changes/v3.2.37/feat/position-fund-nature-check/techdoc.md)。
+v3.2.36 新增，是平盘对账总流程的第二步。逐行核对自己分工渠道里的银行流水是否涉及换汇：涉及的写上换汇的 FundType 和换汇渠道，不涉及而标错的改回来，定不下来的列入待确认；确认后导出一份只含改动行、写明改了什么的银行对账单。需求与决策见 [spec](../../../../changes/v3.2.36/feat/position-fund-nature-check/spec.md)，技术方案见 [TechDoc](../../../../changes/v3.2.36/feat/position-fund-nature-check/techdoc.md)。
 
 与「平盘订单销账处理」共用的服务外壳、分工表、账单修复表、任务通道与作废规则见 [../README.md](../README.md)「各功能怎么接在一起」。旧实现已在 v3.2.26 删除、不恢复；本次只沿用了它对网关、中台出金、账户类的判定规则。
 

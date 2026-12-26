@@ -1,7 +1,7 @@
 (function initRendererMultiSelect(global) {
   'use strict';
 
-  // 多选下拉（v3.2.37，各弹窗共用）：收起时外形同单选下拉框，点开是一列勾选框，上方有【全选】【清空】。
+  // 多选下拉（v3.2.36，各弹窗共用）：收起时外形同单选下拉框，点开是一列勾选框，上方有【全选】【清空】。
   // 只处理展示与选择：不读 desktopApi，不持有业务状态。样式见 styles-gemini-extra.css 的 .multi-select。
   // 选项列挂在弹窗遮罩层上（position: fixed）：放在原位会被可滚动的正文裁掉。
   const MARGIN = 12;

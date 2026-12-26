@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账（重做）· 第二步「平盘资金性质校验」的服务（口径见 changes/v3.2.37/feat/position-fund-nature-check/{spec,techdoc}.md）。
+// 平盘对账（重做）· 第二步「平盘资金性质校验」的服务（口径见 changes/v3.2.36/feat/position-fund-nature-check/{spec,techdoc}.md）。
 // 做法同 ../service.js，两边共用的编排在 ../feature-runtime.js。方法名与销账服务相同，IPC 按 feature 取其中一个。
 // 平盘渠道分工表、账单修复表、渠道分工、账期与“是否存储原始文件”登记在销账那一边（writeoff），这里读取，要改时交给它改。
 const path = require('node:path');

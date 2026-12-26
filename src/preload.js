@@ -239,7 +239,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     cancel: () => ipcRenderer.invoke('bizOpCheck:cancel')
   },
   // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张表 → 渠道分工 → 账期 → 运行 → 导出待确认表 → 结果确认 → 导出销账表。
-  // v3.2.37 平盘资金性质校验走同一组方法，payload 里带 feature: 'fund-nature'；不带就是销账。
+  // v3.2.36 平盘资金性质校验走同一组方法，payload 里带 feature: 'fund-nature'；不带就是销账。
   positionRecon: {
     getState: (payload) => ipcRenderer.invoke('positionRecon:state', payload),
     importFile: (payload) => ipcRenderer.invoke('positionRecon:import', payload),
