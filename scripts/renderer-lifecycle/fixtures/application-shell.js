@@ -241,6 +241,17 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     await js(`modalHost.closeTop();void 0;`); await clean();
   });
 
+  await test('停在平盘对账时关掉设置，重读一次状态（账户表在「账户管理」里导入）', async () => {
+    const states = () => js(`shellCalls.filter(call=>call.channel==='positionRecon:state').length`);
+    await js(`setCurrentModule('position-reconciliation-process',{persist:false}).ready`); await flush();
+    const read = await states();
+    await js(`document.getElementById('settingsBtn').click();`); await flush();
+    assert.equal(await states(), read);
+    await js(`modalHost.closeTop();void 0;`); await flush();
+    assert.equal(await states(), read+1);
+    await js(`setCurrentModule('statement-generator',{persist:false}).ready`); await clean();
+  });
+
   await test('正式收纳保存时拒绝导航，正常关闭后按 Main 启用列表切换被停用模块', async () => {
     await js(`(async()=>{
       await setCurrentModule('statement-generator',{persist:false}).ready;

@@ -239,21 +239,26 @@ contextBridge.exposeInMainWorld('desktopApi', {
     cancel: () => ipcRenderer.invoke('bizOpCheck:cancel')
   },
   // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张表 → 渠道分工 → 账期 → 运行 → 导出待确认表 → 结果确认 → 导出销账表。
+  // v3.2.37 平盘资金性质校验走同一组方法，payload 里带 feature: 'fund-nature'；不带就是销账。
   positionRecon: {
-    getState: () => ipcRenderer.invoke('positionRecon:state'),
+    getState: (payload) => ipcRenderer.invoke('positionRecon:state', payload),
     importFile: (payload) => ipcRenderer.invoke('positionRecon:import', payload),
-    getAssignment: () => ipcRenderer.invoke('positionRecon:assignment:get'),
+    getAssignment: (payload) => ipcRenderer.invoke('positionRecon:assignment:get', payload),
     saveAssignment: (payload) => ipcRenderer.invoke('positionRecon:assignment:save', payload),
     savePeriod: (payload) => ipcRenderer.invoke('positionRecon:period:save', payload),
-    getConfig: () => ipcRenderer.invoke('positionRecon:config:get'),
+    getConfig: (payload) => ipcRenderer.invoke('positionRecon:config:get', payload),
     saveConfig: (payload) => ipcRenderer.invoke('positionRecon:config:save', payload),
-    run: () => ipcRenderer.invoke('positionRecon:run'),
-    importAdjustments: () => ipcRenderer.invoke('positionRecon:adjustments:import'),
+    saveImportOptions: (payload) => ipcRenderer.invoke('positionRecon:import-options:save', payload),
+    run: (payload) => ipcRenderer.invoke('positionRecon:run', payload),
+    importAdjustments: (payload) => ipcRenderer.invoke('positionRecon:adjustments:import', payload),
     confirm: (payload) => ipcRenderer.invoke('positionRecon:confirm', payload),
     exportFile: (payload) => ipcRenderer.invoke('positionRecon:export', payload),
-    listData: () => ipcRenderer.invoke('positionRecon:data:list'),
+    listData: (payload) => ipcRenderer.invoke('positionRecon:data:list', payload),
     listRows: (payload) => ipcRenderer.invoke('positionRecon:data:rows', payload),
-    cancel: () => ipcRenderer.invoke('positionRecon:cancel')
+    deleteData: (payload) => ipcRenderer.invoke('positionRecon:data:delete', payload),
+    listOriginals: (payload) => ipcRenderer.invoke('positionRecon:originals:list', payload),
+    exportOriginal: (payload) => ipcRenderer.invoke('positionRecon:originals:export', payload),
+    cancel: (payload) => ipcRenderer.invoke('positionRecon:cancel', payload)
   },
   // v3.2.33 表格文件数据处理：流程设置 → 导入文件 → 开始运行；数据管理三栏（执行记录、输入文件、输出文件）。
   tableFileProcessing: {

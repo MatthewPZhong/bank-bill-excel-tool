@@ -58,3 +58,61 @@
   src: url("../assets/fonts/noto-sans-sc-latin-600-normal.woff2") format("woff2");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+2074, U+20AC, U+2122;
 }
+
+/* ===== 上下边距统一的一组（v3.2.36）=====
+ * 与上面的字形完全相同，只改了排版用的上下边距。Courier New 与思源黑体自带的边距不一样：
+ *   写了行高的地方与下拉框只按 Courier New 排，中文偏上约 1.5px；没写行高的按钮按两种字体合起来排，中文偏下约 0.75px。
+ * 两种字体改用同一组边距（中文字形的中线正好落在行的中线上）后都居中。
+ * 目前只有平盘对账数据处理使用（styles-position-recon.css，仅 Windows）。
+ */
+@font-face {
+  font-family: "Courier New Centered";
+  font-style: normal;
+  font-weight: 400;
+  src: local("Courier New"), local("CourierNewPSMT");
+  ascent-override: 108.5%;
+  descent-override: 31.5%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Courier New Centered";
+  font-style: normal;
+  font-weight: 700;
+  src: local("Courier New Bold"), local("CourierNewPS-BoldMT");
+  ascent-override: 108.5%;
+  descent-override: 31.5%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Noto Sans SC Centered";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../assets/fonts/noto-sans-sc-chinese-simplified-400-normal.woff2") format("woff2");
+  unicode-range: U+2E80-9FFF, U+3000-33FF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+  ascent-override: 108.5%;
+  descent-override: 31.5%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Noto Sans SC Centered";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("../assets/fonts/noto-sans-sc-chinese-simplified-500-normal.woff2") format("woff2");
+  unicode-range: U+2E80-9FFF, U+3000-33FF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+  ascent-override: 108.5%;
+  descent-override: 31.5%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Noto Sans SC Centered";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("../assets/fonts/noto-sans-sc-chinese-simplified-600-normal.woff2") format("woff2");
+  unicode-range: U+2E80-9FFF, U+3000-33FF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF;
+  ascent-override: 108.5%;
+  descent-override: 31.5%;
+  line-gap-override: 0%;
+}

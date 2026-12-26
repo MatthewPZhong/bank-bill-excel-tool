@@ -1823,7 +1823,8 @@ function parseOoxmlStyles(stylesXml, options = {}) {
     }
 
     if (name === section && depth === sectionDepth) {
-      if (currentSectionCount &&
+      // allowCountMismatch：count 属性可有可无，样式按实际条目认；WPS 另存的文件里它会比实际少 1。引用越界的样式号仍然拒绝。
+      if (currentSectionCount && options.allowCountMismatch !== true &&
           currentSectionCount.declaredCount !== null &&
           currentSectionCount.declaredCount !== currentSectionCount.actualCount) {
         throw structureError(
@@ -2027,12 +2028,14 @@ function createSourceStyleRegistryFromOoxml({
   stylesXml,
   themeXml,
   requireStylesXml = false,
-  requireThemeXml = false
+  requireThemeXml = false,
+  allowStyleCountMismatch = false
 }) {
   const themeColors = parseThemeColors(themeXml, { requireXml: requireThemeXml });
   const parsed = parseOoxmlStyles(stylesXml, {
     themeColors,
-    requireXml: requireStylesXml
+    requireXml: requireStylesXml,
+    allowCountMismatch: allowStyleCountMismatch
   });
   const registry = new SourceStyleRegistry(sourceRegistryId, {
     defaultStyle: parsed.styles[0] || DEFAULT_STATIC_STYLE

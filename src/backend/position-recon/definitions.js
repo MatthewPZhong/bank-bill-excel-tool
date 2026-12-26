@@ -24,8 +24,9 @@ const REPAIR_HEADERS = Object.freeze([
   'OriginBillSource', '单据子类型', 'DataSource', 'OppBu', 'BillType', 'Reference', 'Type', 'Currency', 'Amount', '买入币种',
   '卖出币种', '买入金额', '卖出金额', 'OriginBillBizId', 'ReconBillBizId', '处理结果', '操作人', '创建时间', '最近更行时间'
 ]);
-// 平盘渠道分工表：只要求含「换汇渠道」与至少一个名称带“分工”的列，其余列随用户表格。
+// 平盘渠道分工表：只要求含「换汇渠道」与至少一个名称带“分工”的列，其余列随用户表格。有「平盘对账方式」列时另存（「平盘对账数据匹配」要用）。
 const ASSIGNMENT_CHANNEL_HEADER = '换汇渠道';
+const ASSIGNMENT_METHOD_HEADER = '平盘对账方式';
 const ASSIGNMENT_COLUMN_MARK = '分工';
 const ASSIGNMENT_TEMPLATE_HEADERS = Object.freeze(['序号', '换汇渠道', '平盘对账方式', '对账难易程度', '备注', '现有分工', '新分工调整']);
 
@@ -37,6 +38,8 @@ const INPUT_LABELS = Object.freeze({
   [INPUT_KINDS.STATEMENT]: '平盘交易对账单',
   [INPUT_KINDS.SOURCE]: '差错中心(平盘交易资金流)导出全量表'
 });
+// 与「平盘资金性质校验」共用的两张（登记在销账这一边）。
+const SHARED_INPUT_KINDS = Object.freeze([INPUT_KINDS.ASSIGNMENT, INPUT_KINDS.REPAIR]);
 const INPUT_HEADERS = Object.freeze({
   [INPUT_KINDS.REPAIR]: REPAIR_HEADERS,
   [INPUT_KINDS.STATEMENT]: STATEMENT_HEADERS,
@@ -72,7 +75,8 @@ const S = Object.freeze({
   channel: indexOfHeader(STATEMENT_HEADERS, '换汇渠道'),
   orderNo: indexOfHeader(STATEMENT_HEADERS, '业务订单号'),
   remark: indexOfHeader(STATEMENT_HEADERS, '备注'),
-  extension: indexOfHeader(STATEMENT_HEADERS, '扩展信息')
+  extension: indexOfHeader(STATEMENT_HEADERS, '扩展信息'),
+  bizId: indexOfHeader(STATEMENT_HEADERS, 'BizId')
 });
 
 const RESULT_UNPROCESSED = '未处理';
@@ -106,7 +110,8 @@ const MATCHING_EXTRA_HEADERS = Object.freeze([
   '对账批次', '销账处理状态', '销账命中类型', '结果确认状态', '修复状态', '修复后主对账ID', '匹配命中类型', '匹配主对账ID'
 ]);
 const MATCHING_DEFAULTS = Object.freeze({ repairStatus: '未修复', repairedMainId: '/', matchHitType: '未命中', matchMainId: '' });
-const PROCESS_STATUS = Object.freeze({ PENDING: '未处理', PROCESSED: '已处理', WRITTEN_OFF: '已销账' });
+// 销账处理状态。PROCESSED、WRITTEN_OFF 是这次销账命中的（确认前、确认后）；PRIOR 是全量表里「处理结果」本来就不是未处理的，这次不参与。
+const PROCESS_STATUS = Object.freeze({ PENDING: '未处理', PROCESSED: '已处理', WRITTEN_OFF: '已销账', PRIOR: '以前已处理' });
 const CONFIRM_STATUS = Object.freeze({ UNCONFIRMED: '未确认', CONFIRMED: '已确认' });
 
 const PERIOD_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -115,8 +120,8 @@ function batchNo(period, version) { return `${period}v${version}`; }
 module.exports = {
   MODULE_ID, MODULE_NAME, FEATURE_NAME,
   WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS,
-  ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, ASSIGNMENT_TEMPLATE_HEADERS,
-  INPUT_KINDS, INPUT_ORDER, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, W, S,
+  ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_METHOD_HEADER, ASSIGNMENT_COLUMN_MARK, ASSIGNMENT_TEMPLATE_HEADERS,
+  INPUT_KINDS, INPUT_ORDER, INPUT_LABELS, SHARED_INPUT_KINDS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, W, S,
   RESULT_UNPROCESSED, ORDER_TYPES, PAIRABLE_ORDER_TYPES, WRITEOFF_TYPE_OPTIONS, LINK_ID_FIELDS, RULE_OPERATORS,
   EXTRA_FIELDS, MATCH_FIELDS, HIT, HIT_LABELS, HIT_RULE_LABELS,
   PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, WRITEOFF_SHEET_NAME,

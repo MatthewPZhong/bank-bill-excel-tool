@@ -62,7 +62,8 @@ function normalizeBackfill(raw, label) {
   return result;
 }
 
-function normalizeFeatureValue(raw, label) {
+// fields：可以选作取值字段的列。默认是销账这边的；平盘对账数据匹配给的是银行对账单 46 列。
+function normalizeFeatureValue(raw, label, fields = MATCH_FIELDS) {
   if (!isPlainObject(raw)) fail(`${label}特征值设置格式不正确`);
   const id = text(raw.id);
   const name = text(raw.name);
@@ -74,7 +75,7 @@ function normalizeFeatureValue(raw, label) {
   const separator = text(raw.separator);
   const sample = text(raw.sample);
   if (!sourceField) fail(`${prefix}请选择取值字段`);
-  if (!MATCH_FIELDS.includes(sourceField)) fail(`${prefix}取值字段不存在：${sourceField}`);
+  if (!fields.includes(sourceField)) fail(`${prefix}取值字段不存在：${sourceField}`);
   if (separator === PARTIAL_SEPARATOR) {
     const start = raw.partialStart;
     if (typeof start !== 'number' || !Number.isInteger(start) || start < 1 || start > PARTIAL_START_MAX) {
@@ -84,7 +85,7 @@ function normalizeFeatureValue(raw, label) {
     return { id, name, sourceField, separator, partialStart: start, length: null, letterPrefixCount: null, digitsOnly: false, sample };
   }
   try {
-    const rule = normalizeFeatureFilterRule({ ...raw, sourceField, separator, sample }, { headers: MATCH_FIELDS, name });
+    const rule = normalizeFeatureFilterRule({ ...raw, sourceField, separator, sample }, { headers: fields, name });
     return { id, name, ...rule, partialStart: null };
   } catch (error) {
     // 共享校验的文案已带「特征值「名」：」前缀，这里只补上配置所属的渠道。
@@ -238,4 +239,4 @@ function compileProfile(config, channel) {
 
 module.exports = {
   ConfigError, PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS,
-  defaultProfile, defaultConfig, normalizeProfile, normalizeConfig, compileProfile, extractFeature, compareText, parseStoredConfig };
+  defaultProfile, defaultConfig, normalizeFeatureValue, normalizeProfile, normalizeConfig, compileProfile, extractFeature, compareText, parseStoredConfig };

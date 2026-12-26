@@ -105,6 +105,69 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     }
     return unfit;
   })()`);
+  // 文字（以「国」为准，字形上下撑满、各控件可比）与控件中线的上下差，单位 CSS 像素，正数偏下。
+  //   量的是截图里实际画出来的像素：字体的上下边距不一致时，元素的几何位置是居中的，看上去仍会偏。会改掉控件里的文字，量完不还原。
+  //   selector 选控件本身；勾选框旁的文字给 { selector, against }，against 为同一父元素里用来对齐的控件。
+  const inkOffsets = async (targets) => {
+    const win = getWindow();
+    const boxes = await js(`(() => {
+      const boxes = [];
+      for (const target of ${JSON.stringify(targets)}) {
+        const { selector, against } = typeof target === 'string' ? { selector: target } : target;
+        for (const element of document.querySelectorAll(selector)) {
+          if (!element.getClientRects().length) continue;
+          const name = selector + '「' + (element.tagName === 'SELECT' ? element.options[element.selectedIndex]?.text || '' : element.value || element.textContent).trim().slice(0, 12) + '」';
+          if (element.tagName === 'SELECT') { if (!element.options.length) continue; element.options[element.selectedIndex < 0 ? 0 : element.selectedIndex].text = '国国'; }
+          else if (element.tagName === 'INPUT') { element.type = 'text'; element.value = '国国'; }
+          else element.textContent = '国国';
+          boxes.push({ element, name, against: against ? element.parentElement.querySelector(against) : element });
+        }
+      }
+      document.activeElement?.blur();
+      window.__inkBoxes = boxes;
+      return boxes.length;
+    })()`);
+    if (!boxes) throw new Error('没有要量的控件');
+    await settle();
+    const results = [];
+    for (let index = 0; index < boxes; index += 1) {
+      const box = await js(`(() => {
+        const { element, against, name } = window.__inkBoxes[index_];
+        element.scrollIntoView({ block: 'center', inline: 'center' });
+        const rect = element.getBoundingClientRect(), base = against.getBoundingClientRect(), style = getComputedStyle(element);
+        const px = (value) => parseFloat(value) || 0;
+        const left = rect.left + px(style.borderLeftWidth) + px(style.paddingLeft), right = rect.right - px(style.borderRightWidth) - px(style.paddingRight);
+        // 上下各让出边线；没有边线的文字按钮、标签往外多看几个像素，字偏出去也量得到。
+        const edge = px(style.borderTopWidth) ? px(style.borderTopWidth) + 1 : -4;
+        return { name, center: base.top + base.height / 2, fontSize: px(style.fontSize),
+          x: Math.ceil(left), y: Math.floor(rect.top + edge), width: Math.floor(right - left), height: Math.ceil(rect.height - edge * 2) };
+      })()`.replace('index_', String(index)));
+      await settle();
+      const zoom = win.webContents.getZoomFactor();
+      const image = await win.webContents.capturePage({ x: Math.round(box.x * zoom), y: Math.round(box.y * zoom), width: Math.round(box.width * zoom), height: Math.round(box.height * zoom) });
+      const { width, height } = image.getSize();
+      const scale = image.toBitmap().length / 4 / width / height;
+      const factor = Math.sqrt(scale);
+      const bitmap = image.toBitmap();
+      const columns = Math.round(width * factor), rows = Math.round(height * factor);
+      // 每行“有墨”的程度：与该行最左一个像素（底色）差得最多的点。
+      const ink = Array.from({ length: rows }, (_, y) => {
+        let most = 0;
+        for (let x = 0; x < columns; x += 1) {
+          let difference = 0;
+          for (let channel = 0; channel < 3; channel += 1) difference += Math.abs(bitmap[(y * columns + x) * 4 + channel] - bitmap[channel]);
+          if (difference > most) most = difference;
+        }
+        return most;
+      });
+      const peak = Math.max(...ink);
+      const inked = ink.map((value, y) => [value, y]).filter(([value]) => value > peak * 0.35).map(([, y]) => y);
+      if (peak < 60 || !inked.length) throw new Error(`没有量到文字：${box.name}`);
+      const perPixel = rows / (box.height * zoom);
+      results.push({ name: box.name, fontSize: box.fontSize, offset: Math.round(((inked[0] + inked.at(-1) + 1) / 2 / perPixel / zoom + box.y - box.center) * 100) / 100 });
+    }
+    return results;
+  };
   const inspect = async () => {
     const win = getWindow();
     return { platform: process.platform, versions: { electron: process.versions.electron, chrome: process.versions.chrome },
@@ -122,5 +185,5 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     fs.writeFileSync(path.join(directory, `${name}.png`), screenshot.toPNG());
     fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ environment: await inspect(), screenshotPixels: screenshot.getSize(), ...details }, null, 2) + '\n');
   };
-  return { prepare, isolateMouse, click, key, wheel, hover, resize, useWindowsFont, unfitOptions, inspect, evidence, settle };
+  return { prepare, isolateMouse, click, key, wheel, hover, resize, useWindowsFont, unfitOptions, inkOffsets, inspect, evidence, settle };
 };

@@ -1,5 +1,8 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 // 平盘订单销账处理：真实控制器与弹窗宿主；API 为受控替身（状态在内存中按主进程的阶段推进），不读写用户文件。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const tipsCheck = require('../tips-check')({ js, assert, layout });
@@ -11,6 +14,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         <select id="positionReconciliationFunctionSelect">
           <option value="position-order-writeoff" selected>平盘订单销账处理</option>
           <option value="position-fund-nature-check">平盘资金性质校验</option>
+          <option value="position-diff-confirm">平盘对账差异确认</option>
         </select>
         <button id="positionReconciliationRunBtn">开始运行</button><button id="positionReconciliationTableManagerBtn">导入文件</button>
         <button id="positionReconciliationLinkedTableManagerBtn">导出文件</button><button id="positionReconciliationConfigBtn">配置/数据管理</button>
@@ -30,7 +34,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         imported: new Set(${JSON.stringify(stage === 'missing-inputs' ? ['assignment', 'repair'] : ['assignment', 'repair', 'statement', 'source'])}),
         selection: ${JSON.stringify(['missing-inputs', 'need-assignment'].includes(stage) ? null : { column: '现有分工', value: 'Alex' })},
         period: ${JSON.stringify(['missing-inputs', 'need-assignment', 'need-period'].includes(stage) ? null : '2026-12')},
-        run: ${stage === 'pending-confirm'} ? { period: '2026-12', channels: ['JPM-US'], stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z' } : null,
+        run: ${stage === 'pending-confirm'} ? { period: '2026-12', channels: ['JPM-US'], stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-0' } : null,
+        keepOriginals: true, originals: [],
         batches: ${stage === 'confirmed'} ? [{ id: 1, batchNo: '2026-12v1', period: '2026-12', version: 1, channels: ['JPM-US'], stats: stats(), confirmedAt: '2026-12-21T18:10:00.000Z', current: true }] : [],
         config: { general: profile(), channels: {} },
         options: [{ column: '现有分工', values: [{ value: 'Alex', channels: ['JPM-US'] }, { value: 'Blake', channels: ['CITI-SG', 'DBS-SG'] }] },
@@ -42,7 +47,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         const latest = pr.batches[0] || null;
         const stage = pr.imported.size < 4 ? 'missing-inputs' : !pr.selection ? 'need-assignment' : !pr.period ? 'need-period'
           : pr.run ? 'pending-confirm' : latest && latest.current ? 'confirmed' : 'ready';
-        return { status: 'success', busy: null, stage, configError: null, selection: pr.selection, channels: pr.channels(), period: pr.period, run: pr.run, latestBatch: latest,
+        return { status: 'success', busy: null, stage, configError: null, selection: pr.selection, channels: pr.channels(), period: pr.period, run: pr.run, latestBatch: latest, peerRuns: [], keepOriginals: pr.keepOriginals,
           inputs: kinds.map(([kind, label]) => ({ kind, label, imported: pr.imported.has(kind), fileName: pr.imported.has(kind) ? label + '.xlsx' : null,
             rowCount: pr.imported.has(kind) ? 12 : null, importedAt: pr.imported.has(kind) ? '2026-12-21T18:00:00.000Z' : null })) };
       };
@@ -84,6 +89,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           pr.batches.unshift(batch); pr.run = null;
           return { status: 'success', batch, message: '已确认，批次 ' + batch.batchNo + '：销账 4 行（精准 2，模糊 1，人工调整 1）' }; }),
         exportFile: (payload) => pr.respond('exportFile', payload, () => ({ status: 'success', rows: 4, filePath: '/fixture/out.xlsx', message: '已导出 4 行：/fixture/out.xlsx' })),
+        saveImportOptions: (payload) => pr.respond('saveImportOptions', payload, () => { pr.keepOriginals = payload.keepOriginals; return { status: 'success', ...payload, message: '已保存' }; }),
+        deleteData: (payload) => pr.respond('deleteData', payload, () => {
+          if (payload.target === 'run') { pr.run = null; return { status: 'success', message: '已删除 2026-12 待确认的运行结果' }; }
+          if (payload.target === 'batch') { const batch = pr.batches.find((item) => item.id === payload.batchId); pr.batches = pr.batches.filter((item) => item !== batch);
+            return { status: 'success', message: '已删除批次 ' + batch.batchNo }; }
+          pr.imported.delete(payload.kind); const runDiscarded = pr.discard();
+          return { status: 'success', runDiscarded, message: '已删除「' + kinds.find(([kind]) => kind === payload.kind)[1] + '」' }; }),
+        listOriginals: () => pr.respond('listOriginals', undefined, () => ({ status: 'success', keepOriginals: pr.keepOriginals, files: pr.originals })),
+        exportOriginal: (payload) => pr.respond('exportOriginal', payload, () => ({ status: 'success', filePath: '/fixture/origin.xlsx', message: '已导出：/fixture/origin.xlsx' })),
         listData: () => pr.respond('listData', undefined, () => ({ status: 'success', pending: pr.run, batches: pr.batches })),
         listRows: (payload) => pr.respond('listRows', payload, () => { const total = payload.channel ? 3 : 450; const offset = payload.offset || 0;
           const size = Math.min(payload.limit, total - offset); const width = payload.section === 'writeoff' ? 25 : 39;
@@ -106,7 +120,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pr.press = (name) => document.getElementById('positionReconciliation' + name).click();
       pr.settle = async () => { for (let index = 0; index < 8; index += 1) await pr.tick(); };
       void 0;`);
-    await load('src/renderer-position-reconciliation.js');
+    for (const file of ['src/renderer/multi-select.js', 'src/renderer-position-config-form.js', 'src/renderer-position-fund-nature.js', 'src/renderer-position-data-matching.js', 'src/renderer-position-reconciliation.js']) await load(file);
     await js(`pr.ui = window.__positionReconciliation.createPositionReconciliationUI({
       api: pr.api, panel: document.getElementById('fixturePositionPanel'), modalHost: window.__rendererModalHost }); void 0;`);
     await js(`${before}; pr.ui.enter().then(() => void 0)`);
@@ -347,7 +361,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       out.errors = window.__testErrors;
       return out;
     })()`);
-    assert.deepEqual(result.opened, { title: '配置/数据管理', tabs: [['配置', 'true'], ['数据管理', 'false']], nav: ['渠道分工', '对账账期', '平盘订单销账处理'],
+    assert.deepEqual(result.opened, { title: '配置/数据管理', tabs: [['配置', 'true'], ['数据管理', 'false']], nav: ['渠道分工', '对账账期', '平盘订单销账处理', '导入文件'],
       heading: '渠道分工', footer: ['导入平盘渠道分工表', '保存', '返回'], saveDisabled: true, selected: ['现有分工', 'Alex'] });
     assert.equal(result.headerLayout, true);
     assert.deepEqual(result.writeoff.groups, ['销账字段回填', '精准匹配设置', '模糊命中设置']);
@@ -388,6 +402,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
+  const SHARED = '与「平盘资金性质校验」「平盘对账数据匹配」共用，改了都跟着变。';
   for (const [theme, width] of [['light', 1320], ['dark', 1320], ['light', 900]]) await test(`平盘订单销账处理 配置：说明在标签旁的 Tips 里悬停显示，不被配置区裁掉也不撑大它，页面只留当前状态（${theme}，宽 ${width}）`, async () => {
     await setup({ layout: { width, height: 900, theme } });
     await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
@@ -396,12 +411,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const notes = () => js(`[...${content}.querySelectorAll('.position-recon-note')].map((note) => note.firstChild.textContent)`);
     const scrollBox = `[${content}.scrollWidth, ${content}.scrollHeight]`;
     const assignmentNote = await js(`${content}.querySelector('.position-recon-note').firstChild.textContent`);
-    assert.match(assignmentNote, /^当前分工表：.+个换汇渠道）。$/);
+    assert.match(assignmentNote, new RegExp(`^当前分工表：.+个换汇渠道）。${SHARED}$`));
     assert.equal((await notes()).length, 1);
     await tipsCheck.checkLabelTips(content, [[assignmentNote, '左侧为分工表里名称带“分工”的列，右侧为该列的取值；运行时只处理所选分工对应换汇渠道的数据。']]);
     await open('period');
-    assert.deepEqual(await notes(), ['当前账期：2026-12。']);
-    await tipsCheck.checkLabelTips(content, [['当前账期：2026-12。', PERIOD_TIPS]]);
+    assert.deepEqual(await notes(), [`当前账期：2026-12。${SHARED}`]);
+    await tipsCheck.checkLabelTips(content, [[`当前账期：2026-12。${SHARED}`, PERIOD_TIPS]]);
     await open('writeoff');
     assert.deepEqual(await notes(), []);
     const before = await js(scrollBox);
@@ -481,18 +496,62 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual([windowsFont.contentOverflow, windowsFont.nameFits], [0, true]);
   });
 
+  // 量的是画出来的像素：Windows 的中英文字体上下边距不同时，几何位置居中的文字看上去仍会偏上或偏下（v3.2.36 反馈）。
+  await test('平盘订单销账处理 Windows 字体：按钮、下拉框、文本框与勾选框旁的文字上下居中，偏差不超过 1 像素', async () => {
+    const centered = async (where, targets) => {
+      await js('document.fonts.ready.then(() => void 0)');
+      const measured = await layout.inkOffsets(targets);
+      assert.deepEqual(measured.filter((item) => Math.abs(item.offset) > 1).map((item) => [where, item.name, item.offset]), []);
+      return measured.length;
+    };
+    const options = { layout: { width: 1320, height: 900, theme: 'light' } };
+    await setup(options);
+    await layout.useWindowsFont();
+    await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
+    await js(`(async () => {
+      const card = pr.top();
+      card.querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      card.querySelector('[data-action="add-feature"]').click(); await pr.settle();
+      card.querySelector('[data-action="add-group"]').click(); await pr.settle();
+    })()`);
+    await layout.evidence('position-windows-font-config');
+    assert.ok(Math.abs(await js(`(() => {
+      const middle = (element) => { const rect = element.getBoundingClientRect(); return rect.top + rect.height / 2; };
+      const box = pr.top().querySelector('[data-fv="digitsOnly"]');
+      return middle(box) - middle(box.closest('tr').querySelector('select'));
+    })()`)) <= 0.5, '「纯数字」勾选框与同行控件不在一条中线上');
+    assert.ok(await centered('配置', ['.position-recon-tab', '.position-recon-nav-item', '.dialog-actions button', '.position-recon-manager-content button',
+      '.position-recon-manager-pane select', '[data-fv="name"]', { selector: '.position-recon-check span', against: 'input' }]) > 20);
+    await setup({ stage: 'confirmed', ...options });
+    await layout.useWindowsFont();
+    await js("pr.ui.commands.openManager({ initialTab: 'data' }); pr.settle().then(() => void 0)");
+    await layout.evidence('position-windows-font-data');
+    await centered('数据管理', ['.dialog-actions button', '.position-recon-manager-pane select', '.position-recon-pager button']);
+    await setup(options);
+    await layout.useWindowsFont();
+    await js("pr.press('TableManagerBtn'); pr.settle().then(() => void 0)");
+    await centered('导入文件', ['.position-recon-state', '.position-recon-row-actions button', '.dialog-actions button']);
+    // 主面板用 index.html 里的真实结构。
+    const page = fs.readFileSync(path.join(__dirname, '../../../index.html'), 'utf8');
+    const start = page.indexOf('<section id="positionReconciliationModulePanel"');
+    await reset(`<div id="modalRoot"></div>${page.slice(start, page.indexOf('</section>', start) + 10).replace(' hidden>', '>')}`, options);
+    await layout.useWindowsFont();
+    assert.equal(await centered('主面板', ['#positionReconciliationModulePanel button', '#positionReconciliationFunctionSelect',
+      { selector: '#positionReconciliationModulePanel .main-panel-select-label', against: 'select' }]), 7);
+  });
+
   for (const theme of ['light', 'dark']) await test(`平盘订单销账处理：导入文件、首次选择分工与设置账期的说明在标题 Tips 里（${theme}）`, async () => {
     await setup({ stage: 'need-assignment', layout: { width: 1320, height: 900, theme } });
     await js("pr.press('TableManagerBtn'); pr.settle().then(() => void 0)");
     assert.deepEqual(await js("[...pr.top().querySelectorAll('.position-recon-note')].map((note) => note.textContent)"), ['重新导入会整表替换原有数据。']);
-    await tipsCheck.checkTitleTips('pr.top()', '导入文件', '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。', { evidence: `position-import-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '导入文件', '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。标「共用」的表，别的功能用的也是这一份，换掉后它们未确认的结果会一起作废。', { evidence: `position-import-tips-${theme}` });
     await js("pr.click('return'); pr.settle().then(() => { pr.press('RunBtn'); return pr.settle(); }).then(() => void 0)");
     assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
-    await tipsCheck.checkTitleTips('pr.top()', '选择渠道分工', '选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。', { evidence: `position-assignment-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '选择渠道分工', `选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。\n${SHARED}`, { evidence: `position-assignment-tips-${theme}` });
     await setup({ stage: 'need-period', layout: { width: 1320, height: 900, theme } });
     await js("pr.press('RunBtn'); pr.settle().then(() => void 0)");
     assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
-    await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', PERIOD_TIPS, { evidence: `position-period-tips-${theme}` });
+    await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', `${PERIOD_TIPS}\n${SHARED}`, { evidence: `position-period-tips-${theme}` });
   });
 
   await test('平盘订单销账处理 配置：渠道已有专属配置时，勾选「使用通用配置」再取消，恢复原来的专属配置（含未保存的修改），不换成通用配置', async () => {
@@ -565,12 +624,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
       const out = {};
       let gate = pr.hold.getState = pr.defer();
-      pr.press('RunBtn'); change('position-fund-nature-check');
+      pr.press('RunBtn'); change('position-diff-confirm');
       delete pr.hold.getState; gate.resolve(); await pr.settle();
       out.switched = { runs: pr.count('run'), status: pr.status() };
       change('position-order-writeoff');
       gate = pr.hold.getState = pr.defer();
-      pr.press('RunBtn'); change('position-fund-nature-check'); change('position-order-writeoff');
+      pr.press('RunBtn'); change('position-diff-confirm'); change('position-order-writeoff');
       delete pr.hold.getState; gate.resolve(); await pr.settle();
       out.back = pr.count('run');
       // 状态还没返回时又点了【配置/数据管理】：以后点的为准，不会一边开着配置一边开始运行。
@@ -603,7 +662,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
       const out = {};
       let gate = pr.hold.getAssignment = pr.defer();
-      pr.press('RunBtn'); await pr.settle(); change('position-fund-nature-check');
+      pr.press('RunBtn'); await pr.settle(); change('position-diff-confirm');
       delete pr.hold.getAssignment; gate.resolve(); await pr.settle();
       out.switched = { modals: pr.root.children.length, status: pr.status() };
       change('position-order-writeoff');
@@ -959,13 +1018,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       return out;
     })()`);
     assert.deepEqual(result.opened.tabs, ['false', 'true']);
-    assert.deepEqual(result.opened.nav, ['销账数据', '对账单匹配表']);
+    assert.deepEqual(result.opened.nav, ['销账数据', '对账单匹配表', '原始文件']);
     assert.deepEqual([result.opened.heading, result.opened.periods, result.opened.sources, result.opened.channels],
       ['销账数据', ['全部账期', '2026-12', '2026-11'], ['2026-12v1', '2026-11v2'], ['全部渠道', 'JPM-US']]);
     assert.deepEqual(result.opened.request, { source: 'batch', batchId: 1, section: 'writeoff', channel: '', offset: 0, limit: 200 });
     assert.deepEqual([result.opened.headers, result.opened.rows, result.opened.page], [26, 200, '第 1–200 行']);
     assert.match(result.opened.count, /^2026-12v1：共 450 行，.* 确认$/);
-    assert.deepEqual(result.opened.footer, ['一键导出', '返回']);
+    assert.deepEqual(result.opened.footer, ['删除', '一键导出', '返回']);
     assert.deepEqual(result.layout, { inside: true, tall: true, stickyHead: true });
     assert.deepEqual([result.lastPage.request.offset, result.lastPage.page, result.lastPage.next, result.lastPage.prev], [400, '第 401–450 行', true, false]);
     assert.deepEqual([result.period.sources, result.period.channels], [['2026-11v2'], ['全部渠道', 'JPM-US', 'CITI-SG']]);
@@ -980,16 +1039,153 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  await test('平盘订单销账处理 数据管理：【删除】先确认（默认停在取消），删所选的整个批次或待确认结果；换汇渠道筛选不缩小删除范围；对不上时不删并刷新', async () => {
+    await setup({ stage: 'pending-confirm', layout: { width: 1320, height: 900 } });
+    const result = await js(`(async () => {
+      const out = {};
+      pr.batches.push({ id: 7, batchNo: '2026-11v2', period: '2026-11', version: 2, channels: ['JPM-US', 'CITI-SG'], stats: pr.run.stats, confirmedAt: '2026-11-30T18:10:00.000Z' });
+      pr.ui.commands.openManager({ initialTab: 'data' }); await pr.settle();
+      const card = () => pr.root.querySelector('.position-recon-manager-card');
+      const sources = () => [...card().querySelector('[data-field="data-source"]')?.options || []].map((option) => option.textContent);
+      const press = async () => { card().querySelector('[data-action="delete"]').click(); await pr.settle(); };
+      const asked = () => ({ title: pr.title(), text: pr.text(), focus: document.activeElement.dataset.action, danger: pr.button('confirm').className });
+      await press();
+      out.run = asked();
+      pr.click('cancel'); await pr.settle();
+      out.cancelled = { deletes: pr.count('deleteData'), sources: sources() };
+      await press(); pr.click('confirm'); await pr.settle();
+      out.runDeleted = { payload: pr.last('deleteData'), sources: sources(), status: pr.status(), confirmDisabled: document.getElementById('positionReconciliationExportBtn').disabled };
+      // 筛选了一个渠道：确认框里说明删的是整个批次。主进程说已变更：没删，提示后刷新。
+      pr.choose('data-channel', 'CITI-SG'); await pr.settle();
+      pr.results.deleteData = [{ status: 'error', message: '要删除的数据不存在或已变更，未删除，请刷新后重试' }];
+      const before = pr.count('listData');
+      await press();
+      out.batch = asked();
+      pr.click('confirm'); await pr.settle();
+      out.failed = { title: pr.title(), text: pr.text(), refreshed: pr.count('listData') > before };
+      pr.click('confirm'); await pr.settle();
+      out.kept = sources();
+      // 读不出数据的批次也能删。
+      pr.results.listRows = [{ status: 'error', message: '读取失败' }];
+      pr.choose('data-channel', 'JPM-US'); await pr.settle();
+      out.unreadable = [card().querySelector('[data-action="delete"]').disabled, card().querySelector('[data-action="export"]').disabled];
+      await press(); pr.click('confirm'); await pr.settle();
+      out.batchDeleted = { payload: pr.last('deleteData'), text: card().querySelector('.position-recon-manager-content').textContent.trim(), remove: card().querySelector('[data-action="delete"]').disabled };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual([result.run.title, result.run.focus], ['删除待确认结果', 'cancel']);
+    assert.match(result.run.danger, /danger-btn/);
+    assert.match(result.run.text, /确认删除账期 2026-12 待确认的运行结果？.*销账 4 行.*已读入的调整会一起删除，不能恢复，需要重新运行。/);
+    assert.deepEqual(result.cancelled, { deletes: 0, sources: ['2026-12 待确认', '2026-11v2'] });
+    assert.deepEqual([result.runDeleted.payload, result.runDeleted.sources, result.runDeleted.confirmDisabled], [{ target: 'run', revision: 'rev-0' }, ['2026-11v2'], true]);
+    assert.match(result.runDeleted.status, /^已删除 2026-12 待确认的运行结果。/);
+    assert.equal(result.batch.title, '删除批次');
+    assert.match(result.batch.text, /确认删除批次 2026-11v2？.*删除的是全部换汇渠道的数据，不只是当前筛选的「CITI-SG」.*只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。/);
+    assert.deepEqual([result.failed.title, result.failed.refreshed, result.kept], ['删除失败', true, ['2026-11v2']]);
+    assert.match(result.failed.text, /已变更，未删除/);
+    assert.deepEqual(result.unreadable, [false, true]);
+    assert.deepEqual([result.batchDeleted.payload, result.batchDeleted.remove], [{ target: 'batch', batchId: 7 }, true]);
+    assert.match(result.batchDeleted.text, /^还没有销账数据/);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 配置 → 导入文件：「存储原始导入文件」默认勾选、单独保存不问作废；删除输入表先确认，未保存的勾选保留', async () => {
+    await setup({ stage: 'pending-confirm', layout: { width: 1320, height: 900 } });
+    const result = await js(`(async () => {
+      const out = {};
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = () => pr.root.querySelector('.position-recon-manager-card');
+      out.nav = [...card().querySelectorAll('[data-section]')].map((button) => button.textContent);
+      card().querySelector('[data-section="imports"]').click(); await pr.settle();
+      const box = () => card().querySelector('[data-field="keep-originals"]');
+      const save = () => card().querySelector('[data-action="save"]');
+      const rows = () => [...card().querySelectorAll('tbody tr')].map((row) => [row.querySelector('.position-recon-state').textContent, row.querySelector('[data-delete-kind]')?.textContent || '']);
+      out.opened = { checked: box().checked, save: save().disabled, rows: rows() };
+      box().click(); await pr.settle();
+      out.changed = save().disabled;
+      box().click(); await pr.settle();
+      out.back = save().disabled;
+      box().click(); save().click(); await pr.settle();
+      out.saved = { payload: pr.last('saveImportOptions'), title: pr.title(), save: save().disabled, run: Boolean(pr.run), checked: box().checked };
+      // 勾选改了还没保存时删除一张表：先问，删完只更新表格。
+      box().click(); await pr.settle();
+      card().querySelector('[data-delete-kind="statement"]').click(); await pr.settle();
+      out.asked = { title: pr.title(), text: pr.text(), focus: document.activeElement.dataset.action };
+      pr.click('cancel'); await pr.settle();
+      out.cancelled = pr.count('deleteData');
+      card().querySelector('[data-delete-kind="statement"]').click(); await pr.settle();
+      pr.click('confirm'); await pr.settle();
+      out.deleted = { payload: pr.last('deleteData'), rows: rows(), checked: box().checked, save: save().disabled, status: pr.status() };
+      // 读不到最新状态：不删。
+      pr.results.getState = [{ status: 'error', message: '读取失败' }];
+      card().querySelector('[data-delete-kind="source"]').click(); await pr.settle();
+      out.unknown = { title: pr.title(), text: pr.text(), deletes: pr.count('deleteData') };
+      pr.click('confirm'); await pr.settle();
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.nav, ['渠道分工', '对账账期', '平盘订单销账处理', '导入文件']);
+    assert.deepEqual(result.opened, { checked: true, save: true, rows: Array(4).fill(['已导入', '删除']) });
+    assert.deepEqual([result.changed, result.back], [false, true]);
+    assert.deepEqual(result.saved, { payload: { keepOriginals: false }, title: '配置/数据管理', save: true, run: true, checked: false });
+    assert.deepEqual([result.asked.title, result.asked.focus, result.cancelled], ['删除导入的文件', 'cancel', 0]);
+    assert.match(result.asked.text, /确认删除已导入的「平盘交易对账单」？已确认的批次不受影响。.*平盘交易对账单\.xlsx，12 行.*不能恢复，没有批次用到的原始文件会一起删除。当前尚未确认的运行结果（含已读入的调整）会作废/);
+    assert.deepEqual(result.deleted.payload, { target: 'input', kind: 'statement', importedAt: '2026-12-21T18:00:00.000Z' });
+    assert.deepEqual([result.deleted.rows[2], result.deleted.checked, result.deleted.save], [['未导入', ''], true, false]);
+    assert.match(result.deleted.status, /^已删除「平盘交易对账单」。 请点击【导入文件】导入：平盘交易对账单/);
+    assert.deepEqual([result.unknown.title, result.unknown.deletes], ['读取状态失败', 1]);
+    assert.match(result.unknown.text, /本次没有删除/);
+    assert.deepEqual(result.errors, []);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`平盘订单销账处理 数据管理 → 原始文件：列出文件、所属表与用于哪些批次，可逐个导出；没有存储的照实说明；超长文件名换行不撑宽（${theme}）`, async () => {
+    await setup({ stage: 'confirmed', layout: { width: 1320, height: 900, theme } });
+    const result = await js(`(async () => {
+      const out = {};
+      const file = (extra) => ({ id: 'k|' + extra.fileName, kind: 'source', label: '差错中心(平盘交易资金流)导出全量表', stored: true, fileName: '全量表.xlsx', sha256: 'a1', sizeBytes: 3 * 1024 * 1024,
+        rowCount: 12, importedAt: '2026-12-21T18:00:00.000Z', current: true, pending: false, batches: ['2026-12v1'], ordinal: 0, ...extra });
+      pr.ui.commands.openManager({ initialTab: 'data', initialSection: 'originals' }); await pr.settle();
+      const card = () => pr.root.querySelector('.position-recon-manager-card');
+      out.empty = card().querySelector('.position-recon-manager-content').textContent.trim();
+      pr.originals = [file({}), file({ fileName: 'FX_POSITION_RECONCILIATION_EXPORT_20261201_20261231_0123456789012345678901234567890123456789_全量导出最终版本.xlsx', sha256: 'b2', sizeBytes: 2048,
+          current: false, pending: true, batches: Array.from({ length: 12 }, (_, index) => '2026-12v' + (index + 1)) }),
+        file({ id: 'same', fileName: '同一内容.xlsx' }),
+        file({ id: 'none', stored: false, fileName: '', sha256: undefined, sizeBytes: null, importedAt: '', current: false, kind: 'adjustment', label: '待确认表（调整）' })];
+      card().querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      card().querySelector('[data-section="originals"]').click(); await pr.settle();
+      out.rows = [...card().querySelectorAll('tbody tr')].map((row) => [...row.cells].map((cell) => cell.textContent.trim()));
+      out.count = card().querySelector('[data-role="count"]').textContent;
+      out.footer = [...card().querySelectorAll('[data-role="footer"] button')].map((button) => button.textContent);
+      const wrap = card().querySelector('.position-recon-data-wrap');
+      out.fits = [wrap.scrollWidth <= wrap.clientWidth, wrap.getBoundingClientRect().right <= card().querySelector('.position-recon-manager-pane').getBoundingClientRect().right];
+      card().querySelector('[data-original="same"]').click(); await pr.settle();
+      out.exported = { payload: pr.last('exportOriginal'), status: pr.status(), title: pr.title() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.empty, '还没有导入文件');
+    assert.deepEqual([result.rows[0].slice(0, 4), result.rows[0][5]], [['全量表.xlsx', '差错中心(平盘交易资金流)导出全量表', '当前导入、2026-12v1', '3.0 MB'], '导出']);
+    assert.match(result.rows[1][2], /^待确认结果、2026-12v1、/);
+    assert.deepEqual(result.rows[3], ['（没有记录文件名）', '待确认表（调整）', '2026-12v1', '', '', '未存储']);
+    assert.deepEqual([result.count, result.footer, result.fits], ['已存储 2 个文件，共 3.0 MB', ['返回'], [true, true]]);
+    assert.deepEqual(result.exported, { payload: { id: 'same' }, status: '已导出：/fixture/origin.xlsx。 批次 2026-12v1 已确认，销账 4 行。可点击【导出文件】导出平盘订单销账表，到差错中心导入销账。', title: '配置/数据管理' });
+    assert.deepEqual(result.errors, []);
+    await layout.evidence(`position-originals-${theme}`);
+    await js(`pr.ui.commands.openManager({ initialTab: 'config', initialSection: 'imports' }); pr.settle().then(() => void 0)`);
+    await layout.evidence(`position-imports-${theme}`);
+  });
+
   await test('平盘订单销账处理 功能下拉其余项只提示后续开放、不访问主进程；工厂构造不读 Main，离开时关闭本模块弹窗，销毁后按钮无效', async () => {
     await setup({ stage: 'ready' });
     const result = await js(`(async () => {
       const out = { statesAfterEnter: pr.count('getState') };
       const select = document.getElementById('positionReconciliationFunctionSelect');
-      select.value = 'position-fund-nature-check'; select.dispatchEvent(new Event('change', { bubbles: true }));
+      select.value = 'position-diff-confirm'; select.dispatchEvent(new Event('change', { bubbles: true }));
       out.soon = { status: pr.status(), disabled: pr.disabled() };
       const before = pr.calls.length;
       out.dialogs = [];
-      for (const name of pr.ids) { pr.press(name); await pr.settle(); out.dialogs.push([pr.title(), pr.text().includes('「平盘资金性质校验」将在后续版本开放'), window.__rendererModalHost.getTop().owner]); pr.click('confirm'); await pr.settle(); }
+      for (const name of pr.ids) { pr.press(name); await pr.settle(); out.dialogs.push([pr.title(), pr.text().includes('「平盘对账差异确认」将在后续版本开放，敬请期待。目前可使用「平盘订单销账处理」「平盘资金性质校验」「平盘对账数据匹配」。'), window.__rendererModalHost.getTop().owner]); pr.click('confirm'); await pr.settle(); }
       out.noCalls = pr.calls.length === before;
       select.value = 'position-order-writeoff'; select.dispatchEvent(new Event('change', { bubbles: true }));
       out.back = pr.status();
@@ -1012,7 +1208,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       return out;
     })()`);
     assert.equal(result.statesAfterEnter, 1);
-    assert.match(result.soon.status, /「平盘资金性质校验」将在后续版本开放，敬请期待。/);
+    assert.match(result.soon.status, /「平盘对账差异确认」将在后续版本开放，敬请期待。/);
     assert.deepEqual(result.soon.disabled, [false, false, false, false, false]);
     assert.deepEqual(result.dialogs, Array(5).fill(['敬请期待', true, 'position-reconciliation-process']));
     assert.equal(result.noCalls, true);
