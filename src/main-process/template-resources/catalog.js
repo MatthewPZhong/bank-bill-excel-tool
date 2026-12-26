@@ -89,8 +89,8 @@ function positionRedoResource(id, name, type) {
   });
 }
 
-// v3.2.34 平盘订单销账处理已启用的模板：导入按程序内置表头校验（backend/position-recon/definitions.js，
-//   单测保证与随包文件逐列一致），销账表由程序生成；因此只供查看与另存为，不可替换。
+// 已启用的模板（v3.2.34 平盘订单销账处理、v3.2.36 平盘资金性质校验、v3.2.36 平盘对账数据匹配）：导入按程序内置表头校验（backend/position-recon/
+//   definitions.js、fund-nature/definitions.js，单测保证与随包文件逐列一致），销账表、订单修复表由程序生成；因此只供查看与另存为，不可替换。
 function positionReconResource(id, name, type, readMode, use) {
   return resource({
     id, path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode,
@@ -137,8 +137,11 @@ const TEMPLATE_RESOURCES = Object.freeze([
   // 枚举
   resource({
     id: 'fund-type-enum', path: 'assets/FundType枚举值.xlsx', type: 'enum', readMode: 'cached',
-    bindings: [binding('bank-statement-process', '场景配置 · FundType 下拉', 'cached')],
-    replace: REPLACEABLE, cache: '按文件路径缓存', failure: '读取失败时为空列表（也会缓存）', effect: '下次打开场景配置'
+    bindings: [
+      binding('bank-statement-process', '场景配置 · FundType 下拉', 'cached'),
+      binding('position-reconciliation-process', '平盘资金性质校验 · 不校验的 FundType 选项、调整时认的值', 'cached')
+    ],
+    replace: REPLACEABLE, cache: '按文件路径缓存', failure: '读取失败时为空列表（也会缓存）', effect: '下次打开场景配置、平盘资金性质校验配置'
   }),
   // 输入原表
   resource({
@@ -222,18 +225,20 @@ const TEMPLATE_RESOURCES = Object.freeze([
   // v3.2.32 平盘重做模板：按主面板三个入口分组（导入文件 → 输入原表，导出文件 → 输出模板，配置/数据管理 → 配置表）。
   //   后端重做前只供查看与另存为，不可替换；v3.2.31 及之前的平盘专用模板已删除，其用户版本留在库中不再显示
   //   （changes/v3.2.32/feat/position-redo-ui-templates/spec.md）。新 id 不复用旧 id，避免把旧用户版本带出来。
-  positionRedoResource('position-gateway-inbound', '网关原始入账订单', 'input'),
-  positionRedoResource('position-gateway-outbound', '网关原始出账订单', 'input'),
-  positionRedoResource('position-gateway-transfer', '网关原始调拨订单', 'input'),
-  positionRedoResource('position-payout-full', '中台出金全量信息表', 'input'),
+  // v3.2.36：平盘资金性质校验用到的 5 个改为已启用；中台出金全量信息表换成新的 32 列。
+  positionReconResource('position-gateway-inbound', '网关原始入账订单', 'input', 'sample', '平盘资金性质校验 · 导入结构参考'),
+  positionReconResource('position-gateway-outbound', '网关原始出账订单', 'input', 'sample', '平盘资金性质校验 · 导入结构参考'),
+  positionReconResource('position-gateway-transfer', '网关原始调拨订单', 'input', 'sample', '平盘资金性质校验 · 导入结构参考'),
+  positionReconResource('position-payout-full', '中台出金全量信息表', 'input', 'sample', '平盘资金性质校验 · 导入结构参考'),
   // v3.2.34：平盘订单销账处理用到的 5 个模板（其中 2 个新增）改为已启用，见 positionReconResource。
   positionReconResource('position-fx-trade-statement', '平盘交易对账单', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
-  positionReconResource('position-bill-repair', '账单修复表', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
+  positionReconResource('position-bill-repair', '账单修复表', 'input', 'sample', '平盘订单销账处理、平盘资金性质校验 · 导入结构参考'),
   positionReconResource('position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
   positionReconResource('position-order-writeoff', '平盘订单销账表', 'output', 'generated', '平盘订单销账处理 · 销账表列结构'),
-  positionRedoResource('position-order-repair', '平盘订单修复表', 'output'),
+  // v3.2.36：平盘对账数据匹配确认后导出的 15 列订单修复表。
+  positionReconResource('position-order-repair', '平盘订单修复表', 'output', 'generated', '平盘对账数据匹配 · 修复表列结构'),
   positionRedoResource('position-fx-channel-config', '换汇渠道配置', 'config'),
-  positionRedoResource('position-fx-channel-mapping', '换汇渠道映射配置', 'config'),
+  positionReconResource('position-fx-channel-mapping', '换汇渠道映射配置', 'config', 'sample', '平盘资金性质校验 · 导入结构参考'),
   positionReconResource('position-channel-assignment', '平盘渠道分工表', 'config', 'sample', '渠道分工 · 导入结构参考'),
   // 示例参考
   resource({ id: 'doc-recon-example', path: 'assets/单据对账导出不平-对平例子.xlsx', type: 'reference', readMode: 'reference',

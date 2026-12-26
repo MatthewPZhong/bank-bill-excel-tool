@@ -207,6 +207,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('positionRecon:config:get', 'read-only-query'),
   createExcludePolicy('positionRecon:data:list', 'read-only-query'),
   createExcludePolicy('positionRecon:data:rows', 'read-only-query'),
+  createExcludePolicy('positionRecon:originals:list', 'read-only-query'),
   createExcludePolicy('positionRecon:cancel', 'cancel-active-task'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),

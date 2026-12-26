@@ -41,7 +41,11 @@
 
 **例外：业务OP校验（v3.2.30，`biz-op-check`）**。生命周期键不是月份，而是单份数据（类型 + 日期 + BU）与单个结果版本，文件按 uuid 命名，不经 `run-data-store.js`：`src/main-process/biz-op-check/service.js` 自管 `{userData}/run-data/biz-op-check/{datasets,results,staging}/` 的建、改名、删除与启动孤儿清理；侧库 DDL 的唯一真相是 `src/backend/biz-op-check/files.js`（从未在主库建 bulk 表）；主库只存三张轻量目录表。其余硬约束（§二）照常适用。
 
-**例外：平盘订单销账处理（v3.2.34，`position-recon`）**。同样不经 `run-data-store.js`：`src/main-process/position-recon/service.js` 自管 `{userData}/run-data/position-recon/{inputs,runs,batches,staging}/`，文件按 uuid 命名；侧库 DDL 的唯一真相是 `src/backend/position-recon/files.js`；主库只存四张目录表（分工表解析出的列与取值是配置级小数据，存目录行的 `data_json`）。与旧平盘目录 `run-data/position-reconciliation/`（启动时由 `position-legacy/data-purge.js` 清理）不是同一个目录。
+**例外：平盘订单销账处理（v3.2.34，`position-recon`）**。同样不经 `run-data-store.js`：`src/main-process/position-recon/data-store.js` 自管 `{userData}/run-data/position-recon/{inputs,runs,batches,staging}/`，文件按 uuid 命名；v3.2.36 起另有 `originals/<sha256>.xlsx` 存原始导入文件（可在配置里关闭），归属记在主库 `position_recon_original_refs`，没有当前输入、待确认结果或批次用到的自动删除；侧库 DDL 的唯一真相是 `src/backend/position-recon/files.js`；主库只存目录表（分工表解析出的列与取值是配置级小数据，存目录行的 `data_json`）。与旧平盘目录 `run-data/position-reconciliation/`（启动时由 `position-legacy/data-purge.js` 清理）不是同一个目录。
+
+**例外：平盘资金性质校验（v3.2.36，`position-fund-nature`）**。与上一条同一套做法和同一份 `data-store.js`，数据在 `{userData}/run-data/position-fund-nature/{inputs,runs,batches,originals,staging}/`；侧库 DDL 的唯一真相是 `src/backend/position-recon/fund-nature/files.js`；主库只存 `position_fund_*` 五张目录表（换汇渠道映射配置解析出的行是配置级小数据，存目录行的 `data_json`）。平盘渠道分工表、账单修复表与销账共用，只登记在销账那边：换掉、删掉或丢失时，两边未确认的结果在同一个主库事务里作废，各删各目录下的文件。
+
+**例外：平盘对账数据匹配（v3.2.36，`position-data-matching`）**。同一套做法和同一份 `data-store.js`，数据在 `{userData}/run-data/position-data-matching/{runs,batches,originals,staging}/`；侧库 DDL 的唯一真相是 `src/backend/position-recon/data-matching/files.js`；主库只存 `position_match_*` 五张目录表。没有自己的输入表：运行时只读打开前两步的批次，结果里不抄原值，确认时抄一份进批次，以后前两步的批次删了也不影响查看与导出。
 
 ## 四、生命周期键裁定准则（侧库文件键 = 该模块批量数据的生命周期键）
 
@@ -53,7 +57,9 @@
 | 业务OP数据核对 biz-op | **month**（`month(data_date)`） | imports 按 date 分片但数据量小；同月多 date 同库；对账要求 T-1/T-2/flow 同库 → per-month 单库自洽（免 ATTACH）；🔴 月初 T-2 跨月由月末冗余副本画清边界 |
 | 月度银行对账单BU回填校验 bank-bu | **month**（`year_month`） | 三表 `importMonthAtomic` 原子覆盖，与 acquiring 同构 |
 | 业务OP校验 biz-op-check（v3.2.30） | **单份数据 / 单个结果版本**（uuid 文件） | 按（类型，日期，BU）整体替换，替换即换文件；结果是独立快照，可单独删除；区间可跨任意天数，按月分库会出现跨月边界 → 每份数据一个文件，运行时只读打开所需文件逐键归并，不 ATTACH、不复制 |
-| 平盘订单销账处理 position-recon（v3.2.34） | **单份输入 / 单次运行 / 单个批次**（uuid 文件） | 每类输入表重新导入即整份替换；未确认的运行结果只有一份，重跑、改输入或配置即整份作废；确认生成的批次是独立快照，逐个保留。账期只是批次标记，不决定数据归属，按月分库没有意义 |
+| 平盘订单销账处理 position-recon（v3.2.34） | **单份输入 / 单次运行 / 单个批次**（uuid 文件） | 每类输入表重新导入即整份替换；未确认的运行结果只有一份，重跑、改输入或配置即整份作废；确认生成的批次是独立快照，逐个保留，由用户在数据管理里删除。账期只是批次标记，不决定数据归属，按月分库没有意义 |
+| 平盘资金性质校验 position-fund-nature（v3.2.36） | **单份输入 / 单次运行 / 单个批次**（uuid 文件） | 同上一行。买入方银行对账单例外：每次补导与已有的合并成一份新文件，换掉或删除银行对账单时一并清空。批次自带改动行与未处理行的 46 列和流水归属，跨批次核对只读打开以前的批次文件 |
+| 平盘对账数据匹配 position-data-matching（v3.2.36） | **单次运行 / 单个批次**（uuid 文件） | 没有输入文件。未确认的运行结果只有一份；依据的批次、分工、账期、配置变了就算过期，留到下次运行时替换。批次自带 31 列、46 列原值、网关单与每行的去向，以后的运行只读打开它们，沿用配对、认出重复付款 |
 | 前置资金对账 pre-fund-reconciliation | **month + 双生命周期模块** | `pre-fund-reconciliation` 按账单月持久保存临时 MPT，手工删完批次即可删月文件；`pre-fund-reconciliation-results` 按运行月保存最后一次候选池/结果，主库镜像保存精确 `side_db_rel_path + side_run_id`，新 run/重启整文件回收旧结果。两者分离，禁止把可丢弃结果写进需跨重启保留的 MPT 月库 |
 
 裁定步骤（新模块）：

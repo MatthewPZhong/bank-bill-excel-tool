@@ -13,7 +13,7 @@
 | 资金对账 | [controllers/bank-statement.js](controllers/bank-statement.js)：银行/网关模式、进度、批量导入摘要及结果展示 |
 | 对账单修复 | [controllers/recon-id-fix.js](controllers/recon-id-fix.js)：场景选择、类别、结果与导出反馈 |
 | 前置资金 / 重复入金 / VCC 业务计算 | [pre-fund](controllers/pre-fund.js)、[duplicate-inbound](controllers/duplicate-inbound.js)、[vcc-op-calc](controllers/vcc-op-calc.js)：各自会话摘要、月份、busy 与领域命令 |
-| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；Position 自 v3.2.34 起承载「平盘订单销账处理」：工厂只用传入的 `positionRecon` api，主面板五个入口，弹窗有导入文件、选择渠道分工、对账账期设置、结果确认、配置/数据管理（标题旁两个页签），特征值与自定义规则在弹窗内就地编辑；功能下拉其余三项只提示后续开放 |
+| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；Position 自 v3.2.34 起承载「平盘订单销账处理」：工厂只用传入的 `positionRecon` api，主面板五个入口，弹窗有导入文件、选择渠道分工、对账账期设置、结果确认、配置/数据管理（标题旁两个页签），特征值与自定义规则在弹窗内就地编辑。v3.2.36 起另有「平盘资金性质校验」：主文件里每个功能一份描述（文案、接口、确认框内容、配置页、数据管理栏目），外壳共用，`state.feature` 记着当前状态属于哪个功能，换功能时清空重读；它的描述在 [renderer-position-fund-nature.js](../renderer-position-fund-nature.js)，不读 `desktopApi`，由主文件把取数与弹窗函数传进去。v3.2.36 起另有「平盘对账数据匹配」，描述在 [renderer-position-data-matching.js](../renderer-position-data-matching.js)，接法相同；它与销账共用的配置骨架、特征值表单在 [renderer-position-config-form.js](../renderer-position-config-form.js)，已确认后【导出文件】由外壳弹出文件清单（描述里的 `exportNotes`）。功能下拉最后一项只提示后续开放 |
 | Amazon Inbounds单管理 | [renderer-amazon-inbounds.js](../renderer-amazon-inbounds.js)：主面板四个按钮、两步汇率弹窗与数据管理三栏，接入同一 host 与 enter/leave/dispose |
 | 线下调拨单制作 | [renderer-offline-allocation.js](../renderer-offline-allocation.js)：主面板、导入确认与数据管理两栏；模板管理、映射、账户映射弹窗在 [dialogs/offline-allocation.js](dialogs/offline-allocation.js)，复用网银映射弹窗的四个子弹窗，函数由 `renderer.js` 逐个注入 |
 
@@ -35,7 +35,7 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 
 ## 公用表单控件
 
-单选下拉框与单行文本框的外观只写在 [styles-gemini.css](../styles-gemini.css) 的「公用表单控件」：36px 高、全圆角、14px 字，聚焦、禁用、失效（`is-stale`）各一套，以设置 → 余额管理「渠道」为准。弹窗里的下拉框直接用 `<select>`；文本框用 `.mapping-text-input`、`.scenario-config-input` 等已有类，没有合适的用 `.form-text-input`。各弹窗与模块只写宽度和排版，不再写高度、圆角、边线、底色或箭头。固定宽度要放得下最长的选项：下拉框左右内边距与边线共占 52px。例外：主面板下拉框（`.main-panel-select-control`，48px 高）、多行文本框、下拉面板里的搜索框。例外的下拉框与多选下拉按钮（`.new-account-currency-dropdown-btn`），箭头位置仍与公用外观一致：12px 占位、距右边 12px、垂直居中。
+单选下拉框与单行文本框的外观只写在 [styles-gemini.css](../styles-gemini.css) 的「公用表单控件」：36px 高、全圆角、14px 字，聚焦、禁用、失效（`is-stale`）各一套，以设置 → 余额管理「渠道」为准。弹窗里的下拉框直接用 `<select>`；文本框用 `.mapping-text-input`、`.scenario-config-input` 等已有类，没有合适的用 `.form-text-input`。各弹窗与模块只写宽度和排版，不再写高度、圆角、边线、底色或箭头。固定宽度要放得下最长的选项：下拉框左右内边距与边线共占 52px。一次选多项的用 [multi-select.js](multi-select.js)（`window.__multiSelect.createMultiSelect`，样式 `.multi-select*`）：外观与单选下拉框一致，选项列放在弹窗遮罩里、不受内容区裁切；打开时 Esc、点别处、Tab、滚动都只收起选项，再按一次 Esc 才关弹窗。例外：主面板下拉框（`.main-panel-select-control`，48px 高）、多行文本框、下拉面板里的搜索框。例外的下拉框与多选下拉按钮（`.new-account-currency-dropdown-btn`），箭头位置仍与公用外观一致：12px 占位、距右边 12px、垂直居中。
 
 给下拉框定宽度时，要放得下最长的固定选项：左右共占 52px，另按 Windows 字体（Courier New，14px 字每个英文字符约 8.4px、汉字 14px）留文字宽度，只在 Mac 上看会偏窄。界面夹具里用 `layout.useWindowsFont()` 切换字体、`layout.unfitOptions(选择器)` 列出放不下的选项。
 

@@ -4029,13 +4029,12 @@ function ensureBizOpCheckSupport(db) {
   `);
 }
 
-// v3.2.34：平盘对账（重做）的目录表。批量数据在 {userData}/run-data/position-recon/ 下各自的 SQLite 文件里
-//   （DDL 见 backend/position-recon/files.js），主库只存：每类输入表当前一份、当前待确认的运行结果、已确认批次与批次序号。
-//   表名、目录名都不与 v3.2.25 及更早的旧平盘重名（旧数据仍由 position-legacy/data-purge.js 在启动时清理）。
-function ensurePositionReconSupport(db) {
+// 平盘对账一个功能的五张目录表（表名前缀不同、结构相同；读写见 position-recon-repository.js）。
+function createPositionCatalogTables(db, prefix, { inputKinds, refKinds }) {
+  const listOf = (kinds) => kinds.map((kind) => `'${kind}'`).join(', ');
   db.exec(`
-    CREATE TABLE IF NOT EXISTS position_recon_inputs (
-      kind TEXT PRIMARY KEY CHECK (kind IN ('assignment', 'repair', 'statement', 'source')),
+    CREATE TABLE IF NOT EXISTS ${prefix}_inputs (
+      kind TEXT PRIMARY KEY CHECK (kind IN (${listOf(inputKinds)})),
       file_name TEXT NOT NULL,
       sha256 TEXT NOT NULL,
       row_count INTEGER NOT NULL,
@@ -4043,7 +4042,7 @@ function ensurePositionReconSupport(db) {
       data_json TEXT,
       imported_at TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS position_recon_runs (
+    CREATE TABLE IF NOT EXISTS ${prefix}_runs (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       period TEXT NOT NULL,
       channels_json TEXT NOT NULL,
@@ -4053,7 +4052,7 @@ function ensurePositionReconSupport(db) {
       file_rel_path TEXT NOT NULL UNIQUE,
       created_at TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS position_recon_batches (
+    CREATE TABLE IF NOT EXISTS ${prefix}_batches (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       period TEXT NOT NULL,
       version INTEGER NOT NULL,
@@ -4066,11 +4065,47 @@ function ensurePositionReconSupport(db) {
       confirmed_at TEXT NOT NULL,
       UNIQUE (period, version)
     );
-    CREATE TABLE IF NOT EXISTS position_recon_versions (
+    CREATE TABLE IF NOT EXISTS ${prefix}_versions (
       period TEXT PRIMARY KEY,
       last_version INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ${prefix}_original_refs (
+      owner TEXT NOT NULL CHECK (owner IN ('input', 'run', 'batch')),
+      owner_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN (${listOf(refKinds)})),
+      ordinal INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      row_count INTEGER NOT NULL,
+      imported_at TEXT NOT NULL,
+      PRIMARY KEY (owner, owner_id, kind, ordinal)
+    ) WITHOUT ROWID;
   `);
+}
+
+// v3.2.34：平盘对账（重做）的目录表。批量数据在 {userData}/run-data/position-recon/ 下各自的 SQLite 文件里
+//   （DDL 见 backend/position-recon/files.js），主库只存：每类输入表当前一份、当前待确认的运行结果、已确认批次与批次序号。
+//   v3.2.36 起另记原始导入文件的归属（position_recon_original_refs，文件在 originals/<sha256>.xlsx）：纯新增，幂等。
+//   owner_id 是归属者的唯一标识：输入表用导入时间，运行结果与批次用各自的数据文件路径；对不上现有的行即为失效引用，启动时清理。
+//   表名、目录名都不与 v3.2.25 及更早的旧平盘重名（旧数据仍由 position-legacy/data-purge.js 在启动时清理）。
+function ensurePositionReconSupport(db) {
+  const inputKinds = ['assignment', 'repair', 'statement', 'source'];
+  createPositionCatalogTables(db, 'position_recon', { inputKinds, refKinds: [...inputKinds, 'adjustment'] });
+}
+
+// v3.2.36：「平盘资金性质校验」的目录表，数据在 {userData}/run-data/position-fund-nature/ 下。纯新增，幂等；position_recon_* 不变。
+//   平盘渠道分工表、账单修复表登记在 position_recon_inputs，两个功能共用；它们的原始文件只在确认批次时记到这一边（refs 的 assignment、repair）。
+function ensurePositionFundSupport(db) {
+  const inputKinds = ['mapping', 'bank', 'buyer', 'transfer', 'inbound', 'outbound', 'payout'];
+  createPositionCatalogTables(db, 'position_fund', { inputKinds, refKinds: [...inputKinds, 'assignment', 'repair', 'adjustment'] });
+}
+
+// v3.2.36：「平盘对账数据匹配」的目录表，数据在 {userData}/run-data/position-data-matching/ 下。纯新增，幂等；前两套不变。
+//   没有自己的输入表：position_match_inputs 为了三套结构相同照样建，什么都存不进去（kind IN () 恒为假）。
+//   原始文件只有确认批次时记下的渠道分工表与回导的待确认表。
+function ensurePositionMatchSupport(db) {
+  createPositionCatalogTables(db, 'position_match', { inputKinds: [], refKinds: ['assignment', 'adjustment'] });
 }
 
 function ensureAutomationInstitutionBindingSupport(db) {
@@ -4198,6 +4233,8 @@ module.exports = {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,
+  ensurePositionFundSupport,
+  ensurePositionMatchSupport,
   ensureTableFileProcessingSupport,
   ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,

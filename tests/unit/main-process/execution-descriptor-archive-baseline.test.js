@@ -158,6 +158,7 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'positionRecon:config:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'positionRecon:data:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'positionRecon:data:rows', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:originals:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'positionRecon:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'scenarios:recon-id-fix-fields', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'settings:acknowledge-release-notes', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
@@ -259,7 +260,11 @@ const newSupportActions = [
   { channel: 'positionRecon:run', kind: 'support-action', reason: 'position-recon-data' },
   { channel: 'positionRecon:adjustments:import', kind: 'support-action', reason: 'position-recon-data' },
   { channel: 'positionRecon:confirm', kind: 'support-action', reason: 'position-recon-data' },
-  { channel: 'positionRecon:export', kind: 'support-action', reason: 'user-document-export' }
+  { channel: 'positionRecon:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.36 平盘订单销账处理：是否存储原始导入文件、删除；导出存下的原始文件
+  { channel: 'positionRecon:import-options:save', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:data:delete', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:originals:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -380,7 +385,8 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   // v3.2.33 线下调拨单制作新增 11 个 exclude 通道（236 → 247）。
   // v3.2.34 平盘订单销账处理新增 6 个 exclude 通道（247 → 253）。
   // v3.2.35「存在Pending账单」的记录查询新增 2 个 exclude 通道（253 → 255）。
-  assert.equal(policies.length, 255);
+  // v3.2.36 平盘订单销账处理的原始文件一览新增 1 个 exclude 通道（255 → 256）。
+  assert.equal(policies.length, 256);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

@@ -1,6 +1,14 @@
-/* v3.2.34：平盘对账重做 · 平盘订单销账处理。
+/* v3.2.34：平盘对账重做（平盘订单销账处理、平盘资金性质校验、平盘对账数据匹配共用）。
    弹窗用通用弹窗骨架（.modal-card / .dialog-header / .table-wrapper / .data-table / .dialog-actions），
    观感与业务OP校验、Amazon Inbounds单管理的数据管理一致；这里只放本模块新增的样式，须排在 styles-gemini-extra.css 之后。 */
+
+/* Windows：换用上下边距统一的一组字体（见 fonts.css 末尾），按钮、下拉框、文本框、勾选框旁的文字才都落在控件中线上。
+   字形与全局的 Windows 字体相同；弹窗大标题照旧用比例字体。 */
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board, .position-recon-floating),
+body[data-platform="win32"] :is(.position-recon-card, .position-reconciliation-board, .position-recon-floating) :not(.dialog-title, .dialog-title *) {
+  font-family: "Courier New Centered", "Noto Sans SC Centered", "Courier New", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+}
+
 #positionReconciliationStatusBox[data-tone="warning"] {
   color: var(--warning, #8a5a00);
   border-color: rgba(178, 116, 0, 0.42);
@@ -35,6 +43,46 @@
 
 .position-recon-compact-card {
   width: min(100%, 440px);
+}
+
+.position-recon-export-card {
+  width: min(94vw, 640px);
+}
+
+/* —— 一个批次的几个导出文件：左边名称与说明，右边【导出】 —— */
+.position-recon-choice-list {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 1px solid var(--line-soft, #ececec);
+  border-radius: var(--radius-md, 16px);
+  list-style: none;
+}
+
+.position-recon-choice-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 18px;
+}
+
+.position-recon-choice-list > li + li {
+  border-top: 1px solid var(--line-soft, #ececec);
+}
+
+.position-recon-choice-list > li > div {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.position-recon-choice-list strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.position-recon-choice-list button {
+  flex: 0 0 auto;
 }
 
 /* 标题 Tips 的说明在原位展开，卡片窄，按卡片收窄，否则右侧被卡片裁掉 */
@@ -267,6 +315,12 @@ select.position-recon-input.compact {
   text-align: center;
 }
 
+/* 单独一格的勾选框按整格居中，不随文字基线下移。 */
+.position-recon-table-wrap .position-recon-center > input[type="checkbox"] {
+  display: block;
+  margin: 0 auto;
+}
+
 .position-recon-table-wrap .data-table td.position-recon-wrap {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -278,6 +332,27 @@ select.position-recon-input.compact {
 
 .position-recon-summary-table {
   min-width: 560px;
+}
+
+/* 原始文件：文件名、所属表、用于哪些批次都可能很长，三列分着换行 */
+.position-recon-original-table {
+  min-width: 820px;
+}
+
+.position-recon-original-table th:first-child {
+  width: 28%;
+}
+
+.position-recon-original-table th:nth-child(2) {
+  width: 19%;
+}
+
+.position-recon-original-table th:nth-child(3) {
+  width: 25%;
+}
+
+.position-recon-nowrap {
+  white-space: nowrap;
 }
 
 .position-recon-state {
@@ -294,6 +369,36 @@ select.position-recon-input.compact {
 .position-recon-state[data-state="todo"] {
   background: var(--warning-soft, #fff7e6);
   color: var(--warning, #946000);
+}
+
+/* 按需的表，当前用不到：不标成待办 */
+.position-recon-state[data-state="idle"] {
+  background: var(--chip-bg, #f0f4f9);
+  color: var(--muted, #5f6368);
+}
+
+/* 表名后的「共用」 */
+.position-recon-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--line, #e3e3e3);
+  border-radius: var(--pill, 999px);
+  color: var(--muted, #5f6368);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+/* 输入表分段的小标题：必需、按需 */
+.position-recon-table-wrap .position-recon-group-row th {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft, #ececec);
+  background: var(--bg-soft, #f8fafd);
+  color: var(--muted, #5f6368);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
 }
 
 .position-recon-row-actions .text-action {
@@ -566,6 +671,33 @@ select.position-recon-input.compact {
   border-top: 1px dashed var(--line-soft, #ececec);
 }
 
+/* 勾选框与右侧的多选下拉同一行，放不下时下拉换到下一行 */
+.position-recon-skip-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.position-recon-skip-line .position-recon-check {
+  margin-bottom: 0;
+}
+
+.position-recon-skip-types {
+  flex: 1 1 240px;
+  min-width: 0;
+  max-width: 480px;
+}
+
+.position-recon-skip-types .multi-select {
+  width: 100%;
+}
+
+.position-recon-subhead h4 {
+  margin: 0;
+}
+
 .position-recon-subhead {
   display: flex;
   align-items: center;
@@ -588,8 +720,24 @@ select.position-recon-input.compact {
   width: 176px;
 }
 
+.position-recon-rule-line .position-recon-check,
+.position-recon-date-table .position-recon-check {
+  margin-bottom: 0;
+}
+
 .position-recon-rule-line .position-recon-input.narrow {
   width: 96px;
+}
+
+/* 选项是对账单的 46 个字段名，按 Windows 字体下最长的一个留宽 */
+.position-recon-rule-line .position-recon-input.field {
+  width: 228px;
+}
+
+.position-recon-rule-line .position-recon-input.wide {
+  flex: 1 1 220px;
+  width: auto;
+  max-width: 420px;
 }
 
 .position-recon-rule-group {
@@ -602,6 +750,34 @@ select.position-recon-input.compact {
 .position-recon-rule-group > .text-action {
   margin: 0 0 6px -8px;
   color: var(--primary, #0b57d0);
+}
+
+/* 日期设置：命中类型一格跨两行（BillDate、ValueDate 各一行） */
+.position-recon-date-table {
+  min-width: 720px;
+}
+
+.position-recon-date-table tbody th {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft, #ececec);
+  color: var(--text, #1f1f1f);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  vertical-align: middle;
+}
+
+/* 最后一组跨两行，底边与表格外框重合，不再画一道 */
+.position-recon-date-table tbody tr:nth-last-child(2) th {
+  border-bottom-color: transparent;
+}
+
+.position-recon-date-table tbody td {
+  padding: 8px 10px !important;
+}
+
+.position-recon-date-table select.position-recon-input {
+  width: 168px;
 }
 
 .position-recon-feature-table {
@@ -629,6 +805,20 @@ select.position-recon-input.compact {
 
 .position-recon-feature-table .position-recon-input.narrow {
   width: 72px;
+}
+
+/* 平盘对账数据匹配：银行单的字段名长，其余列收紧，余下的宽度都给「取值字段」（窗口宽 1320 时最长的字段名放得下，默认宽度时只有最长的三个会省略） */
+.position-recon-long-fields .position-recon-feature-table thead th {
+  padding-right: 8px !important;
+  padding-left: 8px !important;
+}
+
+.position-recon-long-fields .position-recon-feature-table td:nth-child(2) {
+  width: 100%;
+}
+
+.position-recon-long-fields .position-recon-feature-table .position-recon-input.narrow {
+  width: 68px;
 }
 
 .position-recon-inline-field {

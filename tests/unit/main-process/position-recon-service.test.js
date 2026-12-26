@@ -196,7 +196,7 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   assert.equal(fs.readdirSync(path.join(root, 'batches')).length, 1);
   // 主库只有目录行，没有批量数据表。
   assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'position_recon_%' ORDER BY name").all()
-    .map((row) => row.name), ['position_recon_batches', 'position_recon_inputs', 'position_recon_runs', 'position_recon_versions']);
+    .map((row) => row.name), ['position_recon_batches', 'position_recon_inputs', 'position_recon_original_refs', 'position_recon_runs', 'position_recon_versions']);
 
   // 销账表：只含最终销账的行，24 列；只有销账类型、关联ID 被回填。
   const writeoffTarget = service.resolveExport();
@@ -220,7 +220,8 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   assert.deepEqual(column(matching, '对账批次'), Array(5).fill('2026-12v1'));
   assert.deepEqual(column(matching, '销账处理状态'), ['已销账', '已销账', '已销账', '已销账', '未处理']);
   assert.deepEqual(column(matching, '销账命中类型'), ['精准命中', '精准命中', '模糊命中', null, null]);
-  assert.deepEqual(column(matching, '结果确认状态'), ['已确认', '已确认', '已确认', '已确认', '未确认']);
+  // 整批都已确认：没有销账的 NONE 也是已确认，它的销账处理状态仍是未处理。
+  assert.deepEqual(column(matching, '结果确认状态'), Array(5).fill('已确认'));
   assert.deepEqual(column(matching, '修复状态'), Array(5).fill('未修复'));
   assert.deepEqual(column(matching, '修复后主对账ID'), Array(5).fill('/'));
   assert.deepEqual(column(matching, '匹配命中类型'), Array(5).fill('未命中'));
@@ -231,6 +232,80 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   const page = service.listRows({ source: 'batch', batchId: confirmed.batch.id, section: 'writeoff', channel: 'JPM-US', limit: 2 });
   assert.deepEqual([page.total, page.rows.length, page.rows[0][0], page.rows[0].at(-1)], [4, 2, 'KA', '精准命中']);
   assert.equal(service.listRows({ source: 'batch', batchId: confirmed.batch.id, section: 'writeoff', channel: 'CITI-SG' }).total, 0);
+});
+
+test('匹配表「以前已处理」：该看的行都是以前处理过的才算，BizId 对得上的只看那几行；只处理了一部分的照旧写，命中数不含它', async (t) => {
+  const { make, file } = await setup(t);
+  const service = make();
+  const inputs = await writeInputs(file);
+  const done = { 处理结果: '已处理' };
+  // D1、D2 的行以前都处理过；E1 一行以前处理过、一行这次与 E9 配成一对；G1、H1 一行以前处理过、一行这次没有配上。
+  inputs[INPUT_KINDS.SOURCE] = await writeBook(file('prior.xlsx'), [['Sheet1', WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'KD1', 订单号: 'D1', ...done }),
+    writeoffRow({ 业务主键: 'KD2', 订单号: 'D2', ...done }), writeoffRow({ 业务主键: 'KD3', 订单号: 'D2', 处理结果: '人工处理' }),
+    writeoffRow({ 业务主键: 'KE1', 订单号: 'E1', ...done }), writeoffRow({ 业务主键: 'KE2', 订单号: 'E1' }),
+    reverseRow({ 业务主键: 'KE3', 订单号: 'E9', 关联原单号: 'E1' }),
+    writeoffRow({ 业务主键: 'KG1', 订单号: 'G1', ...done }), writeoffRow({ 业务主键: 'KG2', 订单号: 'G1', 卖出金额: 7 }),
+    writeoffRow({ 业务主键: 90001, 订单号: 'H1', ...done }), writeoffRow({ 业务主键: 90002, 订单号: 'H1', 卖出金额: 8 })]]]);
+  const [prior, hit, precise, missed] = [['以前已处理', ''], ['已处理', ''], ['已处理', '精准命中'], ['未处理', '']];
+  // [业务订单号, BizId, 运行后, 取消 E1 与 E9 那一对、人工销掉 KG2 之后]
+  const cases = [
+    ['D1', null, prior, prior],
+    ['D2', 'KD3', prior, prior],
+    ['D2', 'NO-SUCH-KEY', prior, prior],
+    ['E1', null, precise, missed],
+    ['E1', 'KE1', prior, prior],
+    ['E1', 'KE2', precise, missed],
+    ['E1', 'KG1', precise, missed], // 别的订单号的业务主键：当作没有对上
+    ['E9', 'KE3', precise, missed],
+    ['G1', null, missed, hit],
+    ['G1', '\u00a0KG1 ', prior, prior],
+    ['G1', 'KG2', missed, hit],
+    ['H1', 90001, prior, prior], // 存成数值的
+    ['H1', '90001', prior, prior],
+    ['H1', '90002', missed, missed],
+    ['NONE', 'KD1', missed, missed], // 全量表里查不到这个订单号
+    [null, 'KD1', missed, missed]
+  ];
+  inputs[INPUT_KINDS.STATEMENT] = await writeBook(file('prior-statement.xlsx'), [['Sheet1', STATEMENT_HEADERS,
+    cases.map(([orderNo, bizId]) => statementRow({ 业务订单号: orderNo, BizId: bizId }))]]);
+  for (const [kind, filePath] of Object.entries(inputs)) {
+    const imported = await service.importFile({ kind, filePath });
+    assert.equal(imported.status, 'success', imported.message);
+  }
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const statuses = (source) => {
+    const { headers, rows } = service.listRows({ section: 'matching', ...source });
+    return rows.map((row) => ['销账处理状态', '销账命中类型'].map((header) => row[headers.indexOf(header)]));
+  };
+  const counts = ({ matchingRows, matchingHit, matchingProcessed }) => [matchingRows, matchingHit, matchingProcessed];
+  const total = (expected, status) => expected.filter((item) => item[0] === status).length;
+
+  const ran = await service.run();
+  assert.equal(ran.status, 'success', ran.message);
+  const first = cases.map((item) => item[2]);
+  assert.deepEqual(statuses({ source: 'run' }), first);
+  assert.deepEqual(counts(ran.run.stats), [cases.length, total(first, '已处理'), total(first, '以前已处理')]);
+
+  const adjusted = await service.importAdjustments({ filePath: await writeBook(file('adjust.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'KE2' }), reverseRow({ 业务主键: 'KE3' }), writeoffRow({ 业务主键: 'KG2', 销账类型: '其他', 关联ID: 'M-1' })]]]) });
+  assert.equal(adjusted.status, 'success', adjusted.message);
+  const second = cases.map((item) => item[3]);
+  assert.deepEqual(statuses({ source: 'run' }), second);
+  assert.deepEqual(counts(adjusted.run.stats), [cases.length, total(second, '已处理'), total(second, '以前已处理')]);
+
+  // 确认后：这次销掉的写已销账，其余两种不变；导出的文件与查看的一致，每一行都是已确认。
+  const { batch } = await service.confirm();
+  const confirmed = second.map(([status, label]) => [status === '已处理' ? '已销账' : status, label]);
+  assert.deepEqual(statuses({ source: 'batch', batchId: batch.id }), confirmed);
+  assert.deepEqual(counts(batch.stats), counts(adjusted.run.stats));
+  const exported = await service.exportFile({ targetPath: file('matching.xlsx'), mode: 'matching', source: 'batch', batchId: batch.id });
+  assert.equal(exported.status, 'success', exported.message);
+  const matching = Object.values(await readBook(file('matching.xlsx')))[0];
+  assert.deepEqual(column(matching, '销账处理状态'), confirmed.map((item) => item[0]));
+  assert.deepEqual(column(matching, '销账命中类型'), confirmed.map((item) => item[1] || null));
+  assert.deepEqual(new Set(column(matching, '结果确认状态')), new Set(['已确认']));
 });
 
 test('未确认的结果重跑即覆盖；每次确认各留一个批次，批次号按账期递增', async (t) => {
@@ -325,6 +400,47 @@ test('启动清理：删除未登记的数据文件与 staging，文件丢失的
   assert.deepEqual([state.stage, state.run], [STAGES.MISSING, null]);
   assert.deepEqual(fs.readdirSync(path.join(root, 'runs')), []);
   assert.ok(logs.some((entry) => /数据文件已丢失/.test(entry.message)));
+});
+
+test('批次的数据文件丢了仍留在列表里，主面板不退回上一个批次：查看、导出都说明丢了要怎么办，由用户自己删除；给数据匹配的批次清单照样列出它', async (t) => {
+  const { service, make, root, file, logs } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  // 账期往回设；最后两批的输入与设置完全相同。
+  for (const period of ['2026-12', '2026-11', '2026-11']) {
+    await service.savePeriod({ period });
+    assert.equal((await service.run()).status, 'success');
+    assert.equal((await service.confirm()).status, 'success');
+  }
+  // 新的在前：按确认的先后，不按账期（数据管理里的列表按账期排）。
+  const batches = service.shared.confirmedBatches();
+  const [lost, kept, first] = batches;
+  assert.deepEqual(batches.map((batch) => batch.batchNo), ['2026-11v2', '2026-11v1', '2026-12v1']);
+  assert.deepEqual([lost.period, lost.version, lost.channels, lost.stats.writtenOff], ['2026-11', 2, ['JPM-US'], 4]);
+  assert.ok(lost.id > kept.id && lost.confirmedAt > kept.confirmedAt);
+  assert.deepEqual([lost.inputFingerprint === kept.inputFingerprint, kept.inputFingerprint === first.inputFingerprint], [true, false]);
+  const batchPath = service.shared.batchPath(lost);
+  assert.equal(path.dirname(batchPath), path.join(root, 'batches'));
+  fs.rmSync(batchPath);
+
+  const restarted = make();
+  assert.deepEqual(restarted.listData().batches.map((batch) => batch.batchNo), ['2026-12v1', '2026-11v2', '2026-11v1']);
+  assert.deepEqual(restarted.shared.confirmedBatches().map((batch) => batch.id), batches.map((batch) => batch.id));
+  assert.ok(logs.some((entry) => /1 个批次的数据文件已丢失，仍留在列表里/.test(entry.message)));
+  // 主面板仍指着丢失的那一批，【导出文件】说明它丢了，不会不声不响地导出上一批的销账表。
+  assert.deepEqual([restarted.getState().latestBatch.batchNo, restarted.resolveExport().batchId], ['2026-11v2', lost.id]);
+  const target = { source: 'batch', batchId: lost.id };
+  const message = '批次 2026-11v2 的数据文件已丢失，不能再查看、导出，请到【配置/数据管理】里删除这个批次';
+  for (const section of ['writeoff', 'matching']) {
+    const listed = restarted.listRows({ ...target, section });
+    assert.deepEqual([listed.status, listed.message], ['error', message], section);
+    const exported = await restarted.exportFile({ ...target, mode: section, targetPath: file(`${section}-lost.xlsx`) });
+    assert.deepEqual([exported.status, exported.message, fs.existsSync(file(`${section}-lost.xlsx`))], ['error', message, false], section);
+  }
+  assert.equal(restarted.listRows({ source: 'batch', batchId: kept.id, section: 'writeoff' }).total, 4);
+  const deleted = await restarted.deleteData({ target: 'batch', batchId: lost.id });
+  assert.deepEqual([deleted.status, deleted.message], ['success', '已删除批次 2026-11v2']);
+  assert.deepEqual(restarted.shared.confirmedBatches().map((batch) => batch.id), [kept.id, first.id]);
+  assert.equal(restarted.getState().latestBatch.batchNo, '2026-11v1', '用户自己删掉之后才轮到上一批');
 });
 
 test('导出可替换已有文件且不留临时文件，不能写进数据目录', async (t) => {
@@ -436,6 +552,35 @@ test('分工表：同一渠道出现两次、两个「换汇渠道」列、分�
 
   // 原分工表仍在。
   assert.deepEqual(service.getAssignment().options.find((item) => item.column === '现有分工').values.map((item) => item.value).sort(), ['Alex', 'Blake']);
+});
+
+test('分工表的「平盘对账方式」可有可无：有就按行另存，没有的只记没有；两列时不导入；以前存的没有这一项照常使用', async (t) => {
+  const { service, file, db } = await prepared(t);
+  const stored = () => service.shared.read().assignment;
+  const importAssignment = async (name, headers, rows) => service.importFile({ kind: INPUT_KINDS.ASSIGNMENT,
+    filePath: await writeBook(file(name), [['Sheet1', headers, rows]]) });
+  assert.deepEqual([stored().hasMethod, stored().rows.some((row) => Object.hasOwn(row, 'method'))], [false, false]);
+
+  const headers = ['换汇渠道', '平盘对账方式', '现有分工'];
+  const imported = await importAssignment('method.xlsx', headers, [['JPM-US', ' 逐笔核对\u00a0', 'Alex'], ['CITI-SG', null, 'Blake'], ['BOA-US', { error: '#N/A' }, 'Alex']]);
+  assert.equal(imported.status, 'success', imported.message);
+  // 只多存这一列：分工列不变；填的是 Excel 错误值时原样记下，不挡住导入（只有要用它的功能去判断认不认得）。
+  assert.deepEqual(stored(), { columns: ['现有分工'], hasMethod: true, rows: [{ channel: 'JPM-US', values: ['Alex'], method: '逐笔核对' },
+    { channel: 'CITI-SG', values: ['Blake'], method: '' }, { channel: 'BOA-US', values: ['Alex'], method: '#N/A' }] });
+
+  const twice = await importAssignment('method-twice.xlsx', [...headers, '平盘对账方式'], [['JPM-US', '逐笔核对', 'Alex', '汇总轧差']]);
+  assert.equal(twice.status, 'rejected');
+  assert.match(twice.errors[0].message, /不止一个「平盘对账方式」列/);
+  assert.equal(stored().rows.length, 3, '原分工表仍在');
+
+  // v3.2.36 之前导入、留在主库里的分工表没有这一项。
+  db.prepare("UPDATE position_recon_inputs SET data_json = ? WHERE kind = 'assignment'")
+    .run(JSON.stringify({ columns: ['现有分工'], rows: [{ channel: 'JPM-US', values: ['Alex'] }] }));
+  assert.deepEqual(service.getAssignment().options, [{ column: '现有分工', values: [{ value: 'Alex', channels: ['JPM-US'] }] }]);
+  assert.deepEqual((await service.saveAssignment({ column: '现有分工', value: 'Alex' })).channels, ['JPM-US']);
+  assert.deepEqual([service.shared.read().channels, stored().hasMethod], [['JPM-US'], undefined]);
+  await service.savePeriod({ period: '2026-12' });
+  assert.equal((await service.run()).status, 'success');
 });
 
 test('回导调整另起一份结果文件再切换：切换失败时原结果与原调整不变；调整页重名、公式行不采用', async (t) => {

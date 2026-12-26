@@ -1,5 +1,20 @@
 # 版本功能变更清单
 
+## v3.2.36（2026-12-26）
+
+本轮包含 3 个分支，逐个叠加：`feat/position-writeoff-feedback`（`ef9d70c6`，以 `v3.2.35` 标签 `c186400c` 为基线）→ `feat/position-fund-nature-check`（`7d8c3c56`）→ `feat/position-data-matching`（`a84c6dea`）。release 先合入 `origin/main` 的 `4a8ef177`（v3.2.35 发布记录，`6689158c`），再 `--no-ff` 合入最末分支（`c4ce9f6c`），三个分支的提交都在内。后两个分支开发时暂定 v3.2.37、v3.2.38，一起随本版发布，spec 与代码注释里的版本号已统一为 v3.2.36。
+
+- **平盘资金性质校验**（[spec](../changes/v3.2.36/feat/position-fund-nature-check/spec.md)，[TechDoc](../changes/v3.2.36/feat/position-fund-nature-check/techdoc.md)）：判定在 `src/backend/position-recon/fund-nature/`，服务在 `src/main-process/position-recon/fund-nature/`。调拨按网关原始调拨订单与账单修复表核对，已合并的子账单合成一笔；其余资金性质沿用旧模块规则。流水归属记进批次，跨批次核对。
+- **平盘对账数据匹配**（[spec](../changes/v3.2.36/feat/position-data-matching/spec.md)，[TechDoc](../changes/v3.2.36/feat/position-data-matching/techdoc.md)）：归笔、配对与以前批次的沿用在 `src/backend/position-recon/data-matching/`，没有自己的输入表，读前两步已确认的批次；分工、账期、配置或前两步的批次变了就要重新运行。
+- **平盘订单销账处理的测试反馈**（[spec](../changes/v3.2.36/feat/position-writeoff-feedback/spec.md) D1–D4）：存储原始导入文件（按 SHA-256 只存一份）、删除批次 / 运行结果 / 输入表、确认后整批「已确认」、文字居中。匹配表新增状态「以前已处理」（B338）。
+- **数据**：三个功能的目录表结构相同、前缀各一套（`position_recon_*`、`position_fund_*`、`position_match_*`），数据在 `run-data/` 下各自的目录，都不进主库。
+- **界面**：新增多选下拉 `src/renderer/multi-select.js`。
+- **测试**：新增集成脚本 `position-fund-nature-pipeline`、`position-data-matching-pipeline`；归笔、配对与以前批次的沿用另写了一份对照实现，用随机数据逐行比对。
+
+审查：第二、三步各做过 3 轮 Codex 审查与多路独立复核，最后一批修复没有再请 Codex 审。
+
+已知限制与顺延：见 `changes/v3.2.36/release.md`「遗留项处置」。
+
 ## v3.2.35（2026-12-23）
 
 本轮包含 3 个分支，均以 `v3.2.34` 标签（`64fb02ca`）为基线。release 先合入 `origin/main` 的 `5a18e4a7`（v3.2.34 发布记录，`595f17bb`），再依次 `--no-ff` 合入：`feat/feature-value-partial`（`58518b67` → `5f2ec2a4`）、`fix/duplicate-review-layout`（`fa9a45f0` → `79c8c2ba`）、`feat/statement-pending-bill`（`e9fcc5cd` → `76256feb`）。集成审查的修复为 `946cc43a`（第 1 轮）、`53e4b711`（第 2 轮）、`fa3d2140`（第 3 轮）、`3f9e6d49`（第 4 轮），另按用户决定改口径 `da6c7341`（B359）。spec 见 `changes/v3.2.35/feat/<分支>/spec.md`。

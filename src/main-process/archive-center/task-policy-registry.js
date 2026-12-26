@@ -298,6 +298,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张输入表、保存渠道分工 / 账期 / 配置、运行、回导调整、结果确认
   //   （主库目录表与设置、run-data/position-recon/ 下的数据文件）；导出待确认表、销账表、匹配表为用户另存的 Excel。
+  //   v3.2.36 起「平盘资金性质校验」共用这一组通道（请求带 feature），数据在 run-data/position-fund-nature/，性质相同。
   Object.freeze({
     channel: 'positionRecon:import',
     kind: 'support-action',
@@ -335,6 +336,22 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   Object.freeze({
     channel: 'positionRecon:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  // v3.2.36：是否存储原始导入文件、删除（批次 / 待确认结果 / 输入表）；导出存下的原始文件为用户另存。
+  Object.freeze({
+    channel: 'positionRecon:import-options:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:data:delete',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:originals:export',
     kind: 'support-action',
     reason: 'user-document-export'
   })
@@ -588,7 +605,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'positionRecon:assignment:get',
     'positionRecon:config:get',
     'positionRecon:data:list',
-    'positionRecon:data:rows'
+    'positionRecon:data:rows',
+    'positionRecon:originals:list'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',

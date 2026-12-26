@@ -54,6 +54,7 @@ function buildInputFiles(dir, random, count) {
   source.close();
 
   const orders = new Map();
+  const keysOf = Map.groupBy(sourceRows, (row) => textOf(row.cells[W.orderNo]));
   const statementRows = [];
   const statement = createFile(statementPath);
   statement.exec(`${DDL.meta}; ${DDL.inputRows}; ${DDL.inputOrders}; BEGIN`);
@@ -62,7 +63,11 @@ function buildInputFiles(dir, random, count) {
     const channel = pick(random, ['JPM-US', 'CITI-SG', 'BOA-US', 'HSBC-GB']);
     const orderNo = random() < 0.1 ? '' : `O${Math.floor(random() * 40)}`;
     const remark = pick(random, ['R1', 'R2', '']);
-    const cells = STATEMENT_HEADERS.map((header) => ({ 换汇渠道: channel, 业务订单号: orderNo || null, 备注: remark || null }[header] ?? null));
+    // BizId：大多指向这个订单号里的某一行全量表（文本、首尾带不换行空格、按别的形式存放），其余指向别的订单号的行、对不上或没有。
+    const keyOf = (rows) => textOf(pick(random, rows).cells[W.bizKey]);
+    const key = keyOf(keysOf.get(orderNo) || sourceRows);
+    const bizId = pick(random, [key, key, `\u00a0${key} `, { v: key, f: '@', t: key }, keyOf(sourceRows), 'NO-SUCH-KEY', null]);
+    const cells = STATEMENT_HEADERS.map((header) => ({ 换汇渠道: channel, 业务订单号: orderNo || null, 备注: remark || null, BizId: bizId }[header] ?? null));
     statementRows.push({ seq: index + 2, channel, orderNo });
     insertStatement.run(index + 2, channel, orderNo, JSON.stringify(cells));
     if (!orderNo) continue;
@@ -81,6 +86,8 @@ test('落盘分区配对、整表生成的结果与原先放在内存里的逐�
   let hits = 0;
   let unbalanced = 0;
   let shared = 0;
+  let processed = 0;
+  let split = 0;
   for (let seed = 1; seed <= 40; seed += 1) {
     const random = randomOf(seed * 7919);
     const work = path.join(dir, String(seed));
@@ -151,13 +158,18 @@ test('落盘分区配对、整表生成的结果与原先放在内存里的逐�
         if (round === 0) assert.deepEqual(rebuilt, (({ emptyChannels: _empty, undated: _undated, ...rest }) => rest)(stats), '运行时算出的统计就是这一份');
         unbalanced += rebuilt.unbalancedLinkIds;
         shared += rebuilt.sharedLinkIds;
+        processed += rebuilt.matchingProcessed;
+        // 同一个订单号的平盘单，因为 BizId 指向不同的行而状态不同。
+        split += copy.prepare(`SELECT COUNT(*) AS total FROM (SELECT 1 FROM matching_rows m JOIN statement_rows s ON s.seq = m.seq WHERE s.order_no <> ''
+          GROUP BY s.order_no HAVING COUNT(DISTINCT m.process_status) > 1)`).get().total;
       } finally {
         copy.close();
       }
     }
   }
   // 数据确实走到了各种情形。
-  assert.ok(hits > 1000 && unbalanced > 50 && shared > 20, `hits ${hits} unbalanced ${unbalanced} shared ${shared}`);
+  assert.ok(hits > 1000 && unbalanced > 50 && shared > 20 && processed > 150 && split > 80,
+    `hits ${hits} unbalanced ${unbalanced} shared ${shared} processed ${processed} split ${split}`);
 });
 
 test('一个分区里一边的行数超出上限时给出说明、不出结果；只有一边有行的分区再大也不受影响', (t) => {

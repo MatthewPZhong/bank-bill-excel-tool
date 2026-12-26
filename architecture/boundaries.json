@@ -1011,6 +1011,9 @@
         "ARCH-RENDERER-SCOPE"
       ],
       "entrypoints": [
+        "src/renderer-position-config-form.js",
+        "src/renderer-position-data-matching.js",
+        "src/renderer-position-fund-nature.js",
         "src/renderer-position-reconciliation.js"
       ],
       "allowedLocal": [
@@ -1061,17 +1064,21 @@
         "api": [
           "cancel",
           "confirm",
+          "deleteData",
           "exportFile",
+          "exportOriginal",
           "getAssignment",
           "getConfig",
           "getState",
           "importAdjustments",
           "importFile",
           "listData",
+          "listOriginals",
           "listRows",
           "run",
           "saveAssignment",
           "saveConfig",
+          "saveImportOptions",
           "savePeriod"
         ],
         "modalHost": [
@@ -46998,6 +47005,206 @@
       },
       "reason": "release/v3.2.35 集成补登：feat/statement-pending-bill 对本边界 allowedApiFields 的放宽（见 sourceCommit=v3.2.34 的记录，原因相同：ui 只增加 createPendingBillSettingsDialog、createPendingBillRecordsDialog）只覆盖其祖先链；从 v3.2.34 出发的 feat/feature-value-partial、fix/duplicate-review-layout 与先行的合并提交未改本边界、仍是旧值，以它们的末端合并提交 79c8c2ba 补登同一变更，值不再放宽。",
       "designDoc": "changes/v3.2.35/feat/statement-pending-bill/techdoc.md"
+    },
+    {
+      "sourceCommit": "c186400ca66ddd038d35f9e7990ab988af2ec43b",
+      "sourcePolicyBlob": "043434e145696ce6f29a65efa442117a043381b6",
+      "boundaryId": "renderer-position",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "cancel",
+          "confirm",
+          "exportFile",
+          "getAssignment",
+          "getConfig",
+          "getState",
+          "importAdjustments",
+          "importFile",
+          "listData",
+          "listRows",
+          "run",
+          "saveAssignment",
+          "saveConfig",
+          "savePeriod"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ]
+      },
+      "to": {
+        "api": [
+          "cancel",
+          "confirm",
+          "deleteData",
+          "exportFile",
+          "exportOriginal",
+          "getAssignment",
+          "getConfig",
+          "getState",
+          "importAdjustments",
+          "importFile",
+          "listData",
+          "listOriginals",
+          "listRows",
+          "run",
+          "saveAssignment",
+          "saveConfig",
+          "saveImportOptions",
+          "savePeriod"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ]
+      },
+      "reason": "平盘订单销账处理的配置与数据管理新增四个接口：saveImportOptions（是否存储原始导入文件）、listOriginals 与 exportOriginal（查看、导出存下的原始文件）、deleteData（删除批次、待确认结果或输入表）。api 只增加这四项，其余字段不变。",
+      "designDoc": "changes/v3.2.36/feat/position-writeoff-feedback/techdoc.md"
+    },
+    {
+      "sourceCommit": "6689158c4891ffa85a2480a616242db9dc9f5929",
+      "sourcePolicyBlob": "043434e145696ce6f29a65efa442117a043381b6",
+      "boundaryId": "renderer-position",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "cancel",
+          "confirm",
+          "exportFile",
+          "getAssignment",
+          "getConfig",
+          "getState",
+          "importAdjustments",
+          "importFile",
+          "listData",
+          "listRows",
+          "run",
+          "saveAssignment",
+          "saveConfig",
+          "savePeriod"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ]
+      },
+      "to": {
+        "api": [
+          "cancel",
+          "confirm",
+          "deleteData",
+          "exportFile",
+          "exportOriginal",
+          "getAssignment",
+          "getConfig",
+          "getState",
+          "importAdjustments",
+          "importFile",
+          "listData",
+          "listOriginals",
+          "listRows",
+          "run",
+          "saveAssignment",
+          "saveConfig",
+          "saveImportOptions",
+          "savePeriod"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ]
+      },
+      "reason": "release/v3.2.36 集成补登：feat/position-writeoff-feedback 对本边界 allowedApiFields 的放宽（见 sourceCommit=v3.2.35 的记录，原因相同：api 增加 saveImportOptions、listOriginals、exportOriginal、deleteData 四项）只覆盖其祖先链；v3.2.35 发布记录的两个 main 提交与它们合入 release 的合并提交 6689158c 未改本边界、仍是旧值，以该合并提交补登同一变更，值不再放宽。",
+      "designDoc": "changes/v3.2.36/feat/position-writeoff-feedback/techdoc.md"
     }
   ]
 }

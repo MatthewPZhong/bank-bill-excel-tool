@@ -46,6 +46,22 @@ test('单元格存取：文本原样，数值保留十进制写法与格式，�
   assert.equal(dayOf(dateTime), dayOf('2026-12-01'));
 });
 
+test('Excel 存盘的 17 位小数：默认照文件里的写法按文本写出；打开 excelDecimals 后仍是数值、比较用最短写法。长编号与真有这么多位的小数两种都不动', () => {
+  const read = (lexical, options, sourceFormat = 'General') => encodeCell(cell('number', { rawLexicalValue: lexical, sourceFormat }), options);
+  const on = { excelDecimals: true };
+  assert.deepEqual(read('8.1999999999999993'), { v: '8.1999999999999993', f: '@', t: '8.1999999999999993' });
+  assert.deepEqual(read('8.1999999999999993', on), { v: 8.2, f: null, t: '8.2' });
+  assert.deepEqual(read('1234.5699999999999', on, '#,##0.00'), { v: 1234.57, f: '#,##0.00', t: '1234.57' });
+  // 最短写法本来就有 16 位的（0.1 + 0.7）：程序导出的写法与 Excel 存盘的写法是同一个值。
+  for (const lexical of ['0.7999999999999999', '0.79999999999999993']) assert.deepEqual(read(lexical, on), { v: 0.1 + 0.7, f: null, t: '0.7999999999999999' }, lexical);
+  assert.equal(read('0.7999999999999999').f, '@');
+  for (const lexical of ['2026122400000000001', '12345678901234567890', '8.2000000000000001', '12345678901234.567']) {
+    const stored = read(lexical, on);
+    assert.deepEqual([stored, stored.f, stored.t], [read(lexical), '@', lexical], lexical);
+  }
+  for (const lexical of ['8.2', '1234.50', '7']) assert.deepEqual(read(lexical, on), read(lexical), lexical);
+});
+
 test('数值单元格按规范十进制文本比较：同一个数的不同写法读成同一个值，与写出后再读回的一致', () => {
   // 单号、业务主键存成数值时，文件里可以写成 123、123.0、1.23E2：都得是同一个标识，否则去重、关联原单号、回导调整会认错行。
   for (const lexical of ['123', '123.0', '123.000', '1.23E2']) {
@@ -227,6 +243,22 @@ test('读回已保存的配置：从未保存用默认值；读不出来、缺�
     without((c) => { c.general.fuzzy.dateTolerance = '2'; })]) {
     assert.throws(() => parseStoredConfig(broken), /不完整/, broken);
   }
+});
+
+test('已存下的销账配置读回来一字不变：两种取法的特征值、特征值匹配、自定义规则、渠道专属配置', () => {
+  // 照抄 v3.2.34 存下的文本，不由 normalizeConfig 现生成：键的先后、补的默认值变了，用户存过的配置就会在读回时被判为不完整。
+  const stored = ['{"general":{"backfill":{"平盘交易单":{"writeoffType":"交易对冲","linkIdField":"业务主键"},"渠道账单":{"writeoffType":"其他","linkIdField":"订单号"}},',
+    '"precise":{"featureValueMatchEnabled":true,"featureValues":[',
+    '{"id":"fv-1","name":"参考号","sourceField":"备注","separator":"space","length":8,"letterPrefixCount":2,"digitsOnly":true,"sample":"FX123456","partialStart":null},',
+    '{"id":"fv-2","name":"尾号","sourceField":"关联原单号","separator":"partial","partialStart":5,"length":null,"letterPrefixCount":null,"digitsOnly":false,"sample":""}],',
+    '"featureValueMatchRule":{"targetField":"扩展信息","operator":"包含","featureValueId":"fv-1"},',
+    '"customRules":[{"conditions":[{"field":"备注","operator":"包含","otherField":"订单号"},{"field":"卖出金额","operator":"等于","otherField":"买入金额"}]}]},',
+    '"fuzzy":{"dateTolerance":2}},',
+    '"channels":{"FX-SCB":{"backfill":{"平盘交易单":{"writeoffType":"交易对冲","linkIdField":"业务主键"},"渠道账单":{"writeoffType":"资金关联销账","linkIdField":"业务主键"}},',
+    '"precise":{"featureValueMatchEnabled":false,"featureValues":[',
+    '{"id":"fv-3","name":"批次","sourceField":"扩展信息","separator":"","length":null,"letterPrefixCount":null,"digitsOnly":true,"sample":"","partialStart":null}],',
+    '"featureValueMatchRule":null,"customRules":[]},"fuzzy":{"dateTolerance":null}}}}'].join('');
+  assert.equal(JSON.stringify(parseStoredConfig(stored)), stored);
 });
 
 test('配置：缺省值与规范化', () => {

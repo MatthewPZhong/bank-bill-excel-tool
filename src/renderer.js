@@ -1825,7 +1825,9 @@ async function applyFullInfo(info) {
   }, { signal: shellAbort.signal });
   if (elements.settingsBtn) {
     elements.settingsBtn.addEventListener('click', () => {
-      openModal(() => createAppUpdateSettingsDialog());
+      const opened = openModal(() => createAppUpdateSettingsDialog());
+      // 平盘资金性质校验用到「账户管理」里的账户表：关掉设置后重读一次状态，免得还显示没有导入。
+      opened?.handle?.closed.then(() => positionReconciliationUI?.invalidate());
     }, { signal: shellAbort.signal });
   }
   // v2.1.4 T3：小助手功能收纳触发按钮
