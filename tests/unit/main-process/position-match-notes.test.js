@@ -36,6 +36,25 @@ test('字段规则指到很多张、很多行：金额相同的那张在第 9 �
     `${late}指到平盘单 N1：平盘单 N1 的卖出是 USD 100，与流水 USD 1 不同，差 99`, `${late}指到平盘单 N1：平盘单 N1 的币种金额相同，晚 10 天，超过这组规则的天数`]);
 });
 
+test('一行流水对着另一边不同的几张网关单，字段规则指到的平盘单与哪张都对不上：两头都写另一边差在哪里，不写成「没有自动配上」', () => {
+  const config = ruleConfig('CustomerRef', '等于', '业务订单号');
+  const deal = (biz, no, buy) => order({ biz, no, buy });
+  const two = [gateway('E1', SELL, BUY, 'outbound'), gateway('E2', SELL, ['HKD', 790], 'outbound')];
+  const paid = (more = {}) => flow({ biz: 'F1', sell: SELL, link: two, CustomerRef: 'N1', ...more });
+  const [toOrder, toFlow] = ['rule-failed 字段规则第 1 组有流水 F1 指到它：', 'rule-failed 字段规则第 1 组指到平盘单 N1：'];
+  const either = '它对着的买入是 HKD 780 或 HKD 790';
+  for (const more of [{}, { bill: '12-30' }]) {
+    assert.deepEqual(pick(notesOf({ config, orders: [deal('P1', 'N1', ['HKD', 785])], flows: [paid(more)] }), 'P1 sell', 'F1', 'pairs'),
+      [`${toOrder}流水 F1 的卖出相同，但${either}`, `${toFlow}平盘单 N1 的卖出相同，但买入是 HKD 785，这笔流水对着的是 HKD 780 或 HKD 790`, []], JSON.stringify(more));
+  }
+  // 指到的几张里有一张对得上：那张只差日期，写它的日期；对不上的那张照样写另一边差多少。
+  const some = notesOf({ config, orders: [deal('P1', 'N1', ['HKD', 785]), deal('P2', 'N1', ['HKD', 790])], flows: [paid({ bill: '12-30' })] });
+  assert.deepEqual(pick(some, 'P1 sell', 'P2 sell'), [`${toOrder}流水 F1 的卖出相同，但${either}`, `${toOrder}流水 F1 的币种金额相同，晚 20 天，超过这组规则的天数`]);
+  // 只对着一张的，写那一张；一张都对不上、也没有规则的，写法一样。
+  assert.deepEqual(pick(notesOf({ config, orders: [deal('P1', 'N1', ['HKD', 785])], flows: [paid({ link: two[0] })] }), 'P1 sell'), [`${toOrder}流水 F1 的卖出相同，但它对着的买入是 HKD 780`]);
+  assert.deepEqual(pick(notesOf({ orders: [deal('P1', 'N1', ['HKD', 785])], flows: [paid()] }), 'P1 sell'), [`amount 流水 F1 的卖出相同，但${either}`]);
+});
+
 test('一笔几行的字段规则：共同指到一张、没有共同的、只有几行指到，两头都写明', () => {
   const orders = [P1, order({ biz: 'P2', no: 'N2' })];
   const flows = (one, two) => [flow({ biz: 'F1', sell: ['USD', 40], link: link('T1'), bill: '12-20', CustomerRef: one }), flow({ biz: 'F2', sell: ['USD', 60], link: link('T1'), bill: '12-20', CustomerRef: two })];

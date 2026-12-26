@@ -5,6 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const { ADJUST_HEADERS, PENDING_SHEETS } = require('../../../src/backend/position-recon/data-matching/definitions');
 const { RUN_MARK_PREFIX } = require('../../../src/backend/position-recon/definitions');
 const { defaultConfig } = require('../../../src/backend/position-recon/data-matching/config');
@@ -262,6 +263,46 @@ test('回导调整：不合格的一条都不采用；重新回导替换上一�
   assert.match(ok(await adjust(context, [P('P1')], { mark: `${RUN_MARK_PREFIX}别的运行`, name: '别的.xlsx' })).message, /这份文件是另一次运行导出的，不是当前这份结果的，请核对是否选错了文件/);
   assert.match(ok(await adjust(context, [P('P1')], { mark: null, name: '没有标识.xlsx' })).message, /文件里没有运行标识，看不出是不是当前这份结果导出的/);
   assert.equal(fs.existsSync(file('没有标识.xlsx')), true);
+});
+
+test('结果自己核对不通过：不生成，点名是哪张单；日志记一条错误，写明哪一项、依据哪两个批次，不带单号与金额', async (t) => {
+  const context = await ready(t);
+  const { match, ok, root, catalogs, logs, list } = context;
+  ok(await match.run());
+  // 结果文件里少了一条不平的原因，相当于前面哪一步算错。回导时从头核对，核对得出来。
+  const run = catalogs.match.getRun();
+  const db = new DatabaseSync(path.join(root('match'), run.fileRelPath));
+  db.exec("DELETE FROM order_gaps WHERE oseq = (SELECT seq FROM orders WHERE biz_id = 'P3') AND side = 'buy'");
+  db.close();
+  logs.length = 0;
+  const failed = await adjust(context, [P('P1'), F('F1'), F('F2')]);
+  assert.equal(failed.status, 'error');
+  assert.match(failed.message, /^运行结果核对不通过：平盘单 P3 的一边既不算命中也不算不平。没有生成结果，请把这条提示和当天的日志发给开发人员$/);
+  assert.deepEqual(logs.filter(({ level }) => level === 'error').map(({ message, details }) => [message, details]), [['平盘对账数据匹配：回导调整的结果核对不通过，没有生成',
+    ['check=平盘单的命中与不平', 'period=2026-12', 'channels=1', 'order=2026-12v1', 'flow=2026-12v1']]]);
+  assert.deepEqual([catalogs.match.getRun().fileRelPath, list('match', 'staging'), match.getState().run.adjustments], [run.fileRelPath, [], null], '原来的结果不变');
+  // 别的错误照旧只给提示。
+  logs.length = 0;
+  assert.equal((await match.importAdjustments({ filePath: context.file('没有这个文件.xlsx') })).status, 'error');
+  assert.deepEqual(logs, []);
+});
+
+test('分工表、待确认表的原始文件存不下来：提示到哪个功能里取消勾选（本功能的配置里没有那一页）', async (t) => {
+  const context = await ready(t);
+  const { match, ok, root, loadAssignment } = context;
+  ok(await match.run());
+  const blocked = async (feature, work) => {
+    const dir = path.join(root(feature), 'originals');
+    fs.renameSync(dir, `${dir}-moved`);
+    fs.writeFileSync(dir, '');
+    try { return await work(); } finally { fs.rmSync(dir); fs.renameSync(`${dir}-moved`, dir); }
+  };
+  const tip = /原始文件没能存下来（.+），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「平盘订单销账处理」的「配置 → 导入文件」取消勾选「存储原始导入文件」（各功能共用）$/;
+  const adjusted = await blocked('match', () => adjust(context, [P('P1')]));
+  assert.equal(adjusted.status, 'error');
+  assert.match(adjusted.message, tip);
+  const imported = await blocked('writeoff', () => loadAssignment(match, [['FX-A', 'Alex', BOTH], ['FX-B', 'Alex', BOTH]]).catch((error) => error));
+  assert.match(imported.message, /「平盘订单销账处理」的「配置 → 导入文件」取消勾选/);
 });
 
 test('数据管理翻页：每一栏的行数与导出一致，分几页读到的合起来就是全部；重复的平盘单也不多算', async (t) => {

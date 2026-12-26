@@ -181,6 +181,24 @@ test('调拨单两边都有流水：先找两边都等于流水的平盘单，�
   assert.deepEqual(match([asGateway], [transfer(11, 100, 101, { paid: '701' })]), ['1 买 11 模糊 1'], '付款多了 1，只有买入对上');
 });
 
+test('调拨单两边都带手续费、没有两边都相等的平盘单：付款相等的、收款相等的一起比，不先认定是哪一边', () => {
+  // 付款 701、收款 101，网关单 700 / 100。
+  const both = transfer(11, 100, 100, { paid: '701', got: '101' });
+  const [byPaid, byGot, whole] = [order(1, 100, { sell: '701' }), order(2, 100, { buy: '101' }), order(3, 100, { sell: '701', buy: '101' })];
+  assert.deepEqual([match([byPaid], [both]), match([byGot], [both])], [['1 卖 11 精准 0'], ['2 买 11 精准 0']]);
+  assert.deepEqual(match([byPaid, byGot], [both]), ['1 卖 11 精准 0'], '一样好的，取靠前的');
+  // 原主对账ID 指着收款相等的那张：付款那边对得上一张，不会把它排除在外。
+  for (const unit of Object.values(both.units)) for (const { rows: [row] } of unit.alts) row.mainId = 'M';
+  assert.deepEqual(match([byPaid, { ...byGot, mainId: 'M' }], [both]), ['2 买 11 精准 0']);
+  // 付款相等的那张差了 40 天，收款相等的照常按日期配。
+  const plain = transfer(11, 100, 100, { paid: '701', got: '101' });
+  assert.deepEqual(match([order(1, 60, { sell: '701' }), byGot], [plain]), ['2 买 11 精准 0']);
+  assert.deepEqual(match([order(1, 98, { sell: '701' }), byGot], [plain]), ['2 买 11 精准 0'], '精准的在前');
+  // 有两边都相等的，只看它：它自己配不了，也不退成只对一边。
+  assert.deepEqual(match([byPaid, byGot, whole], [plain]), ['3 买 11 精准 0', '3 卖 11 精准 0']);
+  assert.deepEqual(match([byPaid, byGot, { ...whole, need: { sell: false, buy: false } }], [plain]), []);
+});
+
 // —— 多对1 ——
 
 const [ONE, TWO] = [['700', '100'], ['1400', '200']]; // 两张单，合计 2100 / 300
@@ -650,6 +668,37 @@ test('只认一行时，以前批次配过的在前：又来的一行离得更�
   assert.deepEqual(choose(3, {}, {}, {}, { vetoes: [{ order: 1, row: 1 }] }), ['2 0 date']);
 });
 
+test('只认一行时，以前配过的那一行与又来的一行各有合适的平盘单：只看以前那一行配得上的几张，别的单不能靠又来的一行把整笔抢走', () => {
+  // 行 1 以前配过、第 128 天，行 2 又来、第 100 天。
+  const again = (more = {}) => transferOut(11, [[[1, 128, { paid: true }]], [[2, 100]]], more);
+  const choose = (orders, tickets, more) => run(orders, tickets, more).pairs.map(({ order: id, side, ticket, rows, gap }) => `${id} ${side === 'sell' ? '卖' : '买'} ${ticket}:${rows.join('+')} ${gap}`);
+  const [near, far] = [order(1, 100), order(2, 128)];
+  assert.deepEqual(choose([near, far], [again()]), ['2 卖 11:1 0'], '第 100 天的那张单由又来的一行配得上，也不算数');
+  assert.deepEqual(choose([near, order(2, 120)], [again()]), ['2 卖 11:1 8'], '以前那一行要放宽到第二轮才配得上：前一轮先不让又来的一行配');
+  assert.deepEqual(choose([near], [again()]), ['1 卖 11:2 0'], '以前那一行哪张都配不上，才轮到又来的一行');
+  // 以前那一行配得上的单被别的票配走了：再求一次，轮到又来的一行。
+  assert.deepEqual(choose([near, far], [again(), transferOut(12, 128)]), ['2 卖 11:1 0'], '同样好的，靠前的票先配');
+  assert.deepEqual(choose([near, far], [again({ id: 13 }), transferOut(12, 128)]), ['1 卖 13:2 0', '2 卖 12:12 0']);
+  // 没有网关单的、出账单的也一样；没有以前配过的，照常挑最好的。
+  for (const make of [pay, looseOut]) assert.deepEqual(choose([near, far], [make(11, [[[1, 128, { paid: true }]], [[2, 100]]])]), ['2 卖 11:1 0']);
+  assert.deepEqual(choose([near, far], [transferOut(11, [[[1, 128]], [[2, 100]]])]), ['1 卖 11:2 0']);
+});
+
+test('多对1 里有一张单自己的收款来了两行、一行以前配过：几张单按那一行配得齐的，只这样配；配不齐才看又来的一行', () => {
+  // 付款在第 100 天。收款一行以前配过、第 108 天，一行又来、第 100 天：第 90 天的平盘单只有又来的那行够得着，第 110 天的两行都够得着。
+  const got = (id, day = 108) => [[[id, day, { paid: true }]], [[id + 1, 100]]];
+  const pick = (orders, members) => run(orders, [], { blocks: [block(100, members)] }).pairs.filter(({ side }) => side === 'buy').map(({ order: id, ticket, rows, gap }) => `${id} ${ticket}:${rows.join('+')} ${gap}`);
+  const [early, late, other] = [order(1, 90), order(3, 110), order(2, 100, double)];
+  const single = [[...ONE, got(21)], TWO];
+  assert.deepEqual(pick([early, late, other], single), ['3 11:21 -2'], '第 90 天的那张由又来的一行在前一轮就配得上，也不算数');
+  assert.deepEqual(pick([early, other], single), ['1 11:22 10'], '以前那一行晚 18 天，配不齐，才认又来的一行');
+  assert.deepEqual(pick([order(1, 100), other], single), ['1 11:21 8'], '晚 8 天要到第二轮：前一轮不先让又来的一行配');
+  // 两张单各有这样的收款、却只有一张平盘单是以前那两行够得着的：按它们配不齐，两行都看。
+  const two = [[...ONE, got(21)], [...ONE, got(31, 111)]];
+  assert.deepEqual(pick([early, late], two), ['1 11:22 10', '3 12:31 1']);
+  assert.deepEqual(pick([late, order(4, 112)], two), ['3 11:21 -2', '4 12:31 -1']);
+});
+
 test('留着的一边逐张看：规则指到的是哪张就留哪张，与单号先后无关', () => {
   // 12 的收款由规则指到 refs 是 a 的那张，付款、收款都晚 20 天；13、14 是没有网关单的付款。
   const rule = { refs: ['a'], single: true, lateDays: 14, earlyDays: 14 };
@@ -673,7 +722,7 @@ test('一笔内各行的先后不影响结果', () => {
 
 test('随机数据：每一次求解都与对照实现推演的相同，打乱先后结果不变，各种情形都走到', () => {
   const coverage = createCoverage();
-  for (let seed = 1; seed <= 900; seed += 1) {
+  for (let seed = 1; seed <= 1500; seed += 1) {
     const input = randomMatchInput(seed);
     const before = JSON.stringify(input);
     const result = matchGroup({ ...input, withTrace: true });

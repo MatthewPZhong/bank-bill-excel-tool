@@ -167,6 +167,8 @@ const amountsOf = (flow) => [flow.amount, amountWithFee(flow)].filter(Boolean);
 const maybeSame = (left, right) => !left || !right || left === right;
 // 金额是按哪一种对上的。fee：加手续费之后的，不能用为 null。
 const feeNote = (plain, fee, wanted) => (fee === plain ? '' : fee === wanted ? '（已加手续费）' : `（按原金额，${fee === null ? '手续费认不出，或加上后为负' : '未加手续费'}）`);
+// 流水的说法：已合并的写明几行合计，不然与每一行自己的金额对不上。
+const flowName = (flow) => (flow.rows ? `流水 ${flow.rows.length} 行（已合并）合计` : '流水');
 const listOrders = (orders) => (orders.length > 3 ? `${orders.slice(0, 3).map((item) => item.orderNo).join('、')} 等 ${orders.length} 张` : orders.map((item) => item.orderNo).join('、'));
 const listFlows = (flows, text) => `${flows.slice(0, 3).map(text).join('、')}${flows.length > 3 ? ` 等 ${flows.length} 行` : ''}`;
 const pushTo = (map, key, value) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
@@ -309,7 +311,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
       const [flow] = found;
       if (contested.has(flow)) { item.ambiguous = found; continue; }
       item.main = flow;
-      claim(flow, { how: 'main', items: [item], text: `主对账Id ${flow.reconId}，方向、币种相同，金额 ${item.leg.amount} 与流水相等${feeNote(flow.amount, amountWithFee(flow) || null, item.leg.amount)}` });
+      claim(flow, { how: 'main', items: [item], text: `主对账Id ${flow.reconId}，方向、币种相同，金额 ${item.leg.amount} 与${flowName(flow)}相等${feeNote(flow.amount, amountWithFee(flow) || null, item.leg.amount)}` });
     }
   };
   for (const withBuyers of [false, true]) matchReferences(withBuyers);
@@ -463,7 +465,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
       return `单号 ${flow.reconId} 是调拨单 ${partly.state.order.orderNo} 的主对账Id。这张单的${partly.leg.direction === DIRECTION.DEBIT ? '付款' : '收款'}是 1对多，已经用 Reference 对上一部分，还差 ${
         money(amountLeft(partly), partly.leg.currencyText)}，这一行没有自动算上${awayText(partly)}`;
     }
-    const flowText = `流水是${SIDE[flow.direction] || '方向不明'} ${money(flow.amount ?? '?', flow.currencyText)}`;
+    const flowText = `${flowName(flow)}是${SIDE[flow.direction] || '方向不明'} ${money(flow.amount ?? '?', flow.currencyText)}`;
     // 举最像的那一张，先看还没找到流水的。
     const isLike = [(item) => alike(flow, item), (item) => at(flow, item) && flow.currency === item.leg.currency, isSided, (item) => at(flow, item)];
     const due = items.filter((item) => item.open.has(flow.reconId));

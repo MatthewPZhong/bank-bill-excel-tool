@@ -43,7 +43,7 @@ function blockingReason({ name, isOrder, side, gap, inRange, out = null, isRule 
   if (state.holder) return { reason: REASON.TAKEN, note: `${same}但平盘单的${SIDE_LABELS[otherSide(side)]}由${state.holder}配着，调拨单的两边只能配同一张平盘单` };
   if (!inRange) {
     const days = out ? out.gap : gap;
-    return { reason: REASON.DATE, days, note: `${same}${out ? `同一笔里的流水 ${out.bizId} ` : ''}${gapText(days)}${days === null ? '' : isRule ? '，超过这组规则的天数' : '，超出日期范围'}` };
+    return { reason: REASON.DATE, days, note: `${same}${out ? `同一笔里的流水 ${out.bizId} ` : ''}${days === null && isRule ? '按规则算天数的日期认不出' : gapText(days)}${days === null ? '' : isRule ? '，超过这组规则的天数' : '，超出日期范围'}` };
   }
   if (state.pointed) return { reason: REASON.TAKEN, note: `${same}但有字段规则指到${isOrder ? '它' : '平盘单'}的别的流水，留给那一行` };
   if (state.rivals) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还没有配上的${state.rivals}` };

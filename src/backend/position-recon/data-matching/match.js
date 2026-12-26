@@ -7,6 +7,7 @@
 //   shadows = [{ side, sell, buy }] 第②步待确认的流水，只用来判断只比一边的能不能配；vetoes = [{ order, row }] 人工取消过的
 // matchGroup(…) → { pairs, ambiguous, trace }，pairs 是平盘单的一边一项（identity：经哪张网关单配上的）；trace 只在 withTrace 时记，给对照实现逐次核对。originOnly：只做第一步（prior-origin.js 试配用）。
 // 次序：原主对账ID 相同（origin）→ 字段规则（rule）→ 日期（date）；后两步先配四个值都相同的（four）再配只比一边的（one），各分几轮由近及远。
+// 几行里只认一行、其中有以前配过的（ranked）：那一行在这一步里还有得配的，这张票只看它配得上的平盘单，又来的一行顶不掉它；都没有了才看其余的行。
 const { SIDES, otherSide, SOURCE } = require('./definitions');
 const { createGaps, combineGaps, better, roundsOf, usedDates } = require('./dates');
 const { MAX_DAYS, solve } = require('./solver');
@@ -76,14 +77,14 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
   function unitState(unit, isVaried = false) {
     const pieces = unit.alts.map(({ rows }) => ({ rows, bizIds: rows.map((row) => row.bizId).sort(compareText), amt: isVaried ? sumAmounts(rows.map((row) => row.fee)) : '', paid: rows.filter((row) => row.paid).length,
       origin: mainIdOf(rows), isSingle: rows.every((row) => row.rule && row.rule.single) })).sort(compareBizIds);
-    return { side: unit.side, pieces, isVaried, isPointed: pieces.some(({ rows }) => rows.some((row) => row.rule)), hasOrigin: pieces.some(({ origin }) => origin !== ''),
+    return { side: unit.side, pieces, isVaried, isRanked: pieces.some(({ paid }) => paid !== pieces[0].paid), isPointed: pieces.some(({ rows }) => rows.some((row) => row.rule)), hasOrigin: pieces.some(({ origin }) => origin !== ''),
       isVetoed: pieces.some(({ rows }) => rows.some((row) => vetoedRows.has(row.id))) };
   }
   // 一张票。units 里共用的那一笔也放进来；all 另含按合计找的票里没到齐那一边已有的几笔，只看指着谁；keys 是开始时定下的四个值（或一边），at 是它的文本，手续费不同的几行各有一项；stage 是在哪一段配。
   function ticketState(ticket, units, block = null) {
     const list = [...SIDES.map((side) => units[side]).filter(Boolean), ...(ticket.rest || []).map((unit) => unitState(unit))];
     const state = { id: ticket.id, ticket, units, all: list, block, identity: ticket.identity, orders: ticket.orders, owner: ownerOf(ticket, false), keys: [], stage: 'four', pass: '', bound: ticket.bound ?? null, isDone: false,
-      isPointed: list.some((unit) => unit.isPointed), isVetoed: list.some((unit) => unit.isVetoed) };
+      isPointed: list.some((unit) => unit.isPointed), isVetoed: list.some((unit) => unit.isVetoed), ranked: SIDES.filter((side) => units[side] && units[side].isRanked) };
     if (state.bound !== null) {
       const target = orderOf.get(state.bound);
       const counts = SIDES.filter((side) => units[side]);
@@ -92,9 +93,10 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }
     if (!ticket.keys.length) return Object.assign(state, { pass: list[0].side });
     if (ticket.keys.every(({ sell, buy }) => sell && buy)) {
-      // 依次试的几段里，第一段有平盘单的；这一段里有平盘单的几项都用。
+      // 有平盘单的几项都用；两边都按流水的有平盘单时只用它们，没有才看只有一边相等的，两边一起比。
       const keys = ticket.keys.map((key) => ({ ...key, at: fourOf(key) })).filter(({ at }) => ordersByFour.has(at));
-      return Object.assign(state, { keys: keys.filter(({ counts }) => counts.join() === keys[0].counts.join()), pass: ticket.transfer ? TRANSFER : ticket.keys[0].counts[0] });
+      const both = keys.filter(({ counts }) => counts.length > 1);
+      return Object.assign(state, { keys: both.length ? both : keys, pass: ticket.transfer ? TRANSFER : ticket.keys[0].counts[0] });
     }
     const [pass] = ticket.keys[0].counts;
     return Object.assign(state, { keys: ticket.keys.map((key) => ({ ...key, at: valueOf(key[pass]) })), stage: 'one', pass });
@@ -161,15 +163,16 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }
     return combineGaps(piece.rows.map((row) => gaps.rowGap(side, row, days) ?? (step === ORIGIN ? gaps.freeGap(side, row, days) : null)));
   }
-  // 这一边用哪一行、相差几天；没有在范围内的为 null。以前配过的在前：又来的一行顶不掉它。
+  // 这一边用哪一行、相差几天；没有在范围内的为 null。以前配过的在前：又来的一行顶不掉它，只看规则指到一个订单号的（isSingle）那一遍也一样。
   function bestOf(step, unit, order, key, isSingle = false) {
     let best = null;
+    const isFirst = (piece, found) => (best.piece.paid - piece.paid || (isSingle ? best.piece.isSingle - piece.isSingle : 0) || better(found, best, direction) || compareBizIds(piece, best.piece)) < 0;
     for (const piece of usable(step, unit, order, key)) {
-      if (isVetoed(order, piece) || (isSingle && !piece.isSingle)) continue;
+      if (isVetoed(order, piece)) continue;
       const found = pieceGap(step, unit, piece, order);
-      if (found && (!best || (best.piece.paid - piece.paid || better(found, best, direction) || compareBizIds(piece, best.piece)) < 0)) best = { exact: found.exact, gap: found.gap, piece };
+      if (found && (!best || isFirst(piece, found))) best = { exact: found.exact, gap: found.gap, piece };
     }
-    return best;
+    return best && isSingle && !best.piece.isSingle ? null : best;
   }
   const costOf = (order, side, { exact, gap, piece }) => ({ exact: exact ? 1 : 0, count: 1, days: gap === null ? MAX_DAYS : Math.min(Math.abs(gap), MAX_DAYS),
     raw: piece.rows.some((row) => row.raw !== order.order[side].raw) ? 1 : 0 });
@@ -271,6 +274,12 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const sides = pass === TRANSFER ? [...inRange, ...later] : inRange;
     return { ...addCosts(sides.map((item) => costOf(order, item.side, item))), key, sides };
   }
+  // 只认一行、里面有以前配过的（ranked），先只看哪几张平盘单：不管这一轮的范围，它配得上的里面，各边取定的那一行是以前配过的最多的几张。widest 给出按最宽的一轮配得上时的样子，配不上为 null。
+  function leading(ticket, list, widest) {
+    const found = list.flatMap((item) => { const edge = widest(item); return edge ? [{ item, paid: edge.sides.reduce((sum, { side, piece }) => sum + (ticket.ranked.includes(side) ? piece.paid : 0), 0) }] : []; });
+    const most = found.reduce((high, { paid }) => Math.max(high, paid), 0);
+    return found.filter(({ paid }) => paid === most).map(({ item }) => item);
+  }
   // 要看哪几类平盘单：字段规则、原主对账ID 按值找，日期的全看。
   function candidateFinder(step, orderClasses) {
     if (step === DATE) { const all = orderClasses.map((_item, index) => index); return () => all; }
@@ -299,8 +308,10 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const ticketClasses = classify(list, (ticket) => ticketSign(step, ticket));
     const candidatesOf = candidateFinder(step, orderClasses);
     const edges = [];
+    const widest = { ...entry, round: rounds.length - 1, single: false, exactOnly: false };
     ticketClasses.forEach(({ first }, r) => {
-      for (const l of candidatesOf(first)) {
+      const found = candidatesOf(first);
+      for (const l of first.ranked.length ? leading(first, found, (item) => edgeOf(widest, first, orderClasses[item].first)) : found) {
         const edge = edgeOf(entry, first, orderClasses[l].first);
         if (edge) edges.push({ l, r, node: orderClasses.length + r, ...edge });
       }
@@ -336,36 +347,42 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     return solve({ ...sizes, edges: edges.map(({ l, r }) => ({ l, r, exact: 0, count: 1, days: 0, raw: 0 })) }).reduce((sum, [, count]) => sum + count, 0) < wanted;
   }
 
-  // 一遍：各个桶（四个值相同的，或这一边相同的）分别求解。
+  // 一遍：各个桶（四个值相同的，或这一边相同的）分别求解。ranked 的票先看的那几张平盘单可能都被别的票配走了，所以有新配上的、又有这样的票的桶照样再求，直到没有新配上的。
   function runPass(entry, parts, limits = null) {
     const { step, pass } = entry;
-    const made = [];
-    for (const part of parts) {
-      const open = part[pass].filter((ticket) => !ticket.isDone);
-      part[pass] = open;
-      const list = entry.single ? open.filter((ticket) => ticket.units[pass].pieces.some((piece) => piece.isSingle)) : open;
-      if (!list.length) continue;
-      const sides = pass === TRANSFER ? SIDES : [pass];
-      const candidates = part.orders.filter((order) => sides.some((side) => order.order.need[side] && !order.used[side] && !(step === DATE && order.order.pointed[side])));
-      if (!candidates.length) continue;
-      for (const [order, ticket] of solvePart(entry, list, candidates, limits)) made.push([order, ticket]);
+    for (let list = parts; list.length;) {
+      const made = [];
+      const again = [];
+      for (const part of list) {
+        const open = part[pass].filter((ticket) => !ticket.isDone);
+        part[pass] = open;
+        const wanted = entry.single ? open.filter((ticket) => ticket.units[pass].pieces.some((piece) => piece.isSingle)) : open;
+        if (!wanted.length) continue;
+        const sides = pass === TRANSFER ? SIDES : [pass];
+        const candidates = part.orders.filter((order) => sides.some((side) => order.order.need[side] && !order.used[side] && !(step === DATE && order.order.pointed[side])));
+        if (!candidates.length) continue;
+        const found = solvePart(entry, wanted, candidates, limits);
+        for (const pair of found) made.push(pair);
+        if (found.length && wanted.some(({ ranked }) => ranked.length)) again.push(part);
+      }
+      for (const [order, ticket] of made) { const { key, sides } = edgeOf(entry, ticket, order); take(step, ticket, key, order, sides); }
+      note(entry, made.map(([order, ticket]) => [order.id, ticket.id]));
+      list = again;
     }
-    for (const [order, ticket] of made) { const { key, sides } = edgeOf(entry, ticket, order); take(step, ticket, key, order, sides); }
-    note(entry, made.map(([order, ticket]) => [order.id, ticket.id]));
-    return made.length;
   }
 
   // —— 共用流水的几张单：整组配上，或者整组不配 ——
-  // 几张票各找一张平盘单（同一张只用一次），全都找到才算：精准的边最多、相差天数合计最小；找不齐的为 null。origin 不为 null 时只看原主对账ID 是它的平盘单。
-  function assignAll(step, round, list, bounds, origin) {
+  // 几张票各找一张平盘单（同一张只用一次），全都找到才算：精准的边最多、相差天数合计最小；找不齐的为 null。origin 不为 null 时只看原主对账ID 是它的平盘单。isLed：ranked 的票只看先看的那几张。
+  function assignAll(step, round, list, bounds, origin, isLed) {
     const found = list.map((ticket) => {
       const [key] = ticket.keys;
       const candidates = ticket.bound !== null ? [orderOf.get(ticket.bound)] : (ordersByFour.get(key.at) || []).filter((order) => ticket !== ticket.block.total || bounds.every((bound) => bound === order.id));
-      const edges = candidates.flatMap((order) => {
-        if ((origin !== null && order.order.mainId !== origin) || !canTake(step, ticket, key, order)) return [];
+      const edgeAt = (at) => (order) => {
+        if ((origin !== null && order.order.mainId !== origin) || !canTake(step, ticket, key, order)) return null;
         const sides = key.counts.map((side) => ({ side, ...bestOf(step, ticket.units[side], order, key) }));
-        return sides.some((item) => !item.piece || !(step === ORIGIN || rounds[round](item))) ? [] : [{ order, sides, ...addCosts(sides.map((item) => costOf(order, item.side, item))) }];
-      });
+        return sides.some((item) => !item.piece || !(step === ORIGIN || rounds[at](item))) ? null : { order, sides, ...addCosts(sides.map((item) => costOf(order, item.side, item))) };
+      };
+      const edges = (isLed && ticket.ranked.length ? leading(ticket, candidates, edgeAt(rounds.length - 1)) : candidates).map(edgeAt(round)).filter(Boolean);
       // 一共几张票，每张票就只用看最好的几张平盘单：再往后的，前面总有一张没有别的票在用。
       return edges.sort((left, right) => right.exact - left.exact || left.days - right.days || left.raw - right.raw || byId(left.order, right.order)).slice(0, list.length);
     });
@@ -376,11 +393,16 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const chosen = solve({ left: targets.map(() => 1), right: list.map(() => 1), edges, countFirst: true });
     return chosen.length === list.length ? chosen.map(([index]) => ({ ticket: list[edges[index].r], order: edges[index].order, sides: edges[index].sides })) : null;
   }
+  // 里面有 ranked 的票：各张都只看先看的那几张、按最宽的一轮凑得齐的，就只这样配（这一轮还凑不齐的等下一轮）；凑不齐的才都看。
+  function assign(step, round, list, bounds, origin) {
+    const isLed = list.some(({ ranked }) => ranked.length) && assignAll(step, rounds.length - 1, list, bounds, origin, true) !== null;
+    return assignAll(step, round, list, bounds, origin, isLed);
+  }
   // 能拆开配的只拆开配；按原主对账ID 的，拆开配不齐再按合计找一张，而且整组只认同一个原值，逐个试。按规则的，每张单都要有流水被指到，拆开配、按合计找都一样。
   function planOf(step, round, { canSplit, tickets: members, total, bounds, origins }) {
     if (step === RULE && !members.every(({ isPointed }) => isPointed)) return null;
     for (const origin of step === ORIGIN ? origins : [null]) {
-      const plan = (canSplit ? assignAll(step, round, members, bounds, origin) : null) || (total && total.keys.length && (!canSplit || step === ORIGIN) ? assignAll(step, round, [total], bounds, origin) : null);
+      const plan = (canSplit ? assign(step, round, members, bounds, origin) : null) || (total && total.keys.length && (!canSplit || step === ORIGIN) ? assign(step, round, [total], bounds, origin) : null);
       if (plan) return plan;
     }
     return null;

@@ -187,7 +187,7 @@ test('原始文件存不下来：整次导入不生效，原数据与运行结�
   fs.renameSync(`${dir}-moved`, dir);
   for (const result of [failed, adjusted]) {
     assert.equal(result.status, 'error');
-    assert.match(result.message, /原始文件没能存下来（.+），这次导入没有生效，原有数据不变/);
+    assert.match(result.message, /原始文件没能存下来（.+），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「平盘订单销账处理」的「配置 → 导入文件」取消勾选/);
   }
   unchanged();
 

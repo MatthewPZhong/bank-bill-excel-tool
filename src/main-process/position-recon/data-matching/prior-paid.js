@@ -13,7 +13,7 @@ const CHECK_EVERY = 2000;
 const PRIOR_STATE = Object.freeze({ CARRY: 'carry', CLOSED: 'closed', CHANGED: 'changed', ORIGIN: 'origin' });
 
 // renewed：重算过的标识（prior_pairs.identity）。wanted_links、wanted_bills：这次还没有着落的流水对着的网关单、它们的 ReconciliationId 等（只找与它们有关的，免得把以前的流水都抄出来）。
-// paid：以前配过、现在仍算数的流水。flow 这次的行（不在的为 NULL）；grp 那次的一组；team 人工归在一起的一组；linked 有没有网关单。
+// paid：以前配过、现在仍算数的流水。flow 这次的行（不在的为 NULL）；grp 那次的一组；team 人工归在一起的一组；linked 有没有网关单。已合并的按整笔合计看，同一个批次里配过的其余各行也都在里面。
 // paid_keys：它用掉的网关单；exact 1 是就经这张配上的，0 是分不出哪张、对着的都算。paid_orders：它经调拨单配给了哪几张平盘单；人工归在一起的在 team_orders，整组的都算。平盘单按那个批次里的行（old_seq）记：BizId 可能重复，repeated 是那次就重复的。
 // implied_bills：以前配过的一笔没有网关单，这次来的与它相同的一笔却有、而且只对着一张的，这一张也算以前那一笔用掉了，只拿来认又来一行的。这里只记可能有这种情形的网关单与 ReconciliationId 等，是不是相同要看当时哪几组放开了（createRepeats）。
 // hidden：以前配过、后来的批次里另有结论的流水，batch 是那个后来的批次。own_keys：自己以前配过的流水（这次放出来重配）自己用掉的。checked_keys、held_keys：看几张平盘单有没有算到同一张调拨单上时，要看哪几张、各由谁占着；cleared：因此写空的。
@@ -163,6 +163,13 @@ function readPaid(db, batch) {
   run('DELETE FROM scratch.paid WHERE biz_id IN (SELECT biz_id FROM scratch.hidden WHERE batch = ?)', batch);
   run(`INSERT INTO scratch.paid (biz_id, batch, ${PAID_COLUMNS}) SELECT q.biz_id, ?, ${paidValues('q.final_id')} FROM (${related('old')}) x CROSS JOIN old.flows q ON q.id = x.id
     WHERE q.${MATCHING} AND q.final_id <> '' AND q.side <> '' AND NOT EXISTS (${here}) AND NOT ${isDropped} ORDER BY q.biz_id`, batch, batch, batch);
+  // 已合并的要看整笔的合计：同一笔、最近一次也是在这个批次里配的其余各行，不论这次在不在场。
+  const bills = "(SELECT DISTINCT recon_id, bank_key, side, cur FROM scratch.paid WHERE batch = ? AND merged = 1 AND recon_id <> '') b";
+  const inBill = "q.recon_id = b.recon_id AND q.recon_id <> '' AND q.bank_key = b.bank_key AND q.side = b.side AND q.cur = b.cur AND q.merged = 1";
+  run(`INSERT OR IGNORE INTO scratch.paid (biz_id, batch, ${PAID_COLUMNS}) SELECT q.biz_id, ?, ${paidValues('q.final_id')} FROM ${bills} CROSS JOIN old.flows q ON ${inBill}
+    WHERE q.${MATCHING} AND q.final_id <> '' AND NOT EXISTS (${here}) AND NOT ${isDropped} ORDER BY q.biz_id`, batch, batch, batch, batch);
+  run(`INSERT OR IGNORE INTO scratch.paid (biz_id, flow, grp, batch, ${PAID_COLUMNS}) SELECT q.biz_id, q.id, g.grp, g.batch, ${paidValues('g.final_id')} FROM ${bills} CROSS JOIN flows q ON ${inBill}
+    CROSS JOIN scratch.prior_members m ON m.type = 'flow' AND m.ref = q.id CROSS JOIN scratch.prior_groups g ON g.grp = m.grp AND g.batch = ? AND g.state IN ${KEPT} ORDER BY q.biz_id`, batch, batch);
   run('DELETE FROM scratch.hidden WHERE biz_id IN (SELECT biz_id FROM scratch.paid WHERE batch = ? AND flow IS NULL)', batch);
 
   const inOld = `FROM scratch.paid p CROSS JOIN old.flows q ON q.biz_id = p.biz_id AND q.${MATCHING}`;
@@ -213,35 +220,41 @@ function createRepeats(db, batches) {
   const linksOf = db.prepare(`SELECT l.key, l.kind, l.order_no AS no, CASE f.side WHEN 'sell' THEN CASE WHEN l.sell_cur = f.cur THEN l.sell_amt END ELSE CASE WHEN l.buy_cur = f.cur THEN l.buy_amt END END AS amt
     FROM flows f CROSS JOIN links l ON l.link = f.link WHERE f.id = ? ORDER BY l.n`);
   const ownOf = db.prepare('SELECT key FROM scratch.own_keys WHERE flow = ?');
-  const usersOf = db.prepare(`SELECT p.grp, p.batch, p.biz_id AS bizId, p.cur, p.amt, p.fee, p.merged = 1 AND p.recon_id <> '' AS isPart, k.exact FROM scratch.paid_keys k CROSS JOIN scratch.paid p ON p.id = k.paid AND p.side = ? WHERE k.key = ? ORDER BY p.batch, p.biz_id`);
+  const usersOf = db.prepare(`SELECT p.grp, p.batch, p.biz_id AS bizId, p.recon_id, p.bank_key, p.side, p.cur, p.amt, p.fee, p.merged = 1 AND p.recon_id <> '' AS isPart, p.final_id AS finalId, k.exact FROM scratch.paid_keys k CROSS JOIN scratch.paid p ON p.id = k.paid AND p.side = ? WHERE k.key = ? ORDER BY p.batch, p.biz_id`);
   const impliedOf = db.prepare('SELECT recon_id, bank_key, side, cur FROM scratch.implied_bills WHERE key = ? AND side = ? ORDER BY 1, 2, 3, 4');
   const alikeOf = db.prepare(`SELECT a.grp, a.ch FROM scratch.alikes a CROSS JOIN flows f ON f.id = a.flow AND NOT ${isOwn('f')} WHERE a.flow = ? AND a.linked = 0`);
   const facedOf = db.prepare(`SELECT f.id, f.biz_id AS bizId, ${tried('f')} FROM scratch.alikes a INDEXED BY alikes_grp CROSS JOIN flows f ON f.id = a.flow AND f.link <> '' AND f.bad = '' AND ${isOpen('f')} WHERE a.grp = ? AND a.ch = ? AND a.linked = 1 ORDER BY f.biz_id, f.id`);
-  const partsOf = db.prepare(`SELECT amt, fee, ${tried('flows')} FROM flows WHERE recon_id = ? AND recon_id <> '' AND ch = ? AND side = ? AND cur = ? AND bank_key = ? AND merged = 1 AND ${MATCHING} AND ${isOpen('flows')}`);
+  const partsOf = db.prepare(`SELECT amt, fee, ${isOwn('flows')} AS isOwn, ${tried('flows')} FROM flows WHERE recon_id = ? AND recon_id <> '' AND ch = ? AND side = ? AND cur = ? AND bank_key = ? AND merged = 1 AND ${MATCHING} AND ${isOpen('flows')}`);
   const openOf = db.prepare(`SELECT id, biz_id AS bizId, merged, amt, link, bad, ${isOwn('flows')} AS isOwn, ${tried('flows')} FROM flows WHERE recon_id = ? AND recon_id <> '' AND bank_key = ? AND side = ? AND cur = ? AND ${MATCHING} AND ${isOpen('flows')} ORDER BY biz_id, id`);
   const paidOf = db.prepare('SELECT grp, batch, biz_id AS bizId, cur, amt, fee, merged, linked, final_id AS finalId FROM scratch.paid WHERE recon_id = ? AND bank_key = ? AND side = ? AND cur = ? ORDER BY batch, biz_id');
   const nameOf = ({ batch }) => `批次 ${batches[batch].batchNo}`;
   const totalOf = (rows, column = 'amt') => (!rows.length || rows.some(({ amt }) => amt === null) ? null : sumAmounts(rows.map((row) => row[column])));
-  // 以前的几行用掉一张网关单时各是多少，拿来认又来的一行；子账单要合起来看，单独的金额不算。
-  const paidAs = (rows) => rows.flatMap(({ cur, amt, fee }) => [amt, fee].filter(Boolean).map((value) => `${cur} ${value}`));
+  // 一笔的发生额、含手续费的金额；有一行手续费认不出的没有后一个。
+  const measure = (rows) => { const total = totalOf(rows); return total === null ? [] : [total, ...(rows.some(({ fee }) => fee === '') ? [] : [totalOf(rows, 'fee')])]; };
+  // 以前配过的已合并的几行（同一个 ReconciliationId 等）分成几笔：同一个批次里配上的是一笔；由人工分给几张单的，合起来是一笔，各自也算一笔。
+  const billKeys = ({ batch, finalId }) => [String(batch), JSON.stringify([batch, finalId])];
+  const splitBills = (rows) => {
+    const bills = new Map();
+    for (const row of rows) for (const key of billKeys(row)) { if (!bills.has(key)) bills.set(key, []); bills.get(key).push(row); }
+    return bills;
+  };
 
   return function assume(isReleased) {
     const isLeft = ({ tried: grp }) => grp === null || isReleased(grp);
     const cached = (cache, key, load) => { if (!cache.has(key)) { if (cache.size >= CHECK_EVERY) cache.clear(); cache.set(key, load()); } return cache.get(key); };
-    const [usages, amounts, alikes, implied, impliedKeys] = [new Map(), new Map(), new Map(), new Map(), new Map()];
+    const [usages, amounts, oldAmounts, alikes, implied, impliedKeys] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
+    const paidRows = (bill) => paidOf.all(...bill).filter(({ grp }) => !isReleased(grp));
 
     // ReconciliationId、银行渠道、方向、币种都相同的：以前仍算数的各笔（olds），这次还没有着落的各笔（news），单独一行的各是一笔，已合并的合起来一笔。两头有一头没有的为 null。
-    // olds 的 { batch, bizId, name, amt, isBill, linked, rows }：合并账单只算同一个批次里配上的几行；由人工分给几张单的，合起来是一笔，各自也算一笔。
+    // olds 的 { batch, bizId, name, amt, isBill, linked, rows }：合并账单的分法见 splitBills。
     function readBill(...bill) {
-      const paid = hasPaid ? paidOf.all(...bill).filter(({ grp }) => !isReleased(grp)) : [];
+      const paid = hasPaid ? paidRows(bill) : [];
       const rows = paid.length ? openOf.all(...bill).filter(isLeft) : [];
       if (!rows.length) return null;
-      const groups = new Map();
-      for (const row of paid) if (row.merged) for (const key of [String(row.batch), JSON.stringify([row.batch, row.finalId])]) { if (!groups.has(key)) groups.set(key, []); groups.get(key).push(row); }
       const oldOf = (list, isBill) => ({ batch: list[0].batch, bizId: list[0].bizId, name: isBill ? `${listNames(list.map(({ bizId }) => bizId))}（合并账单）` : list[0].bizId, amt: isBill ? totalOf(list) : list[0].amt, isBill, linked: list.some(({ linked }) => linked), rows: list });
       const newOf = (list, isBill) => ({ rows: list, isBill, amt: isBill ? totalOf(list) : list[0].amt, linked: list.some(({ link }) => link !== '') });
       const subs = rows.filter(({ merged }) => merged);
-      return { olds: [...paid.filter(({ merged }) => !merged).map((row) => oldOf([row], false)), ...[...groups.values()].map((list) => oldOf(list, true))],
+      return { olds: [...paid.filter(({ merged }) => !merged).map((row) => oldOf([row], false)), ...[...splitBills(paid.filter(({ merged }) => merged)).values()].map((list) => oldOf(list, true))],
         news: [...rows.filter(({ merged }) => !merged).map((row) => newOf([row], false)), ...(subs.length ? [newOf(subs, true)] : [])] };
     }
     // 金额 → 以前的各笔，按先后；没有网关单的另记一份。
@@ -261,7 +274,7 @@ function createRepeats(db, batches) {
       const factsOf = (amt) => cached(known, amt, () => {
         const olds = bareOf(amt, false).sort((left, right) => left.batch - right.batch || (left.bizId < right.bizId ? -1 : left.bizId > right.bizId ? 1 : 0));
         const rows = olds.flatMap((old) => old.rows);
-        return olds.length ? { batch: olds[0].batch, name: olds[0].name, amounts: new Set(paidAs(olds.filter(({ isBill }) => !isBill).flatMap((old) => old.rows))), groups: new Set(rows.map(({ grp }) => grp)),
+        return olds.length ? { batch: olds[0].batch, name: olds[0].name, amounts: new Set(olds.flatMap((old) => measure(old.rows)).map((value) => `${bill[3]} ${value}`)), groups: new Set(rows.map(({ grp }) => grp)),
           same: new Set(found.news.filter((item) => item.amt === amt).flatMap((item) => item.rows.map(({ id }) => id))) } : null;
       });
       for (const { rows, amt, linked } of found.news) {
@@ -279,24 +292,33 @@ function createRepeats(db, batches) {
     const impliedAt = (key, side) => (hasImplied ? cached(impliedKeys, `${side} ${key}`, () => impliedOf.all(key, side).flatMap((bill) => impliedIn(Object.values(bill))).filter((item) => item.key === key).sort((left, right) => left.batch - right.batch || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))) : []);
     const impliedFor = (key, row) => impliedAt(key, row.side).filter(({ same }) => !same.has(row.id));
 
-    // 一张网关单的一边由以前哪几行用掉了：最近的一行，与用掉它的各行的金额。onlyExact：只看就经这张配上的。没有的为 null。
+    // 用掉一张网关单的以前各行，各是多少（拿来认又来的一行）：单独一行的是它自己的，已合并的是它所在的几笔的合计，单独一行子账单的不算。
+    function paidAs(users) {
+      const values = new Set();
+      for (const row of users) {
+        const bill = [row.recon_id, row.bank_key, row.side, row.cur];
+        const own = row.isPart ? cached(oldAmounts, JSON.stringify(bill), () => new Map([...splitBills(paidRows(bill).filter(({ merged }) => merged))].map(([key, rows]) => [key, measure(rows)]))) : null;
+        for (const value of own ? billKeys(row).flatMap((key) => own.get(key)) : measure([row])) values.add(`${row.cur} ${value}`);
+      }
+      return values;
+    }
+    // 一张网关单的一边由以前哪几行用掉了：最近的一行，与用掉它的各笔的金额。onlyExact：只看就经这张配上的。没有的为 null。
     function usageOf(key, row, onlyExact) {
       const own = cached(usages, `${row.side} ${onlyExact} ${key}`, () => {
         const users = usersOf.all(row.side, key).filter(({ grp, exact }) => (exact || !onlyExact) && !isReleased(grp));
-        return users.length ? { batch: users[0].batch, name: users[0].bizId, via: '', amounts: new Set(paidAs(users.filter(({ isPart }) => !isPart))) } : null;
+        return users.length ? { batch: users[0].batch, name: users[0].bizId, via: '', amounts: paidAs(users) } : null;
       });
       const all = [...(own ? [own] : []), ...(onlyExact ? [] : impliedFor(key, row))];
       return all.length ? { batch: all[0].batch, name: all[0].name, via: all[0].via, isPaidAs: (value) => all.some((item) => item.amounts.has(value)) } : null;
     }
-    // 这一笔的发生额、含手续费的金额；已合并的子账单合起来算。
-    const measure = (rows) => { const total = totalOf(rows); return total === null ? [] : [total, ...(rows.some(({ fee }) => fee === '') ? [] : [totalOf(rows, 'fee')])]; };
-    function amountsOf(row) {
-      if (!row.merged || row.recon_id === '') return measure([row]);
+    // 这一笔的金额，与各行是不是全都以前配过；已合并的，还没有着落的各行合起来算。
+    function pieceOf(row) {
+      if (!row.merged || row.recon_id === '') return { values: measure([row]), isOwn: Boolean(row.isOwn) };
       const bill = [row.recon_id, row.ch, row.side, row.cur, row.bank_key];
-      return cached(amounts, JSON.stringify(bill), () => measure(partsOf.all(...bill).filter(isLeft)));
+      return cached(amounts, JSON.stringify(bill), () => { const rows = partsOf.all(...bill).filter(isLeft); return { values: measure(rows), isOwn: rows.every(({ isOwn }) => isOwn) }; });
     }
     // 一行流水对着的网关单里，有同一边被以前别的流水用掉的：都用掉了的，可能重复；还有没用掉的，但金额只与用掉的那张、或用掉它的那几行相同的也是。
-    // 其余的是另一笔（同一单号有内容不同的几张单，各有各的流水），去掉用掉的那几张（used），照常配剩下的。自己以前配过的只去掉别的流水用掉的，还有剩的就照常配：
+    // 其余的是另一笔（同一单号有内容不同的几张单，各有各的流水），去掉用掉的那几张（used），照常配剩下的。自己以前配过的（合并账单要各行都是）只去掉别的流水用掉的，还有剩的就照常配：
     // 自己以前也用着的，别的流水就经这张配上的才去掉，否则一张调拨单会配给两张平盘单；一张都不剩的不能退成只比一边，会把另一边的差额盖住。没有用掉的为 null。by 是由谁用掉的。
     function judgeRow(id) {
       if (!hasPaid) return null;
@@ -305,9 +327,9 @@ function createRepeats(db, batches) {
       const links = linksOf.all(id).map((link) => ({ ...link, usage: usageOf(link.key, row, own.has(link.key)) }));
       const [used, rest] = [links.filter(({ usage }) => usage), links.filter(({ usage }) => !usage)];
       if (!used.length) return null;
-      const values = rest.length ? amountsOf(row) : [];
+      const { values, isOwn } = rest.length ? pieceOf(row) : { values: [], isOwn: false };
       const isSame = ({ amt }) => values.includes(amt);
-      const isRepeat = !rest.length || (!row.isOwn && !rest.some(isSame) && used.some((link) => isSame(link) || values.some((value) => link.usage.isPaidAs(`${row.cur} ${value}`))));
+      const isRepeat = !rest.length || (!isOwn && !rest.some(isSame) && used.some((link) => isSame(link) || values.some((value) => link.usage.isPaidAs(`${row.cur} ${value}`))));
       const [{ batch, name, via }] = used.map(({ usage }) => usage).sort((left, right) => left.batch - right.batch || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
       const by = `${nameOf({ batch })} 的银行流水 ${name}${used.length > 1 ? ' 等' : ''}${via ? `，它与流水 ${via} 是同一笔` : ''}`;
       const usedNote = row.isOwn ? `流水对着的${listNames(used.map(({ kind, no }) => `${GATEWAY_LABELS[kind]} ${no}`))} 以前已经由别的流水用掉（${by}）` : '';

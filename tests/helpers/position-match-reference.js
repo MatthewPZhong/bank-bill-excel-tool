@@ -634,17 +634,18 @@ function createDates({ dates, direction }) {
   });
   const met = (level, side, row, order) => linesOf(level, side, row, order).filter(({ gap, relation, lateDays, earlyDays }) => gap === 0
     || (gap > 0 && ['late', 'either'].includes(relation) && gap <= lateDays) || (gap !== null && gap < 0 && ['early', 'either'].includes(relation) && -gap <= earlyDays)).map((line) => line.gap);
-  // 不看天数与先后关系时的几个相差天数：启用的模糊行；都停用、或日期都认不出的用精准行。
-  const known = (side, row, order) => ['fuzzy', 'exact'].map((level) => linesOf(level, side, row, order).map((line) => line.gap).filter((gap) => gap !== null)).find((gaps) => gaps.length) || [];
+  // 不看天数与先后关系时的几个相差天数，认不出的去掉。用哪几行：启用的模糊行，模糊都停用的用精准行。
+  const gapsOf = (level, side, row, order) => linesOf(level, side, row, order).map((line) => line.gap).filter((gap) => gap !== null);
+  const measured = (side, row, order) => gapsOf(['bill', 'value'].some((name) => dates[side].fuzzy[name].enabled) ? 'fuzzy' : 'exact', side, row, order);
   const rowGap = (side, row, order) => {
     const [exact, fuzzy] = [met('exact', side, row, order), met('fuzzy', side, row, order)];
     return exact.length ? { exact: true, gap: closest(exact) } : fuzzy.length ? { exact: false, gap: closest(fuzzy) } : null;
   };
   const ruleGap = (side, row, order, { lateDays, earlyDays }) => {
-    const gaps = known(side, row, order).filter((gap) => gap <= lateDays && -gap <= earlyDays);
+    const gaps = measured(side, row, order).filter((gap) => gap <= lateDays && -gap <= earlyDays);
     return gaps.length ? { exact: met('exact', side, row, order).length > 0, gap: closest(gaps) } : null;
   };
-  const freeGap = (side, row, order) => { const gaps = known(side, row, order); return { exact: met('exact', side, row, order).length > 0, gap: gaps.length ? closest(gaps) : null }; };
+  const freeGap = (side, row, order) => { const own = measured(side, row, order); const gaps = own.length ? own : gapsOf('exact', side, row, order); return { exact: met('exact', side, row, order).length > 0, gap: gaps.length ? closest(gaps) : null }; };
   // 一笔几行的：每一行都有才算；全都精准才精准；取最晚到账的。
   const combine = (list) => (list.some((date) => date === null) ? null
     : { exact: list.every((date) => date.exact), gap: list.some((date) => date.gap === null) ? null : Math.max(...list.map((date) => date.gap)) });
@@ -728,13 +729,12 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     entry.own = entry.flows.some(isPointed) ? 'rule' : 'date';
     entry.owner = owner || Object.assign(entry, { done: false, home: entry.own });
     entry.stage = bound !== null || !keys.length || (keys[0].sell && keys[0].buy) ? 'four' : 'one';
-    // 四个值的：第一项有平盘单的，连同它那一段（counts 相同的）里也有的；bound 的看第一段（有流水的各边都算）；只比一边的都用。
-    const exists = (key) => orders.some((order) => fits(entry, order, key)); // bound 为 -1 的没有这张平盘单，自然没有
-    const first = bound === null ? keys.find(exists) : keys[0];
-    entry.keys = entry.stage === 'one' ? keys : keys.filter((key) => key.counts.join() === first?.counts.join() && exists(key));
+    // 只比一边的都用。四个值的只留有平盘单的几项，里面有两边都算的就只用两边都算的，没有才只算卖、只算买的一起用；bound 的有流水的各边都算，只有一段。
+    const real = keys.filter((key) => entry.stage === 'one' || orders.some((order) => fits(entry, order, key))); // bound 为 -1 的没有这张平盘单，自然没有
+    entry.keys = real.some(({ counts }) => counts.length === 2) ? real.filter(({ counts }) => counts.length === 2) : real;
     return entry;
   }
-  // 配给这张平盘单用哪一项：同一段里至多一项。itemsOf 是看“四个值有没有相同的”时算的各项。
+  // 配给这张平盘单用哪一项：所用的几项四个值各不相同，至多一项。itemsOf 是看“四个值有没有相同的”时算的各项。
   const keyFor = (entry, order) => entry.keys.find((key) => fits(entry, order, key));
   const itemsOf = (entry) => (entry.ticket.choices.length ? entry.ticket.choices : entry.keys);
   const alone = tickets.map((ticket) => entryOf(ticket, ticket.units, null));
@@ -779,32 +779,52 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     return step === 'rule' && entry.owner !== entry && !entry.owner.isRuled ? 'part' : ''; // 条件 5
   }
   // 一边的日期：可用、没有被取消过、有日期的 Piece 里，先取以前配过的行最多的，再取最好的一个，连同用的是哪个 Piece；都没有的为 null。取定以后才看它在不在这一轮的范围内。
+  // onlySingle：以前配过的行最多的那几个里，只要各行都有规则、都只指到一个订单号的；没有的为 null。
   const priorIn = ({ rows }) => rows.filter((row) => row.paid).length;
   function dateOf(entry, order, key, side, step, onlySingle = false, isPriorFirst = true) {
     const byRule = step === 'rule' && isPointed(entry.units[side]);
-    const wanted = (piece) => !onlySingle || (byRule && piece.rows.every((row) => row.rule.single));
     const dayOf = (row) => (byRule ? dates.ruleGap(side, row, order, row.rule) : dates.rowGap(side, row, order) || (step === 'origin' ? dates.freeGap(side, row, order) : null));
-    const dated = usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order) && wanted(piece)).flatMap((piece) => {
+    const dated = usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order)).flatMap((piece) => {
       const date = dates.combine(piece.rows.map(dayOf));
       const single = byRule && piece.rows.every((row) => row.rule.single);
-      return date ? [{ gap: date.gap, exact: date.exact || single, piece }] : [];
+      return date ? [{ gap: date.gap, exact: date.exact || single, piece, single }] : [];
     });
     const most = Math.max(0, ...dated.map(({ piece }) => priorIn(piece)));
-    return dates.best(isPriorFirst ? dated.filter(({ piece }) => priorIn(piece) === most) : dated);
+    const front = isPriorFirst ? dated.filter(({ piece }) => priorIn(piece) === most) : dated;
+    return dates.best(onlySingle ? front.filter(({ single }) => single) : front);
+  }
+  const datedOf = (entry, order, key, step, onlySingle = false) => key.counts.map((side) => ({ side, date: dateOf(entry, order, key, side, step, onlySingle) })).filter(({ date }) => date);
+  // 以前配过的在前。有先后的：一笔的各个 Piece 里，以前配过的行数不全相同。
+  const rankedIn = (entry) => entry.sides.filter((side) => new Set(entry.units[side].alts.map(priorIn)).size > 1);
+  // 这样的票一次只看哪几张平盘单：able 是不看日期能配的 { order, key }；按最宽的一轮有边的里面，各边取定的 Piece 一共有几行以前配过（只数有先后的），最多的那几张。没有这样的票都看。
+  function leading(entry, able, step, isWhole = false) {
+    const ranked = rankedIn(entry);
+    if (!ranked.length) return able.map(({ order }) => order);
+    const counted = able.map(({ order, key }) => ({ order, key, dated: datedOf(entry, order, key, step) })).filter(({ key, dated }) => (isWhole ? dated.length === key.counts.length : dated.length))
+      .map(({ order, dated }) => ({ order, count: dated.filter(({ side }) => ranked.includes(side)).reduce((sum, { date }) => sum + priorIn(date.piece), 0) }));
+    const most = Math.max(0, ...counted.map(({ count }) => count));
+    return counted.filter(({ count }) => count === most).map(({ order }) => order);
   }
   const within = (range, date) => Boolean(date) && (!range || date.exact || (date.gap >= range[0] && date.gap <= range[1]));
   const valueOf = (order, sides) => sides.reduce((sum, { side, date }) => [sum[0] + (date.exact ? 1 : 0), sum[1] + 1, sum[2] + (date.gap === null ? NO_DATE_DAYS : Math.abs(date.gap)),
     sum[3] + (date.piece.rows.some((row) => row.raw !== order[side].raw) ? 1 : 0)], [0, 0, 0, 0]);
-  // 允许的边：能配，而且 counts 里至少一边在这一轮的范围内；值是有日期的各边之和（不在这一轮范围内的一边也会一并算上）。
-  const edgesOf = (members, step, range, onlySingle) => members.flatMap((entry) => orders.flatMap((order) => {
-    const key = keyFor(entry, order);
-    const reason = refusal(entry, order, step, key);
-    if (reason) { if (reason !== 'key') on(`挡住：${reason}`); return []; }
-    const dated = key.counts.map((side) => ({ side, date: dateOf(entry, order, key, side, step, onlySingle) })).filter(({ date }) => date);
-    const sides = dated.filter(({ date }) => within(range, date));
-    if (!sides.length && key.counts.some((side) => within(range, dateOf(entry, order, key, side, step, onlySingle, false)))) on('以前配过的那一行不在这一轮，别的行在也不配');
-    return sides.length ? [{ order, entry, key, sides, value: valueOf(order, dated) }] : [];
-  }));
+  // 允许的边：能配（isFree 另去掉留着的），有先后的票只看它先看的那几张，而且 counts 里至少一边在这一轮的范围内；值是有日期的各边之和（不在这一轮范围内的一边也会一并算上）。
+  const edgesOf = (members, step, range, onlySingle, isFree = () => true) => members.flatMap((entry) => {
+    const able = orders.flatMap((order) => {
+      const key = keyFor(entry, order);
+      const reason = refusal(entry, order, step, key);
+      if (reason) { if (reason !== 'key') on(`挡住：${reason}`); return []; }
+      return isFree(order) ? [{ order, key }] : [];
+    });
+    const shown = leading(entry, able, step);
+    return able.flatMap(({ order, key }) => {
+      const dated = datedOf(entry, order, key, step, onlySingle);
+      const sides = dated.filter(({ date }) => within(range, date));
+      if (!sides.length && key.counts.some((side) => within(range, dateOf(entry, order, key, side, step, onlySingle, false)))) on('以前配过的那一行不在这一轮，别的行在也不配');
+      if (sides.length && !shown.includes(order)) on(`以前配过的还有别的平盘单可配，又来的一行先不配：${step}`);
+      return sides.length && shown.includes(order) ? [{ order, entry, key, sides, value: valueOf(order, dated) }] : [];
+    });
+  });
 
   // 只比一边的第一条限制：平盘单的这一边是留着的。各张票（Block 里的也是）按它自己那一步的条件看，所用的几项 keys、choices 的每一项都算。
   function reservedBy(order, side) {
@@ -819,10 +839,10 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     if (found && found.keys.length > 1) on('留着的一边：几种含费合计里的一种');
     return !found ? '' : found.whole ? 'total' : found.owner !== found ? 'block' : found.ticket.choices.length ? 'choices' : 'ticket';
   }
-  // 两条限制：留着的不给；一群里平盘单的另一边不止一种、又不够每张都配上的，整群不配。
+  // 两条限制：留着的不给（freeOf）；一群里平盘单的另一边不止一种、又不够每张都配上的，整群不配（limited）。
+  const freeOf = (side) => (order) => { const by = reservedBy(order, side); if (by) on(`留着的一边：${by}`); return !by; };
   function limited(edges, side) {
-    const open = edges.filter(({ order }) => { const by = reservedBy(order, side); if (by) on(`留着的一边：${by}`); return !by; });
-    return connected(open, ({ order, entry }) => [`order ${order.id}`, `ticket ${entry.id}`]).flatMap(({ items }) => {
+    return connected(edges, ({ order, entry }) => [`order ${order.id}`, `ticket ${entry.id}`]).flatMap(({ items }) => {
       const candidates = new Set(items.map(({ order }) => order));
       const kinds = new Set([...candidates].map((order) => JSON.stringify(moneyOf(order[otherSide(side)]))));
       if (kinds.size === 1) return items;
@@ -881,12 +901,22 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     for (const group of groups.filter((item) => !item.done && !item.dead && (step === 'origin' || item.home === step))) {
       const bounds = group.members.map(({ bound }) => bound).filter((bound) => bound !== null);
       const planOf = (members, candidates, allowed) => {
-        const edges = members.flatMap((entry) => candidates.filter((order) => (!entry.whole || bounds.every((bound) => bound === order.id)) && allowed.includes(refusal(entry, order, step))).flatMap((order) => {
-          const key = keyFor(entry, order);
-          const sides = key.counts.map((side) => ({ side, date: dateOf(entry, order, key, side, step) }));
-          return sides.every(({ date }) => within(range, date)) ? [{ order, entry, key, sides, value: valueOf(order, sides) }] : [];
-        }));
-        return { members, edges, best: bestForAll(members, edges) };
+        // 各张票的边：span 是哪一轮的范围；isLed 有先后的票只看先看的那几张。
+        const edgesIn = (span, isLed) => members.flatMap((entry) => {
+          const able = candidates.filter((order) => (!entry.whole || bounds.every((bound) => bound === order.id)) && allowed.includes(refusal(entry, order, step))).map((order) => ({ order, key: keyFor(entry, order) }));
+          const shown = isLed ? leading(entry, able, step, true) : able.map(({ order }) => order);
+          return able.filter(({ order }) => shown.includes(order)).flatMap(({ order, key }) => {
+            const sides = key.counts.map((side) => ({ side, date: dateOf(entry, order, key, side, step) }));
+            return sides.every(({ date }) => within(span, date)) ? [{ order, entry, key, sides, value: valueOf(order, sides) }] : [];
+          });
+        });
+        // 有先后的票都只看先看的那几张、按最宽的一轮配得齐的，就只这样配。
+        const isLed = members.some((entry) => rankedIn(entry).length) && bestForAll(members, edgesIn(range && [-Infinity, Infinity], true)) !== null;
+        const edges = edgesIn(range, isLed);
+        const best = bestForAll(members, edges);
+        if (isLed && !best && bestForAll(members, edgesIn(range, false))) on('整组：以前配过的还有得配，这一轮先不配');
+        if (!isLed && best && members.some((entry) => rankedIn(entry).length)) on('整组：以前配过的配不齐，都看');
+        return { members, edges, best };
       };
       // 先拆开配；拆不开的，和原主对账ID 那一步里拆开配不齐的，按合计找一张。
       const planFor = (candidates, allowed = ['']) => {
@@ -938,10 +968,17 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     const ranges = step === 'origin' ? [null] : roundsOf(profile.direction, profile.nearDays);
     for (const stage of ['four', 'one']) {
       ranges.forEach((range, round) => {
-        const solve = (pass, choose, narrow = (edges) => edges, flags = {}) => {
+        // side 不为空的是只比一边、有两条限制的。有新配上的、又还有有先后的票没有配上，照样再求一次。
+        const solve = (pass, choose, side = '', flags = {}) => {
           const header = { step, stage, round, pass, single: false, exactOnly: false, ...flags };
-          const edges = narrow(edgesOf(alone.filter((entry) => !entry.done && entry.keys.length && entry.stage === stage && (step === 'origin' || entry.home === step) && choose(entry)), step, range, header.single));
-          for (const edge of decide(header, edges, bestMatching(edges))) { on(nameOf(header)); if (step !== 'origin') on(`第 ${round} 轮：${stage}`); commit(header, edge); }
+          const members = () => alone.filter((entry) => !entry.done && entry.keys.length && entry.stage === stage && (step === 'origin' || entry.home === step) && choose(entry));
+          for (let isAgain = false; ; isAgain = true) {
+            const allowed = edgesOf(members(), step, range, header.single, side ? freeOf(side) : undefined).filter((edge) => !header.exactOnly || edge.sides[0].date.exact);
+            const edges = side ? limited(allowed, side) : allowed;
+            const found = decide(header, edges, bestMatching(edges));
+            for (const edge of found) { on(nameOf(header)); if (step !== 'origin') on(`第 ${round} 轮：${stage}`); if (isAgain) on(`以前配过的在前：再求一次才配上，${stage}`); commit(header, edge); }
+            if (!found.length || !members().some((entry) => rankedIn(entry).length)) return;
+          }
         };
         const asTransfer = ({ ticket, bound }) => stage === 'four' && (ticket.transfer || bound !== null);
         if (stage === 'four') {
@@ -951,9 +988,9 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
         for (const side of SIDES) {
           const mine = (entry) => !asTransfer(entry) && entry.keys[0].counts.includes(side);
           if (stage === 'four' || step === 'origin') { solve(side, mine); continue; }
-          if (step === 'rule') solve(side, mine, (edges) => edges, { single: true });
-          solve(side, mine, (edges) => limited(edges.filter((edge) => edge.sides[0].date.exact), side), { exactOnly: true });
-          solve(side, mine, (edges) => limited(edges, side));
+          if (step === 'rule') solve(side, mine, '', { single: true });
+          solve(side, mine, side, { exactOnly: true });
+          solve(side, mine, side);
         }
       });
     }

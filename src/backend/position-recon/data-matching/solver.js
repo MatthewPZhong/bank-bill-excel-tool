@@ -57,34 +57,41 @@ function solve({ left, right, edges, countFirst = false }) {
     const rightAt = right.map(() => 0);
     const leftOn = left.map(() => false);
     const rightOn = right.map(() => false);
-    // 从终点往回找一条路，走得通就把这一批改配上去，返回配了几对。
-    const trace = (to, want) => {
-      if (rightOn[to]) return 0;
-      rightOn[to] = true;
-      let got = 0;
-      for (; rightAt[to] < ofRight[to].length; rightAt[to] += 1) {
-        const edge = ofRight[to][rightAt[to]];
-        const from = edges[edge].l;
-        if (leftOn[from] || leftHigh[from] + high[edge] !== rightHigh[to] || leftLow[from] + low[edge] !== rightLow[to]) continue;
-        if (left[from] > 0 && leftHigh[from] === 0 && leftLow[from] === 0) {
-          got = Math.min(want, left[from]);
-          left[from] -= got;
-        } else {
-          leftOn[from] = true;
-          for (; leftAt[from] < ofLeft[from].length; leftAt[from] += 1) {
-            const back = ofLeft[from][leftAt[from]];
-            if (flow[back] <= 0 || back === edge) continue;
-            const via = edges[back].r;
-            if (rightHigh[via] - high[back] !== leftHigh[from] || rightLow[via] - low[back] !== leftLow[from]) continue;
-            got = trace(via, Math.min(want, flow[back]));
-            if (got) { flow[back] -= got; break; }
+    // 从终点往回找一条路，走得通就把这一批改配上去，返回配了几对。要改配的可以一个接一个连得很长，所以不用递归：
+    // path 是走到一半的路，每一步 { to, want, edge, back }：从右边的 to 沿 edge 退到左边的一类，它没有剩的了，再沿 back 退到它配着的另一个右边。
+    const isTight = (edge) => { const { l, r } = edges[edge]; return leftHigh[l] + high[edge] === rightHigh[r] && leftLow[l] + low[edge] === rightLow[r]; };
+    const trace = (start, all) => {
+      const path = [{ to: start, want: all, edge: -1, back: -1 }];
+      rightOn[start] = true;
+      while (path.length) {
+        const step = path[path.length - 1];
+        const { to, want } = step;
+        if (step.edge < 0) {
+          for (; rightAt[to] < ofRight[to].length; rightAt[to] += 1) { const edge = ofRight[to][rightAt[to]]; if (!leftOn[edges[edge].l] && isTight(edge)) { step.edge = edge; break; } }
+          if (step.edge < 0) { // 从 to 走不通，回到上一步换一条
+            rightOn[to] = false;
+            path.pop();
+            if (path.length) leftAt[edges[path[path.length - 1].edge].l] += 1;
+            continue;
           }
-          leftOn[from] = false;
+          const from = edges[step.edge].l;
+          if (left[from] > 0 && leftHigh[from] === 0 && leftLow[from] === 0) {
+            const got = Math.min(want, left[from]);
+            left[from] -= got;
+            for (const { to: right, edge, back } of path) { flow[edge] += got; if (back >= 0) flow[back] -= got; leftOn[edges[edge].l] = false; rightOn[right] = false; }
+            return got;
+          }
+          leftOn[from] = true;
         }
-        if (got) { flow[edge] += got; break; }
+        const from = edges[step.edge].l;
+        step.back = -1;
+        for (; leftAt[from] < ofLeft[from].length; leftAt[from] += 1) { const back = ofLeft[from][leftAt[from]]; if (flow[back] > 0 && back !== step.edge && !rightOn[edges[back].r] && isTight(back)) { step.back = back; break; } }
+        if (step.back < 0) { leftOn[from] = false; step.edge = -1; rightAt[to] += 1; continue; }
+        const { r } = edges[step.back];
+        rightOn[r] = true;
+        path.push({ to: r, want: Math.min(want, flow[step.back]), edge: -1, back: -1 });
       }
-      rightOn[to] = false;
-      return got;
+      return 0;
     };
     let moved = 0;
     right.forEach((_count, index) => {

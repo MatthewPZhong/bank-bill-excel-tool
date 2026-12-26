@@ -214,9 +214,10 @@ function createReader(db, channels) {
     // 几行流水与平盘单的这一边相差几天，在不在日期范围内；out：几行里超出范围、相差最多的那一行（日期认不出的最先），与 gap 相同的不另写。ruleOf：按字段规则自己的天数看时，一行流水用的是哪一组。
     datesOf(flows, order, side, ruleOf = null) {
       const gaps = gapsOf.get(order.ch);
-      const outside = flows.filter((flow) => (ruleOf ? gaps.ruleGap(side, flow, order.days, ruleOf(flow)) : gaps.rowGap(side, flow, order.days)) === null).map((flow) => ({ bizId: flow.bizId, gap: gaps.freeGap(side, flow, order.days).gap }))
+      const daysOf = (flow) => gaps[ruleOf ? 'ruleDays' : 'freeGap'](side, flow, order.days);
+      const outside = flows.filter((flow) => (ruleOf ? gaps.ruleGap(side, flow, order.days, ruleOf(flow)) : gaps.rowGap(side, flow, order.days)) === null).map((flow) => ({ bizId: flow.bizId, gap: daysOf(flow).gap }))
         .sort((left, right) => Number(right.gap === null) - Number(left.gap === null) || Math.abs(right.gap) - Math.abs(left.gap) || (left.bizId < right.bizId ? -1 : 1));
-      const { gap } = combineGaps(flows.map((flow) => gaps.freeGap(side, flow, order.days)));
+      const { gap } = combineGaps(flows.map(daysOf));
       return { gap, inRange: !outside.length, out: outside.length && outside[0].gap !== gap ? outside[0] : null };
     },
     // 这一笔的手续费，与同一张网关单里别的流水的手续费。

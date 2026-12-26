@@ -193,7 +193,7 @@ function vetoGroups(db, checkCancel) {
   }
   return '';
 }
-// 取消过的配对：自动配过、现在不在一组的记下来，以后的批次不再自动配成同一对；以前取消过、现在又由人工归在一起的，不再算取消（主对账ID 只是碰巧相同的不算）。
+// 取消过的配对：自动配过、现在不在一组的记下来，以后的批次不再自动配成同一对；以前取消过、这次又由人工归在一起的（整组重算过，pairs.auto = 0），不再算取消。主对账ID 只是碰巧相同的不算，沿用下来的两组人工归组也可能写着同一个值。
 function settleVetoes(db, checkCancel) {
   const problem = vetoGroups(db, checkCancel);
   if (problem) return problem;
@@ -201,7 +201,7 @@ function settleVetoes(db, checkCancel) {
       WHERE p.auto = 1 AND p.active = 0 AND o.biz_id <> '' AND f.biz_id <> '' AND (o.final_id = '' OR o.final_id <> f.final_id)
         AND NOT EXISTS (SELECT 1 FROM vetoes v WHERE v.order_biz = o.biz_id AND v.flow_biz = f.biz_id AND v.auto = 1);
     UPDATE vetoes SET active = 0 WHERE auto = 1 AND EXISTS (SELECT 1 FROM orders o CROSS JOIN flows f ON f.biz_id = vetoes.flow_biz AND f.ch = o.ch AND f.final_id = o.final_id
-      WHERE o.biz_id = vetoes.order_biz AND o.${MATCHING} AND o.final_id <> '' AND o.hit = '${HIT.MANUAL}' AND f.hit = '${HIT.MANUAL}')`);
+      WHERE o.biz_id = vetoes.order_biz AND o.${MATCHING} AND o.final_id <> '' AND EXISTS (SELECT 1 FROM pairs p WHERE p.flow = f.id AND p.active = 1 AND p.auto = 0))`);
   return '';
 }
 

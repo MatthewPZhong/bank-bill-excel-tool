@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { FEATURE_NAME } = require('../../backend/position-recon/definitions');
 const { publish } = require('./publish');
 
 const MIB = 1024 * 1024;
@@ -25,8 +26,8 @@ const failureWith = (message) => (error) => {
     || (error && error.message ? error.message : String(error));
   return Object.assign(new Error(message(reason)), { code: 'POSITION_RECON_ORIGINAL_SAVE_FAILED' });
 };
-// 写不下时给用户的说明：导入时的，与结果确认时（把共用表的原始文件复制进批次）的。
-const saveFailure = failureWith((reason) => `原始文件没能存下来（${reason}），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「配置 → 导入文件」取消勾选「存储原始导入文件」`);
+// 写不下时给用户的说明：导入时的，与结果确认时（把共用表的原始文件复制进批次）的。勾选框各功能共用，但不是每个功能的配置里都有，写明到哪个功能里找。
+const saveFailure = failureWith((reason) => `原始文件没能存下来（${reason}），这次导入没有生效，原有数据不变。请处理后重新导入，或先到「${FEATURE_NAME}」的「配置 → 导入文件」取消勾选「存储原始导入文件」（各功能共用）`);
 const batchFailure = failureWith((reason) => `共用表的原始文件没能复制进批次（${reason}），结果没有确认，请处理后再确认`);
 
 // 边读边写边算摘要：返回的摘要与大小就是写下去的内容的。writeFailure 把写入方的错误换成给用户看的说明；读取方的错误照原样抛，是系统给的，带 syscall（isReadFailure）。

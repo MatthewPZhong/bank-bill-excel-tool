@@ -86,6 +86,22 @@ function bestValue({ left, right, edges }, at = 0, value = [0, 0, 0, 0]) {
   return best;
 }
 
+test('一个让一个、连成一长串才多配得上一对：几万类也走得完', () => {
+  // 每一类票都能配前后两类平盘单，配前一类的在前；要全都配上，得从头到尾每一对都改一遍。
+  const count = 30000;
+  const edges = Array.from({ length: count }, (_, at) => [edge(at, at, 0), ...(at + 1 < count ? [edge(at + 1, at, 0)] : [])]).flat();
+  const reversed = [...edges].reverse();
+  for (const list of [edges, reversed]) {
+    const pairs = solve({ left: Array(count).fill(1), right: Array(count).fill(1), edges: list });
+    assert.equal(pairs.length, count);
+    assert.equal(new Set(pairs.map(([index]) => list[index].l)).size, count);
+  }
+  // 头一类平盘单只能配第一类票时，剩下的一律往后让一位。
+  const shifted = Array.from({ length: count }, (_, at) => [edge(at, at, 0), edge(at + 1, at, 0)]).flat();
+  const pairs = solve({ left: Array(count + 1).fill(1), right: Array(count).fill(1), edges: [...shifted, edge(count, 0, 0)] });
+  assert.equal(pairs.length, count);
+});
+
 test('小规模随机数据：每一类都没有超过个数，合计与穷举出来的最优相同', () => {
   const seen = { 一对都没有: 0, 少配了精准以外的: 0, 没有挑最近的: 0, 一类配几对: 0, 日期认不出: 0 };
   for (let seed = 1; seed <= 600; seed += 1) {

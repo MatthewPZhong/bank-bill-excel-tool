@@ -7,7 +7,8 @@
 //   3 已合并的子账单，同一笔的行不全在里面的标出来
 const { createHash } = require('node:crypto');
 const { INPUT_KINDS, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
-const { SOURCE, DIRECTION, classifyType, isTransfer } = require('../../../backend/position-recon/fund-nature/fund-types');
+const { SOURCE, DIRECTION, classifyType, isTransfer, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
+const { KEPT } = require('../../../backend/position-recon/fund-nature/adjustments');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { isFx } = require('../../../backend/position-recon/fund-nature/decide');
@@ -125,12 +126,15 @@ function findShortBills(db, { dictionaries }) {
 }
 
 // 调拨：这一行归了哪几张单。自动对上的照登记的认；人工填出来的，单号只对得上一张的认那张，对得上几张的看金额（加不加手续费都算，已合并的按整笔）：
-// 合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。返回 { orders: [{ key, kind, no, sell, buy }], note }。
+// 合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。待确认、本次没有归到哪张单的，原值就是这个方向的调拨而定为保持原值，与人工填成同样的值一样认（spec §4.10）。
+// 返回 { orders: [{ key, kind, no, sell, buy }], note }。
 function transferReader(db) {
   const claimsOf = db.prepare('SELECT order_no AS no FROM claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const autoOf = db.prepare('SELECT order_no AS no FROM scratch.auto_claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const sidesOf = db.prepare('SELECT out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
   const billOf = db.prepare('SELECT b.amt AS amount, b.amt_fee AS amountWithFee FROM open_flows o JOIN open_bills b ON b.grp = o.grp WHERE o.src = ? AND o.seq = ?');
+  const numbersOf = db.prepare(`SELECT DISTINCT n.order_no AS no FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq JOIN open_flows o ON o.src = a.src AND o.seq = a.seq JOIN open_numbers n ON n.no = o.no
+    WHERE a.src = ? AND a.seq = ? AND a.outcome = ? AND r.outcome = ? AND n.dir = ? ORDER BY n.order_no`);
   const load = ({ no }) => {
     const sides = sidesOf.get(no);
     return sides ? { key: `${SOURCE.TRANSFER}:${no}`, kind: SOURCE.TRANSFER, no, sell: { cur: sides.outCur, amt: sides.outAmt }, buy: { cur: sides.inCur, amt: sides.inAmt } } : null;
@@ -139,10 +143,12 @@ function transferReader(db) {
     const auto = autoOf.all(row.bizId, row.dir);
     const settled = row.pending ? auto : claimsOf.all(row.bizId, row.dir);
     // 待确认而人工定为保持原值的（adjusted 为 0），归属不登记（settleClaims），单照旧沿用本次对上的（spec §4.10）；人工填了别的值而没有归属的，找得到单也没有认定是它的。
-    const claims = settled.length || row.adjusted ? settled : auto;
+    const known = settled.length || row.adjusted ? settled : auto;
+    const isKept = !known.length && !row.adjusted && !row.pending && transferDirection(classifyType(row.type).family) === row.dir;
+    const claims = isKept ? numbersOf.all(row.src, row.seq, KEPT, OUTCOME.PENDING, row.dir) : known;
     let orders = claims.map(load).filter(Boolean);
     if (!orders.length) return { orders, note: claims.length || auto.length ? UNLINKED.UNSURE : '' };
-    const isAuto = !row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no));
+    const isAuto = !isKept && (!row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no)));
     if (!isAuto && claims.length > 1) {
       const side = row.dir === DIRECTION.DEBIT ? 'sell' : 'buy';
       const { amount, amountWithFee } = billOf.get(row.src, row.seq) || { amount: row.amt, amountWithFee: row.amtFee };

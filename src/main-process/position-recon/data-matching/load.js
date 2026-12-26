@@ -8,7 +8,7 @@ const { readMeta, invalidFile } = require('../../../backend/position-recon/files
 const { currencyKey, comparableAmount, sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { DIRECTION, classifyType } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { O, F, STATEMENT_HEADERS, BANK_HEADERS, SIDES, SIDE_LABELS, methodOf, KIND, REASON, GATEWAY_LABELS, ORDER_DATES, FLOW_DATES } = require('../../../backend/position-recon/data-matching/definitions');
-const { profileFor, compileRules } = require('../../../backend/position-recon/data-matching/config');
+const { profileFor, compileRules, orderValue } = require('../../../backend/position-recon/data-matching/config');
 const { usedDates } = require('../../../backend/position-recon/data-matching/dates');
 const { flowTuple, orderTuple, flowNeedles, orderNeedles } = require('../../../backend/position-recon/data-matching/rules');
 const { flowIdOf } = require('../../../backend/position-recon/data-matching/files');
@@ -148,14 +148,16 @@ function settleRepeats(db, channels) {
     FROM orders o JOIN wo.statement_rows s ON s.seq = o.seq WHERE o.kind = '${KIND.MATCHING}' AND o.biz_id = ? ORDER BY o.sell_raw, o.buy_raw, s.cells, o.seq`);
   const markRepeat = db.prepare(`UPDATE orders SET kind = '${KIND.REPEAT}', same_as = ?, bad = '', bad_note = '' WHERE seq = ?`);
   const markBad = db.prepare('UPDATE orders SET bad = ?, bad_note = ? WHERE seq = ?');
-  const usedBy = new Map(channels.map(({ id, rules, pick }) => [id, [...new Set([O.sellAmount, O.buyAmount, ...rules.flatMap((rule) => rule.conditions.map(({ orderIndex }) => orderIndex)), ...(pick.order === null ? [] : [pick.order])])]]));
+  // 另外用到的列怎么比：金额认得出的按数值，认不出的按原文字；字段规则用到的按那一条自己的比法，规则看来一样的就是一样；主对账ID 取值用的要原样写出去，按原文字。
+  const signBy = new Map(channels.map(({ id, rules, pick }) => {
+    const columns = [...new Set([O.sellAmount, O.buyAmount, ...(pick.order === null ? [] : [pick.order])])];
+    const conditions = rules.flatMap((rule) => rule.conditions);
+    return [id, (cells) => [...columns.map((index) => (index === O.sellAmount || index === O.buyAmount ? comparableAmount(cells[index]) : null) ?? textOf(cells[index])), ...conditions.map((condition) => orderValue(cells, condition))]];
+  }));
   for (const { biz_id: bizId } of repeated) {
     const rows = rowsOf.all(bizId);
-    // 金额认得出的按数值比，认不出的按原文字比。内容相同的几行只算第一行；还剩不止一行的，分不出是哪一张。
-    const alike = [...Map.groupBy(rows, ({ seq: _seq, cells, ...row }) => {
-      const stored = JSON.parse(cells);
-      return JSON.stringify([Object.values(row), usedBy.get(row.ch).map((index) => (index === O.sellAmount || index === O.buyAmount ? comparableAmount(stored[index]) : null) ?? textOf(stored[index]))]);
-    }).values()];
+    // 内容相同的几行只算第一行；还剩不止一行的，分不出是哪一张。
+    const alike = [...Map.groupBy(rows, ({ seq: _seq, cells, ...row }) => JSON.stringify([Object.values(row), signBy.get(row.ch)(JSON.parse(cells))])).values()];
     for (const [first, ...rest] of alike) {
       for (const { seq } of rest) markRepeat.run(first.seq, seq);
       if (alike.length > 1) markBad.run(REASON.BIZ_ID, `有 ${rows.length} 行平盘单的 BizId 都是 ${bizId}，内容不同`, first.seq);

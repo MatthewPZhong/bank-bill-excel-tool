@@ -2,7 +2,7 @@
 
 // 平盘对账数据匹配·日期（纯函数，🔴 资金口径，spec §4.5、techdoc §5.2）：流水与平盘单的一边相差几天、同时有几个差值时取哪一个、分几轮配。
 // 日期一律是日序号（自 1970-01-01 起的天数），空或认不出为 null；相差天数 = 流水的日期 − 平盘单的日期，正数为晚。
-// 相差的结果写成 { exact, gap }：exact 是不是精准，gap 相差几天；gap 为 null 是日期认不出，只有 freeGap 会给。
+// 相差的结果写成 { exact, gap }：exact 是不是精准，gap 相差几天；gap 为 null 是日期认不出，只有 freeGap、ruleDays 会给。
 //   row   = { bill, value }                                              流水的 BillDate、ValueDate
 //   order = { settle, bill, trade, create, sellValue, buyValue }         平盘单的各个日期
 // profile 须是 config.js 规范化过的。
@@ -60,12 +60,16 @@ function createGaps(profile) {
       const gap = pick(fuzzy, row, order);
       return gap === null ? null : { exact: false, gap };
     },
-    // 按字段规则配：相差天数用启用的模糊行算（都停用、或日期都认不出的用精准行），只受规则自己的天数限制；精准还是模糊仍看精准行。
+    // 按字段规则配：相差天数用启用的模糊行算（都停用的用精准行），只受规则自己的天数限制；精准还是模糊仍看精准行。启用的模糊行日期都认不出的为 null，不改用精准行：那个日期没有启用成模糊的，不能拿来放宽。
     ruleGap(side, row, order, { lateDays, earlyDays }) {
       const { exact, measured } = sides[side];
-      const lines = pick(measured, row, order, ANY) === null ? exact : measured;
-      const gap = pick(lines, row, order, { min: -earlyDays, max: lateDays });
+      const gap = pick(measured, row, order, { min: -earlyDays, max: lateDays });
       return gap === null ? null : { exact: pick(exact, row, order) !== null, gap };
+    },
+    // 按字段规则看相差几天，不管规则的天数（写说明用）。
+    ruleDays(side, row, order) {
+      const { exact, measured } = sides[side];
+      return { exact: pick(exact, row, order) !== null, gap: pick(measured, row, order, ANY) };
     },
     // 不限天数（原主对账ID 相同的）：模糊行的日期都认不出时改用精准行的，启用的日期全都认不出时 gap 为 null。
     freeGap(side, row, order) {

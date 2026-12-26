@@ -276,6 +276,45 @@ const SCENES = [
       later(1, () => { part.recon = more.recon; own[otherSide(side)] = [own[otherSide(side)][0], 270]; });
     });
     if (chance(0.25)) later(2, () => { target[otherSide(side)] = [target[otherSide(side)][0], 270]; });
+  },
+  // 又来一行对着两张金额都与它不同的网关单，其中一张以前由一笔（多半是合并账单）用掉了，它的金额只与那一笔的合计、或其中一行子账单相同。那一笔有时没有网关单，靠又来的同一笔才知道用掉了哪张；那一笔的几行有时分给两张单，或有一行手续费认不出。
+  ({ r: { chance, pick }, order, gate, flow }) => {
+    const [T0, T1] = [34, 33].map((amount) => gate({ ...SMALL, sell: ['USD', amount] }, undefined, 'outbound'));
+    const [isImplied, amount] = [chance(0.5), pick([35, 35, 35, 21])];
+    order(SMALL, ON); order({ ...SMALL, sell: ['USD', amount] }, { day: 33, first: 1 });
+    const own = { bill: 31, recon: 'L9', link: isImplied ? [] : [T0], skip: pick([null, 1]) };
+    if (chance(0.75)) { flow('sell', ['USD', 21], { ...own, merged: true }); flow('sell', ['USD', 14], { ...own, merged: true, ...(chance(0.2) ? { fee: pick([1, 'bad']) } : {}), ...(chance(0.2) ? { skip: 1 } : {}) }); }
+    else flow('sell', SMALL.sell, own);
+    if (isImplied) flow('sell', SMALL.sell, { bill: 31, recon: 'L9', link: [T0], first: 1 });
+    flow('sell', ['USD', amount], { bill: 33, link: [T0, T1], first: pick([1, 1, 2]) });
+  },
+  // 更正过的一行与新来的一行合成一笔合并账单，多半只有更正过的那一行还对着别人用掉的那张网关单：整笔的合计正好是那一张的，是又来了一遍。有时没有新来的，那一行是自己更正。
+  ({ r: { chance, pick }, order, gate, flow, later }) => {
+    const [T0, T1] = [35, 33].map((amount) => gate({ ...SMALL, sell: ['USD', amount] }, undefined, 'outbound'));
+    order(SMALL, ON); order({ ...SMALL, sell: ['USD', 21] }, ON); order(SMALL, { day: 33, first: 1 });
+    flow('sell', SMALL.sell, { bill: 31, link: [T0] });
+    const part = flow('sell', ['USD', 21], { bill: 31, recon: 'L9', merged: true, link: [T1] });
+    const isAdded = chance(0.8);
+    if (isAdded) flow('sell', ['USD', 21], { bill: 33, recon: 'L9', merged: true, link: pick([[T1], [T1], [T0, T1], []]), first: 1 });
+    later(1, () => { part.amount = isAdded ? 14 : 35; part.link = [T0, T1]; });
+  },
+  // 调拨单两边都另有手续费：平盘单一张照实际付的、一张照实际收的，有时还有一张两边都照实际的；原主对账ID 有时写在其中一张上。
+  ({ r: { chance, pick }, order, gate, flow, later }) => {
+    const link = [gate(SMALL)];
+    const targets = [[36, 273], [35, 274], ...(chance(0.3) ? [[36, 274]] : [])].map(([sell, buy]) => order({ sell: ['USD', sell], buy: ['HKD', buy] }, { day: pick([31, 31, 33, 41]), first: pick([0, 0, 1]) }));
+    const rows = SIDES.map((side) => flow(side, SMALL[side], { bill: 31, fee: 1, link, first: side === 'buy' ? pick([0, 0, 1]) : 0 }));
+    if (chance(0.7)) later(pick([0, 1]), () => { pick(targets).main = 'A9'; for (const row of rows) row.main = 'A9'; });
+  },
+  // 以前配过的一行与它的平盘单一起更正了金额，又进来配；同一笔又来的一行另有一张日期更近的平盘单。有时还有一笔也要旧行的那一张。
+  ({ r: { chance, pick }, sides, order, gate, flow, later }) => {
+    const side = pick(sides);
+    const [[cur, amount], link] = [SMALL[side], pick([[], [gate(SMALL)]])];
+    const target = order({ ...SMALL, [side]: [cur, amount + 1] }, FAR);
+    order(SMALL, { ...ON, first: pick([0, 1]) });
+    const own = flow(side, [cur, amount + 1], { bill: 41, recon: 'L9', link });
+    flow(side, SMALL[side], { bill: 31, recon: 'L9', link, first: 1 });
+    if (chance(0.4)) flow(side, SMALL[side], { bill: pick([41, 43]), first: 1 });
+    later(1, () => { own.amount = amount; target[side] = [cur, amount]; });
   }
 ];
 const OFTEN = [0, 0, 4, 5, 7, 7, 9, 9, 11, 11, 11, 11, 12, 12, 12]; // 第一种按种子轮着摆，每种都碰得到；其余随机，要紧而不易碰上的多摆几次：要让出来的、后来对着同一张调拨单的、各处写着同一个原主对账ID 的、单号相同要一起试的、几张调拨单四个值都相同的、改到不核对的渠道的
@@ -659,8 +698,20 @@ function impliedUses(open, paid) {
   }
   return uses;
 }
-// 一行流水对着的一张网关单，同一边由以前哪几行用掉了。
-const usersOfGate = (paid, uses, key, row) => [...paid.filter((item) => item.side === row.side && item.keys.includes(key)), ...uses.filter((use) => use.key === key && use.side === row.side && !use.same.has(row)).flatMap(({ list }) => list)];
+const isPart = ({ merged, recon }) => Boolean(merged) && recon !== ''; // 合并账单里的一行
+// 一笔的发生额、含手续费的金额；有一行手续费认不出的没有后一个。
+const amountsOf = (rows) => [addUp(rows.map(({ amt }) => amt)), ...(rows.some(({ fee }) => fee === '') ? [] : [addUp(rows.map(({ fee }) => fee))])];
+// 一行流水自己以前用掉的网关单：那次就经这几张配上的；分不出的，对着的都算。没有配过的没有。
+function ownKeys(row) {
+  if (!row.prior?.matched) return [];
+  const pairs = row.prior.group.pairs.filter((pair) => pair.flow === row.prior.old.seq);
+  const exact = row.gates.filter((gate) => pairs.some(({ identity }) => isUsing(identity, gate)));
+  return (exact.length ? exact : row.gates).map(({ key }) => key);
+}
+// 一行流水对着的一张网关单，同一边由以前别的哪几行用掉了：以前配过的，与靠同一笔认出来的（一笔一项）。别的流水只是对着、分不出用的是哪张的，自己以前也用着的那几张不算。
+const directUsers = (paid, key, row) => paid.filter((item) => item.side === row.side && item.keys.includes(key) && (item.isExact || !ownKeys(row).includes(key)));
+const impliedUsers = (uses, key, row) => (ownKeys(row).includes(key) ? [] : uses.filter((use) => use.key === key && use.side === row.side && !use.same.has(row)).map(({ list }) => list));
+const usersOfGate = (paid, uses, key, row) => [...directUsers(paid, key, row), ...impliedUsers(uses, key, row).flat()];
 // 又来一行的：marks 是流水 → 原因，grounds 是据以这样判的以前各行；还有各行对着的网关单里，以前已经被别的流水用掉、不再算的（usedBy）。放开了的组当作没有配过：它们的流水没有着落，它们用掉的不算。
 function findRepeats(now, allPaid, free) {
   const marks = new Map(); const grounds = new Map(); const usedBy = new Map();
@@ -669,26 +720,20 @@ function findRepeats(now, allPaid, free) {
   const paid = allPaid.filter(({ group }) => !free.has(group));
   const isOwn = (row) => Boolean(row.prior?.matched);
   const uses = impliedUses(open, paid);
-  const amountsOf = (row) => { const rows = row.merged && row.recon !== '' ? open.filter((item) => item.merged && billOf(item) === billOf(row)) : [row]; return [addUp(rows.map(({ amt }) => amt)), ...(rows.some(({ fee }) => fee === '') ? [] : [addUp(rows.map(({ fee }) => fee))])]; };
+  // 这一行所在的一笔里没有着落的各行；以前配过的一行所在的各笔（paidBills 的分法）。单独一行的都是它自己。
+  const pieceOf = (row) => (isPart(row) ? open.filter((item) => isPart(item) && billOf(item) === billOf(row)) : [row]);
+  const billsWith = (item) => (isPart(item) ? paidBills(paid.filter((other) => numberKey(other) === numberKey(item))).filter(({ isBill, list }) => isBill && list.includes(item)).map(({ list }) => list) : [[item]]);
   for (const row of open) {
     const usersOf = (key) => usersOfGate(paid, uses, key, row);
-    let used = row.gates.filter(({ key }) => usersOf(key).length);
-    const judge = () => mark(row, 'repeat', used.flatMap(({ key }) => usersOf(key)));
-    if (isOwn(row)) {
-      // 别的流水就是经这一张配上的，一律去掉；别的流水只是对着、分不出用的是哪张的，自己以前也用着的不去掉。一张都不剩的也算重复，不退成只比一边。
-      const own = row.prior.group.pairs.filter((pair) => pair.flow === row.prior.old.seq);
-      const exact = row.gates.filter((gate) => own.some(({ identity }) => isUsing(identity, gate)));
-      const mine = exact.length ? exact : row.gates;
-      used = used.filter((gate) => !mine.includes(gate) || paid.some((item) => item.side === row.side && item.keys.includes(gate.key) && item.isExact));
-      if (used.length && used.length === row.gates.length) { judge(); continue; }
-    } else if (used.length) {
-      const rest = row.gates.filter((gate) => !used.includes(gate));
-      const amounts = amountsOf(row);
-      const isSame = (gate) => gate[row.side] && curOf(gate[row.side][0]) === row.cur && amounts.includes(textOf(gate[row.side][1]));
-      const isPaidAs = ({ key }) => usersOf(key).some((item) => item.cur === row.cur && !(item.merged && item.recon !== '') && [item.amt, item.fee].some((amt) => amt !== '' && amounts.includes(amt)));
-      if (!rest.length || (!rest.some(isSame) && used.some((gate) => isSame(gate) || isPaidAs(gate)))) { judge(); continue; }
-    }
-    if (used.length) usedBy.set(row, used.map(({ key }) => key));
+    const used = row.gates.filter(({ key }) => usersOf(key).length);
+    if (!used.length) continue;
+    const [rest, piece] = [row.gates.filter((gate) => !used.includes(gate)), pieceOf(row)];
+    const amounts = amountsOf(piece);
+    const isSame = (gate) => gate[row.side] && curOf(gate[row.side][0]) === row.cur && amounts.includes(textOf(gate[row.side][1]));
+    const isPaidAs = ({ key }) => [...directUsers(paid, key, row).flatMap(billsWith), ...impliedUsers(uses, key, row)].some((list) => list[0].cur === row.cur && amountsOf(list).some((amt) => amounts.includes(amt)));
+    // 一张都不剩的，自己以前配过的也算重复，不退成只比一边。还有剩的：这一笔的各行都是以前配过的照常配剩下的，不然要看金额。
+    if (!rest.length || (!piece.every(isOwn) && !rest.some(isSame) && used.some((gate) => isSame(gate) || isPaidAs(gate)))) mark(row, 'repeat', used.flatMap(({ key }) => usersOf(key)));
+    else usedBy.set(row, used.map(({ key }) => key));
   }
   const byGate = new Map(grounds); // 照网关单判的
   // 单号、银行渠道、方向、币种都相同的，看发生额。

@@ -77,10 +77,12 @@ test('对方是平盘单时换一种说法；日期的几种写法', () => {
   assert.equal(at({ inRange: false }), '平盘单 N1 的币种金额相同，早 16 天，超出日期范围');
   assert.equal(at({ inRange: false, isRule: true }), '平盘单 N1 的币种金额相同，早 16 天，超过这组规则的天数');
   assert.equal(at({ inRange: false, gap: null }), '平盘单 N1 的币种金额相同，启用的日期认不出');
+  assert.equal(at({ inRange: false, gap: null, isRule: true }), '平盘单 N1 的币种金额相同，按规则算天数的日期认不出');
   const early = { inRange: false, gap: 3, out: { bizId: 'F2', gap: -20 } };
   assert.equal(at(early), '平盘单 N1 的币种金额相同，同一笔里的流水 F2 早 20 天，超出日期范围');
   assert.equal(blockingReason({ name: '流水 F1 等 2 行', isOrder: false, side: 'buy', ...early, state: none }).days, -20);
   assert.equal(at({ inRange: false, gap: null, out: { bizId: 'F2', gap: null } }), '平盘单 N1 的币种金额相同，同一笔里的流水 F2 启用的日期认不出');
+  assert.equal(at({ inRange: false, gap: null, isRule: true, out: { bizId: 'F2', gap: null } }), '平盘单 N1 的币种金额相同，同一笔里的流水 F2 按规则算天数的日期认不出');
   assert.deepEqual(unsettled({ name: '平盘单 N1', gap: 3 }), { reason: REASON.TAKEN, note: '平盘单 N1 的币种金额相同，晚 3 天，这次没有自动配上' });
 });
 

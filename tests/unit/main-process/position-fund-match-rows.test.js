@@ -132,6 +132,46 @@ test('待确认的另外标出：写建议值，照样连上网关单；人工�
   assert.deepEqual(brief(flowsOf(await confirmRun(await adjust(two, ['X', 'Y'].map((biz) => ({ action: '保持原值', biz })))))), { X: ['transfer T2 USD 1000 / EUR 900'], Y: ['transfer T1 USD 1000 / HKD 7800'] });
 });
 
+test('待确认、本次没有归到哪张单的调拨，原值就是换汇值而定为保持原值：与人工填成同样的值一样认；原值不是调拨、方向相反的不连', async (t) => {
+  const { run, adjust } = setup(t);
+  const fx = 'FX-HSBC';
+  const T1 = transferRow({ no: 'T1', main: 'M1' });
+  const text = 'transfer T1 USD 1000 / HKD 7800';
+  const paid = (biz, amount, more = {}) => bankRow({ biz, debit: amount, recon: 'M1', ...more });
+  const got = (biz, amount, more = {}) => bankRow({ biz, type: 'FundTransfer-in', credit: amount, currency: 'HKD', recon: 'M1', ...UBS, ...more });
+  // 原来就填好、定为保持原值的，与原来没有填、人工填成同样的值的，连上的单要相同；归属只有后一种登记（spec I16）。
+  const both = async (tables, biz, reason, type, others = []) => {
+    const answers = [];
+    for (const [before, action] of [[{ type, fx }, { action: '保持原值', biz }], [{}, { biz, type, fx }]]) {
+      const first = await run(tables(before));
+      assert.deepEqual(first.rows.filter((row) => row.biz_id === biz).map((row) => [row.outcome, row.reason]), [['pending', reason]]);
+      const batch = await confirmRun(await adjust(first, [action, ...others]));
+      answers.push(brief(flowsOf(batch))[biz]);
+      assert.equal(batch.query('SELECT COUNT(*) AS n FROM claims WHERE biz_id = ?', biz)[0].n > 0, !action.action, `${reason}：归属`);
+    }
+    assert.deepEqual(answers[0], answers[1], reason);
+    return answers[0];
+  };
+  const IN = 'Fundtransfer-in&FX';
+  const OUT = 'Fundtransfer-out&FX';
+  assert.deepEqual(await both((more) => ({ transfer: [T1], bank: [paid('P', 1000), got('X', 7800, more), got('Y', 7800, more)] }), 'X', 'main-id-multiple', IN, [{ biz: 'Y', type: 'HX-in' }]), [text], '主对账Id 对上不止一行');
+  assert.deepEqual(await both((more) => ({ transfer: [T1, transferRow({ no: 'T2', main: 'M2', out: ['USD', 700], into: ['HKD', 5460] })], repair: [repairRow({ no: 'T2', side: 'out', type: '多对1（轧差合并）', ref: 'M1', amount: 700 })],
+    bank: [paid('X', 1000, more), got('R', 7800)] }), 'X', 'netting', OUT), [text], '单号也是别的单轧差合并的 Reference：金额正好等于 T1');
+  assert.deepEqual(await both((more) => ({ transfer: [T1], repair: [repairRow({ no: 'T1', side: 'in', ref: 'RI-1' })], bank: [paid('P', 1000), got('R', 7800, { recon: 'RI-1' }), got('X', 7800, more)] }), 'X', 'already-matched', IN), [text], '可能重复');
+  assert.deepEqual(await both((more) => ({ transfer: [T1], bank: [paid('X', 990, more)] }), 'X', 'transfer-mismatch', OUT), [text], '金额不符，单号只对得上一张');
+  const orders = [600, 400].map((amount, index) => transferRow({ no: `T${index + 1}`, main: 'M1', out: ['USD', amount], into: ['HKD', amount * 8] }));
+  assert.deepEqual(await both((more) => ({ transfer: orders, bank: [paid('X', 1000, more)] }), 'X', 'transfer-mismatch', OUT), ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 400 / HKD 3200'], '几张的看合计');
+  assert.equal(await both((more) => ({ transfer: orders, bank: [paid('X', 500, more)] }), 'X', 'transfer-mismatch', OUT), 'unsure', '几张的合计、单张都不等');
+  // 原值不是调拨、对上了调拨单的：保持原值就是认定不是那张单的（spec I42），缺口重新列出，也不连到那张单。
+  const other = await adjust(await run({ inbound: [], transfer: [transferRow({ no: 'T1', main: 'M1', recv: 'SCB-GB' })], bank: [paid('P', 1000), got('X', 7800, { type: 'Inbound&FX', fx, channel: 'SCB', region: 'GB' })] }), [{ action: '保持原值', biz: 'X' }]);
+  assert.deepEqual([other.query('SELECT order_no, status FROM missing_buyers').map((row) => Object.values(row)), brief(flowsOf(await confirmRun(other))).X], [[['T1', 'rejected']], 'not-found']);
+  // FundType 说的方向与流水相反：人工填成这样的值也归不到这个方向的单，保持原值的一样。
+  const wrong = await run({ transfer: [T1], bank: [paid('P', 1000, { type: IN, fx })] });
+  assert.deepEqual([wrong.rows.map((row) => row.outcome), brief(flowsOf(await confirmRun(await adjust(wrong, [{ action: '保持原值', biz: 'P' }]))))], [['pending'], { P: [text] }], '本次已经对上的照旧沿用');
+  const against = await run({ transfer: [T1], bank: [paid('P', 990, { type: IN, fx })] });
+  assert.deepEqual([against.rows.map((row) => row.reason), brief(flowsOf(await confirmRun(await adjust(against, [{ action: '保持原值', biz: 'P' }]))))], [['transfer-mismatch'], { P: 'not-found' }]);
+});
+
 test('人工填成调拨的：单号只对得上一张的认那张；几张的看合计、再看恰好一张相等，其余说不准；已合并的按整笔看', async (t) => {
   const { run, adjust } = setup(t);
   const orders = (...amounts) => amounts.map((amount, index) => transferRow({ no: `T${index + 1}`, main: 'M1', out: ['USD', amount], into: ['HKD', amount * 8] }));
@@ -230,6 +270,9 @@ function expectedFlows(tables, batch, run) {
   const claims = Map.groupBy(batch.query('SELECT * FROM claims'), (row) => row.biz_id);
   const before = Map.groupBy(run.query('SELECT * FROM claims'), (row) => row.biz_id);
   const sides = new Map(run.query('SELECT * FROM order_sides').map((row) => [row.order_no, row]));
+  const waiting = new Set(run.query("SELECT biz_id FROM results WHERE outcome = 'pending'").map((row) => row.biz_id));
+  const kept = new Set(run.query("SELECT biz_id FROM adjustments WHERE outcome = 'kept'").map((row) => row.biz_id));
+  const numbers = run.query('SELECT DISTINCT no, dir, order_no FROM open_numbers ORDER BY order_no');
   const skipped = new Set((tables.config.skipCheck?.enabled ? tables.config.skipCheck.types : []).map(squash));
   const channelOf = ({ Channel, 地区 }) => new Set(tables.mapping.filter((row) => row.bank.toLowerCase() === Channel.toLowerCase() && row.region.toLowerCase() === 地区.toLowerCase()).map((row) => row.fxChannel));
   const seen = new Set();
@@ -245,11 +288,14 @@ function expectedFlows(tables, batch, run) {
     if (!pending && !(isFxType(type) && tables.mine.includes(fx))) continue;
     const direction = Number(flow['Debit Amount']) ? (Number(flow['Credit Amount']) ? 3 : 2) : 1; // 两列都有金额的判不出方向，不归哪张调拨单
     const auto = (before.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
-    const mine = pending || final?.outcome === 'kept' ? auto : (claims.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     const [was, now] = [familyOf(flow.FundType), familyOf(pending ? flow.FundType : type)];
+    // 待确认、本次没有归到哪张单，原值就是这个方向的调拨而保持原值的：与人工填成同样的值一样，按单号认。
+    const isByNumber = !auto.length && kept.has(flow.BizId) && waiting.has(flow.BizId) && now === (direction === 1 ? 'fundtransfer-in' : 'fundtransfer-out');
+    const mine = isByNumber ? numbers.filter((row) => row.no === flow.ReconciliationId && row.dir === direction).map((row) => row.order_no)
+      : pending || final?.outcome === 'kept' ? auto : (claims.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     let answer = null;
     if (pending || TRANSFER_TYPES.includes(now)) {
-      const isManual = Boolean(final?.adjusted) && final.outcome === 'changed' && JSON.stringify(auto) !== JSON.stringify(mine);
+      const isManual = isByNumber || (Boolean(final?.adjusted) && final.outcome === 'changed' && JSON.stringify(auto) !== JSON.stringify(mine));
       if (mine.length > 1 && isManual) answer = 'manual'; // 几张单的人工填写另有固定用例
       else if (mine.length) {
         const known = mine.map((no) => sides.get(no)).filter(Boolean);

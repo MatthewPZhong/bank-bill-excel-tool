@@ -152,6 +152,7 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const insertClaim = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
   const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, dir, cur, amt, amt_fee, unit, by_me, grp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const insertBill = db.prepare('INSERT INTO open_bills (grp, size, amt, amt_fee) VALUES (?, ?, ?, ?)');
+  const insertBillClaim = db.prepare('INSERT OR IGNORE INTO bill_claims (grp, order_no, dir) VALUES (?, ?, ?)');
   const insertSides = db.prepare('INSERT INTO order_sides (order_no, out_cur, out_amt, in_cur, in_amt) VALUES (?, ?, ?, ?, ?)');
   const insertReceipt = db.prepare('INSERT INTO receipts (unit, n, order_no, channel, pay_channel, currency, amount, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur) VALUES (?, ?, ?, ?)');
@@ -189,6 +190,12 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       for (const flow of found) unitOf.set(flow, units);
       receipts.forEach((item, n) => addReceipt(units, n, item));
     }
+    // 对上了、却不是由我回填的收款（别人发起的单）：同样不能再抵别的缺口，自成一组。已合并的按整笔给，其中设为不校验的行没有结论，不论排在前面还是后面都要有，所以先给完再写 open_flows。
+    for (const flow of flows) {
+      if (unitOf.has(flow) || flow.direction !== DIRECTION.CREDIT || !verdicts.get(flow)?.matched) continue;
+      units += 1;
+      for (const row of billOf.get(flow)?.rows || [flow]) unitOf.set(row, units);
+    }
     for (const flow of flows) {
       const verdict = verdicts.get(flow);
       // 补导的对账单里、我的渠道设为不校验的：没有结论，只留着，单号正好是缺的那笔时可以人工填（spec I22）。
@@ -199,16 +206,17 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       } else if (verdict) {
         insertResult(flow, 1, decideFlow({ flow: { type: flow.type.type, fundType: flow.type.name, direction: flow.direction, fxChannel: flow.fxChannel, skip: false }, owner: flow.channel, transfer: verdict, outside: true }));
       }
-      const matched = Boolean(verdict && verdict.matched);
-      if (matched) handled.add(flow);
+      if (verdict && verdict.matched) handled.add(flow);
       const bill = billOf.get(flow) || { grp: 0, rows: [flow], isSaved: true };
-      // 对上了、却不是由我回填的收款（别人发起的单）：同样不能再抵别的缺口，自成一组。
-      if (!unitOf.has(flow) && matched && flow.direction === DIRECTION.CREDIT) { units += 1; for (const row of bill.rows) unitOf.set(row, units); }
       insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.direction, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0, bill.grp);
       if (!bill.isSaved) { const { amount, amountWithFee } = sumBills(bill.rows); insertBill.run(bill.grp, bill.rows.length, amount, amountWithFee); bill.isSaved = true; }
       openNumbers.add(flow.reconId);
     }
-    for (const claim of claims) if (handled.has(claim.flow)) insertClaim.run(claim.flow.bizId, claim.orderNo, claim.direction);
+    for (const { flow, orderNo, direction } of claims) {
+      if (handled.has(flow)) insertClaim.run(flow.bizId, orderNo, direction);
+      const bill = billOf.get(flow);
+      if (bill && bill.rows[0] === flow) insertBillClaim.run(bill.grp, orderNo, direction); // 归属各行都一样，一笔只存一份
+    }
     for (const no of openNumbers) for (const { orderNo, direction, currency } of linksOf(no)) insertNumber.run(no, direction, orderNo, currency);
     missing.forEach(addMissing);
   }

@@ -2,7 +2,7 @@
 
 // 平盘对账数据匹配·核对与汇总（在后台线程运行，🔴 资金口径，spec §4.11）：命中 + 不平 = 参与，自动命中的每组两边金额相等；任何一项不等就停下，不出结果。
 // 只读结果库自己的表，运行、回导调整之后都从头算一遍。
-const { SIDES, KIND, HIT, REASON, SOURCE } = require('../../../backend/position-recon/data-matching/definitions');
+const { SIDES, KIND, HIT, REASON, SOURCE, CHECK_FAILED } = require('../../../backend/position-recon/data-matching/definitions');
 const { TRANSFER, SUM, keysTable } = require('../../../backend/position-recon/data-matching/identities');
 const { addCanonicalDecimals } = require('../../financial-decimal');
 const { classifyType } = require('../../../backend/position-recon/fund-nature/fund-types');
@@ -15,7 +15,8 @@ const NAMES = 3;
 const RETURN_FAMILIES = Object.freeze(['wire-return', 'ach-return', 'reversal']);
 const isReturn = (type) => { const { family } = classifyType(type); return Boolean(family) && RETURN_FAMILIES.includes(family.key); };
 
-const fail = (text) => { throw new Error(`运行结果核对不通过：${text}。没有生成结果，请把日志发给开发人员`); };
+// 只有程序自己算错才会走到。说明里点名是哪一张、哪一行，给用户看；check 是哪一项，服务据此写日志（日志不写单号与金额）。
+const fail = (check, text) => { throw Object.assign(new Error(`运行结果核对不通过：${text}。没有生成结果，请把这条提示和当天的日志发给开发人员`), { code: `${CHECK_FAILED}:${check}` }); };
 
 // 累加金额：按小数位数分开加整数，最后合起来（上千万行逐个按十进制相加太慢）。
 function createSum() {
@@ -76,12 +77,12 @@ function scanOrders(db, { sidesOf, totals, checkCancel }) {
     let hits = 0;
     for (const side of SIDES) {
       const [pairs, gaps] = [row[`${side}_pairs`], row[`${side}_gaps`]];
-      if (!sides.includes(side)) { if (pairs || gaps) fail(`平盘单 ${row.order_no} 有不核对的一边`); continue; }
-      if ((pairs > 0) === (gaps > 0) || gaps > 1) fail(`平盘单 ${row.order_no} 的一边既不算命中也不算不平`);
+      if (!sides.includes(side)) { if (pairs || gaps) fail('平盘单有不核对的一边', `平盘单 ${row.order_no} 有不核对的一边`); continue; }
+      if ((pairs > 0) === (gaps > 0) || gaps > 1) fail('平盘单的命中与不平', `平盘单 ${row.order_no} 的一边既不算命中也不算不平`);
       if (pairs) hits += 1;
       totals.add('order', { ch: row.ch, side, cur: row[`${side}_cur`], amt: row[`${side}_amt`] }, pairs > 0);
     }
-    if ((hits > 0) !== (row.final_id !== '')) fail(`平盘单 ${row.order_no} 的主对账ID 与命中不一致`);
+    if ((hits > 0) !== (row.final_id !== '')) fail('平盘单的主对账ID', `平盘单 ${row.order_no} 的主对账ID 与命中不一致`);
     matched[hits === 0 ? 'none' : hits === sides.length ? 'full' : 'half'] += 1;
   }
   return matched;
@@ -93,8 +94,8 @@ function scanFlows(db, { totals, checkCancel }) {
     (SELECT COUNT(*) FROM flow_gaps g WHERE g.flow = f.id AND g.active = 1) AS gaps FROM flows f WHERE f.kind = '${KIND.MATCHING}'`).iterate()) {
     count += 1;
     if (count % CHECK_EVERY === 0) checkCancel();
-    if ((row.pairs > 0) === (row.gaps > 0) || row.gaps > 1) fail(`银行流水 ${row.biz_id} 既不算命中也不算不平`);
-    if ((row.pairs > 0) !== (row.final_id !== '')) fail(`银行流水 ${row.biz_id} 的主对账ID 与命中不一致`);
+    if ((row.pairs > 0) === (row.gaps > 0) || row.gaps > 1) fail('流水的命中与不平', `银行流水 ${row.biz_id} 既不算命中也不算不平`);
+    if ((row.pairs > 0) !== (row.final_id !== '')) fail('流水的主对账ID', `银行流水 ${row.biz_id} 的主对账ID 与命中不一致`);
     rows[row.pairs ? 'hits' : 'gaps'] += 1;
     totals.add('flow', row, row.pairs > 0);
   }
@@ -106,13 +107,13 @@ function checkPairs(db, { checkCancel }) {
   const money = (column) => `CASE p.side WHEN 'sell' THEN o.sell_${column} ELSE o.buy_${column} END`;
   const joined = 'FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq CROSS JOIN flows f ON f.id = p.flow WHERE p.active = 1';
   const wrong = db.prepare(`SELECT o.order_no, f.biz_id ${joined} AND (o.final_id <> f.final_id OR o.ch <> f.ch OR f.side <> p.side OR o.kind <> '${KIND.MATCHING}' OR f.kind <> '${KIND.MATCHING}') LIMIT 1`).get();
-  if (wrong) fail(`平盘单 ${wrong.order_no} 与银行流水 ${wrong.biz_id} 配在一起，渠道、方向或主对账ID 却不同`);
+  if (wrong) fail('配在一起的渠道、方向与主对账ID', `平盘单 ${wrong.order_no} 与银行流水 ${wrong.biz_id} 配在一起，渠道、方向或主对账ID 却不同`);
   const auto = `p.hit <> '${HIT.MANUAL}'`;
   // 按合计配的，同一个标识的几行只拆开一次：里面有几千张单时，逐行拆是平方。
   const [isAuto, isTransfer] = [`p.active = 1 AND ${auto}`, (column) => `substr(${column}, 1, ${TRANSFER.length}) = '${TRANSFER}'`];
   const spread = db.prepare(`SELECT key, COUNT(DISTINCT oseq) AS n FROM (SELECT p.identity AS key, p.oseq FROM pairs p WHERE ${isAuto} AND ${isTransfer('p.identity')}
     UNION ALL SELECT k.value, s.oseq FROM (SELECT DISTINCT p.oseq, p.identity FROM pairs p WHERE ${isAuto} AND substr(p.identity, 1, ${SUM.length}) = '${SUM}') s CROSS JOIN ${keysTable('s.identity')} k WHERE ${isTransfer('k.value')}) GROUP BY key HAVING n > 1 LIMIT 1`).get();
-  if (spread) fail(`调拨单 ${spread.key.slice(TRANSFER.length)} 自动配给了 ${spread.n} 张平盘单`);
+  if (spread) fail('一张调拨单只配一张平盘单', `调拨单 ${spread.key.slice(TRANSFER.length)} 自动配给了 ${spread.n} 张平盘单`);
   const member = (table) => `SELECT DISTINCT ${table === 'orders' ? `o.seq, ${money('cur')} AS cur, ${money('amt')} AS amt` : 'f.id, f.cur, f.fee AS amt'}
     FROM orders o CROSS JOIN pairs p ON p.oseq = o.seq AND p.side = ? AND p.active = 1 AND ${auto} CROSS JOIN flows f ON f.id = p.flow WHERE o.ch = ? AND o.final_id = ? AND o.final_id <> ''`;
   const [ordersOf, flowsOf] = [db.prepare(member('orders')), db.prepare(member('flows'))];
@@ -131,7 +132,7 @@ function checkPairs(db, { checkCancel }) {
     count += 1;
     if (count % CHECK_EVERY === 0) checkCancel();
     const [left, right] = [total(ordersOf.iterate(side, ch, finalId)), total(flowsOf.iterate(side, ch, finalId))];
-    if (left !== right) fail(`主对账ID ${finalId} 自动命中的平盘单合计 ${left}，银行流水含手续费合计 ${right}，不相等`);
+    if (left !== right) fail('两边金额相等', `主对账ID ${finalId} 自动命中的平盘单合计 ${left}，银行流水含手续费合计 ${right}，不相等`);
   }
 }
 
@@ -172,9 +173,9 @@ function summarize(db, { checkCancel, expected = null }) {
   const kinds = countKinds(db);
   const size = (counts) => Object.values(counts).reduce((sum, n) => sum + n, 0);
   if (expected) {
-    if (size(kinds.order) !== expected.orders) fail(`第①步批次里有 ${expected.orders} 张平盘单，归类后是 ${size(kinds.order)} 张`);
-    if (size(kinds.flow) !== expected.flows) fail(`第②步批次里有 ${expected.flows} 行银行流水，归类后是 ${size(kinds.flow)} 行`);
-    if ((kinds.flow[KIND.PENDING] || 0) !== expected.pending) fail(`第②步批次里有 ${expected.pending} 行待确认的银行流水，这里是 ${kinds.flow[KIND.PENDING] || 0} 行`);
+    if (size(kinds.order) !== expected.orders) fail('平盘单的张数', `第①步批次里有 ${expected.orders} 张平盘单，归类后是 ${size(kinds.order)} 张`);
+    if (size(kinds.flow) !== expected.flows) fail('流水的行数', `第②步批次里有 ${expected.flows} 行银行流水，归类后是 ${size(kinds.flow)} 行`);
+    if ((kinds.flow[KIND.PENDING] || 0) !== expected.pending) fail('待确认流水的行数', `第②步批次里有 ${expected.pending} 行待确认的银行流水，这里是 ${kinds.flow[KIND.PENDING] || 0} 行`);
   }
   const totals = createTotals();
   const matched = scanOrders(db, { sidesOf, totals, checkCancel });

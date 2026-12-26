@@ -456,6 +456,17 @@ test('多对1 的单数乘行数超过 100 万：标出来，不按合计配；�
   assert.deepEqual([made(999), made(1000)], [[[1000, true, false, 'USD 1000 / HKD 8000 sell']], [[1000, true, true, 'USD 1000 / HKD 8000 sell+buy']]]);
 });
 
+test('多对1 的行数按行数最多的那种认法算：几笔里只认一笔、行数不同时，不看排在前面的是哪一笔', () => {
+  const many = Array.from({ length: 999 }, (_, index) => gateway(`transfer:T${1000 + index}`, USD('1'), HKD('8')));
+  // T1000 的收款来了两次：一次一行，一次是 3 行子账单合起来。只认一次，认哪一次配对时才定。
+  const parts = (bill) => ['3', '3', '2'].map((amt, index) => collect(`d${index}`, amt, [many[0]], { reconId: 'R-1', merged: true, bill }));
+  const made = (rows) => bundle({ rows: [pay('a', '999', many), ...many.slice(1).map((one, index) => collect(`c${index}`, '8', [one])), ...rows], orders: many }).blocks.map((block) => [block.isCrowded,
+    block.tickets.find(({ units }) => units.buy && units.buy.alts.length > 1)?.units.buy.alts.map(({ rows: list }) => list.length)]);
+  // 999 张单 × 1000 行 = 99.9 万；× 1002 行 = 100.1 万。
+  assert.deepEqual([made([collect('z', '8', [many[0]])]), made([collect('z', '8', [many[0]], { bill: 99 }), ...parts(100)]), made([collect('z', '8', [many[0]], { bill: 101 }), ...parts(100)])],
+    [[[false, undefined]], [[true, [1, 3]]], [[true, [3, 1]]]]);
+});
+
 test('多对1 里有一张单缺任何一边的金额：整组不成立，连它们自己那一边的流水也不配', () => {
   const none = gateway('transfer:T2', USD('200'), HKD(null));
   assert.deepEqual(settle([pay('a', '300', [T1, none]), collect('c', '780', [T1]), collect('d', '1560', [none])], [T1, none]), [[], { a: 'gateway-ambiguous', c: 'gateway-ambiguous', d: 'gateway-ambiguous' }]);

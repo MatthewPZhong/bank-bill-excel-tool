@@ -340,7 +340,7 @@ const LATE_FEES = { ...LATE, moods: ['date', 'date', 'rule'], inOrder: true, lin
 // - block：多对1；origins：按原主对账ID 配的，各笔的原值相同、不同、只有一部分有；ladder：同上，两个原值一个只能按合计配、一个能拆开配；aimed：按规则配的，各张单都被指到，或只有一部分。
 // - late、whole、lateSells、lateBuys、tied：配不上的要不要给它留着；whole 是多对1 只能按合计找一张的，lateSells、lateBuys 是一笔有几种含费合计的，tied 是几张调拨单以前配过另一边的。
 // - mixes：几张调拨单按合计配给一张平盘单，另一边各有几行只认一行，原主对账ID、规则、日期各让不同的行胜出；even：同上，各行日期挤在一起，几种搭配一样好；partly：同上，只有其中一张单被规则指到；alike：另有一张调拨单，单号就是前两张的用 + 拼起来，流水在另一边。
-// - again：一笔几行可选的，有的行以前配过，日期却不是最好的，或不在这一轮的范围内。
+// - again：一笔几行可选的，有的行以前配过，日期却不是最好的，或不在这一轮的范围内；led：以前配过的一行与又来的一行各靠近一张平盘单，几笔的以前那一行多半靠近同一张，抢不到的再看别的。
 // - choices：分不出是哪张网关单。
 // - pools：几行同额的流水对着几张单，谁归给谁、空着哪张都对得上，看着平盘单定。
 // - sparse：平盘单隔几天一张、范围收窄、只有卖出相同，好几张票只够得着同一张，票够数也未必每张都配得上；raw：四个值、日期都一样，只有 CNY、CNH 的写法不同。
@@ -358,6 +358,7 @@ const SPECIAL = {
   alike: { moods: ['date'], palettes: [[4], [4, 5]], lineups: [['alike'], ['alike', 'loose']], alts: [1], orders: [1, 1, 2], tickets: [1, 2], spreads: [1], offsets: [0, 1, 5], ahead: [0, 1, 5], held: 0, tied: 0, bound: 0 },
   again: { ...WITH_OWN, moods: ['date', 'date', 'rule', 'rule', 'origin', 'origin', 'mixed'], palettes: [[0], [0, 0, 1], [0, 1], [4], [4, 4, 5]], lineups: [['gateway', 'transfer', 'loose'], ['transfer', 'gateway'], ['loose'], ['block'], ['block', 'loose']], orders: [1, 2, 2, 3], tickets: [1, 2, 2, 3], alts: [2, 2, 3],
     spreads: [1, 6, 12], offsets: [0, 1, 2, 5, 7, 8, 14, 15, -1, -2, -7, -8, -15], ahead: [0, 1, 5, 7, 8, 15, -1, -5, -8], several: 0.4, tied: 0.1, paid: 0.85 },
+  led: { ...WITH_OWN, moods: ['date', 'date', 'date', 'rule', 'origin'], palettes: [[0]], lineups: [['led'], ['led', 'loose']], orders: [2, 2, 2, 3], tickets: [1, 1, 2], step: 12, spreads: [1, 3], twin: 0, held: 0, unfit: 0, tied: 0, bound: 0, paid: 0, fills: [''] },
   mirror: { moods: ['origin', 'origin', 'mixed', 'date'], palettes: [[0], [0, 0, 1]], lineups: [['mirrored'], ['mirrored', 'loose'], ['mirrored', 'gateway']], orders: [1, 2, 3], tickets: [1, 2, 3], twin: 0.6, held: 0 },
   pools: { moods: ['origin', 'origin', 'named', 'rule', 'mixed', 'both', 'both', 'both', 'date'], palettes: [[0, 1], [0, 3], [0, 0, 1], [0, 1, 2], [0], [0]], inOrder: true, lineups: [['swapped'], ['swapped'], ['swapped'], ['swapped', 'loose', 'transfer']], orders: [2, 3, 4, 5, 6, MOST], tickets: [1, 1, 2, 2],
     spreads: [1, 12, 30, 30], alts: [1], several: 0.15, held: 0.03, unfit: 0.12, bound: [0.4, 0.6, 1], gone: 0.2, twoSided: 0.7, same: 0.6, short: [2, 2, 1, 1, 1, 0, -1, -2], cross: 0.5 },
@@ -376,7 +377,7 @@ const SPECIAL = {
   tied: { ...LATE, moods: ['date'], palettes: [[0], [0, 0, 1], [4], [4, 4, 5]], lineups: [['block', 'loose'], ['block', 'loose', 'loose']], kinds: ['transfer'], both: 0, own: [0], orders: [2, 2, 3], tickets: [2, 3, 4, 5], far: 0.2, tied: 0.4, gone: 0.6 }
 };
 // 各占几份；'' 为不专门造。
-const FOCUS = Object.entries({ '': 8, sparse: 2, raw: 1, rows: 2, block: 2, choices: 3, late: 2, pools: 3, whole: 3, lateSells: 2, lateBuys: 2, tied: 2, fees: 3, origins: 3, ladder: 3, aimed: 3, mirror: 1, mixes: 5, even: 4, partly: 3, alike: 2, again: 5 }).flatMap(([name, share]) => Array(share).fill(name));
+const FOCUS = Object.entries({ '': 4, led: 4, sparse: 2, raw: 1, rows: 2, block: 2, choices: 3, late: 2, pools: 3, whole: 3, lateSells: 2, lateBuys: 2, tied: 2, fees: 3, origins: 3, ladder: 3, aimed: 3, mirror: 1, mixes: 5, even: 4, partly: 3, alike: 2, again: 5 }).flatMap(([name, share]) => Array(share).fill(name));
 // 流水有原主对账ID、有字段规则指到的机会；order 是平盘单有原主对账ID 的机会。
 const FILLED = {
   date: { mainId: 0.08, rule: 0.04, order: 0.1 }, rule: { mainId: 0.08, rule: 0.8, order: 0.1 }, aimed: { mainId: 0.04, rule: 0.6, order: 0.1 },
@@ -546,6 +547,23 @@ function ticketMakers({ chance, pick, int, some, shuffle }, { plan, shapes, orde
       // 几张单都相同的，另一边的流水有时照着别的平盘单，按实际的金额去找。
       const theirs = (index) => (isAlike && chance(0.5) ? exact(pick(usable.length ? usable : [{ sell: moneyOf(near.sell), buy: moneyOf(near.buy) }]))[other] : members[index].shape[other]);
       for (const index of shuffle([...members.keys()])) if (chance(isAlike ? 0.7 : 0.9)) flow(members[index].aim, other, theirs(index), isSame && chance(isAlike ? 0.4 : 0.7) ? keys : [keys[index]], chance(0.12) ? { bill: null } : {});
+    },
+    led() { // 一笔里以前配过的一行与又来的一行各靠近一张平盘单，都朝着离另一张远的那一头错开；多对1 里两张单自己的几行也这样，共用的一行在中间
+      const [front, back] = shuffle(orders); const shape = shapeOf(front); const side = sideOf(); const other = otherSide(side);
+      const settle = ({ days }) => days.settle ?? 100;
+      const near = (aim) => { const bill = settle(aim) + (settle(aim) < settle(aim === front ? back : front) ? -1 : 1) * pick([3, 3, 5, 8, 12]); return { bill, value: bill }; };
+      const fill = (at, keys) => {
+        const more = { reconId: `L${make.rows.length}`, channelKey: 'BANK-A' };
+        const old = chance(0.8) ? front : back;
+        flow(old, at, shape[at], keys, { ...more, ...near(old), paid: true });
+        for (let left = pick([0, 1, 1, 1, 2]); left; left -= 1) { const aim = chance(0.8) ? back : front; flow(aim, at, shape[at], keys, { ...more, ...near(aim) }); }
+      };
+      const kind = pick(['', '', '', kindOf(side), 'transfer', 'block', 'block', 'block']);
+      if (kind !== 'block') { for (let left = pick([2, 2, 3]); left; left -= 1) fill(side, kind ? [make.gateway(kind, shape.sell, shape.buy).key] : []); return; }
+      const keys = [1, 2].map(() => make.gateway('transfer', shape.sell, shape.buy).key);
+      const bill = Math.round((settle(front) + settle(back)) / 2);
+      aims.set(flow(front, side, [shape[side][0], shape[side][1] * 2], keys, { bill, value: bill }).id, [front, back]);
+      for (const key of keys) fill(other, [key]);
     },
     alike() { // 两张调拨单按合计配给一张平盘单；另一张的单号恰好是它们拼起来的，只有另一边的流水，不能来同占这张平盘单
       const aim = aimAt(); const shape = shapeOf(aim); const side = sideOf();
@@ -758,7 +776,7 @@ function randomMatchInput(seed, isDealt = true) {
   for (let left = times; left; left -= 1) {
     const name = pick(lineup);
     const listed = new Set([...world.tickets, ...pools.flatMap((pool) => pool.tickets), ...blocks.flatMap((block) => block.tickets)]); // 空票换好以后也许用得上
-    if (listed.size + ({ block: 3, alike: 3, swapped: 4, mirrored: 2 }[name] || 1) <= most) makers[name]();
+    if (listed.size + ({ block: 3, alike: 3, led: 3, swapped: 4, mirrored: 2 }[name] || 1) <= most) makers[name]();
   }
   const all = [...world.tickets, ...blocks.flatMap((block) => block.tickets)];
   const units = [...all.flatMap((ticket) => [ticket.units.sell, ticket.units.buy]).filter(Boolean), ...blocks.flatMap((block) => block.shared.map((item) => item.unit))];
@@ -825,6 +843,8 @@ const MATCH_CASES = [
   '几种含费合计：同一种的不止一个', MIRRORED, SWAPPED, '配上的一笔有几行，有的日期认不出',
   ...['four', 'one', 'block'].flatMap((stage) => ['有', '没有'].map((many) => `多候选：${stage} ${many}`)), 'gap 为 null', '配上的一笔有几行', '配上的原币种写法不同', '取消过一个，改认别的 Piece',
   ...['origin', 'rule', 'date', '拆开配', '按合计'].map((where) => `认以前配过的那一行，不认日期更好的：${where}`), '以前配过的那一行不在这一轮，别的行在也不配',
+  ...['origin', 'rule', 'date'].map((step) => `以前配过的还有别的平盘单可配，又来的一行先不配：${step}`), ...['four', 'one'].map((stage) => `以前配过的在前：再求一次才配上，${stage}`),
+  '整组：以前配过的还有得配，这一轮先不配', '整组：以前配过的配不齐，都看',
   ...['调拨单', '调拨单，另看币种', '其他网关单', '其他网关单，另看币种', '没有网关单'].map((kind) => `只比一边：${kind}`)];
 
 // 收集器。note 收一份输入与结果：归笔的（有 rows）、换着归的（有 pools，不动给的那一份）按对照实现走到的情形记；配对的用 verifyMatch 边核对边记，对不上照样抛错。

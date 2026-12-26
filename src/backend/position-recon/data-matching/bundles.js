@@ -31,7 +31,7 @@ const compareRows = (left, right) => compareText(left.bizId, right.bizId) || com
 const MAX_LINKS = 5000;
 // 按合计找时，一边各笔流水各取一行的搭配超过这么多种的，只用各笔排在最前的那一行。
 const MAX_COMBINATIONS = 200;
-// 按合计配上的每一行都记着整组的单号（pairs.identity），单数 × 流水行数超过这么多的不按合计配（isCrowded），免得撑满内存与磁盘；合计照样给出，写原因时用。
+// 按合计配上的每一行都记着整组的单号（pairs.identity），单数 × 流水行数超过这么多的不按合计配（isCrowded），免得撑满内存与磁盘；只认一行的那几笔，配对时才定用哪一个，按行数最多的算。合计照样给出，写原因时用。
 const MAX_TOTAL_SIZE = 1000000;
 
 function pieceOf(list) {
@@ -82,8 +82,8 @@ function settleGroup(gateways, pieces, side, measures = ['fee', 'amt'], isRest =
   for (const item of result.blocked) {
     const again = item.open ? settleGroup(item.open, item.pieces, side, others, true) : null;
     if (!again || isNothing(again)) { blocked.push(item); continue; }
-    for (const name of FOUND) result[name].push(...again[name]);
-    blocked.push(...again.blocked);
+    for (const name of FOUND) result[name] = result[name].concat(again[name]);
+    for (const one of again.blocked) blocked.push(one);
   }
   return { ...result, blocked };
 }
@@ -335,7 +335,7 @@ function bundle({ rows, orders }) {
     const hasFlow = (index, side) => Boolean(units[index][side]) || flowing[side].has(index);
     const own4 = (index, side) => moneyOf(units[index][side] || gateways[index][side]);
     const blockTickets = gateways.map((gateway, index) => makeTicket([gateway], units[index], { keys: [{ sell: own4(index, 'sell'), buy: own4(index, 'buy'), counts: SIDES.filter((side) => hasFlow(index, side)) }] }));
-    const rowCount = [...units.flatMap((unit) => SIDES.map((side) => unit[side]).filter(Boolean)), ...parts.map(({ unit }) => unit)].reduce((count, { alts: [first] }) => count + first.rows.length, 0);
+    const rowCount = [...units.flatMap((unit) => SIDES.map((side) => unit[side]).filter(Boolean)), ...parts.map(({ unit }) => unit)].reduce((count, { alts }) => count + alts.reduce((most, piece) => Math.max(most, piece.rows.length), 0), 0);
     blocks.push({ tickets: blockTickets, shared: parts, isCrowded: gateways.length * rowCount > MAX_TOTAL_SIZE, split: parts.every(({ side, unit, members }) => isEqual(totalOf(members.map((index) => gateways[index]), side), { cur: unit.cur, fee: unit.amt }, 'fee')),
       total: totalTicket(gateways, units, parts, hasFlow) });
   }

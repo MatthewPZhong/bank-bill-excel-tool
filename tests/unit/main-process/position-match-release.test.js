@@ -258,14 +258,16 @@ test('本来就按原主对账ID 配着的不动：这个值由几个订单号�
 });
 
 test('配得上的那一对自己没有变过，它们原来那一组里有别的行变了：也改配，和没有以前批次时一样', () => {
-  // F1、F2 是同一张 T1 的两行付款，那次认了 F1。这次 F1 改写成 P3 的，P1、F2 一直写着 M。
+  // F1、F2 是同一张 T1 的两行付款，那次认了 F1。这次 F1 改写成 P3 的原主对账ID，P1、F2 一直写着 M。
   const [T1, channels] = [gate('T1'), SELL_ONLY];
   const rows = (id) => [pay('F1', { link: T1, main: id }), pay('F2', { link: T1, bill: '12-11', main })];
-  const P3 = O('P3', { settle: '12-12', main: 'M3' });
+  const P3 = (more) => O('P3', { settle: '12-12', main: 'M3', ...more });
   const before = [[O('P1', { main })], rows(main)];
   assert.deepEqual(sourcesOf(twice(before, before, { channels })), ['P1 sell F1 origin'], '同样的数据再跑一遍不变');
-  const after = [[O('P1', { main }), P3], rows('M3')];
-  for (const result of [twice(before, after, { channels }), run({ channels, orders: after[0], flows: after[1] })]) assert.deepEqual([sourcesOf(result), flowsOf(result)], [['P1 sell F2 origin'], ['F1 repeat']]);
+  const both = (order) => [twice(before, [[O('P1', { main }), order], rows('M3')], { channels }), run({ channels, orders: [O('P1', { main }), order], flows: rows('M3') })].map((result) => [sourcesOf(result), flowsOf(result)]);
+  const [turned, again] = [[['P1 sell F2 origin'], ['F1 repeat']], [['P3 sell F1 origin'], ['F2 repeat']]];
+  assert.deepEqual(both(P3({ buy: ['HKD', 790] })), [turned, turned], 'P3 的买入不同，F1 配不上它，T1 就归 F2');
+  assert.deepEqual(both(P3()), [again, turned], 'F1 配得上 P3：那次认的就是它，T1 仍归它，F2 照样是可能重复（spec §4.3）；没有以前批次的，两对里取日期近的');
 });
 
 test('配得上的那一对原来就是一对，只是要换到另一张调拨单上：也一起放开，两张单都配得成', () => {

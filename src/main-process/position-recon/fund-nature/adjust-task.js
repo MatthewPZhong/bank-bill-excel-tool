@@ -118,6 +118,12 @@ async function runFundAdjust(payload, { checkCancel }) {
     summary: { rows: parsed.adjustments.length, changed: count(OUTCOME.CHANGED), kept: count(KEPT), initiator: count(OUTCOME.INITIATOR), source } };
 }
 
+// 一笔合并账单里设为不校验的那一行，运行时不登记归属（spec I22）。人工改了它的，先照这一笔归的单补上（spec I16），下面才会与同一笔的其他行一样按最后的去向改、跟着整笔换单。
+function shareBillClaims(db) {
+  db.prepare(`INSERT INTO claims (biz_id, order_no, dir) SELECT a.biz_id, b.order_no, b.dir FROM adjustments a CROSS JOIN open_flows o ON o.src = a.src AND o.seq = a.seq CROSS JOIN bill_claims b ON b.grp = o.grp
+    WHERE a.outcome = ? AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.biz_id = a.biz_id)`).run(OUTCOME.CHANGED);
+}
+
 // 流水归属（claims）供以后的批次核对（spec I16）。自动对上调拨单的，运行时已经登记，这里按最后的去向改：
 //   没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属；人工改成别的资金性质的，不再归那张单；
 //   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，按它的单号登记这个方向上可能归的全部调拨单；
@@ -156,6 +162,7 @@ async function runFundConfirm(payload, { checkCancel }) {
     for (const kind of kinds) { attach(db, kind, orderPaths[kind], lostInput(INPUT_LABELS[kind])); assertInput(db, kind, kind); }
     attachScratch(db, 'scratch', scratchPath);
     db.exec(`${DDL.FINAL_CELLS}; ${DDL.MATCH}; ${SCRATCH_DDL}; BEGIN`);
+    shareBillClaims(db);
     keepAutoClaims(db);
     settleClaims(db);
     const taken = writeMatchRows(db, { mapping, assigned, mine, config, kinds, hasBuyer: Boolean(buyerPath), checkCancel });

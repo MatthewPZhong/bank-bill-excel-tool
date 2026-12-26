@@ -10,7 +10,7 @@ const { textOf } = require('../../../backend/position-recon/cells');
 const { LOST_RUN, lostBatch, isPresent } = require('../../../backend/position-recon/files');
 const { FEATURE_NAME: FUND_NAME, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
 const {
-  FEATURE_ID, FEATURE_NAME, STATEMENT_HEADERS, BANK_HEADERS, SIDE_LABELS, METHOD_HEADER, methodOf, ORDER_DATES, FLOW_DATES, RELATIONS, DIRECTIONS, RULE_OPERATORS, REASON_LABELS, PENDING_SHEETS
+  FEATURE_ID, FEATURE_NAME, STATEMENT_HEADERS, BANK_HEADERS, SIDE_LABELS, METHOD_HEADER, methodOf, ORDER_DATES, FLOW_DATES, RELATIONS, DIRECTIONS, RULE_OPERATORS, REASON_LABELS, PENDING_SHEETS, CHECK_FAILED
 } = require('../../../backend/position-recon/data-matching/definitions');
 const { FORMAT, lostStep } = require('../../../backend/position-recon/data-matching/files');
 const { MAX_FEATURE_VALUES, MAX_RULE_GROUPS, MAX_CONDITIONS, DEFAULT_LIMIT_DAYS, defaultConfig, normalizeConfig, parseStoredConfig } = require('../../../backend/position-recon/data-matching/config');
@@ -179,6 +179,15 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
     });
   }
 
+  // 运行、回导时结果自己核对不通过的：说明给用户看，另写一条日志，写明是哪一项、依据哪两个批次。
+  async function checked(action, details, work) {
+    try { return await work(); } catch (error) {
+      const [code, check] = String((error && error.code) || '').split(':');
+      if (code === CHECK_FAILED) log({ level: 'error', message: `${FEATURE_NAME}：${action}的结果核对不通过，没有生成`, details: { check, ...details } });
+      throw error;
+    }
+  }
+
   function run() {
     return exclusive('run', async () => {
       const snap = snapshot();
@@ -190,9 +199,10 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
       const steps = stepsOf(snap);
       return store.withStaging(async (stagingDir) => {
         const fileName = `${randomUUID()}.sqlite`;
-        const outcome = await lane.runWorker('match-run', { ...steps, channels: snap.channels, config: snap.config, resultPath: path.join(stagingDir, fileName),
-          batches: catalog.listBatches().sort((left, right) => right.id - left.id).map((batch) => ({ path: store.resolveRel(batch.fileRelPath), batchNo: batch.batchNo })) });
-        const stats = { ...outcome.stats, basis: { order: steps.orderBatch.batchNo, flow: steps.flowBatch.batchNo } };
+        const basis = { order: steps.orderBatch.batchNo, flow: steps.flowBatch.batchNo };
+        const outcome = await checked('运行', { period: snap.period, channels: snap.channels.length, ...basis }, () => lane.runWorker('match-run', { ...steps, channels: snap.channels, config: snap.config, resultPath: path.join(stagingDir, fileName),
+          batches: catalog.listBatches().sort((left, right) => right.id - left.id).map((batch) => ({ path: store.resolveRel(batch.fileRelPath), batchNo: batch.batchNo })) }));
+        const stats = { ...outcome.stats, basis };
         const { staleFile } = store.commitFile(stagingDir, fileName, 'runs', (fileRelPath) => catalog.saveRun({ period: snap.period, channels: snap.channels.map(({ channel }) => channel), stats,
           inputFingerprint: snap.fingerprint, fileRelPath }, now().toISOString()));
         store.removeRels([staleFile]);
@@ -208,7 +218,8 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
       const current = currentRun(snapshot());
       if (!current) return noRun();
       const fileName = `${randomUUID()}.sqlite`;
-      const outcome = await lane.runWorker('match-adjust', { runPath: store.resolveRel(current.fileRelPath), filePath, stagingDir, resultPath: path.join(stagingDir, fileName), keepOriginals: shared.keepOriginals() });
+      const outcome = await checked('回导调整', { period: current.period, channels: current.channels.length, ...current.stats.basis },
+        () => lane.runWorker('match-adjust', { runPath: store.resolveRel(current.fileRelPath), filePath, stagingDir, resultPath: path.join(stagingDir, fileName), keepOriginals: shared.keepOriginals() }));
       if (outcome.status === 'rejected') {
         return { status: 'rejected', errorCount: outcome.errorCount, errors: outcome.errors, message: `调整内容有 ${outcome.errorCount} 处不合格，未采用；原先读入的调整保持不变` };
       }

@@ -9,7 +9,7 @@ const MAX_VALUES = 300000;
 const MAX_LINKS = 2000000;
 const CHECK_EVERY = 5000;
 
-// rule_rights、rule_lefts：平盘单、流水这一边各不相同的取值（id 是编号）。no_min、no_max 相同的，这组取值的平盘单只有一个订单号（空单号按行算）。
+// rule_rights、rule_lefts：平盘单、流水这一边各不相同的取值（id 是编号）。no_min、no_max 相同的，这组取值的平盘单只有一个订单号（空单号按行算；前面各加一个记号，免得与写着「#行号」的真单号混在一起）。
 // rule_pairs：哪组流水取值指到哪组平盘单取值。flow_rules：每行流水用的那一组（配置里靠前的先用）。
 // pointed：有规则指到它的平盘单的一边；order_refs：平盘单属于哪几组取值（只留有流水指到的）。
 const SCRATCH_DDL = `
@@ -32,7 +32,7 @@ function applyRules(db, { channels, checkCancel, maxValues = MAX_VALUES, maxLink
   db.exec(`DELETE FROM scratch.rule_flows WHERE ${gone};
     CREATE INDEX scratch.rule_extras_at ON rule_extras (grp, at);
     DELETE FROM scratch.rule_orders WHERE seq IN (SELECT seq FROM orders WHERE kind = '${KIND.REPEAT}');
-    INSERT INTO scratch.rule_rights (grp, eq, sub, no_min, no_max) SELECT grp, eq, sub, MIN(no), MAX(no) FROM (SELECT r.grp, r.eq, r.sub, CASE WHEN o.order_no = '' THEN '#' || o.seq ELSE o.order_no END AS no
+    INSERT INTO scratch.rule_rights (grp, eq, sub, no_min, no_max) SELECT grp, eq, sub, MIN(no), MAX(no) FROM (SELECT r.grp, r.eq, r.sub, CASE WHEN o.order_no = '' THEN '#' || o.seq ELSE '=' || o.order_no END AS no
       FROM scratch.rule_orders r CROSS JOIN orders o ON o.seq = r.seq) GROUP BY grp, eq, sub ORDER BY grp, eq, sub;
     INSERT INTO scratch.rule_lefts (grp, eq, sub) SELECT DISTINCT grp, eq, sub FROM scratch.rule_flows ORDER BY grp, eq, sub`);
 

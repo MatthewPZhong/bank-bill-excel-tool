@@ -149,15 +149,29 @@ test('不限天数：差多远都给出差几天；启用的日期全都认不�
   assert.deepEqual(freeGap('sell', flow(500), ORDER), fuzzy(500));
   assert.deepEqual(freeGap('sell', flow(-500, 600), ORDER), fuzzy(600), '先取优先方向的');
   assert.deepEqual(freeGap('sell', flow(null, null), ORDER), fuzzy(null));
-  // 模糊只看 ValueDate 而它认不出：精准行的 BillDate 还认得出，仍能说出是不是精准、差几天；按字段规则配的也一样，天数照规则的限。
+  // 模糊只看 ValueDate 而它认不出：精准行的 BillDate 还认得出，仍能说出是不是精准、差几天。
   const valueOnly = sellGaps({ fuzzy: { bill: OFF } });
   assert.deepEqual(valueOnly.freeGap('sell', flow(0, null), ORDER), exact(0));
   assert.deepEqual(valueOnly.freeGap('sell', flow(3, null), ORDER), fuzzy(3));
   assert.deepEqual(valueOnly.freeGap('sell', flow(3, 20), ORDER), fuzzy(20));
-  assert.deepEqual(valueOnly.ruleGap('sell', flow(0, null), ORDER, { lateDays: 14, earlyDays: 14 }), exact(0));
-  assert.deepEqual(valueOnly.ruleGap('sell', flow(14, null), ORDER, { lateDays: 14, earlyDays: 14 }), fuzzy(14));
-  assert.equal(valueOnly.ruleGap('sell', flow(15, null), ORDER, { lateDays: 14, earlyDays: 14 }), null);
-  assert.equal(valueOnly.ruleGap('sell', flow(0, 15), ORDER, { lateDays: 14, earlyDays: 14 }), null, 'ValueDate 认得出的照它限天数');
+});
+
+test('按字段规则：启用的模糊日期认不出就没有结果，不改用精准行的日期；写说明用的天数也只看它', () => {
+  const RULE = { lateDays: 14, earlyDays: 14 };
+  const valueOnly = sellGaps({ fuzzy: { bill: OFF } });
+  assert.equal(valueOnly.ruleGap('sell', flow(0, null), ORDER, RULE), null, '精准行的 BillDate 正好是交割日期，也不算');
+  assert.equal(valueOnly.ruleGap('sell', flow(3, null), ORDER, RULE), null);
+  assert.equal(valueOnly.ruleGap('sell', flow(0, 15), ORDER, RULE), null, '照 ValueDate 限天数');
+  assert.deepEqual(valueOnly.ruleGap('sell', flow(0, 14), ORDER, RULE), exact(14));
+  assert.deepEqual([flow(0, null), flow(3, null), flow(0, 15), flow(3, 40)].map((row) => valueOnly.ruleDays('sell', row, ORDER)), [exact(null), fuzzy(null), exact(15), fuzzy(40)]);
+  // 两行都启用：一个认不出，照另一个；都停用：用精准行的。
+  const both = createGaps(defaultProfile());
+  assert.deepEqual(both.ruleGap('sell', flow(3, null), ORDER, RULE), fuzzy(3));
+  assert.deepEqual(both.ruleGap('sell', flow(null, 5), ORDER, RULE), fuzzy(5));
+  const exactOnly = sellGaps({ fuzzy: { bill: OFF, value: OFF } });
+  assert.deepEqual(exactOnly.ruleGap('sell', flow(0, null), ORDER, RULE), exact(0));
+  assert.deepEqual(exactOnly.ruleDays('sell', flow(20, null), ORDER), fuzzy(20));
+  assert.equal(exactOnly.ruleGap('sell', flow(null, 0), ORDER, RULE), null);
 });
 
 test('几行合成一笔：有一行不在范围内就不算，都精准才算精准，相差几天按最晚到账的那一行', () => {

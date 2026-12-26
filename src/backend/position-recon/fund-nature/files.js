@@ -43,7 +43,7 @@ const ORDERS = 'CREATE TABLE order_rows (no TEXT NOT NULL, seq INTEGER NOT NULL,
 //   claims        流水归了哪几张调拨单（没改动的也记），供以后的批次核对
 //   open_flows    由我处理、单号对得上调拨单的流水（unit：算到了哪一组收款上，没有为 0；by_me：可能是它的单全都由我发起，不能标“由发起方回填”；
 //                 grp：已合并的子账单，同一笔的编号相同，不是的为 0）；
-//                 open_bills 这一笔一共几行、整笔的合计：有的行不由我处理，不在 open_flows 里；
+//                 open_bills 这一笔一共几行、整笔的合计：有的行不由我处理，不在 open_flows 里；bill_claims 这一笔归了哪几张单：设为不校验的行没有自己的 claims；
 //                 open_numbers 这些单号是哪几张调拨单、哪个方向、什么币种的。人工改过之后，据此登记归属、重算缺的收款
 //   receipts      已经到了的收款，由我发起的，一笔一行，按 unit 分组。人工认定流水不是它的，重新算缺（result-tables.js settleReceipts）；rule.asked 为假的不问缺不缺，
 //                 unit 为 0 的是其中找到过的流水分给了别的单的
@@ -64,6 +64,7 @@ const RESULTS = `${META};
   CREATE TABLE open_flows (src INTEGER NOT NULL, seq INTEGER NOT NULL, no TEXT NOT NULL, channel TEXT NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, amt TEXT, amt_fee TEXT,
     unit INTEGER NOT NULL, by_me INTEGER NOT NULL, grp INTEGER NOT NULL, PRIMARY KEY (src, seq)) WITHOUT ROWID;
   CREATE TABLE open_bills (grp INTEGER PRIMARY KEY, size INTEGER NOT NULL, amt TEXT NOT NULL, amt_fee TEXT);
+  CREATE TABLE bill_claims (grp INTEGER NOT NULL, order_no TEXT NOT NULL, dir INTEGER NOT NULL, PRIMARY KEY (grp, order_no, dir)) WITHOUT ROWID;
   CREATE TABLE open_numbers (no TEXT NOT NULL, dir INTEGER NOT NULL, order_no TEXT NOT NULL, cur TEXT NOT NULL, PRIMARY KEY (no, dir, order_no, cur)) WITHOUT ROWID;
   CREATE TABLE order_sides (order_no TEXT PRIMARY KEY, out_cur TEXT NOT NULL, out_amt TEXT NOT NULL, in_cur TEXT NOT NULL, in_amt TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE transfer_rows (seq INTEGER PRIMARY KEY, out_ref TEXT NOT NULL, in_ref TEXT NOT NULL, pay_bank TEXT NOT NULL, recv_bank TEXT NOT NULL,

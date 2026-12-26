@@ -38,15 +38,18 @@ function prepareMissing(db) {
 //   几张单共用单号、人工填的是另一张缺着的单的换汇渠道的，也从这一张换到那一张。没有否掉的流水正好还是其中哪一笔的，那一笔照样算到了；
 //   填好了、没有算到收款上的（或原来算的几笔不成立了，空出来的），单号、渠道对得上，就抵掉一笔缺的，一行只抵一笔（spec I36）
 // 已合并的子账单（open_flows.grp 相同的）合成一行再算，金额是整笔的（open_bills），不管其中几行在 rows 里（spec I44）：有一行人工认定不是的，整笔就不是；
-// 一共几行就填好了几行、填的换汇渠道也相同，才算填好；其余当作没有动过。
-function mergeBill(rows, { size, amount, amountWithFee }) {
+// 一共几行就填好了几行、填的换汇渠道也相同，才算填好；各行都改成普通调拨入的，同单独一行。其余当作没有动过：已经算到收款上的，和有行在待确认里的（isWaiting），才可能正好还是哪一笔。
+function mergeBill(rows, { size, amount, amountWithFee }, isWaiting) {
   const denied = rows.filter((row) => row.isDenied);
-  const isFilled = rows.length === size && rows.every((row) => row.isFilled && row.fxChannel === rows[0].fxChannel);
-  return { ...rows[0], amount, amountWithFee, bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0, isPlainIn: !denied.length && !isFilled };
+  const isAll = (test) => rows.length === size && rows.every(test);
+  const isFilled = isAll((row) => row.isFilled && row.fxChannel === rows[0].fxChannel);
+  return { ...rows[0], amount, amountWithFee, bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0,
+    isPlainIn: !denied.length && !isFilled && (rows[0].unit > 0 || isWaiting || isAll((row) => row.isPlainIn)) };
 }
 function settleReceipts(db) {
   const billOf = db.prepare('SELECT size, amt AS amount, amt_fee AS amountWithFee FROM open_bills WHERE grp = ?');
-  const mergeBills = (list) => [...Map.groupBy(list, (row) => row.grp || row).values()].map((group) => (group[0].grp ? mergeBill(group, billOf.get(group[0].grp)) : group[0]));
+  const waiting = new Set(); // 动过的合并账单里，自动结果有行待确认的
+  const mergeBills = (list) => [...Map.groupBy(list, (row) => row.grp || row).values()].map((group) => (group[0].grp ? mergeBill(group, billOf.get(group[0].grp), waiting.has(group[0].grp)) : group[0]));
   db.prepare('DELETE FROM missing_buyers WHERE status = ?').run(MISSING.REJECTED); // 上一次调整留下的
   db.exec('DELETE FROM moved_claims');
   const isExpected = db.prepare('SELECT 1 FROM open_numbers WHERE no = ? AND dir = ? AND cur = ? LIMIT 1');
@@ -60,6 +63,9 @@ function settleReceipts(db) {
     return { ...row, bizIds: [row.bizId], isFilled, isDenied, isPlainIn: isIn && !isFilled && !isDenied, currencyFits: Boolean(isExpected.get(row.reconId, DIRECTION.CREDIT, row.currency)) };
   });
   const bills = new Set(adjusted.filter((row) => row.grp).map((row) => row.grp)); // 动过一行的合并账单
+  if (bills.size) {
+    for (const { grp } of db.prepare('SELECT o.grp FROM open_flows o JOIN results r ON r.src = o.src AND r.seq = o.seq WHERE o.grp > 0 AND r.outcome = ?').iterate(OUTCOME.PENDING)) if (bills.has(grp)) waiting.add(grp);
+  }
   const rows = mergeBills(adjusted);
   const withRule = (row) => ({ ...row, rule: JSON.parse(row.rule) });
   const needs = db.prepare('SELECT id, order_no AS orderNo, amount, rule FROM missing_buyers ORDER BY id').all().map(withRule);
