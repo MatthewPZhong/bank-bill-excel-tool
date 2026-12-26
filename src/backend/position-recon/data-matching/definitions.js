@@ -3,6 +3,7 @@
 // 平盘对账数据匹配的常量：取值、文案、各表表头与工作表名。口径见 changes/v3.2.38/feat/position-data-matching/spec.md。
 const { STATEMENT_HEADERS } = require('../definitions');
 const { BANK_HEADERS, columnsOf } = require('../fund-nature/definitions');
+const { SOURCE: GATEWAY } = require('../fund-nature/fund-types');
 
 const FEATURE_ID = 'data-matching';
 const FEATURE_NAME = '平盘对账数据匹配';
@@ -54,17 +55,19 @@ const KIND_LABELS = Object.freeze({ [KIND.MATCHING]: '参与匹配', [KIND.CHANN
 // 不平的原因，按判断的先后排（spec §4.10）。
 const REASON = Object.freeze({
   BIZ_ID: 'biz-id', INVALID: 'invalid', PARTLY: 'partly-written-off', NO_ID: 'no-main-id', DIRECTION: 'direction', FEE_INVALID: 'fee-invalid', TYPE: 'type-direction', MERGED: 'merged-incomplete',
-  GATEWAY: 'gateway-mismatch', AMBIGUOUS: 'gateway-ambiguous', PRIOR: 'prior-batch', REPEAT: 'repeat', RULE: 'rule-failed', DATE: 'date-range', ONE_SIDE: 'one-side', TAKEN: 'taken',
+  SPLIT: 'channel-split', GATEWAY: 'gateway-mismatch', AMBIGUOUS: 'gateway-ambiguous', PRIOR: 'prior-batch', REPEAT: 'repeat', RULE: 'rule-failed', DATE: 'date-range', ONE_SIDE: 'one-side', TAKEN: 'taken',
   FEE: 'fee', AMOUNT: 'amount', MANUAL_DIFF: 'manual-diff', MANUAL_ALONE: 'manual-alone', MANUAL_CANCEL: 'manual-cancel', NONE: 'none'
 });
 const REASON_LABELS = Object.freeze({
   [REASON.BIZ_ID]: 'BizId 为空或重复', [REASON.INVALID]: '币种或金额无效', [REASON.PARTLY]: '同一订单号只销账了一部分', [REASON.NO_ID]: '没有可写的主对账ID', [REASON.DIRECTION]: '借贷方向或币种认不出',
-  [REASON.FEE_INVALID]: '手续费认不出', [REASON.TYPE]: 'FundType 与方向相反', [REASON.MERGED]: '合并账单不齐', [REASON.GATEWAY]: '与网关单对不上', [REASON.AMBIGUOUS]: '分不出是哪张网关单的',
+  [REASON.FEE_INVALID]: '手续费认不出', [REASON.TYPE]: 'FundType 与方向相反', [REASON.MERGED]: '同一笔凑不齐', [REASON.SPLIT]: '同一笔分在几个换汇渠道', [REASON.GATEWAY]: '与网关单对不上', [REASON.AMBIGUOUS]: '分不出是哪张网关单的',
   [REASON.PRIOR]: '以前的批次已配', [REASON.REPEAT]: '可能重复', [REASON.RULE]: '字段规则指到的没配成', [REASON.DATE]: '超出日期范围', [REASON.ONE_SIDE]: '只能比一边，分不出是哪张',
   [REASON.TAKEN]: '同金额的已配给别的', [REASON.FEE]: '差的是手续费', [REASON.AMOUNT]: '金额不同', [REASON.MANUAL_DIFF]: '人工归组仍有差额', [REASON.MANUAL_ALONE]: '人工调整后只剩一种数据',
   [REASON.MANUAL_CANCEL]: '人工取消匹配', [REASON.NONE]: '没有对应的'
 });
 
+// 网关单的种类（links.kind）。
+const GATEWAY_LABELS = Object.freeze({ [GATEWAY.TRANSFER]: '调拨单', [GATEWAY.INBOUND]: '入账订单', [GATEWAY.OUTBOUND]: '出账订单', [GATEWAY.PAYOUT]: '中台出金' });
 // 流水没有网关单可以核对的原因（第②步确认时写下，spec I2）。
 const UNLINKED = Object.freeze({ ACCOUNT: 'account', SKIPPED: 'skipped', NOT_FOUND: 'not-found', RETYPED: 'retyped', OUTSIDE: 'outside', UNSURE: 'unsure', PLAIN: 'plain' });
 const UNLINKED_LABELS = Object.freeze({ [UNLINKED.ACCOUNT]: '按账户判定的，没有网关单', [UNLINKED.SKIPPED]: 'FundType 设为不校验', [UNLINKED.NOT_FOUND]: '没有找到网关单',
@@ -93,7 +96,7 @@ const REPAIR_BILL_TYPE = '平盘交易单';
 
 module.exports = {
   FEATURE_ID, FEATURE_NAME, STATEMENT_HEADERS, BANK_HEADERS, O, F, SIDES, SIDE_LABELS, otherSide, METHOD_HEADER, methodOf, ORDER_DATES, FLOW_DATES, RELATIONS, DIRECTIONS, RULE_OPERATORS,
-  HIT, HIT_LABELS, SOURCE, SOURCE_LABELS, KIND, KIND_LABELS, REASON, REASON_LABELS, UNLINKED, UNLINKED_LABELS,
+  HIT, HIT_LABELS, SOURCE, SOURCE_LABELS, KIND, KIND_LABELS, REASON, REASON_LABELS, GATEWAY_LABELS, UNLINKED, UNLINKED_LABELS,
   PENDING_SHEETS, CHANNEL_HEADERS, PAIR_HEADERS, ORDER_GAP_HEADERS, FLOW_GAP_HEADERS, LISTED_HEADERS, ADJUST_HEADERS, DATA_TYPES, rowMark,
   FLOW_SHEET_NAME, REPAIR_SHEET_NAME, REPAIR_ORDER_HEADERS, REPAIR_BILL_TYPE
 };

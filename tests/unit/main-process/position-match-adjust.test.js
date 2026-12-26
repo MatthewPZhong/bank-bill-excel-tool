@@ -77,7 +77,7 @@ test('归成一组的有几种币种：各自合计；有一种不等的逐个�
   const missing = await group(groupOf([usd, flow({ biz: 'F2', sell: ['GBP', 40] })]));
   assert.equal(noteOf(orderGaps(missing.result), 'P1'), '主对账ID X 人工归在一起，合计仍不等。卖出：平盘单合计 EUR 50，没有这个币种的银行流水；银行流水含手续费合计 GBP 40，没有这个币种的平盘单');
   const unclear = await group(groupOf([usd, flow({ biz: 'F2', sell: ['EUR', 50], fee: 'bad' })]));
-  assert.equal(noteOf(orderGaps(unclear.result), 'P1'), '主对账ID X 人工归在一起，合计仍不等。卖出：银行流水有币种或金额认不出的，合计比不了');
+  assert.equal(noteOf(orderGaps(unclear.result), 'P1'), '主对账ID X 人工归在一起，合计仍不等。卖出：银行流水有币种、金额或手续费认不出的，合计比不了');
 });
 
 test('只归一边：没有流水的一边照自动结果的原因，另一边算命中', async () => {
@@ -159,6 +159,31 @@ test('不接受的调整：逐行点名，整份不采用', async () => {
   assert.deepEqual(errorsOf(await adjustMatching(auto, [P('P1', 'NB'), F('F1', 'NB')])), ['2 主对账ID「NB」已经用在换汇渠道「FX-B」，这一行是「FX-A」，不同渠道不能归在一起', '3 主对账ID「NB」已经用在换汇渠道「FX-B」，这一行是「FX-A」，不同渠道不能归在一起']);
   // 那边的都挪走了，就可以用。
   assert.equal((await adjustMatching(auto, [P('PB', 'M'), F('FB', 'M'), P('P1', 'NB'), F('F1', 'NB')])).outcome.status, 'success');
+});
+
+test('填的值别的渠道原来在用：按调整以后的算，那边没有行再写着它就能用；自己渠道自动结果里就用着它的，也能用', async () => {
+  const channels = ['FX-A', 'FX-B'].map((channel) => ({ channel, method: '换汇下发类-逐笔核对' }));
+  const twice = Array.from({ length: 2 }, () => order({ biz: 'PB', no: 'NB', channel: 'FX-B' }));
+  const auto = run({ channels, orders: [order({ biz: 'P1', no: 'N1' }), ...twice], flows: [flow({ biz: 'F1', sell: ['USD', 99] }), flow({ biz: 'FB', sell: SELL, fx: 'FX-B' })] });
+  const finals = ({ outcome, query }) => [outcome.status, query('SELECT biz_id AS biz, final_id AS id FROM orders ORDER BY seq').map(({ biz, id }) => `${biz} ${id}`)];
+  // PB 导了两行、内容相同：重复的那一行跟着算数的那一行走。
+  assert.deepEqual(finals(await adjustMatching(auto, [P('PB', 'M'), F('FB', 'M'), P('P1', 'NB'), F('F1', 'NB')])), ['success', ['P1 NB', 'PB M', 'PB M']]);
+  // 只让出平盘单，那边的流水还写着它：仍算在用。
+  for (const value of ['M', '']) assert.match(errorsOf(await adjustMatching(auto, [P('PB', value), P('P1', 'NB'), F('F1', 'NB')]))[0], /^3 主对账ID「NB」已经用在换汇渠道「FX-B」/);
+  // 两个渠道自动结果就都写 N1（同一个订单号）：不是填错了行，把自己渠道原来的挪走、再往 N1 里归别的也接受。
+  const shared = run({ channels, orders: [order({ biz: 'P1', no: 'N1' }), order({ biz: 'P2', no: 'N2', sell: ['USD', 300] }), order({ biz: 'PB', no: 'N1', channel: 'FX-B' })],
+    flows: [flow({ biz: 'F1', sell: SELL }), flow({ biz: 'F2', sell: ['USD', 299] }), flow({ biz: 'FB', sell: SELL, fx: 'FX-B' })] });
+  assert.deepEqual(finals(await adjustMatching(shared, [P('P1', 'M'), F('F1', 'M'), P('P2', 'N1'), F('F2', 'N1')])), ['success', ['P1 M', 'P2 N1', 'PB N1']]);
+});
+
+test('没有动到的行：原因与说明照自动结果，不随回导重写；确认以后重新运行才更新', async () => {
+  const input = { channels, orders: [order({ biz: 'P1', no: 'N1' }), order({ biz: 'P2', no: 'N2' })], flows: [flow({ biz: 'F1', sell: SELL })] };
+  const auto = run(input);
+  const cancelled = await adjustMatching(auto, [P('P1')]);
+  const text = '币种金额相同的流水 F1 配给了平盘单 N1';
+  assert.deepEqual([gapsOf(cancelled), noteOf(orderGaps(auto), 'P2'), noteOf(orderGaps(cancelled), 'P2')], [['P1 sell manual-cancel', 'P2 sell taken', 'F1 manual-cancel'], text, text]);
+  const again = run({ ...input, batches: [confirmMatching(cancelled, '2026-12v1')] });
+  assert.deepEqual([pairsOf(again), noteOf(orderGaps(again), 'P1')], [['P2 sell F1'], '币种金额相同的流水 F1 配给了平盘单 N2']);
 });
 
 test('BizId 为空或重复的平盘单靠行标识认行，只认这次运行导出的', async () => {
@@ -304,6 +329,35 @@ test('原主对账ID 那次就指着组外的：那次没有这样配，同样�
   assert.deepEqual(again(confirmed(input(null), '2026-12v2')), ['P1 sell F-out prior', 'P1 buy F-in origin', 'P2 sell F2 prior']);
 });
 
+test('以前人工归在一起的整组取消：组里的平盘单与流水两两都算取消过，不会交叉着又自动配上；只拆开一部分的，还在一起的不算', async () => {
+  const input = { channels, orders: ['1', '2'].map((n) => order({ biz: `P${n}`, no: `N${n}` })), flows: ['1', '2'].map((n) => flow({ biz: `F${n}`, sell: SELL })) };
+  const grouped = await adjustMatching(run(input), [P('P1', 'X'), P('P2', 'X'), F('F1', 'X'), F('F2', 'X')]);
+  const batches = [confirmMatching(grouped, '2026-12v71')];
+  const again = run({ ...input, batches });
+  assert.deepEqual(matchedRows(again).map((row) => `${row.order} ${row.flow} ${row.source}`), ['P1 F1 prior-manual', 'P2 F2 prior-manual']);
+  const cancelled = await adjustMatching(again, [P('P1'), P('P2'), F('F1'), F('F2')]);
+  assert.deepEqual([vetoesOf(cancelled), matchedRows(cancelled)], [['P1 F1', 'P1 F2', 'P2 F1', 'P2 F2'], []]);
+  const later = run({ ...input, batches: [confirmMatching(cancelled, '2026-12v72'), ...batches] });
+  assert.deepEqual([matchedRows(later), gapsOf(later)], [[], ['P1 sell manual-cancel', 'P2 sell manual-cancel', 'F1 manual-cancel', 'F2 manual-cancel']]);
+  // 只把 P2 拿出来：P2 与两行流水都算取消过，P1 与它们还在一起。
+  const part = await adjustMatching(run({ ...input, batches }), [P('P2')]);
+  assert.deepEqual(vetoesOf(part), ['P2 F1', 'P2 F2']);
+  // 组再大也逐对记全；要逐对记的超过 100 万对的，整份调整不接受，点名是哪一组。
+  const large = async (n, m) => {
+    const [orders, flows] = [[n, (key) => order({ biz: `P${key}`, no: `N${key}` })], [m, (key) => flow({ biz: `F${key}`, sell: SELL })]].map(([count, make]) => Array.from({ length: count }, (_value, index) => make(String(index).padStart(4, '0'))));
+    const all = (value) => [...orders.map((_item, index) => P(`P${String(index).padStart(4, '0')}`, value)), ...flows.map((_item, index) => F(`F${String(index).padStart(4, '0')}`, value))];
+    const old = confirmMatching(await adjustMatching(run({ channels, orders, flows }), all('G')), '2026-12v1');
+    return { orders, flows, old, cancelled: await adjustMatching(run({ channels, orders, flows, batches: [old] }), all('')) };
+  };
+  const { orders, flows, old, cancelled: whole } = await large(101, 100);
+  assert.equal(vetoesOf(whole).length, 10100);
+  assert.deepEqual(matchedRows(run({ channels, orders, flows, batches: [confirmMatching(whole, '2026-12v2'), old] })), []);
+  assert.match(errorsOf((await large(1001, 1000)).cancelled).join(), /主对账ID「G」是人工归成的一组（沿用批次 2026-12v1），卖出那边有 1001 张平盘单、1000 行银行流水。拆开以后要逐对记下 1001000 对，超过上限 1000000 对/);
+  // 整组换一个值还在一起：没有取消过的。
+  const moved = await adjustMatching(run({ ...input, batches }), [P('P1', 'Y'), P('P2', 'Y'), F('F1', 'Y'), F('F2', 'Y')]);
+  assert.deepEqual(vetoesOf(moved), []);
+});
+
 test('几张互不相干的单写成同一个主对账ID：回导与自动结果相同的值，仍要再问；真的归成一组的不再问', async () => {
   const config = { general: { mainId: { source: 'order', field: '备注' } } };
   const world = pair();
@@ -318,6 +372,11 @@ test('几张互不相干的单写成同一个主对账ID：回导与自动结果
   const twin = run({ channels, config, orders: rows.map(([item]) => item), flows: rows.map(([, item]) => item) });
   assert.equal(twin.stats.shared, 1);
   assert.equal((await adjustMatching(twin, [P('Q3', 'Y'), F('F-Q3', 'Y')])).stats.shared, 0);
+  // 自动结果里不用问的 N1（两个渠道、同一个订单号），由人工把 FX-B 里别的订单号归了进去：与 FX-A 那张互不相干，要问。
+  const plain = run({ channels, orders: [order({ biz: 'Q1', no: 'N1', sell: ['USD', 11] }), order({ biz: 'Q2', no: 'N1', channel: 'FX-B', sell: ['USD', 12] }), order({ biz: 'Q3', no: 'N3', channel: 'FX-B', sell: ['USD', 13] })],
+    flows: [flow({ biz: 'F-Q1', sell: ['USD', 11] }), flow({ biz: 'F-Q2', sell: ['USD', 12], fx: 'FX-B' }), flow({ biz: 'F-Q3', sell: ['USD', 13], fx: 'FX-B' })] });
+  const mixed = await adjustMatching(plain, [P('Q3', 'N1'), F('F-Q3', 'N1')]);
+  assert.deepEqual([plain.stats.shared, mixed.stats.shared, mixed.stats.sharedNames], [0, 1, ['N1']]);
   // 只动其中一张、或往 Z 里另归一行，剩下的仍互不相干，还要再问。
   const joined = await adjustMatching(auto, [F('F3', 'Z')]);
   assert.deepEqual([idsOf(joined).P1, joined.stats.shared], ['Z manual', 1]);

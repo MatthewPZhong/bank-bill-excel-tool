@@ -17,7 +17,7 @@ function totalsOf(list) {
 function compareSide(side, orders, flows) {
   const left = totalsOf(orders.map((order) => order[side]));
   const right = totalsOf(flows.map(({ cur, fee }) => ({ cur, amt: fee === '' ? null : fee })));
-  if (!left || !right) return `${SIDE_LABELS[side]}：${left ? '银行流水' : '平盘单'}有币种或金额认不出的，合计比不了`;
+  if (!left || !right) return `${SIDE_LABELS[side]}：${left ? '银行流水有币种、金额或手续费' : '平盘单有币种或金额'}认不出的，合计比不了`;
   const parts = [...new Set([...left.keys(), ...right.keys()])].sort().filter((cur) => left.get(cur) !== right.get(cur)).map((cur) => {
     if (!right.has(cur)) return `平盘单合计 ${cur} ${left.get(cur)}，没有这个币种的银行流水`;
     if (!left.has(cur)) return `银行流水含手续费合计 ${cur} ${right.get(cur)}，没有这个币种的平盘单`;

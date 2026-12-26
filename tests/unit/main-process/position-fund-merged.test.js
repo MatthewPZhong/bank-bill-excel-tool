@@ -121,6 +121,31 @@ test('人工填写按整笔抵缺口：填齐了抵一笔，只填一部分不�
   assert.deepEqual(claimsOf(await confirmRun(denied)), ['P1>T9', 'R1>T9']);
 });
 
+test('一笔里有的行不由我处理，或设为不校验、不在待确认表里：重新算缺、填没填齐、带给第③步时连哪张单，都按整笔的合计比', async (t) => {
+  const { run, adjust } = setup(t);
+  // 收款在我分工里的另一个银行渠道，行都在待确认表里，才能由人工填。
+  const mine = { channel: 'SCB', region: 'GB' };
+  const T = (no, out, into) => transferRow({ no, main: 'M1', recv: 'SCB-GB', out: ['USD', out], into: ['HKD', into] });
+  const [deny, fill] = [{ biz: 'F1', type: 'HX-in' }, { biz: 'R1', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }];
+  // 到账 F1 本来已经对上，人工认定不是；另有一笔已合并的 400 + 600。R2 是调拨入、设为不校验的 Inbound、在补导的对账单里，结论都一样。
+  const config = { skipCheck: { enabled: true, types: ['Inbound'] }, customRules: [] };
+  const [one, two] = [receipt('R1', 400, { ...MERGED, ...mine }), (more) => receipt('R2', 600, { ...MERGED, ...mine, ...more })];
+  const worlds = { '都是调拨入': { bank: [one, two()] }, '有一行设为不校验': { bank: [one, two({ type: 'Inbound' })] }, '有一行在补导的对账单里': { bank: [one], buyer: [two()] } };
+  for (const [name, { bank, buyer = [] }] of Object.entries(worlds)) {
+    const first = (amount) => run({ config, transfer: [T('T1', 50, amount)], bank: [payment('P1', 50), receipt('F1', amount, mine), ...bank], buyer });
+    const lost = [['T1', 'rejected', '400', 0]];
+    assert.deepEqual(missingOf(await adjust(await first(400), [deny])), lost, `${name}：缺 400，整笔是 1000，不是它的收款`);
+    assert.deepEqual(missingOf(await adjust(await first(1000), [deny])), [], `${name}：缺 1000，整笔正好是 1000`);
+    // 只填了其中一行：没有填齐；而且整笔是 1000，抵不了 400。
+    assert.deepEqual(missingOf(await adjust(await first(400), [deny, fill])), lost, `${name}：只填了一行`);
+    // 缺的正好是 1000：没有填齐的当作没有动过，与上面没有填的一样，不算已经填好了一笔。
+    assert.deepEqual(missingOf(await adjust(await first(1000), [deny, fill])), [], `${name}：缺 1000，只填了一行`);
+    // 两张单 400、700 的收款都已经对上，R1 由人工填成换汇：整笔 1000 与哪张都不等，说不准是哪张的。
+    const batch = await confirmRun(await adjust(await run({ config, transfer: [T('T1', 50, 400), T('T2', 90, 700)], bank: [payment('P1', 50), payment('P2', 90), receipt('F1', 400, mine), receipt('F2', 700, mine), ...bank], buyer }), [{ ...fill, fx: 'FX-SCB' }]));
+    assert.deepEqual(batch.query("SELECT biz_id AS biz, link, note FROM match_flows WHERE biz_id IN ('F1', 'R1') ORDER BY biz_id"), [{ biz: 'F1', link: 'transfer:T1', note: '' }, { biz: 'R1', link: '', note: 'unsure' }], `${name}：连哪张单`);
+  }
+});
+
 // —— 随机数据：一行拆成几行已合并的，结论不变（没有拆的那一份另与独立对照实现比过，见 position-fund-equivalence.test.js） ——
 
 const SEEDS = Number(process.env.POSITION_FUND_SEEDS || 20);

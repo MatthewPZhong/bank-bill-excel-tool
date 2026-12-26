@@ -6,16 +6,19 @@ const path = require('node:path');
 const { copyForRewrite, assertMeta, writeMeta, fsyncFile, LOST_RUN } = require('../../../backend/position-recon/files');
 const { FORMAT, FLOW_SRC_STRIDE, DDL, attachSteps } = require('../../../backend/position-recon/data-matching/files');
 const { textOf } = require('../../../backend/position-recon/cells');
-const { KIND, HIT, REASON, REASON_LABELS, SOURCE, PENDING_SHEETS, ADJUST_HEADERS, DATA_TYPES } = require('../../../backend/position-recon/data-matching/definitions');
+const { SIDE_LABELS, KIND, HIT, REASON, REASON_LABELS, SOURCE, PENDING_SHEETS, ADJUST_HEADERS, DATA_TYPES } = require('../../../backend/position-recon/data-matching/definitions');
 const { ERROR_LIMIT, parseAdjustments } = require('../../../backend/position-recon/data-matching/adjustments');
 const { createGaps, combineGaps } = require('../../../backend/position-recon/data-matching/dates');
 const { regroup, pairUp, differenceNote } = require('../../../backend/position-recon/data-matching/regroup');
 const { listNames, named } = require('../../../backend/position-recon/data-matching/reasons');
 const { readAdjustSheet, markSource } = require('../adjust-sheet');
 const { sha256File, stageOriginal, stageShared } = require('../originals');
+const { groupRows } = require('../fund-nature/scan');
 const { summarize } = require('./summary');
 
 const CHECK_EVERY = 1000;
+// 以前人工归成的一组拆开时，要逐对记下来的超过这么多对的，不接受（spec I15）。
+const MAX_VETOES = 1000000;
 const MATCHING = `kind = '${KIND.MATCHING}'`;
 const rejected = (errorCount, errors) => ({ status: 'rejected', errorCount, errors });
 
@@ -55,16 +58,21 @@ function applyValues(db, adjustments) {
   return touched;
 }
 
-// 填的值别的渠道在用、自己的渠道里又没有原来就用着它的（spec I19）：多半是填错了行。
-function findForeignValues(db, touched, nameOf) {
-  const own = db.prepare(`SELECT EXISTS (SELECT 1 FROM orders WHERE ch = ? AND final_id = ? AND final_id <> '' AND auto_id = final_id) OR EXISTS (SELECT 1 FROM flows WHERE ch = ? AND final_id = ? AND final_id <> '' AND auto_id = final_id) AS n`);
-  const others = db.prepare(`SELECT c.id FROM channels c WHERE c.id <> ? AND (EXISTS (SELECT 1 FROM orders o WHERE o.ch = c.id AND o.final_id = ? AND o.final_id <> '')
+// 自动结果里自己的渠道没有行用着的值（一个值在文件里只填给一个渠道，见 adjustments.js）。套用以前看。
+function listNewValues(db, adjustments) {
+  const own = db.prepare(`SELECT EXISTS (SELECT 1 FROM orders WHERE ch = ? AND final_id = ? AND final_id <> '') OR EXISTS (SELECT 1 FROM flows WHERE ch = ? AND final_id = ? AND final_id <> '') AS n`);
+  const channelOf = new Map(adjustments.filter(({ value }) => value).map(({ ch, value }) => [value, ch]));
+  return new Set([...channelOf].filter(([value, ch]) => !own.get(ch, value, ch, value).n).map(([value]) => value));
+}
+// 这样的值，套用以后别的渠道还在用（spec I19）：多半是填错了行。重复的平盘单行还没有跟着算数的那一行改，不看。
+function findForeignValues(db, touched, { newValues, nameOf }) {
+  const others = db.prepare(`SELECT c.id FROM channels c WHERE c.id <> ? AND (EXISTS (SELECT 1 FROM orders o WHERE o.ch = c.id AND o.final_id = ? AND o.final_id <> '' AND o.${MATCHING})
     OR EXISTS (SELECT 1 FROM flows f WHERE f.ch = c.id AND f.final_id = ? AND f.final_id <> '')) ORDER BY c.id LIMIT 1`);
   const checked = new Map();
   const errors = [];
   for (const { rowNumber, ch, value } of touched) {
-    if (!value) continue;
-    if (!checked.has(value)) checked.set(value, own.get(ch, value, ch, value).n ? null : others.get(ch, value, value) || null);
+    if (!newValues.has(value)) continue;
+    if (!checked.has(value)) checked.set(value, others.get(ch, value, value) || null);
     const other = checked.get(value);
     if (other) errors.push({ row: rowNumber, message: `主对账ID「${value}」已经用在换汇渠道「${nameOf(other.id)}」，这一行是「${nameOf(ch)}」，不同渠道不能归在一起` });
   }
@@ -164,13 +172,37 @@ function createRegrouper(db, touched) {
   };
 }
 
+// 沿用下来的人工归组：明细里只是凑着写的几对，拆开以后，组里现在不在一起的平盘单与流水两两都算取消过，不然以后会交叉着又配上。返回要记的太多、不能接受的那一组的说明。
+function vetoGroups(db, checkCancel) {
+  const insert = db.prepare('INSERT OR IGNORE INTO vetoes (order_biz, flow_biz, auto, active) SELECT ?, ?, 0, 1 WHERE NOT EXISTS (SELECT 1 FROM vetoes WHERE order_biz = ? AND flow_biz = ? AND auto = 1)');
+  const rows = db.prepare(`SELECT o.grp, p.side, p.active, p.note, o.seq, o.biz_id AS orderBiz, o.auto_id AS autoId, o.final_id AS orderId, f.id, f.biz_id AS flowBiz, f.final_id AS flowId FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq CROSS JOIN flows f ON f.id = p.flow
+    WHERE p.auto = 1 AND p.hit = '${HIT.MANUAL}' ORDER BY o.grp, p.side, o.seq, f.id`).iterate();
+  for (const [, list] of groupRows(rows, ({ grp, side }) => `${grp} ${side}`)) {
+    checkCancel();
+    if (list.every(({ active }) => active)) continue;
+    const [orders, flows] = [[...new Map(list.map((row) => [row.seq, row])).values()], [...new Map(list.map((row) => [row.id, row])).values()]];
+    // 现在仍写着同一个主对账ID 的不用记。
+    const [flowsBy, ordersBy] = [Map.groupBy(flows, ({ flowId }) => flowId), Map.groupBy(orders, ({ orderId }) => orderId)];
+    const kept = [...ordersBy].reduce((sum, [value, rowsOf]) => sum + (value === '' ? 0 : rowsOf.length * (flowsBy.get(value)?.length ?? 0)), 0);
+    const count = orders.length * flows.length - kept;
+    if (count > MAX_VETOES) {
+      const [{ autoId, note }] = list;
+      return `主对账ID「${autoId}」是人工归成的一组（${note}），${SIDE_LABELS[list[0].side]}那边有 ${orders.length} 张平盘单、${flows.length} 行银行流水。拆开以后要逐对记下 ${count} 对，超过上限 ${MAX_VETOES} 对。请到「数据管理」里删掉这个批次，再重新运行`;
+    }
+    for (const { orderBiz, orderId } of orders) for (const { flowBiz, flowId } of flows) if (orderBiz !== '' && flowBiz !== '' && (orderId === '' || orderId !== flowId)) insert.run(orderBiz, flowBiz, orderBiz, flowBiz);
+  }
+  return '';
+}
 // 取消过的配对：自动配过、现在不在一组的记下来，以后的批次不再自动配成同一对；以前取消过、现在又由人工归在一起的，不再算取消（主对账ID 只是碰巧相同的不算）。
-function settleVetoes(db) {
+function settleVetoes(db, checkCancel) {
+  const problem = vetoGroups(db, checkCancel);
+  if (problem) return problem;
   db.exec(`INSERT OR IGNORE INTO vetoes (order_biz, flow_biz, auto, active) SELECT o.biz_id, f.biz_id, 0, 1 FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq CROSS JOIN flows f ON f.id = p.flow
       WHERE p.auto = 1 AND p.active = 0 AND o.biz_id <> '' AND f.biz_id <> '' AND (o.final_id = '' OR o.final_id <> f.final_id)
         AND NOT EXISTS (SELECT 1 FROM vetoes v WHERE v.order_biz = o.biz_id AND v.flow_biz = f.biz_id AND v.auto = 1);
     UPDATE vetoes SET active = 0 WHERE auto = 1 AND EXISTS (SELECT 1 FROM orders o CROSS JOIN flows f ON f.biz_id = vetoes.flow_biz AND f.ch = o.ch AND f.final_id = o.final_id
       WHERE o.biz_id = vetoes.order_biz AND o.${MATCHING} AND o.final_id <> '' AND o.hit = '${HIT.MANUAL}' AND f.hit = '${HIT.MANUAL}')`);
+  return '';
 }
 
 // payload：{ runPath, filePath, stagingDir, resultPath, keepOriginals }。
@@ -192,8 +224,9 @@ async function runMatchAdjust({ runPath, filePath, stagingDir, resultPath, keepO
     if (!parsed.ok) return rejected(parsed.errorCount, parsed.errors);
     db.exec('BEGIN');
     restore(db);
+    const newValues = listNewValues(db, parsed.adjustments);
     const touched = applyValues(db, parsed.adjustments);
-    const foreign = findForeignValues(db, touched, lookup.nameOf);
+    const foreign = findForeignValues(db, touched, { newValues, nameOf: lookup.nameOf });
     if (foreign.length) return rejected(foreign.length, foreign.slice(0, ERROR_LIMIT));
     if (keepOriginals) {
       const staged = await stageOriginal(filePath, { stagingDir, expected: sha256, checkCancel });
@@ -207,7 +240,8 @@ async function runMatchAdjust({ runPath, filePath, stagingDir, resultPath, keepO
     for (const [, [ch, finalId]] of [...groups].sort(([left], [right]) => (left < right ? -1 : 1))) { step(); regrouper.group(ch, finalId); }
     for (const item of touched) if (!item.value) { step(); regrouper.cancel(item); }
     db.exec(`UPDATE orders SET final_id = x.final_id, hit = x.hit FROM (SELECT r.seq, o.final_id, o.hit FROM orders r CROSS JOIN orders o ON o.seq = r.same_as WHERE r.kind = '${KIND.REPEAT}' AND (o.final_id <> r.final_id OR o.hit <> r.hit)) x WHERE orders.seq = x.seq`);
-    settleVetoes(db);
+    const problem = settleVetoes(db, checkCancel);
+    if (problem) return rejected(1, [{ row: null, message: problem }]);
     stats = { ...JSON.parse(meta.base), ...summarize(db, { checkCancel }) };
     const cancelled = touched.filter(({ value }) => !value).length;
     summary = { rows: parsed.adjustments.length, grouped: touched.length - cancelled, cancelled, same: parsed.adjustments.length - touched.length, alone: regrouper.alone.orders + regrouper.alone.flows, source };

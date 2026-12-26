@@ -22,6 +22,7 @@ let made = 0;
 const confirm = (result) => { made += 1; return confirmMatching(result, `2026-12v${made}`); };
 // 'P1 sell F1 prior' 这样的一行一条。
 const sourcesOf = (result) => matchedRows(result).map((row) => `${row.order} ${row.side} ${row.flow} ${row.source}`);
+const flowsOf = (result) => gapsOf(result).filter((text) => /^[FGH]/.test(text));
 const noteOf = (list, key, side) => list.find((item) => (item.order || item.flow) === key && (!side || item.side === side)).note;
 
 test('配好以后，中间有一次自己临时不能配：那一次不配给别的，恢复以后仍是原来的一对', () => {
@@ -76,6 +77,87 @@ test('后来的批次里另有结论的：先前那一组不再沿用，写明�
   const third = run({ channels: SELL_ONLY, orders: [P1], flows: [sub('F1', 40), sub('F2', 60), F9], batches: [confirm(second), first] });
   assert.deepEqual([sourcesOf(third), gapsOf(third)], [['P1 sell F9 prior-manual'], ['F1 prior-batch', 'F2 prior-batch']]);
   assert.match(noteOf(flowGaps(third), 'F2'), /已经配给平盘单 N1（主对账ID N1）。平盘单 N1 在后来的批次里另有结论$/);
+});
+
+test('配好以后一方更正过、另一方恰好不在，又确认过一次：更早那次整组不再算，对得上的照常配', () => {
+  const O1 = (sell, buy) => order({ biz: 'P1', no: 'N1', sell: ['USD', sell], buy: ['HKD', buy] });
+  const paid = (biz, sell, buy, more) => flow({ biz, sell: ['USD', sell], link: gateway('T1', ['USD', sell], ['HKD', buy]), ...more });
+  const next = (orders, flows, batches) => run({ channels: SELL_ONLY, orders: [...orders, order({ biz: 'PX', no: 'NX', sell: ['USD', 5] })], flows, batches });
+  const first = confirm(next([O1(100, 780)], [paid('F1', 100, 780)], []));
+  const cases = {
+    '平盘单先更正，流水后来跟着更正': [[[O1(100, 800)], []], [[O1(100, 800)], [paid('F1', 100, 800)]], ['P1 sell F1 date']],
+    '流水先更正，平盘单后来跟着更正': [[[], [paid('F1', 101, 780)]], [[O1(101, 780)], [paid('F1', 101, 780)]], ['P1 sell F1 date']],
+    '平盘单误改过，又改了回来': [[[O1(100, 800)], []], [[O1(100, 780)], [paid('F1', 100, 780)]], ['P1 sell F1 date']],
+    '流水误改过，又改了回来': [[[], [paid('F1', 101, 780)]], [[O1(100, 780)], [paid('F1', 100, 780)]], ['P1 sell F1 date']],
+    '原来那一行一直不在，来的是同一张网关单的另一行：不算重复': [[[O1(100, 800)], []], [[O1(100, 800)], [paid('F2', 100, 800, { bill: '12-11' })]], ['P1 sell F2 date']]
+  };
+  for (const [name, [middle, last, pairs]] of Object.entries(cases)) {
+    const second = confirm(next(...middle, [first]));
+    const result = next(...last, [second, first]);
+    assert.deepEqual(sourcesOf(result), pairs, name);
+    assert.deepEqual(sourcesOf(next(...last, [confirm(result), second, first])), pairs.map((text) => text.replace('date', 'prior')), `${name}，再跑一次`);
+  }
+  // 流水回来了、网关单没有跟着更正：对不上，写明那一组为什么不再算。
+  const back = next([O1(100, 800)], [paid('F1', 100, 780)], [confirm(next([O1(100, 800)], [], [first])), first]);
+  assert.deepEqual([sourcesOf(back), flowsOf(back)], [[], ['F1 amount']]);
+  assert.match(noteOf(flowGaps(back), 'F1'), /；批次 \S+ 里配过（主对账ID N1），那一组里有行在后来的批次里没有配上，按新的处理$/);
+});
+
+test('同一笔资金的另一张平盘单那次在这一边没有配上过：后来的批次里它也没有配上，不影响这一组照旧', () => {
+  // 一行收款付 P1、P2 两张单，付款只来了 T1 的，配给了 P2；中间一次只有 P1 和那行收款在。
+  const [P2, T2] = [order({ biz: 'P2', no: 'N2' }), gateway('T2', SELL, BUY)];
+  const [paid, got] = [flow({ biz: 'F1', sell: SELL, link: T1 }), flow({ biz: 'G1', buy: ['HKD', 1560], link: [T1, T2] })];
+  const first = confirm(run({ orders: [P1, P2], flows: [paid, got] }));
+  const second = confirm(run({ orders: [P1], flows: [got], batches: [first] }));
+  assert.deepEqual(sourcesOf(run({ orders: [P0, P1, P2], flows: [paid, got], batches: [second, first] })), ['P1 buy G1 prior', 'P2 sell F1 prior', 'P2 buy G1 prior']);
+});
+
+test('以前配过的一对，两行这次都不参与匹配：其中一行变过的，那次用掉的网关单不再算用掉；没有变的照旧算', () => {
+  const channels = [{ channel: 'FX-A', method: '银行账单类-逐笔核对' }, { channel: 'FX-D', method: '汇总轧差核对' }];
+  const first = confirm(run({ channels, orders: [P1], flows: [flow({ biz: 'F1', sell: SELL, link: T1 })] }));
+  // 付款 F1 这次不在，同一张调拨单的收款到了。
+  const next = (P, more) => run({ channels, orders: [P, order({ biz: 'P2', no: 'N2' })], flows: [flow({ biz: 'G1', buy: BUY, link: T1 })], batches: [first], ...more });
+  assert.deepEqual(sourcesOf(next(order({ biz: 'P1', no: 'N1', channel: 'FX-D' }))), ['P2 buy G1 date'], 'P1 改到了不核对的渠道');
+  const settled = next(P1, { writeoffs: [writeoff({ no: 'N1', key: 'K1', hit: true })] });
+  assert.deepEqual([sourcesOf(settled), flowsOf(settled)], [[], ['G1 prior-batch']], 'P1 没有变，只是第①步已经销账');
+});
+
+test('以前配过的一组里，这次不参与匹配的那一行在后来的批次里另有结论：配上了别的，整组不再配；更正过、没有配上的，整组按新的处理', async () => {
+  const channels = [{ channel: 'FX-A', method: '银行账单类-逐笔核对' }, { channel: 'FX-D', method: '汇总轧差核对' }];
+  const pay = (biz, more) => flow({ biz, sell: SELL, link: gateway(biz.replace('F', 'T'), SELL, BUY), ...more });
+  const O = (biz, more) => order({ biz, no: biz.replace('P', 'N'), ...more });
+  // P1、P2 由人工与 F1、F2 归在一起；后来 P2 又由人工与 F3 归在一起，这次改到不核对的渠道。
+  const [one, two] = [{ main: 'W1' }, { main: 'W2' }];
+  const group = await adjustMatching(run({ channels, orders: [O('P1', one), O('P2', one)], flows: [pay('F1'), pay('F2')] }), [P('P1', 'W1'), P('P2', 'W1'), F('F1', 'W1'), F('F2', 'W1')]);
+  const first = confirm(group);
+  const second = confirm(await adjustMatching(run({ channels, orders: [O('P2', two)], flows: [pay('F1'), pay('F2'), pay('F3')], batches: [first] }), [P('P2', 'W2'), F('F3', 'W2')]));
+  const third = run({ channels, orders: [O('P1', one), O('P2', { ...two, channel: 'FX-D' })], flows: [pay('F1'), pay('F2'), pay('F3')], batches: [second, first] });
+  assert.deepEqual([sourcesOf(third), gapsOf(third).filter((text) => text.endsWith('prior-batch'))], [[], ['P1 sell prior-batch', 'F1 prior-batch', 'F2 prior-batch']]);
+  // 平盘单、流水各更正过一次，那次对方不在、没有配上；这次改了回来，却已经在第①步处理掉。
+  const start = confirm(run({ channels, orders: [O('P1')], flows: [pay('F1')] }));
+  const cases = {
+    平盘单: [[[O('P1', { buy: ['HKD', 790] })], []], { orders: [O('P1'), O('P2')], flows: [pay('F1')], writeoffs: [writeoff({ no: 'N1', key: 'K1', hit: true })] }, ['P2 sell F1 date']],
+    流水: [[[], [pay('F1', { sell: ['USD', 90] })]], { orders: [O('P1')], flows: [pay('F1'), pay('F9', { link: T1 })], writeoffs: [writeoff({ no: 'W1', key: 'F1', done: true, 订单类型: '渠道账单' })] }, ['P1 sell F9 date']]
+  };
+  for (const [name, [[orders, flows], input, pairs]] of Object.entries(cases)) {
+    const middle = confirm(run({ channels, orders, flows, batches: [start] }));
+    assert.deepEqual(sourcesOf(run({ channels, ...input, batches: [middle, start] })), pairs, name);
+  }
+});
+
+test('以前配过的一行改到不核对的渠道、或只核对付款的渠道：都算渠道变了，按新的处理，对方照常配给别的', () => {
+  const channels = [{ channel: 'FX-A', method: '银行账单类-逐笔核对' }, { channel: 'FX-C', method: '换汇下发类-逐笔核对' }, { channel: 'FX-D', method: '汇总轧差核对' }];
+  const [paid, got] = [flow({ biz: 'F1', sell: SELL }), (biz, fx = 'FX-A') => flow({ biz, buy: BUY, fx })];
+  const first = confirm(run({ channels, orders: [P1], flows: [paid, got('G1')] }));
+  const P2 = order({ biz: 'P2', no: 'N2' });
+  for (const channel of ['FX-C', 'FX-D']) {
+    const moved = run({ channels, orders: [order({ biz: 'P1', no: 'N1', channel }), P2], flows: [paid, got('G1')], batches: [first] });
+    assert.deepEqual(sourcesOf(moved), ['P2 sell F1 date', 'P2 buy G1 date'], `平盘单改到 ${channel}`);
+    assert.deepEqual(gapsOf(moved), channel === 'FX-C' ? ['P1 sell none'] : [], channel);
+    if (channel === 'FX-C') assert.match(noteOf(orderGaps(moved), 'P1'), /；批次 \S+ 里配过（主对账ID N1），这次渠道、方向、币种或金额变了，按新的处理$/);
+    const left = run({ channels, orders: [P1], flows: [paid, got('G1', channel), got('G2')], batches: [first] });
+    assert.deepEqual([sourcesOf(left), gapsOf(left)], [['P1 sell F1 prior', 'P1 buy G2 date'], []], `收款改到 ${channel}`);
+  }
 });
 
 test('同一单号有两张内容不同的出账单：第二行流水后到，照常配自己那张；重复来的仍拦住', () => {
@@ -312,6 +394,167 @@ test('合并账单按整笔认重复：以前几行合起来配过，又来一�
     ['P1 sell F1 prior', 'P1 sell F2 prior', 'P4 sell F8 date'], '与其中一行子账单的金额相同，不算同一笔');
 });
 
+test('同一笔钱来了三次，隔着一笔才连得起来的：分几次到，与一次全到一样只配一张单', () => {
+  const [G1, G2] = ['T1', 'T2'].map((no) => gateway(no, SELL, BUY, 'outbound'));
+  const P2 = order({ biz: 'P2', no: 'N2' });
+  const pay = (biz, recon, link, more = {}) => flow({ biz, sell: SELL, recon, link, ...more });
+  const sub = (biz, amount, link, recon = 'R2', more = {}) => flow({ biz, sell: ['USD', amount], recon, merged: true, link, ...more });
+  // 头一笔先到、配给 P1，其余几笔后到，另有一张一样的 P2 空着。
+  const next = (first, rest, orders = [P1, P2]) => run({ channels: SELL_ONLY, orders, flows: [first, rest].flat(), batches: [confirm(run({ channels: SELL_ONLY, orders: [P1], flows: [first].flat() }))] });
+  const [linked, bare, bill] = [pay('F1', 'R1', G1), pay('F1', 'R1'), [sub('F1a', 40, undefined, 'R1'), sub('F1b', 60, undefined, 'R1')]];
+  const cases = {
+    'F2 与 F1 同一张网关单，F3 没有网关单、与 F2 同单号': [linked, [pay('F2', 'R2', G1), pay('F3', 'R2')], ['F2 repeat', 'F3 repeat']],
+    'F2 是已合并的两行，只有一行对着网关单': [linked, [sub('F2a', 40, G1), sub('F2b', 60), pay('F3', 'R2')], ['F2a repeat', 'F2b merged-incomplete', 'F3 repeat']],
+    '没有网关单的是已合并的两行': [linked, [pay('F2', 'R2', G1), sub('F3a', 30), sub('F3b', 70)], ['F2 repeat', 'F3a repeat', 'F3b repeat']],
+    '倒过来，F1 没有网关单、与 F2 同单号，F3 与 F2 同一张网关单': [bare, [pay('F2', 'R1', G1), pay('F3', 'R3', G1)], ['F2 repeat', 'F3 repeat']],
+    '再隔一行，F4 没有网关单、与 F3 同单号': [bare, [pay('F2', 'R1', G1), pay('F3', 'R3', G1), pay('F4', 'R3')], ['F2 repeat', 'F3 repeat', 'F4 repeat']],
+    '倒过来，F1 是已合并的两行': [bill, [pay('F2', 'R1', G1), pay('F3', 'R3', G1)], ['F2 repeat', 'F3 repeat']],
+    '倒过来，F2 是已合并的两行，只有一行对着网关单': [bare, [sub('F2a', 40, undefined, 'R1'), sub('F2b', 60, G1, 'R1'), pay('F3', 'R3', G1)], ['F2a repeat', 'F2b repeat', 'F3 repeat']],
+    '倒过来，F1、F3 都是已合并的两行': [bill, [pay('F2', 'R1', G1), sub('F3a', 30, G1, 'R3'), sub('F3b', 70, undefined, 'R3')], ['F2 repeat', 'F3a repeat', 'F3b merged-incomplete']]
+  };
+  const notes = {};
+  for (const [name, [first, rest, gaps]] of Object.entries(cases)) {
+    assert.equal(new Set(matchedRows(run({ channels: SELL_ONLY, orders: [P1, P2], flows: [first, rest].flat() })).map((row) => row.order)).size, 1, `${name}：一次全到`);
+    const result = next(first, rest);
+    assert.deepEqual([sourcesOf(result), gapsOf(result)], [[first].flat().map(({ biz }) => `P1 sell ${biz} prior`), ['P2 sell taken', ...gaps]], name);
+    notes[name] = Object.fromEntries(flowGaps(result).map(({ flow: biz, note }) => [biz, note]));
+  }
+  const noteAt = (name) => notes[Object.keys(notes).find((key) => key.startsWith(name))];
+  assert.match(noteAt('F2 与 F1 同一张').F3, /^与流水 F2 是同一笔，F2 对着的网关单以前已经由别的流水用掉（批次 \S+ 的银行流水 F1），可能重复$/);
+  assert.match(noteAt('倒过来，F1 没有').F2, /里已经配过银行流水 F1，两行的 ReconciliationId、方向、币种、发生额都相同，可能重复$/);
+  assert.match(noteAt('倒过来，F1 没有').F3, /里已经配过银行流水 F1，它与流水 F2 是同一笔，F2 与这一行是同一张网关单的同一边，可能重复$/);
+  assert.match(noteAt('再隔一行').F4, /^与流水 F3 是同一笔，F3 对着的网关单以前已经由别的流水用掉（批次 \S+ 的银行流水 F1，它与流水 F2 是同一笔），可能重复$/);
+  assert.match(noteAt('倒过来，F1 是已合并').F3, /里已经配过银行流水 F1a、F1b（合并账单），它与流水 F2 是同一笔，F2 与这一行是同一张网关单的同一边，可能重复$/);
+  assert.match(noteAt('倒过来，F2 是已合并').F3, /里已经配过银行流水 F1，它与流水 F2b 是同一笔，F2b 与这一行是同一张网关单的同一边，可能重复$/);
+
+  // 不是同一笔、或说不准的，照常配。
+  const wrong = { type: 'FX-buy' }; // 自己就不能自动配
+  const others = {
+    '中间那一行自己就不能自动配': [linked, [pay('F2', 'R2', G1, wrong), pay('F3', 'R2')], ['F2 type-direction']],
+    '银行渠道不同的不是同一笔': [linked, [pay('F2', 'R2', G1), pay('F3', 'R2', undefined, { bank: 'CITI-AU' })], ['F2 repeat']],
+    '倒过来，中间那一行自己就不能自动配': [bare, [pay('F2', 'R1', G1, wrong), pay('F3', 'R3', G1)], ['F2 type-direction']],
+    '倒过来，中间那一行对着两张，说不准 F1 是哪一张': [bare, [pay('F2', 'R1', [G1, G2]), pay('F3', 'R3', G1)], ['F2 repeat']],
+    '倒过来，中间已合并的两行对着的不是同一张': [bare, [sub('F2a', 40, G1, 'R1'), sub('F2b', 60, G2, 'R1'), pay('F3', 'R3', G1)], ['F2a repeat', 'F2b repeat']],
+    '倒过来，中间已合并的两行有一行不能自动配': [bare, [sub('F2a', 40, G1, 'R1'), sub('F2b', 60, undefined, 'R1', wrong), pay('F3', 'R3', G1)], ['F2a repeat', 'F2b type-direction']],
+    '倒过来，中间那一行的金额不同，不是同一笔': [bare, [flow({ biz: 'F2', sell: ['USD', 99], recon: 'R1', link: G1 }), pay('F3', 'R3', G1)], ['F2 repeat']]
+  };
+  for (const [name, [first, rest, gaps]] of Object.entries(others)) {
+    const result = next(first, rest);
+    assert.deepEqual([sourcesOf(result), gapsOf(result)], [['P1 sell F1 prior', 'P2 sell F3 date'], gaps], name);
+  }
+  // 以前那张平盘单变了，F1 不算配过了：几行里仍只认一行。
+  const moved = order({ biz: 'P1', no: 'N1', buy: ['HKD', 779] });
+  for (const [first, rest] of [cases['F2 与 F1 同一张网关单，F3 没有网关单、与 F2 同单号'], cases['倒过来，F1 没有网关单、与 F2 同单号，F3 与 F2 同一张网关单']]) {
+    const result = next(first, rest, [moved, P2]);
+    assert.deepEqual([sourcesOf(result).map((text) => text.slice(0, 7)), flowsOf(result).length], [['P2 sell'], 2]);
+  }
+});
+
+test('隔着一笔才连得起来的：自己以前配过的不算又来的一行；只对着一张调拨单的，不拿它来定收款配给哪张', () => {
+  const [G1, P2, P3] = [gateway('T1', SELL, BUY, 'outbound'), order({ biz: 'P2', no: 'N2' }), order({ biz: 'P3', no: 'N3' })];
+  const pay = (biz, recon, link, more = {}) => flow({ biz, sell: SELL, recon, link, ...more });
+  const deal = (orders, flows, batches = []) => run({ channels: SELL_ONLY, orders, flows, batches });
+  const moved = order({ biz: 'P3', no: 'N3', sell: ['USD', 99] });
+  // F3 没有网关单，以前自己配给过 P3；P3 的金额变了，它照常再配。
+  const [F1, F3] = [pay('F1', 'R1', G1), pay('F3', 'R2')];
+  const olds = [confirm(deal([P1], [F1]))];
+  olds.unshift(confirm(deal([P1, P3], [F1, F3], olds)));
+  const own = deal([P1, moved, P2], [F1, pay('F2', 'R2', G1), F3], olds);
+  assert.deepEqual([sourcesOf(own), flowsOf(own)], [['P1 sell F1 prior', 'P2 sell F3 date'], ['F2 repeat']]);
+  // F2 以前自己配给过 P3，这次单号才更正成与 F1 相同：T1 是它自己用的，不算 F1 用掉了。它的日期太早，配的是又来的 F4。
+  const bare = pay('F1', 'R1');
+  const firsts = [confirm(deal([P1], [bare]))];
+  firsts.unshift(confirm(deal([P1, P3], [bare, pay('F2', 'R9', G1)], firsts)));
+  const mine = deal([P1, moved, P2], [bare, pay('F2', 'R1', G1, { bill: '11-01' }), pay('F4', 'R4', G1)], firsts);
+  assert.deepEqual([sourcesOf(mine), flowsOf(mine)], [['P1 sell F1 prior', 'P2 sell F4 date'], ['F2 repeat']]);
+  // 合并账单里有一行是第一次来的，就按整笔算：对着 T1 的 F2a 以前自己配给过 P3，与新来的 F2b 合起来同 F1 一样，T1 仍算 F1 用掉了。
+  const part = (biz, amount, recon, link) => flow({ biz, sell: ['USD', amount], recon, merged: true, link });
+  const small = (amount) => order({ biz: 'P3', no: 'N3', sell: ['USD', amount], buy: ['HKD', 312] });
+  const early = [confirm(deal([P1, small(40)], [bare, part('F2a', 40, 'R9')]))];
+  const whole = deal([P1, small(41), P2], [bare, part('F2a', 40, 'R1', G1), part('F2b', 60, 'R1'), pay('F4', 'R4', G1)], early);
+  assert.deepEqual([sourcesOf(whole), flowsOf(whole)], [['P1 sell F1 prior'], ['F2a repeat', 'F2b repeat', 'F4 repeat']]);
+  // F4 以前自己经 T1 配给过 P3，这次 P3 变了；T1 只是靠 F2 才算 F1 用掉的，F4 可以接着用。
+  const used = [confirm(deal([P1], [bare]))];
+  used.unshift(confirm(deal([P1, P3], [bare, pay('F4', 'R4', G1)], used)));
+  const kept = deal([P1, moved, P2], [bare, pay('F2', 'R1', G1), pay('F4', 'R4', G1)], used);
+  assert.deepEqual([sourcesOf(kept), flowsOf(kept)], [['P1 sell F1 prior', 'P2 sell F4 date'], ['F2 repeat']]);
+  // 以前同单号的两行，F1 有自己的网关单、另一行没有而金额不同：F2 与 F1 各有各的单，是两笔，T1 没有用掉。F2 的日期太早，认的是 F4。
+  const [G0, own1] = [gateway('T0', SELL, BUY, 'outbound'), order({ biz: 'P4', no: 'N4', sell: ['USD', 50], buy: ['HKD', 390] })];
+  const pair = [pay('F1', 'R1', G0), flow({ biz: 'F5', sell: ['USD', 50], recon: 'R1' })];
+  const two = deal([P1, own1, P2], [...pair, pay('F2', 'R1', G1, { bill: '11-01' }), pay('F4', 'R4', G1)], [confirm(deal([P1, own1], pair))]);
+  assert.deepEqual([sourcesOf(two), flowsOf(two)], [['P1 sell F1 prior', 'P2 sell F4 date', 'P4 sell F5 prior'], ['F2 repeat']]);
+  // T8 取不到金额：F4 另对着一张没用掉的 T9，金额不同，却与用掉 T8 的 F1 相同，仍算可能重复。
+  const [G8, G9] = [gateway('T8', ['USD', null], BUY, 'outbound'), gateway('T9', ['USD', 55], BUY, 'outbound')];
+  const asPaid = deal([P1, P2], [bare, pay('F2', 'R1', G8), pay('F4', 'R4', [G8, G9])], [confirm(deal([P1], [bare]))]);
+  assert.deepEqual([sourcesOf(asPaid), flowsOf(asPaid)], [['P1 sell F1 prior'], ['F2 repeat', 'F4 repeat']]);
+  // T1 是调拨单：F2 与 F1 是同一笔，但不拿这个来定 T1 的收款只能配给 P1，照日期配给同一天的 P4。
+  const P4 = order({ biz: 'P4', no: 'N4', settle: '12-12' });
+  const both = run({ orders: [P1, P4], flows: [bare, pay('F2', 'R1', T1), flow({ biz: 'G1', buy: BUY, link: T1, bill: '12-12' })], batches: [confirm(run({ orders: [P1], flows: [bare] }))] });
+  assert.deepEqual([sourcesOf(both), flowsOf(both)], [['P1 sell F1 prior', 'P4 buy G1 date'], ['F2 repeat']]);
+});
+
+test('以前配过的一行这次成了合并账单里的一行、金额也变了：整笔的合计还是与以前那一笔相同的，几行都可能重复', () => {
+  // F0（100）、F1（30）单号相同，各配各的；这次 F1 改成 40，与新来的 F2（60）合成一笔 100，正好是 F0 那一笔。
+  const first = confirm(run({ channels: SELL_ONLY, orders: [P0, order({ biz: 'P1', no: 'N1', sell: ['USD', 30], buy: ['HKD', 230] })], flows: [flow({ biz: 'F0', sell: SELL, recon: 'R' }), flow({ biz: 'F1', sell: ['USD', 30], recon: 'R' })] }));
+  const sub = (biz, amount) => flow({ biz, sell: ['USD', amount], recon: 'R', merged: true });
+  const next = (...rows) => run({ channels: SELL_ONLY, orders: [P1], flows: rows, batches: [first] });
+  for (const result of [next(sub('F1', 40), sub('F2', 60)), next(sub('F2', 60), sub('F1', 40))]) {
+    assert.deepEqual([sourcesOf(result), gapsOf(result)], [[], ['P1 sell none', 'F1 repeat', 'F2 repeat']]);
+    assert.match(noteOf(flowGaps(result), 'F2'), /里已经配过银行流水 F0，.*可能重复/);
+  }
+  // 合计不同的不是那一笔：照常配。
+  const other = run({ channels: SELL_ONLY, orders: [order({ biz: 'P1', no: 'N1', sell: ['USD', 101] })], flows: [sub('F1', 40), sub('F2', 61)], batches: [first] });
+  assert.deepEqual(sourcesOf(other), ['P1 sell F1 date', 'P1 sell F2 date']);
+});
+
+test('以前的批次里有两张 BizId 相同、内容不同的平盘单，由人工各归各的：这次只剩一张，按业务订单号认是哪一张，与那次的行序无关', async () => {
+  const orders = [order({ biz: 'D', no: 'N1' }), order({ biz: 'D', no: 'N2' })];
+  const flows = [flow({ biz: 'F', sell: SELL }), flow({ biz: 'G', sell: SELL })];
+  for (const [before, marks] of [[orders, [0, 1]], [orders.toReversed(), [1, 0]]]) {
+    const adjusted = await adjustMatching(run({ channels: SELL_ONLY, orders: before, flows }), [P('D', 'X', `平盘单#${marks[0]}`), P('D', 'Y', `平盘单#${marks[1]}`), F('F', 'X'), F('G', 'Y')]);
+    assert.equal(adjusted.outcome.status, 'success');
+    const batches = [confirm(adjusted)];
+    // 剩 N2：G 沿用；F 配给的是 N1，这次不在。
+    const next = run({ channels: SELL_ONLY, orders: [orders[1]], flows, batches });
+    assert.deepEqual(matchedRows(next).map((row) => `${row.order} ${row.flow} ${row.source} ${row.id}`), ['D G prior-manual Y'], String(marks));
+    assert.deepEqual(flowsOf(next), ['F prior-batch']);
+    assert.match(noteOf(flowGaps(next), 'F'), /平盘单 N1 这次不在$/);
+    // 确认以后同样的数据再跑：后来的批次里有结论的是 N2，不能写成 N1 另有结论。
+    assert.match(noteOf(flowGaps(run({ channels: SELL_ONLY, orders: [orders[1]], flows, batches: [confirm(next), ...batches] })), 'F'), /平盘单 N1 这次不在$/);
+    // 剩下的那张业务订单号也改了，认不准是哪一张：都不配，写明为什么。
+    const changed = run({ channels: SELL_ONLY, orders: [order({ biz: 'D', no: 'N3' })], flows, batches });
+    assert.deepEqual([sourcesOf(changed), gapsOf(changed)], [[], ['D sell prior-batch', 'F prior-batch', 'G prior-batch']]);
+    assert.match(noteOf(orderGaps(changed), 'D'), /^批次 \S+ 里有 2 张平盘单的 BizId 与它相同，认不准是哪一张：N1 已经配给银行流水 F（主对账ID X），N2 已经配给银行流水 G（主对账ID Y）$/);
+  }
+});
+
+test('以前两张 BizId 相同的平盘单由人工归过，这次只剩一张、又改到不核对的渠道：不当成同一张改了渠道，对方仍不再配', async () => {
+  const channels = [{ channel: 'FX-A', method: '换汇下发类-逐笔核对' }, { channel: 'FX-D', method: '汇总轧差核对' }];
+  const flows = [flow({ biz: 'F', sell: SELL })];
+  const adjusted = await adjustMatching(run({ channels, orders: [order({ biz: 'D', no: 'N1' }), order({ biz: 'D', no: 'N2' })], flows }), [P('D', 'X', '平盘单#0'), F('F', 'X')]);
+  const next = run({ channels, orders: [order({ biz: 'D', no: 'N1', channel: 'FX-D' }), order({ biz: 'P2', no: 'N9' })], flows, batches: [confirm(adjusted)] });
+  assert.deepEqual([sourcesOf(next), flowsOf(next)], [[], ['F prior-batch']]);
+});
+
+test('调拨单的付款以前由人工归给两张 BizId 相同的平盘单：收款到了分不出给哪张，这次只剩一张也不配', async () => {
+  const [D1, D2] = [order({ biz: 'D', no: 'N1' }), order({ biz: 'D', no: 'N2' })];
+  const flows = [flow({ biz: 'F', sell: SELL, link: T1 }), flow({ biz: 'G', sell: SELL, link: gateway('T2', SELL, BUY) })];
+  const adjusted = await adjustMatching(run({ orders: [D1, D2], flows }), [P('D', 'X', '平盘单#0'), P('D', 'X', '平盘单#1'), F('F', 'X'), F('G', 'X')]);
+  assert.equal(adjusted.outcome.status, 'success');
+  const next = run({ orders: [D2], flows: [...flows, flow({ biz: 'H', buy: BUY, link: T1 })], batches: [confirm(adjusted)] });
+  assert.deepEqual([sourcesOf(next), flowsOf(next)], [[], ['F prior-batch', 'G prior-batch', 'H prior-batch']]);
+  assert.match(noteOf(flowGaps(next), 'H'), /调拨单 T1 的卖出在批次 \S+ 里已经配给平盘单 N1、N2，不止一张，分不出该配给哪张/);
+});
+
+test('沿用以前的配对：「同金额多候选」照抄那次的', () => {
+  const world = { channels: SELL_ONLY, orders: [P0, P1], flows: [flow({ biz: 'F1', sell: SELL, link: T1 })] };
+  const manyOf = (result) => matchedRows(result).map((row) => `${row.order} ${row.flow} ${row.source} ${row.many}`);
+  const first = run(world);
+  assert.deepEqual([manyOf(first), manyOf(run({ ...world, batches: [confirm(first)] }))], [['P0 F1 date 1'], ['P0 F1 prior 1']]);
+  const alone = run({ ...world, orders: [P0] });
+  assert.deepEqual([manyOf(alone), manyOf(run({ ...world, batches: [confirm(alone)] }))], [['P0 F1 date 0'], ['P0 F1 prior 0']]);
+});
+
 test('两头都是已合并的：单号等相同、合计相同就是同一笔，有没有网关单、对着的是不是同一张都一样', () => {
   const sub = (biz, amount, link) => flow({ biz, sell: ['USD', amount], recon: 'R1', merged: true, link });
   const orders = [P1, order({ biz: 'P2', no: 'N2' })];
@@ -542,7 +785,7 @@ test('以前几张平盘单取了相同的主对账ID、并没有共用流水：
   assert.deepEqual(idsOf(second), { P1: 'M1', P2: 'Z', F1: 'M1', F2: 'Z', F3: 'M1' });
 });
 
-test('以前配过、对方这次不在的：说明里分开写为什么不在', () => {
+test('以前配过、对方这次不在的：说明里分开写为什么不在', async () => {
   const [duplicate, bill] = [order({ biz: 'P1', no: 'N1', sell: ['USD', 7] }), { no: 'B1', key: 'F1', done: true, 订单类型: '渠道账单' }];
   const paid = (more) => flow({ biz: 'F1', sell: SELL, ...more });
   const batch = confirm(run({ channels: SELL_ONLY, orders: [P1], flows: [paid()] }));
@@ -552,4 +795,14 @@ test('以前配过、对方这次不在的：说明里分开写为什么不在',
   for (const [text, input] of Object.entries(orders)) assert.equal(noteOf(flowGaps(next({ ...input, flows: [paid()] })), 'F1').split('。')[1], `平盘单 N1 ${text}`);
   const flows = { '这次不在': { flows: [] }, '这次还没有在第②步确认': { flows: [paid({ pending: true })] }, '这次不参与匹配': { flows: [paid()], writeoffs: [writeoff(bill)] }, '这次不能自动配': { flows: [paid({ type: 'FX-buy' })] } };
   for (const [text, input] of Object.entries(flows)) assert.equal(noteOf(orderGaps(next({ orders: [P1], ...input })), 'P1', 'sell').split('。')[1], `银行流水 F1 ${text}`);
+  // 同一个业务订单号这次另有一行在：点名的是以前那一行，写上它的 BizId，不说成 N1 不在。
+  const other = order({ biz: 'P9', no: 'N1' });
+  assert.equal(noteOf(flowGaps(next({ orders: [other], flows: [paid()] })), 'F1'), `批次 ${batch.batchNo} 里已经配给平盘单 N1（主对账ID N1）。平盘单 N1（BizId P1）这次不在`);
+  const both = confirm(run({ orders: [P1], flows: [paid({ link: T1 })] }));
+  const late = (orders) => noteOf(flowGaps(run({ orders, flows: [flow({ biz: 'G1', buy: BUY, link: T1 })], batches: [both] })), 'G1');
+  assert.match(late([other]), new RegExp(`调拨单 T1 的卖出在批次 ${both.batchNo} 里已经配给平盘单 N1（BizId P1），这次不在`));
+  assert.match(late([P0]), new RegExp(`调拨单 T1 的卖出在批次 ${both.batchNo} 里已经配给平盘单 N1，这次不在`));
+  // 几行同一个业务订单号的按 BizId 排，不看那次在表里的先后。
+  const group = confirm(await adjustMatching(run({ channels: SELL_ONLY, orders: [other, P1], flows: [paid()] }), [P('P9', 'M'), P('P1', 'M'), F('F1', 'M')]));
+  assert.match(noteOf(flowGaps(run({ channels: SELL_ONLY, orders: [order({ biz: 'P5', no: 'N1' })], flows: [paid()], batches: [group] })), 'F1'), /。平盘单 N1（BizId P1）、N1（BizId P9）这次不在$/);
 });

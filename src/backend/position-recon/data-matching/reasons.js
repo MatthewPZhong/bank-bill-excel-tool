@@ -12,7 +12,8 @@ const NAMES = 3;
 function listNames(names, total = 0) {
   const list = [...new Set(names)];
   const count = total === null ? null : Math.max(total, list.length);
-  return `${list.slice(0, NAMES).join('、')}${count === null ? ' 等' : count > NAMES ? ` 等 ${count} 个` : ''}`;
+  const text = list.slice(0, NAMES).join('、');
+  return `${text}${count === null ? (text.endsWith('行') ? '，还有别的' : ' 等') : count > NAMES ? ` 等 ${count} 个` : ''}`;
 }
 // 名字后面接着写：汉字结尾的（F1 等 2 行）不空格。
 const named = (name) => (/[\u4e00-\u9fff）]$/.test(name) ? name : `${name} `);

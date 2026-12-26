@@ -15,6 +15,7 @@ test('点名：最多写三个，多出来的写一共几个；相同的只算�
   assert.equal(listNames(['A', 'B', 'C'], 12), 'A、B、C 等 12 个');
   assert.equal(listNames(['A', 'B', 'C'], 2), 'A、B、C', '总数比列出来的少，按列出来的');
   assert.equal(listNames(['A', 'B'], null), 'A、B 等');
+  assert.equal(listNames(['A', 'B 等 2 行'], null), 'A、B 等 2 行，还有别的', '最后一个自己带着「等几行」的，不再接一个「等」');
   // 名字后面接着写：汉字、右括号结尾的不空格。
   assert.deepEqual(['流水 F1', '流水 F1 等 2 行', '流水 F1（待确认）'].map(named), ['流水 F1 ', '流水 F1 等 2 行', '流水 F1（待确认）']);
 });

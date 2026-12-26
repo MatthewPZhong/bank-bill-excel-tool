@@ -3,6 +3,7 @@
 // 平盘对账数据匹配·核对与汇总（在后台线程运行，🔴 资金口径，spec §4.11）：命中 + 不平 = 参与，自动命中的每组两边金额相等；任何一项不等就停下，不出结果。
 // 只读结果库自己的表，运行、回导调整之后都从头算一遍。
 const { SIDES, KIND, HIT, REASON, SOURCE } = require('../../../backend/position-recon/data-matching/definitions');
+const { TRANSFER, SUM, keysTable } = require('../../../backend/position-recon/data-matching/identities');
 const { addCanonicalDecimals } = require('../../financial-decimal');
 const { classifyType } = require('../../../backend/position-recon/fund-nature/fund-types');
 
@@ -28,18 +29,20 @@ function createSum() {
     value: () => [...parts].reduce((total, [scale, digits]) => addCanonicalDecimals(total, `${digits}e-${scale}`), '0')
   };
 }
+// 渠道汇总的一行分四格：平盘单、流水各自的命中与不平。每格几笔、金额合计、其中几笔金额无效没有算进合计。
+const TOTALS = Object.freeze(['order_hit', 'order_gap', 'flow_hit', 'flow_gap']);
 function createTotals() {
   const rows = new Map();
   const at = (ch, side, cur) => {
     const key = JSON.stringify([ch, side, cur]);
-    if (!rows.has(key)) rows.set(key, { ch, side, cur, order: { hits: 0, gaps: 0, hitSum: createSum(), gapSum: createSum() }, flow: { hits: 0, gaps: 0, hitSum: createSum(), gapSum: createSum() } });
+    if (!rows.has(key)) rows.set(key, { ch, side, cur, ...Object.fromEntries(TOTALS.map((name) => [name, { count: 0, sum: createSum(), bad: 0 }])) });
     return rows.get(key);
   };
   return {
     add(type, { ch, side, cur, amt }, isHit) {
-      const item = at(ch, side, cur)[type];
-      item[isHit ? 'hits' : 'gaps'] += 1;
-      if (amt !== null) item[isHit ? 'hitSum' : 'gapSum'].add(amt);
+      const item = at(ch, side, cur)[`${type}_${isHit ? 'hit' : 'gap'}`];
+      item.count += 1;
+      if (amt === null) item.bad += 1; else item.sum.add(amt);
     },
     rows: () => [...rows.values()]
   };
@@ -98,15 +101,18 @@ function scanFlows(db, { totals, checkCancel }) {
   return rows;
 }
 
-// 配在一起的两头渠道、边、主对账ID 都相同；自动命中的，一张调拨单只对着一张平盘单，每组平盘单与流水含手续费的合计按币种分别相等。一张单对一行、金额本来就相等的不用再加。
+// 配在一起的两头渠道、边、主对账ID 都相同；自动命中的，一张调拨单只对着一张平盘单（不分渠道，按合计配的里面每一张都算），每组平盘单与流水含手续费的合计按币种分别相等。一张单对一行、金额本来就相等的不用再加。
 function checkPairs(db, { checkCancel }) {
   const money = (column) => `CASE p.side WHEN 'sell' THEN o.sell_${column} ELSE o.buy_${column} END`;
   const joined = 'FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq CROSS JOIN flows f ON f.id = p.flow WHERE p.active = 1';
   const wrong = db.prepare(`SELECT o.order_no, f.biz_id ${joined} AND (o.final_id <> f.final_id OR o.ch <> f.ch OR f.side <> p.side OR o.kind <> '${KIND.MATCHING}' OR f.kind <> '${KIND.MATCHING}') LIMIT 1`).get();
   if (wrong) fail(`平盘单 ${wrong.order_no} 与银行流水 ${wrong.biz_id} 配在一起，渠道、方向或主对账ID 却不同`);
   const auto = `p.hit <> '${HIT.MANUAL}'`;
-  const spread = db.prepare(`SELECT p.identity, COUNT(DISTINCT p.oseq) AS n FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq WHERE p.active = 1 AND ${auto} AND p.identity LIKE 'transfer:%' GROUP BY o.ch, p.identity HAVING n > 1 LIMIT 1`).get();
-  if (spread) fail(`调拨单 ${spread.identity.slice('transfer:'.length)} 自动配给了 ${spread.n} 张平盘单`);
+  // 按合计配的，同一个标识的几行只拆开一次：里面有几千张单时，逐行拆是平方。
+  const [isAuto, isTransfer] = [`p.active = 1 AND ${auto}`, (column) => `substr(${column}, 1, ${TRANSFER.length}) = '${TRANSFER}'`];
+  const spread = db.prepare(`SELECT key, COUNT(DISTINCT oseq) AS n FROM (SELECT p.identity AS key, p.oseq FROM pairs p WHERE ${isAuto} AND ${isTransfer('p.identity')}
+    UNION ALL SELECT k.value, s.oseq FROM (SELECT DISTINCT p.oseq, p.identity FROM pairs p WHERE ${isAuto} AND substr(p.identity, 1, ${SUM.length}) = '${SUM}') s CROSS JOIN ${keysTable('s.identity')} k WHERE ${isTransfer('k.value')}) GROUP BY key HAVING n > 1 LIMIT 1`).get();
+  if (spread) fail(`调拨单 ${spread.key.slice(TRANSFER.length)} 自动配给了 ${spread.n} 张平盘单`);
   const member = (table) => `SELECT DISTINCT ${table === 'orders' ? `o.seq, ${money('cur')} AS cur, ${money('amt')} AS amt` : 'f.id, f.cur, f.fee AS amt'}
     FROM orders o CROSS JOIN pairs p ON p.oseq = o.seq AND p.side = ? AND p.active = 1 AND ${auto} CROSS JOIN flows f ON f.id = p.flow WHERE o.ch = ? AND o.final_id = ? AND o.final_id <> ''`;
   const [ordersOf, flowsOf] = [db.prepare(member('orders')), db.prepare(member('flows'))];
@@ -149,14 +155,13 @@ function countRest(db) {
   const reasons = (table) => Object.fromEntries(db.prepare(`SELECT reason, COUNT(*) AS n FROM ${table} WHERE active = 1 GROUP BY reason ORDER BY reason`).all().map(({ reason, n }) => [reason, n]));
   const returned = db.prepare(`SELECT type, COUNT(*) AS n FROM flows WHERE kind = '${KIND.MATCHING}' AND final_id <> '' GROUP BY type`).all().filter(({ type }) => isReturn(type)).reduce((sum, { n }) => sum + n, 0);
   const overwritten = (table) => one(`SELECT COUNT(*) AS n FROM ${table} WHERE kind = '${KIND.MATCHING}' AND final_id <> '' AND main_id <> '' AND main_id <> final_id`);
-  // 写着这个值的仍有不止一组、不止一个订单号。值没有改过的，照自动结果各算各的组；人工改成这个值的，算并进了同渠道已有的那些，同渠道没有的算一组。
-  const isKept = (row) => `${row}.auto_id = ${row}.final_id`;
-  const shared = `FROM shared s WHERE (SELECT COUNT(DISTINCT o.order_no) > 1 AND COUNT(DISTINCT CASE WHEN ${isKept('o')} THEN o.grp
-      WHEN NOT EXISTS (SELECT 1 FROM orders k WHERE k.ch = o.ch AND k.final_id = o.final_id AND k.final_id <> '' AND ${isKept('k')}) THEN -o.ch END) > 1
-    FROM channels c CROSS JOIN orders o ON o.ch = c.id AND o.final_id = s.value AND o.final_id <> '')`;
+  // 不同订单号的平盘单写着同一个值（spec I19）：在不止一个渠道里，或同一个渠道里没有改过的几张照自动结果不是一组。人工改成这个值的，与同渠道里写着它的是一组。
+  const users = "channels c CROSS JOIN orders o ON o.ch = c.id AND o.final_id = s.value AND o.final_id <> ''";
+  const shared = `FROM (SELECT value FROM shared UNION SELECT value FROM adjustments WHERE value <> '') s WHERE (SELECT COUNT(DISTINCT o.ch) > 1 AND COUNT(DISTINCT o.order_no) > 1 FROM ${users})
+    OR EXISTS (SELECT 1 FROM ${users} WHERE o.auto_id = o.final_id GROUP BY o.ch HAVING COUNT(DISTINCT o.grp) > 1 AND COUNT(DISTINCT o.order_no) > 1)`;
   return {
     pairRows: one('SELECT COUNT(*) AS n FROM pairs WHERE active = 1'), reasons: { order: reasons('order_gaps'), flow: reasons('flow_gaps') }, returned, overwritten: { orders: overwritten('orders'), flows: overwritten('flows') },
-    differences: one(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT o.ch, o.final_id FROM order_gaps g CROSS JOIN orders o ON o.seq = g.oseq WHERE g.active = 1 AND g.reason = '${REASON.MANUAL_DIFF}')`),
+    differences: one(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT o.ch, o.final_id, CASE WHEN g.auto = 1 THEN o.grp END FROM order_gaps g CROSS JOIN orders o ON o.seq = g.oseq WHERE g.active = 1 AND g.reason = '${REASON.MANUAL_DIFF}')`),
     shared: one(`SELECT COUNT(*) AS n ${shared}`), sharedNames: db.prepare(`SELECT s.value ${shared} ORDER BY s.value LIMIT ${NAMES}`).all().map(({ value }) => value),
     sameNo: one(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM orders WHERE kind = '${KIND.MATCHING}' AND final_id <> '' AND order_no <> '' GROUP BY order_no HAVING COUNT(*) > 1)`)
   };
@@ -176,8 +181,8 @@ function summarize(db, { checkCancel, expected = null }) {
   const flowRows = scanFlows(db, { totals, checkCancel });
   checkPairs(db, { checkCancel });
   db.exec('DELETE FROM totals');
-  const insert = db.prepare('INSERT INTO totals (ch, side, cur, order_hits, order_hit_amt, order_gaps, order_gap_amt, flow_hits, flow_hit_amt, flow_gaps, flow_gap_amt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
-  for (const { ch, side, cur, order, flow } of totals.rows()) insert.run(ch, side, cur, order.hits, order.hitSum.value(), order.gaps, order.gapSum.value(), flow.hits, flow.hitSum.value(), flow.gaps, flow.gapSum.value());
+  const insert = db.prepare(`INSERT INTO totals (ch, side, cur, ${TOTALS.map((name) => `${name}s, ${name}_amt, ${name}_bad`).join(', ')}) VALUES (?, ?, ?${', ?, ?, ?'.repeat(TOTALS.length)})`);
+  for (const { ch, side, cur, ...item } of totals.rows()) insert.run(ch, side, cur, ...TOTALS.flatMap((name) => [item[name].count, item[name].sum.value(), item[name].bad]));
   return { orders: { total: size(kinds.order), kinds: kinds.order }, flows: { total: size(kinds.flow), kinds: kinds.flow }, matched, flowRows, ...countPairs(db), ...countRest(db) };
 }
 

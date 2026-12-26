@@ -7,18 +7,16 @@ const { textOf, clipNote } = require('../cells');
 const { assertMeta, openReadonly, invalidFile } = require('../files');
 const { MATCHING_SHEET_NAME, MATCHING_EXTRA_HEADERS, MATCHING_DEFAULTS } = require('../definitions');
 const { REASON_LABELS: PENDING_LABELS } = require('../fund-nature/decide');
-const { SOURCE: GATEWAY } = require('../fund-nature/fund-types');
 const { canonicalizeDecimal } = require('../../../main-process/financial-decimal');
 const { FORMAT, FLOW_SRC_STRIDE, attachSteps } = require('./files');
 const {
-  STATEMENT_HEADERS, BANK_HEADERS, O, F, SIDES, SIDE_LABELS, ORDER_DATES, FLOW_DATES, HIT, HIT_LABELS, SOURCE, SOURCE_LABELS, KIND, KIND_LABELS, REASON_LABELS, UNLINKED_LABELS, DATA_TYPES, rowMark,
+  STATEMENT_HEADERS, BANK_HEADERS, O, F, SIDES, SIDE_LABELS, ORDER_DATES, FLOW_DATES, HIT, HIT_LABELS, SOURCE, SOURCE_LABELS, KIND, KIND_LABELS, REASON_LABELS, GATEWAY_LABELS, UNLINKED_LABELS, DATA_TYPES, rowMark,
   PENDING_SHEETS, CHANNEL_HEADERS, PAIR_HEADERS, ORDER_GAP_HEADERS, FLOW_GAP_HEADERS, LISTED_HEADERS, FLOW_SHEET_NAME, REPAIR_SHEET_NAME, REPAIR_ORDER_HEADERS, REPAIR_BILL_TYPE
 } = require('./definitions');
 const { usedDates, dayText } = require('./dates');
 const { gapText, listNames } = require('./reasons');
 
 const ALL_ROWS = -1;
-const GATEWAY_LABELS = Object.freeze({ [GATEWAY.TRANSFER]: '调拨单', [GATEWAY.INBOUND]: '入账订单', [GATEWAY.OUTBOUND]: '出账订单', [GATEWAY.PAYOUT]: '中台出金' });
 
 // 只读打开。orderBatch、flowBatch：{ path, batchNo } 运行结果依据的第①、②步批次，本步批次不用给。lostMessage：这份结果文件丢了的话给用户的说明。
 // 返回 { db, meta, orderCells, flowCells }：后两项是取别名 o 的平盘单、别名 f 的流水原值的 SQL。用完由调用方关闭 db。
@@ -106,11 +104,19 @@ function pairCells(row, { gatewayOf, datesOf }) {
 
 const channelCells = (() => {
   const kinds = (label, counts) => { const parts = Object.values(KIND).filter((kind) => counts[kind]).map((kind) => `${KIND_LABELS[kind]} ${counts[kind]}`); return `${label}：${parts.length ? parts.join('、') : '没有'}`; };
+  const sideName = ({ side }) => SIDE_LABELS[side] || '（方向认不出）'; // 流水的金额或借贷方向认不出的
+  // 一格金额：全都无效的留空，免得看成合计是 0。
+  const cells = (row, name) => [count(row[`${name}s`]), row[`${name}_bad`] && row[`${name}_bad`] === row[`${name}s`] ? null : money(row[`${name}_amt`])];
+  const badText = (row) => {
+    const parts = [['平盘单', '笔', row.order_hit_bad + row.order_gap_bad], ['银行流水', '行', row.flow_hit_bad + row.flow_gap_bad]].filter(([, , n]) => n).map(([label, unit, n]) => `${label}有 ${n} ${unit}`);
+    return parts.length ? `${sideName(row)} ${row.cur || '（币种为空）'} 的${parts.join('、')}金额无效，没有算进金额` : '';
+  };
   return (row) => {
     const counts = JSON.parse(row.counts);
-    const lead = [text(row.name), text(row.method), row.checked ? '核对' : '不核对', note([row.note, kinds('平盘单', counts.order || {}), kinds('银行流水', counts.flow || {})].filter(Boolean).join('；'))];
+    const lead = [text(row.name), text(row.method), row.checked ? '核对' : '不核对',
+      note([row.note, kinds('平盘单', counts.order || {}), kinds('银行流水', counts.flow || {}), row.side === null ? '' : badText(row)].filter(Boolean).join('；'))];
     if (row.side === null) return [...lead, ...CHANNEL_HEADERS.slice(lead.length).map(() => null)];
-    return [...lead, SIDE_LABELS[row.side], text(row.cur) || '（币种为空）', count(row.order_hits), money(row.order_hit_amt), count(row.order_gaps), money(row.order_gap_amt), count(row.flow_hits), money(row.flow_hit_amt), count(row.flow_gaps), money(row.flow_gap_amt)];
+    return [...lead, sideName(row), text(row.cur) || '（币种为空）', ...['order_hit', 'order_gap', 'flow_hit', 'flow_gap'].flatMap((name) => cells(row, name))];
   };
 })();
 

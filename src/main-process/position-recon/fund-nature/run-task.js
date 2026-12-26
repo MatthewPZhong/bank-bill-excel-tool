@@ -21,6 +21,7 @@ const { currencyKey } = require('../../../backend/position-recon/fund-nature/val
 const { FORMAT, LOST_BUYER, assertInput, DDL } = require('../../../backend/position-recon/fund-nature/files');
 const { summarizeMissing, prepareMissing, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { textOf } = require('../../../backend/position-recon/cells');
+const { sumBills } = require('../../../backend/position-recon/merged-bills');
 const { locateSeq, lostInput, isPresent, invalidFile, attach, attachScratch, createFile, lostBatch, openReadonly, readMeta, writeMeta, assertMeta, fsyncFile } = require('../../../backend/position-recon/files');
 const { groupRows, follow, readDictionaries } = require('./scan');
 
@@ -150,6 +151,7 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const insertVerdict = db.prepare('INSERT INTO scratch.verdicts (seq, data) VALUES (?, ?)');
   const insertClaim = db.prepare('INSERT OR IGNORE INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
   const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, dir, cur, amt, amt_fee, unit, by_me, grp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertBill = db.prepare('INSERT INTO open_bills (grp, size, amt, amt_fee) VALUES (?, ?, ?, ?)');
   const insertSides = db.prepare('INSERT INTO order_sides (order_no, out_cur, out_amt, in_cur, in_amt) VALUES (?, ?, ?, ?, ?)');
   const insertReceipt = db.prepare('INSERT INTO receipts (unit, n, order_no, channel, pay_channel, currency, amount, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur) VALUES (?, ?, ?, ?)');
@@ -179,8 +181,8 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
     const handled = new Set();
     const openNumbers = new Set();
     const unitOf = new Map(); // 流水 → 它算到的那一组收款
-    const billOf = new Map(); // 流水 → [合成的那一笔的编号, 其中各行]
-    for (const bill of bills) { billCount += 1; for (const flow of bill) billOf.set(flow, [billCount, bill]); }
+    const billOf = new Map(); // 流水 → 合成的那一笔 { grp: 编号, rows, isSaved }
+    for (const found of bills) { billCount += 1; const bill = { grp: billCount, rows: found, isSaved: false }; for (const flow of found) billOf.set(flow, bill); }
     for (const item of idle) addReceipt(0, idleCount += 1, item);
     for (const { flows: found, receipts } of arrived) {
       units += 1;
@@ -199,10 +201,11 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       }
       const matched = Boolean(verdict && verdict.matched);
       if (matched) handled.add(flow);
-      const [grp, rowsOfBill] = billOf.get(flow) || [0, [flow]];
+      const bill = billOf.get(flow) || { grp: 0, rows: [flow], isSaved: true };
       // 对上了、却不是由我回填的收款（别人发起的单）：同样不能再抵别的缺口，自成一组。
-      if (!unitOf.has(flow) && matched && flow.direction === DIRECTION.CREDIT) { units += 1; for (const row of rowsOfBill) unitOf.set(row, units); }
-      insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.direction, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0, grp);
+      if (!unitOf.has(flow) && matched && flow.direction === DIRECTION.CREDIT) { units += 1; for (const row of bill.rows) unitOf.set(row, units); }
+      insertOpen.run(flow.src, flow.seq, flow.reconId, flow.channelKey, flow.direction, flow.currency, flow.amount, flow.amountWithFee, unitOf.get(flow) || 0, verdict && verdict.byMe ? 1 : 0, bill.grp);
+      if (!bill.isSaved) { const { amount, amountWithFee } = sumBills(bill.rows); insertBill.run(bill.grp, bill.rows.length, amount, amountWithFee); bill.isSaved = true; }
       openNumbers.add(flow.reconId);
     }
     for (const claim of claims) if (handled.has(claim.flow)) insertClaim.run(claim.flow.bizId, claim.orderNo, claim.direction);

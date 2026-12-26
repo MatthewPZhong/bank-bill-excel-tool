@@ -13,7 +13,6 @@ const { normalizeConfig, compileConfig } = require('../../../backend/position-re
 const { isFx } = require('../../../backend/position-recon/fund-nature/decide');
 const { judgeOrder, sidesOfOrder, bySide } = require('../../../backend/position-recon/fund-nature/orders');
 const { currencyKey, sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
-const { sumBills } = require('../../../backend/position-recon/merged-bills');
 const { UNLINKED } = require('../../../backend/position-recon/data-matching/definitions');
 const { groupRows, follow, readDictionaries } = require('./scan');
 
@@ -23,7 +22,6 @@ const SCRATCH_DDL = `CREATE TABLE scratch.overlay (src INTEGER NOT NULL, seq INT
   CREATE TABLE scratch.picked (src INTEGER NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, old_type TEXT NOT NULL, fx TEXT NOT NULL, pending INTEGER NOT NULL, reason TEXT NOT NULL,
     adjusted INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (src, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.auto_claims (biz_id TEXT NOT NULL, order_no TEXT NOT NULL, dir INTEGER NOT NULL, PRIMARY KEY (biz_id, dir, order_no)) WITHOUT ROWID;
-  CREATE TABLE scratch.open_bills (grp INTEGER NOT NULL, src INTEGER NOT NULL, seq INTEGER NOT NULL, amt TEXT, amt_fee TEXT, PRIMARY KEY (grp, src, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.order_hits (seq INTEGER NOT NULL, no TEXT NOT NULL, oseq INTEGER NOT NULL, fields TEXT NOT NULL);
   CREATE TABLE scratch.bill_nos (no TEXT PRIMARY KEY) WITHOUT ROWID;
   CREATE TABLE scratch.bill_rows (no TEXT NOT NULL, src INTEGER NOT NULL, ch INTEGER NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, known INTEGER NOT NULL, picked INTEGER NOT NULL, inside INTEGER NOT NULL, fx TEXT NOT NULL);
@@ -132,9 +130,7 @@ function transferReader(db) {
   const claimsOf = db.prepare('SELECT order_no AS no FROM claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const autoOf = db.prepare('SELECT order_no AS no FROM scratch.auto_claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const sidesOf = db.prepare('SELECT out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
-  const groupOf = db.prepare('SELECT grp FROM open_flows WHERE src = ? AND seq = ?');
-  const billOf = db.prepare('SELECT amt AS amount, amt_fee AS amountWithFee FROM scratch.open_bills WHERE grp = ?');
-  db.exec('INSERT INTO scratch.open_bills (grp, src, seq, amt, amt_fee) SELECT grp, src, seq, amt, amt_fee FROM open_flows WHERE grp > 0');
+  const billOf = db.prepare('SELECT b.amt AS amount, b.amt_fee AS amountWithFee FROM open_flows o JOIN open_bills b ON b.grp = o.grp WHERE o.src = ? AND o.seq = ?');
   const load = ({ no }) => {
     const sides = sidesOf.get(no);
     return sides ? { key: `${SOURCE.TRANSFER}:${no}`, kind: SOURCE.TRANSFER, no, sell: { cur: sides.outCur, amt: sides.outAmt }, buy: { cur: sides.inCur, amt: sides.inAmt } } : null;
@@ -149,8 +145,7 @@ function transferReader(db) {
     const isAuto = !row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no));
     if (!isAuto && claims.length > 1) {
       const side = row.dir === DIRECTION.DEBIT ? 'sell' : 'buy';
-      const { grp = 0 } = groupOf.get(row.src, row.seq) || {};
-      const { amount, amountWithFee } = grp ? sumBills(billOf.all(grp)) : { amount: row.amt, amountWithFee: row.amtFee };
+      const { amount, amountWithFee } = billOf.get(row.src, row.seq) || { amount: row.amt, amountWithFee: row.amtFee };
       const isAmount = (cur, value) => cur === currencyKey(row.cur) && value !== null && (value === amount || value === amountWithFee);
       const exact = orders.filter((order) => isAmount(order[side].cur, order[side].amt));
       const isTotal = orders.length === claims.length && orders.every((order) => order[side].cur === orders[0][side].cur) && isAmount(orders[0][side].cur, sumAmounts(orders.map((order) => order[side].amt)));

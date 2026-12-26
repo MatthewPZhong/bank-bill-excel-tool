@@ -3,20 +3,20 @@
 // 平盘对账数据匹配·没有配上的逐个查原因（在后台线程运行，spec §4.10）：没有配上的流水（open_units，一笔一条）与平盘单的一边，到对方里找最接近的写进说明。
 // 只写原因与说明，不改配对。查表在 gap-tables.js，字段规则指到谁在 rule-targets.js，文字在 backend 的 reasons.js。
 const { SIDES, SIDE_LABELS, otherSide, KIND, REASON, REASON_LABELS } = require('../../../backend/position-recon/data-matching/definitions');
-const { listNames, named, moneyText, pickReason, blockingReason, unsettled, differenceOf, amountReason } = require('../../../backend/position-recon/data-matching/reasons');
+const { NAMES, listNames, named, moneyText, pickReason, blockingReason, unsettled, differenceOf, amountReason } = require('../../../backend/position-recon/data-matching/reasons');
 const { sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
+const { TRANSFER, keysOf, hasTransfer } = require('../../../backend/position-recon/data-matching/identities');
 const { subtractCanonicalDecimals, compareCanonicalDecimals } = require('../../financial-decimal');
-const { IDLE, LIMIT, TRANSFER, SCRATCH_DDL, isSame, cached, fillTables, createReader, createLookups } = require('./gap-tables');
+const { IDLE, LIMIT, SCRATCH_DDL, isSame, cached, fillTables, createReader, createLookups } = require('./gap-tables');
 const { createRuleTargets } = require('./rule-targets');
 const { fourKey } = require('./pairing');
 
 const CHECK_EVERY = 1000;
 // 共用流水的几张单里，四个值相同的超过这么多张，就不逐张对着平盘单看了。
 const MAX_ALIKE = 20;
-const isTransfer = (identity) => identity.startsWith(TRANSFER);
-// 按合计配的，标识里是几张单号连在一起。
-const partsOf = (identity) => identity.slice(TRANSFER.length).split('+').map((no) => `${TRANSFER}${no}`);
-const transferNames = (transfers) => named(listNames(transfers.map((identity) => identity.slice(TRANSFER.length))));
+// 几个标识里的调拨单（按合计配的，一个标识里有几张）。
+const transfersOf = (identities) => [...new Set(identities.flatMap(keysOf))].filter((key) => key.startsWith(TRANSFER));
+const transferNames = (transfers) => named(listNames(transfers.map((key) => key.slice(TRANSFER.length))));
 const lidsOf = (flows) => [...new Set(flows.map(({ lid }) => lid).filter((lid) => lid !== null))];
 // 字段规则不让这一笔配给这张平盘单的，写原因；没有规则、或指到的就是它的为空。
 function ruledText({ reader, rules }, flows, order, side) {
@@ -29,11 +29,25 @@ function ruledText({ reader, rules }, flows, order, side) {
 }
 const ruleText = (rules, lids) => `字段规则第 ${[...new Set(lids.map((lid) => rules.ruleOf(lid).index + 1))].sort((left, right) => left - right).join('、')} 组`;
 const othersText = (unit) => [...unit.others, ...unit.choices].map(moneyText).join(' 或 ') || unit.otherCur;
+const totalNo = (parts) => `${named(listNames(parts.map(({ no }) => no)))}的合计`;
 // 几张单共用流水的，四个值是 money 的是哪一张，或是按合计找的；没有的为 undefined。money：{ [边]: 币种金额 }。
 function partOf({ reader }, unit, money, side) {
   const { parts, total } = reader.blockAt(unit.block);
   const isOf = (item) => item.rows[side].includes(unit.rows[0]) && SIDES.every((key) => isSame(item[key], money[key]));
-  return parts.find(isOf) || (total && isOf(total) ? { no: `${named(listNames(parts.map(({ no }) => no)))}的合计`, identity: total.identity, isTotal: true } : undefined);
+  return parts.find(isOf) || (total && isOf(total) ? { no: totalNo(parts), identity: total.identity, isTotal: true } : undefined);
+}
+// 整组合计的这一边，各行的手续费合起来是多少。
+const totalFee = ({ reader }, id, side) => sumAmounts(reader.blockAt(id).total.rows[side].map((flow) => { const { amt, fee } = reader.flowAt(flow); return subtractCanonicalDecimals(fee || amt, amt); }));
+// 差额是不是手续费：这一笔自己的、同一张网关单里别的流水的；按合计比的，还有整组合起来的。
+const feesOf = (context, unit, money, side) => [...(unit.block !== null && partOf(context, unit, money, side)?.isTotal ? [context.totalFeeOf(`${unit.block} ${side}`, unit.block, side)] : []), ...context.reader.feesOf(unit)];
+// 一笔流水的这一边与平盘单相同（own）、另一边不同（other 是平盘单的）的：几张单共用的，先看它对着的各张单，再看整组的合计。这一边不同、另一边也相同或不知道的为 null。
+function halfOf(context, unit, { own, other }, side) {
+  if (unit.block === null) return isSame(unit, own) && othersText(unit) !== '' && !(unit.others.length + unit.choices.length ? [...unit.others, ...unit.choices].some((item) => isSame(item, other)) : unit.otherCur === other.cur) ? unit : null;
+  const { parts, total } = context.reader.blockAt(unit.block);
+  const isOf = (item) => item.rows[side].includes(unit.rows[0]) && isSame(item[side], own) && !isSame(item[otherSide(side)], other);
+  const part = parts.find(isOf);
+  if (!part && !(total && isOf(total))) return null;
+  return { ...unit, ...own, name: part ? nameAs(context, unit, part, side) : `网关单 ${totalNo(parts)}`, others: [(part || total)[otherSide(side)]], choices: [] };
 }
 // 几张单共用流水时，比的是网关单上的金额，不是流水自己的，名字写成网关单的。
 function nameAs(context, unit, money, side) {
@@ -46,7 +60,7 @@ const byDifference = (left, right) => Number(right.reason === REASON.FEE) - Numb
 
 // —— 金额相同的：卡在哪里 ——
 // 平盘单的另一边由 holders 这几张网关单占着，这张网关单就配不了它（与 match.js 的 canShare 一致）。
-const isShutOut = (holders, identity) => holders.length > 0 && identity !== '' && (isTransfer(identity) ? !holders.includes(identity) && !partsOf(identity).every((key) => holders.includes(key)) : holders.some(isTransfer));
+const isShutOut = (holders, identity) => holders.length > 0 && identity !== '' && (hasTransfer(identity) ? !holders.includes(identity) && !keysOf(identity).every((key) => holders.includes(key)) : holders.some(hasTransfer));
 // 只比得了一边的，平盘单要先留给谁：四个值都相同、还没有配上的流水，或第②步还没确认的；待确认的在另一边、这一边没有可点名的，只说留着（isWaited）。
 function rivalsOf(context, piece, order, side) {
   const { reader, lookups } = context;
@@ -77,7 +91,7 @@ function judge(context, piece, order, side, name, anyDate = false) {
   const isAimed = lids.length > 0 && ruled === '';
   const isOneSided = !piece.others.length && !piece.choices.length;
   const holders = reader.holdersOf(order.seq, other);
-  const transfers = holders.filter(isTransfer);
+  const transfers = transfersOf(holders);
   const isHeld = isShutOut(holders, piece.identity);
   const { gap, inRange, out } = reader.datesOf(piece.flows, order, side, isAimed ? ({ lid }) => rules.ruleOf(lid) : null);
   const state = {
@@ -139,14 +153,21 @@ function explainBlock(context, id) {
 }
 function findBlock(context, id) {
   const { reader, lookups } = context;
-  const { ch, parts, uneven, total, order } = reader.blockAt(id);
+  const { ch, parts, isCrowded, uneven, total, order } = reader.blockAt(id);
   const names = listNames(parts.map(({ no }) => no));
+  const isRuled = ({ rows }) => SIDES.some((side) => rows[side].some((flow) => reader.flowAt(flow).lid !== null));
   const dead = parts.find(({ bound }) => bound === -1);
   if (dead) return { names, reason: REASON.PRIOR, order: null, text: dead.boundNote };
   if (order !== null) {
     const side = SIDES.find((item) => !total.rows[item].length);
-    return { names, reason: REASON.NONE, order, text: `已经按合计配给${reader.orderAt(order).name}，${SIDE_LABELS[side]}那边 ${named(listNames(parts.filter(({ rows }) => !rows[side].length).map(({ no }) => no)))}还没有流水` };
+    const lacking = parts.filter(({ rows }) => !rows[side].length).map(({ no, identity }) => ({ no, text: linkedText(context, ch, side, [identity]) }));
+    const [none, some] = [lacking.filter(({ text }) => !text), lacking.filter(({ text }) => text)];
+    const texts = [none.length ? `${named(listNames(none.map(({ no }) => no)))}还没有流水` : '', ...some.slice(0, NAMES).map(({ no, text }) => `${no} 有${text}`), some.length > NAMES ? `另有 ${some.length - NAMES} 张单的流水也没有配上` : ''].filter(Boolean);
+    return { names, reason: REASON.NONE, order, text: `已经按合计配给${reader.orderAt(order).name}，${SIDE_LABELS[side]}那边 ${texts.join('；')}` };
   }
+  // 有的单有流水被字段规则指到，就要每张单都有；拆开配、按合计找都一样。
+  const aimless = parts.filter((part) => !isRuled(part));
+  if (aimless.length && aimless.length < parts.length) return { names, reason: REASON.RULE, order: null, text: `${named(listNames(aimless.map(({ no }) => no)))}没有流水被字段规则指到，每张单都要有才能一起配` };
   const sideOf = ({ rows }) => SIDES.find((side) => rows[side].length);
   const ordersOf = (part, more = 0) => (part.bound !== null ? [part.bound] : lookups.four(ch, sideOf(part), part[sideOf(part)], part[otherSide(sideOf(part))], more));
   const pieceOf = (part, side) => ({ flows: part.rows[side].map((flow) => reader.flowAt(flow)), identity: part.identity, others: [part[otherSide(side)]], choices: [], otherCur: '', order: null, bound: part.bound ?? null, boundNote: part.boundNote, partner: null });
@@ -165,10 +186,6 @@ function findBlock(context, id) {
     why = { reason, text: `${named(listNames(nos))}的${SIDE_LABELS[side]}合计 ${sum === null ? '' : moneyText({ cur, amt: sum })}，与流水 ${moneyText({ cur, amt })} ${text}` };
   }
   if (!why) {
-    // 有的单有流水被字段规则指到，就要每张单都有。
-    const isRuled = ({ rows }) => SIDES.some((side) => rows[side].some((flow) => reader.flowAt(flow).lid !== null));
-    const rest = parts.filter((part) => !isRuled(part));
-    if (rest.length && rest.length < parts.length) return { names, reason: REASON.RULE, order: null, text: `${named(listNames(rest.map(({ no }) => no)))}没有流水被字段规则指到，每张单都要有才能一起配` };
     const found = pickReason(alike.filter(({ length }) => length <= MAX_ALIKE).map((list) => {
       const judged = list.map((part) => ordersOf(part, list.length).map((n) => ({ n, found: judgePart(part, n) })));
       const index = leftOver(judged.map((items) => items.filter((item) => !item.found).map(({ n }) => n)));
@@ -178,6 +195,7 @@ function findBlock(context, id) {
     return found ? { names, reason: found.reason, order: found.order, text: found.note } : { names, reason: REASON.TAKEN, order: null, text: '各张单都有平盘单，这次没有全部配上' };
   }
   // 拆不开的按合计找一张。
+  if (isCrowded) return { names, reason: why.reason, order: null, text: `${why.text}；这一组的单与流水太多，没有按合计配，要人工归组` };
   const targets = total ? ordersOf({ ...total, bound: null }) : [];
   // 没到齐那一边已有的流水，字段规则指到了别的平盘单。
   const awayFrom = (n) => total.rest.map(({ side, rows }) => { const flows = rows.map((flow) => reader.flowAt(flow)); const away = ruledText(context, flows, reader.orderAt(n), side); return away && { reason: REASON.RULE, order: n, note: `${reader.orderAt(n).name} 的币种金额相同，但同一组的流水 ${flows[0].bizId}，${away}` }; }).find(Boolean);
@@ -241,7 +259,7 @@ function explainUnit(context, unit) {
   const same = pickReason((others.length ? others.flatMap((other) => lookups.four(ch, side, unit, other)) : lookups.one(ch, side, unit, unit.otherCur)).map((n) => judged(reader.orderAt(n))));
   if (same && ![REASON.NONE, REASON.AMOUNT].includes(same.reason)) return same;
   const gone = same ? [] : [...Map.groupBy((others.length ? others : [{ cur: unit.otherCur, amt: '' }]).flatMap((other) => lookups.doneOrders(ch, side, unit, other)), ({ kind }) => kind)];
-  const alike = same || (gone.length ? { reason: REASON.NONE, note: `币种金额相同的有${gone.map(([kind, rows]) => `平盘单 ${listNames(rows.map(({ name }) => name), rows[0].total)}，${DONE_TEXTS[kind]}`).join('；')}` } : null);
+  const alike = same || (gone.length ? { reason: REASON.NONE, note: `币种金额相同的有${gone.map(([kind, items]) => `平盘单 ${listNames(items.flatMap(({ names }) => names), items.some(({ isCut }) => isCut) ? null : 0)}，${IDLE_TEXTS[kind]}`).join('；')}` } : null);
   // 金额不同：先看另一边相同、这一边差一点的，再看这一边相同、另一边不同的。另有金额相同、只是不能自动配或已经处理掉的，写在后面。
   const [half] = others.length ? lookups.one(ch, side, unit, '').map((n) => reader.orderAt(n)).filter((order) => !others.some((other) => isSame(other, order[otherSide(side)]))) : [];
   const nearest = nearestOrder(context, unit) || (half ? mismatchOf(context, unit, half, side) : null);
@@ -252,14 +270,15 @@ function explainUnit(context, unit) {
 }
 
 // —— 平盘单的一边 ——
-// 第①步已经处理掉、不参加匹配的。
-const DONE_TEXTS = Object.freeze({ [KIND.WRITTEN_OFF]: '第①步已经销账', [KIND.PROCESSED]: '第①步的全量表里以前已经处理过' });
+// 不参加匹配的平盘单、流水，按归类写为什么。
+const IDLE_TEXTS = Object.freeze({ [KIND.WRITTEN_OFF]: '第①步已经销账', [KIND.PROCESSED]: '第①步的全量表里以前已经处理过', [KIND.SAME_CURRENCY]: '买卖同币种，另外列示，不参加匹配',
+  [KIND.CHANNEL]: '这个渠道不核对', [KIND.RECEIPT]: '这个渠道不核对收款' });
 // 不参加配对的流水，按原因分开写：F1、F2，不能自动配：手续费认不出；F3，第①步已经销账；……。items：[{ name, reason, via, flow }]；isCut：没有取全。
 function stuckText(items, isCut = false) {
   const groups = new Map();
   const total = isCut ? null : 0;
   for (const { name, reason, via = '', flow } of items) {
-    const why = DONE_TEXTS[flow.kind] || `不能自动配：${REASON_LABELS[reason]}`;
+    const why = IDLE_TEXTS[flow.kind] || `不能自动配：${REASON_LABELS[reason]}`;
     const key = `${via === '' ? '' : 1} ${why}`;
     if (!groups.has(key)) groups.set(key, { why, names: [], nos: [] });
     groups.get(key).names.push(name);
@@ -267,7 +286,7 @@ function stuckText(items, isCut = false) {
   }
   return [...groups.values()].map(({ why, names, nos }) => `${nos.length ? `网关单 ${listNames(nos, total)}，它的` : ''}流水 ${listNames(names, total)}，${why}`).join('；');
 }
-const pendingText = ({ bizId }) => `流水 ${bizId}，第②步还没有确认资金性质`;
+const pendingText = (name) => `流水 ${name}，第②步还没有确认资金性质`;
 // 第②步待确认的流水：自己的金额就相同的，与只是对着的网关单相同的（写明流水自己的金额），分开写。
 function waitingText(items, isCut) {
   const total = isCut ? null : 0;
@@ -276,13 +295,18 @@ function waitingText(items, isCut) {
     linked.length ? `${listNames(linked.map(({ name, flow }) => `${name}（${moneyText({ cur: flow.cur, amt: flow.fee || flow.amt })}）`), total)}，对着的网关单 ${named(listNames(linked.map(({ via }) => via), total))}与它相同` : ''];
   return texts.filter(Boolean).map((text) => `第②步还没确认资金性质的流水 ${text}`).join('；');
 }
+// 几张网关单在这一边的流水各是什么情况，一行都没有的为空文本；判不出借贷方向的也写，也许就是这一边的。不限换汇渠道，不在 ch 里的写出是哪个渠道。withNotes：没有配上的连同它的说明一起写（流水的说明都写好以后才能用）。
+function linkedText({ reader, lookups }, ch, side, keys, withNotes = false) {
+  const flows = new Set(keys.flatMap((key) => lookups.linked(key, side, ch)));
+  const items = [...flows].map((id) => reader.idleAt({ id })).map((item) => ({ ...item, name: `${item.flow.bizId}${item.flow.ch === ch || !item.flow.channel ? '' : `（换汇渠道「${item.flow.channel}」）`}`,
+    taken: reader.ordersOn(item.flow.id), isOpen: reader.unitOf(item.flow.id) !== null }));
+  return [stuckText(items.filter(({ reason, isOpen, flow }) => IDLE_TEXTS[flow.kind] || (reason && !isOpen))), ...items.filter(({ isOpen }) => isOpen).map(({ name, note }) => `流水 ${name}，没有配上${withNotes ? `：${note}` : ''}`),
+    ...items.filter(({ taken }) => taken).map(({ name, taken }) => `流水 ${name}，已经配给${taken}`), ...items.filter(({ flow }) => flow.kind === KIND.PENDING).map(({ name }) => pendingText(name))].filter(Boolean).join('；');
+}
 // 另一边由调拨单配着：它们在这一边的流水呢。
-function missingText({ reader, lookups }, order, side, transfers) {
-  const flows = [...new Set(transfers.flatMap((identity) => [identity, ...partsOf(identity)]))].flatMap((key) => lookups.linked(key, side, order.ch));
-  const items = [...new Set(flows)].map((id) => reader.idleAt({ id })).map((item) => ({ ...item, taken: reader.ordersOn(item.flow.id), isOpen: reader.unitOf(item.flow.id) !== null }));
-  const texts = [stuckText(items.filter(({ reason, isOpen, flow }) => DONE_TEXTS[flow.kind] || (reason && !isOpen))), ...items.filter(({ isOpen }) => isOpen).map(({ flow, note }) => `流水 ${flow.bizId}，没有配上：${note}`),
-    ...items.filter(({ taken }) => taken).map(({ flow, taken }) => `流水 ${flow.bizId}，已经配给${taken}`), ...items.filter(({ flow }) => flow.kind === KIND.PENDING).map(({ flow }) => pendingText(flow))].filter(Boolean);
-  return `调拨单 ${transferNames(transfers)}的${SIDE_LABELS[side]}那边${texts.length ? `是${texts.join('；')}` : '没有流水'}`;
+function missingText(context, order, side, transfers) {
+  const text = linkedText(context, order.ch, side, transfers, true);
+  return `调拨单 ${transferNames(transfers)}的${SIDE_LABELS[side]}那边${text ? `是${text}` : '没有流水'}`;
 }
 function explainPointed(context, order, side) {
   const { reader, rules } = context;
@@ -335,18 +359,26 @@ function explainOrder(context, n, side) {
   for (const item of prior.items) (reader.datesOf(item.flows, order, side).inRange ? used : late).push(item);
   const same = pickReason([...units.map(judged), ...takenBy, ...odd.items.map((item) => sameAs(item, `配给了${reader.ordersOn(item.id, item.isBill)}`)), ...used.map((item) => sameAs(item, `在${item.note}`))]);
   if (same && same.reason !== REASON.NONE) return same;
-  const transfers = reader.holdersOf(order.seq, otherSide(side)).filter(isTransfer);
+  const transfers = transfersOf(reader.holdersOf(order.seq, otherSide(side)));
   const missing = transfers.length ? missingText(context, order, side, transfers) : '';
-  const waiting = pending.items.filter(({ flow }) => !missing.includes(pendingText(flow)));
+  const waiting = pending.items.filter(({ flow }) => !missing.includes(pendingText(flow.bizId)));
   const blocked = [...blockedBy.items, ...late, ...done.items];
   const alike = same ? same.note : blocked.length ? `币种金额相同的有${stuckText(blocked, [blockedBy, prior, done].some(({ isCut }) => isCut))}` : '';
   const withWaiting = (...notes) => [...notes, waitingText(waiting, pending.isCut)].filter(Boolean).join('；');
   if (!missing) {
     // 金额不同：先看另一边相同、这一边差一点的（只比得了一边的，看发生额相同的），再看这一边相同、另一边不同的。另有金额相同、只是不能自动配或已经处理掉的，写在后面。
-    const [nearest] = [...lookups.nearUnits(ch, side, own, other), ...lookups.grossUnits(ch, side, own, other)].filter(({ amt }) => amt !== own.amt).map(({ id, cur, amt }) => { const unit = reader.unitAt(id); return amountReason({ name: nameAs(context, unit, { [side]: { cur, amt }, [otherSide(side)]: other }, side), side, own, theirs: { cur, amt }, fees: reader.feesOf(unit) }); }).sort(byDifference);
+    const [nearest] = [...lookups.nearUnits(ch, side, own, other), ...lookups.grossUnits(ch, side, own, other)].filter(({ amt }) => amt !== own.amt)
+      .map(({ id, cur, amt }) => { const [unit, money] = [reader.unitAt(id), { [side]: { cur, amt }, [otherSide(side)]: other }]; return amountReason({ name: nameAs(context, unit, money, side), side, own, theirs: money[side], fees: feesOf(context, unit, money, side) }); }).sort(byDifference);
     if (nearest) return { reason: nearest.reason, note: withWaiting(nearest.note, alike) };
-    const half = waiting.length ? null : lookups.unitsByOwn(ch, side, own).map((id) => reader.unitAt(id)).find((unit) => unit.block === null && isSame(unit, own) && othersText(unit) !== '');
+    const half = lookups.unitsByOwn(ch, side, own).map((id) => halfOf(context, reader.unitAt(id), { own, other }, side)).find(Boolean);
+    if (half && waiting.length) return { reason: REASON.NONE, note: withWaiting(alike) }; // 有四个值都相同、等着确认的，就不写差在哪里
     if (half) { const { reason, note } = mismatchWith(context, half, order, side); return { reason, note: withWaiting(note, alike) }; }
+    // 不参加配对的流水也只有这一边相同的：不能说没有这样的流水，它的另一边实际收付的也许就与平盘单相同。
+    const stuck = alike ? null : lookups.idleByOwn(ch, side, own).find(({ id }) => !waiting.some((item) => item.id === id));
+    if (stuck) {
+      const item = { ...stuck, ...reader.idleAt(stuck) };
+      return { reason: REASON.NONE, note: withWaiting(`${label}相同的有${stuck.kind === IDLE.PENDING ? `${item.via === '' ? '' : `网关单 ${item.via}，它的`}${pendingText(item.name)}` : stuckText([item])}，网关单上的${otherLabel}是 ${moneyText({ cur: stuck.otherCur, amt: stuck.otherAmt })}`) };
+    }
   }
   return { reason: REASON.NONE, note: withWaiting(missing || alike || `没有${label} ${moneyText(own)}（${otherLabel} ${moneyText(other)}）的流水`) };
 }
@@ -356,7 +388,7 @@ function explainGaps(db, { channels, checkCancel }) {
   db.exec(`INSERT INTO order_gaps (oseq, side, auto, active, reason, note) SELECT o.seq, s.side, 1, 1, o.bad, o.bad_note FROM orders o CROSS JOIN scratch.sides s ON s.ch = o.ch WHERE o.kind = '${KIND.MATCHING}' AND o.bad <> '' AND ${isOpen};
     INSERT INTO scratch.open_orders (n, side) SELECT r.n, s.side FROM scratch.order_ranks r CROSS JOIN orders o ON o.seq = r.seq CROSS JOIN scratch.sides s ON s.ch = o.ch WHERE ${isOpen}`);
   fillTables(db);
-  const context = { reader: createReader(db, channels), rules: createRuleTargets(db, channels), lookups: createLookups(db), blockAt: cached((id) => explainBlock(context, id)) };
+  const context = { reader: createReader(db, channels), rules: createRuleTargets(db, channels), lookups: createLookups(db), blockAt: cached((id) => explainBlock(context, id)), totalFeeOf: cached((_key, id, side) => totalFee(context, id, side)) };
   const flowGap = db.prepare('INSERT INTO flow_gaps (flow, auto, active, reason, note) VALUES (?, 1, 1, ?, ?)');
   const orderGap = db.prepare('INSERT INTO order_gaps (oseq, side, auto, active, reason, note) VALUES (?, ?, 1, 1, ?, ?)');
   let count = 0;

@@ -204,6 +204,17 @@ test('金额超过数值能表示的位数时照写文本，不丢位', async ()
   assert.deepEqual(rows.map((item) => only(item, ['币种', '平盘单命中金额', '平盘单不平金额'])), [['USD', long, 0], ['HKD', 0, 100.1]]);
 });
 
+test('渠道汇总：金额无效的不算进合计，在说明里写有几笔；一格里全都无效的留空，不写 0', async () => {
+  const bad = (biz) => order({ biz, 卖出金额: '待查' });
+  const rowsOf = async (input) => tableOf((await exportMatching(runMatching(dir, input), 'gaps')).sheets[0].渠道汇总).rows.map((row) => only(row, ['边', '平盘单命中金额', '平盘单不平笔数', '平盘单不平金额', '银行流水不平行数', '银行流水不平发生额', '说明']));
+  assert.deepEqual((await rowsOf({ orders: [bad('P1')], flows: [] }))[0], ['卖出', 0, 1, null, 0, 0, '平盘单：参与匹配 1；银行流水：没有；卖出 USD 的平盘单有 1 笔金额无效，没有算进金额']);
+  // 发生额认不出的流水也判不出方向，另列一行。
+  const flows = [flow({ biz: 'F1', sell: ['USD', null] }), flow({ biz: 'F2', sell: ['USD', 3] }), flow({ biz: 'F3', sell: ['USD', null] })];
+  const [sell, , unknown] = await rowsOf({ orders: [bad('P1'), order({ biz: 'P2', sell: ['USD', 7] })], flows });
+  const counts = '平盘单：参与匹配 2；银行流水：参与匹配 3；';
+  assert.deepEqual([sell, unknown], [['卖出', 0, 2, 7, 1, 3, `${counts}卖出 USD 的平盘单有 1 笔金额无效，没有算进金额`], ['（方向认不出）', 0, 0, 0, 2, null, `${counts}（方向认不出） USD 的银行流水有 2 行金额无效，没有算进金额`]]);
+});
+
 test('行数超过上限时拆成几个文件，待确认表每个文件都带齐各工作表，合起来不多不少', async () => {
   const run = runMatching(dir, WORLD());
   const { rows, orderGaps, files, sheets } = await exportMatching(run, 'pending', { partRows: 2 });

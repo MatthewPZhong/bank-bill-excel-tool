@@ -47,6 +47,8 @@ function runDataMatching(payload, { checkCancel }) {
     load.settleRepeats(db, channels);
     const missingBills = load.closeChannelBills(db, { checkCancel });
     const unreadable = load.checkDates(db, channels);
+    load.findAlikes(db, { checkCancel });
+    load.findSplits(db, channels, { checkCancel });
     db.exec('COMMIT');
     prior.readPrior(db, { channels, batches, checkCancel });
     rules.applyRules(db, { channels, checkCancel, ...limits });

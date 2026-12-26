@@ -9,7 +9,6 @@ const { MISSING, numbersOfRule, isPayer, wantersOf, allotKept, allotFilled } = r
 const { REASON_LABELS, isFx } = require('./decide');
 const { KEPT } = require('./adjustments');
 const { sumAmounts } = require('./values');
-const { groupBills, sumBills } = require('../merged-bills');
 const { readMeta } = require('../files');
 
 const inconsistent = (message) => Object.assign(new Error(message), { code: 'POSITION_RECON_DATA_FILE_INVALID' });
@@ -38,17 +37,16 @@ function prepareMissing(db) {
 //   原来算到流水上的收款，人工认定不是的，重新算缺（spec I42）：流水改成了别的资金性质、标为由发起方回填，或待确认而保持原值、原值又没有填好；
 //   几张单共用单号、人工填的是另一张缺着的单的换汇渠道的，也从这一张换到那一张。没有否掉的流水正好还是其中哪一笔的，那一笔照样算到了；
 //   填好了、没有算到收款上的（或原来算的几笔不成立了，空出来的），单号、渠道对得上，就抵掉一笔缺的，一行只抵一笔（spec I36）
-// 已合并的子账单（open_flows.grp 相同的）合成一行再算（spec I44）：有一行人工认定不是的，整笔就不是；各行都填好、填的换汇渠道也相同，才算填好；其余当作没有动过。
-function mergeBill(rows) {
+// 已合并的子账单（open_flows.grp 相同的）合成一行再算，金额是整笔的（open_bills），不管其中几行在 rows 里（spec I44）：有一行人工认定不是的，整笔就不是；
+// 一共几行就填好了几行、填的换汇渠道也相同，才算填好；其余当作没有动过。
+function mergeBill(rows, { size, amount, amountWithFee }) {
   const denied = rows.filter((row) => row.isDenied);
-  const isFilled = !denied.length && rows.every((row) => row.isFilled && row.fxChannel === rows[0].fxChannel);
-  return { ...rows[0], ...sumBills(rows), bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0, isPlainIn: !denied.length && !isFilled };
-}
-function mergeBills(rows) {
-  const bills = new Map(groupBills(rows, (row) => row.grp || null).flatMap((group) => { const bill = mergeBill(group); return group.map((row) => [row, bill]); }));
-  return bills.size ? [...new Set(rows.map((row) => bills.get(row) || row))] : rows;
+  const isFilled = rows.length === size && rows.every((row) => row.isFilled && row.fxChannel === rows[0].fxChannel);
+  return { ...rows[0], amount, amountWithFee, bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0, isPlainIn: !denied.length && !isFilled };
 }
 function settleReceipts(db) {
+  const billOf = db.prepare('SELECT size, amt AS amount, amt_fee AS amountWithFee FROM open_bills WHERE grp = ?');
+  const mergeBills = (list) => [...Map.groupBy(list, (row) => row.grp || row).values()].map((group) => (group[0].grp ? mergeBill(group, billOf.get(group[0].grp)) : group[0]));
   db.prepare('DELETE FROM missing_buyers WHERE status = ?').run(MISSING.REJECTED); // 上一次调整留下的
   db.exec('DELETE FROM moved_claims');
   const isExpected = db.prepare('SELECT 1 FROM open_numbers WHERE no = ? AND dir = ? AND cur = ? LIMIT 1');
@@ -61,11 +59,8 @@ function settleReceipts(db) {
     const isDenied = row.outcome === KEPT ? row.auto === OUTCOME.PENDING && !isFilled : !(row.outcome === OUTCOME.CHANGED && isIn);
     return { ...row, bizIds: [row.bizId], isFilled, isDenied, isPlainIn: isIn && !isFilled && !isDenied, currencyFits: Boolean(isExpected.get(row.reconId, DIRECTION.CREDIT, row.currency)) };
   });
-  // 动过一行的合并账单，同一笔里没有动过的各行也取来，合成一行。
-  const bills = new Set(adjusted.filter((row) => row.grp).map((row) => row.grp));
-  const isUntouched = 'NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.src = o.src AND a.seq = o.seq)';
-  const restOfBills = bills.size ? db.prepare(`SELECT ${columns} FROM open_flows o WHERE o.grp IN (SELECT value FROM json_each(?)) AND ${isUntouched} ORDER BY o.src, o.seq`).all(JSON.stringify([...bills])) : [];
-  const rows = mergeBills([...adjusted, ...restOfBills]);
+  const bills = new Set(adjusted.filter((row) => row.grp).map((row) => row.grp)); // 动过一行的合并账单
+  const rows = mergeBills(adjusted);
   const withRule = (row) => ({ ...row, rule: JSON.parse(row.rule) });
   const needs = db.prepare('SELECT id, order_no AS orderNo, amount, rule FROM missing_buyers ORDER BY id').all().map(withRule);
   const receipts = 'SELECT unit, order_no AS orderNo, channel AS channelLabel, pay_channel AS payLabel, currency, amount, rule FROM receipts';
@@ -82,7 +77,7 @@ function settleReceipts(db) {
   const kept = rows.filter((row) => row.isPlainIn && row.dir === DIRECTION.CREDIT && numbers.has(row.reconId));
   if (numbers.size) {
     const others = [];
-    for (const row of db.prepare(`SELECT ${columns} FROM open_flows o WHERE (o.unit > 0 OR o.dir = ?) AND ${isUntouched}
+    for (const row of db.prepare(`SELECT ${columns} FROM open_flows o WHERE (o.unit > 0 OR o.dir = ?) AND NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.src = o.src AND a.seq = o.seq)
       AND (o.unit > 0 OR EXISTS (SELECT 1 FROM results r WHERE r.src = o.src AND r.seq = o.seq AND r.outcome = ?)) ORDER BY o.src, o.seq`).iterate(DIRECTION.CREDIT, OUTCOME.PENDING)) {
       if (numbers.has(row.reconId) && (!row.unit || units.has(row.unit)) && !bills.has(row.grp)) others.push(row);
     }

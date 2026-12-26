@@ -11,14 +11,14 @@ const { SIDES, otherSide, SOURCE } = require('./definitions');
 const { createGaps, combineGaps, better, roundsOf, usedDates } = require('./dates');
 const { MAX_DAYS, solve } = require('./solver');
 const { sumAmounts } = require('../fund-nature/values');
+const { hasTransfer } = require('./identities');
 
 const { ORIGIN, RULE, DATE } = SOURCE;
 const TRANSFER = 'transfer';
-const isTransfer = (identity) => identity.startsWith(`${TRANSFER}:`);
 // 占用者的算法：调拨单只认空的和里面有它自己的；其他网关单（分不出是哪张的、按合计找的也算）只是不能与调拨单同占一张；没有网关单的不看；按合计找、里面有调拨单的只认空的、它自己和这几张单都在里面的，配上后由这几张单共同占着。
 const [OWNER_TRANSFER, OWNER_GATEWAY, OWNER_NONE, OWNER_TOTAL] = ['T', 'G', '', 'S'];
-const ownerOf = (ticket, isTotal) => (isTotal ? (isTransfer(ticket.identity) ? OWNER_TOTAL : OWNER_GATEWAY) : ticket.transfer ? OWNER_TRANSFER : ticket.orders.length ? OWNER_GATEWAY : OWNER_NONE);
-const canShare = (owner, { identity, orders }, holders) => owner === OWNER_NONE || !holders.length || (owner === OWNER_GATEWAY ? !holders.some(isTransfer)
+const ownerOf = (ticket, isTotal) => (isTotal ? (hasTransfer(ticket.identity) ? OWNER_TOTAL : OWNER_GATEWAY) : ticket.transfer ? OWNER_TRANSFER : ticket.orders.length ? OWNER_GATEWAY : OWNER_NONE);
+const canShare = (owner, { identity, orders }, holders) => owner === OWNER_NONE || !holders.length || (owner === OWNER_GATEWAY ? !holders.some(hasTransfer)
   : holders.includes(identity) || (owner === OWNER_TOTAL && orders.every(({ key }) => holders.includes(key))));
 // 平盘单的一边由 holders 这几张网关单占着时，这张票配不配得给它。isTotal：按合计找的那张。
 const isWelcome = (ticket, holders, isTotal) => canShare(ownerOf(ticket, isTotal), ticket, holders);
@@ -33,6 +33,11 @@ const MAX_CHOICES = 5;
 
 const compareText = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
 const byId = (left, right) => left.id - right.id;
+// 各行的 BizId 从小到大逐个比，短的在前。
+function compareBizIds({ bizIds: left }, { bizIds: right }) {
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) { const order = compareText(left[index], right[index]); if (order) return order; }
+  return left.length - right.length;
+}
 const valueOf = (money) => (money && money.amt !== null ? `${money.cur} ${money.amt}` : null);
 const fourOf = ({ sell, buy }) => { const [left, right] = [valueOf(sell), valueOf(buy)]; return left === null || right === null ? null : `${left}|${right}`; };
 const addTo = (map, key, item) => { const list = map.get(key); if (list) list.push(item); else map.set(key, [item]); };
@@ -69,9 +74,8 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
 
   // isVaried：几行里只认一行、手续费又不同，各行的 amt 是它自己的含费合计。
   function unitState(unit, isVaried = false) {
-    const pieces = unit.alts.map(({ rows }) => ({ rows, bizId: rows.map((row) => row.bizId).sort(compareText)[0], amt: isVaried ? sumAmounts(rows.map((row) => row.fee)) : '',
-      origin: mainIdOf(rows), isSingle: rows.every((row) => row.rule && row.rule.single) }))
-      .sort((left, right) => compareText(left.bizId, right.bizId));
+    const pieces = unit.alts.map(({ rows }) => ({ rows, bizIds: rows.map((row) => row.bizId).sort(compareText), amt: isVaried ? sumAmounts(rows.map((row) => row.fee)) : '', paid: rows.filter((row) => row.paid).length,
+      origin: mainIdOf(rows), isSingle: rows.every((row) => row.rule && row.rule.single) })).sort(compareBizIds);
     return { side: unit.side, pieces, isVaried, isPointed: pieces.some(({ rows }) => rows.some((row) => row.rule)), hasOrigin: pieces.some(({ origin }) => origin !== ''),
       isVetoed: pieces.some(({ rows }) => rows.some((row) => vetoedRows.has(row.id))) };
   }
@@ -112,7 +116,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const wanted = new Map();
     for (const { keys: [key], bound } of state.tickets) if (key && bound === null) wanted.set(key.at, (wanted.get(key.at) || 0) + 1);
     state.canSplit = block.split && state.tickets.every(({ keys }) => keys.length > 0) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
-    if (block.total) state.total = Object.assign(ticketState({ ...block.total, id: block.id, bound: null }, stateOfUnits(block.total), state), { owner: ownerOf(block.total, true) });
+    if (block.total && !block.isCrowded) state.total = Object.assign(ticketState({ ...block.total, id: block.id, bound: null }, stateOfUnits(block.total), state), { owner: ownerOf(block.total, true) });
     state.bounds = [...new Set(state.tickets.map(({ bound }) => bound).filter((bound) => bound !== null))];
     return state;
   }).sort(byId);
@@ -131,14 +135,12 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     if (step === RULE && unit.isPointed) return pieces.filter((piece) => piece.rows.every((row) => pointsTo(row.rule, order)));
     return pieces;
   }
-  // 与别的票不能互换：有取消过的、绑定了一张平盘单的、同一张网关单已经占着某张平盘单的。
-  const isUnique = (ticket) => ticket.isVetoed || ticket.bound !== null || held.has(ticket.identity);
+  // 与别的票不能互换：有取消过的、绑定了一张平盘单的、同一张网关单（按合计找的，那几张单里的哪一张都算）已经占着某张平盘单的。
+  const isUnique = (ticket) => ticket.isVetoed || ticket.bound !== null || held.has(ticket.identity) || (ticket.owner === OWNER_TOTAL && ticket.orders.some(({ key }) => held.has(key)));
   // 不看日期：这几边都空着、占用的允许、有能用的流水。四个值（或一边）相同由调用方保证。
   function canTake(step, ticket, key, order) {
     const { need, pointed, mainId } = order.order;
     if (step === ORIGIN && mainId === '') return false;
-    // 整组按规则配的，每张单自己都要有流水被指到。
-    if (step === RULE && !ticket.isPointed) return false;
     for (const side of key.counts) if (!need[side] || order.used[side] || (step === DATE && pointed[side])) return false;
     if (ticket.bound !== null && ticket.bound !== order.id) return false;
     if (SIDES.some((side) => !canShare(ticket.owner, ticket, order.holders[side]))) return false;
@@ -159,13 +161,13 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }
     return combineGaps(piece.rows.map((row) => gaps.rowGap(side, row, days) ?? (step === ORIGIN ? gaps.freeGap(side, row, days) : null)));
   }
-  // 这一边用哪一行、相差几天；没有在范围内的为 null。
+  // 这一边用哪一行、相差几天；没有在范围内的为 null。以前配过的在前：又来的一行顶不掉它。
   function bestOf(step, unit, order, key, isSingle = false) {
     let best = null;
     for (const piece of usable(step, unit, order, key)) {
       if (isVetoed(order, piece) || (isSingle && !piece.isSingle)) continue;
       const found = pieceGap(step, unit, piece, order);
-      if (found && (!best || (better(found, best, direction) || compareText(piece.bizId, best.piece.bizId)) < 0)) best = { exact: found.exact, gap: found.gap, piece };
+      if (found && (!best || (best.piece.paid - piece.paid || better(found, best, direction) || compareBizIds(piece, best.piece)) < 0)) best = { exact: found.exact, gap: found.gap, piece };
     }
     return best;
   }
@@ -227,7 +229,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
 
   // —— 归并成几类 ——
   const boundOrders = new Set([...tickets, ...blocks.flatMap((block) => block.tickets)].map(({ bound }) => bound).filter((bound) => bound !== null));
-  const holderText = (holders) => holders.filter(isTransfer).sort().join('\u0001') || (holders.length ? 'G' : '');
+  const holderText = (holders) => holders.filter(hasTransfer).sort().join('\u0001') || (holders.length ? 'G' : '');
   // 同一类的平盘单，换哪一张都一样。
   function orderSign(step, stage, order) {
     if (vetoedOrders.has(order.id) || boundOrders.has(order.id)) return `#${order.id}`;
@@ -241,7 +243,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const rowSign = (side) => (row) => [...flowDates[side].map((key) => row[key]), row.raw, step === ORIGIN ? row.mainId : '',
       step === RULE && row.rule ? `${row.rule.single ? 1 : 0} ${row.rule.lateDays} ${row.rule.earlyDays} ${[...row.rule.refs].sort().join('\u0001')}` : ''].join('\u0002');
     // 一笔里各行不分先后；只认一行的几行按 BizId 排好，一样好时取前面的。
-    const pieceSign = (side) => ({ rows, amt }) => [amt, ...rows.map(rowSign(side)).sort()].join('\u0003');
+    const pieceSign = (side) => ({ rows, amt, paid }) => [amt, paid, ...rows.map(rowSign(side)).sort()].join('\u0003');
     return [ticket.keys.map(({ counts, at }) => `${counts} ${at}`).join('\u0002'), ticket.ticket.otherCur, ticket.owner,
       ...SIDES.map((side) => (ticket.units[side] ? ticket.units[side].pieces.map(pieceSign(side)).join('\u0004') : ''))].join('\u0000');
   }
@@ -374,8 +376,9 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     const chosen = solve({ left: targets.map(() => 1), right: list.map(() => 1), edges, countFirst: true });
     return chosen.length === list.length ? chosen.map(([index]) => ({ ticket: list[edges[index].r], order: edges[index].order, sides: edges[index].sides })) : null;
   }
-  // 能拆开配的只拆开配；按原主对账ID 的，拆开配不齐再按合计找一张，而且整组只认同一个原值，逐个试。
+  // 能拆开配的只拆开配；按原主对账ID 的，拆开配不齐再按合计找一张，而且整组只认同一个原值，逐个试。按规则的，每张单都要有流水被指到，拆开配、按合计找都一样。
   function planOf(step, round, { canSplit, tickets: members, total, bounds, origins }) {
+    if (step === RULE && !members.every(({ isPointed }) => isPointed)) return null;
     for (const origin of step === ORIGIN ? origins : [null]) {
       const plan = (canSplit ? assignAll(step, round, members, bounds, origin) : null) || (total && total.keys.length && (!canSplit || step === ORIGIN) ? assignAll(step, round, [total], bounds, origin) : null);
       if (plan) return plan;

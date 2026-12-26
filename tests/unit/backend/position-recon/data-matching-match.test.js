@@ -7,6 +7,7 @@ const BASE = '../../../../src/backend/position-recon/data-matching';
 const { matchGroup } = require(`${BASE}/match`);
 const { dayNumber } = require(`${BASE}/dates`);
 const { defaultProfile, normalizeProfile } = require(`${BASE}/config`);
+const { sumIdentity } = require(`${BASE}/identities`);
 const { randomizer } = require('../../../helpers/position-fund-random');
 const { randomMatchInput, createCoverage } = require('../../../helpers/position-match-random');
 
@@ -37,13 +38,15 @@ const transfer = (id, paidOn, gotOn, { paid = '700', got = '100' } = {}) => tick
 // 一行付款对着几张出账单 [单号, 买入金额]，分不出是哪张。
 const choice = (id, day, gateways, row) => ({ ...ticketOf(id, '', { sell: unitOf(id, 'sell', '700', day, row) }, []), orders: gateways.map(([no, buy]) => gatewayOf('outbound', no, '700', buy)),
   choices: [...new Set(gateways.map(([, buy]) => buy))].map((buy) => keyOf('700', buy, 'sell')) });
+// 按合计配的几张单的标识。
+const totalId = (kind, ...ids) => sumIdentity(ids.map((id) => `${kind}:G${id}`));
 // 一笔付款抵几张单，票的 id 是 11、12（付款那一行是 10），或另给。每张写成 [卖出, 买入, 自己那笔收款的日期, 绑定]，后两项没有的不写。fee 是付款的含费金额，不写就正好等于几张单的合计。
 function block(day, members, { fee, kind = 'transfer', row, ids = [11, 12] } = {}) {
   const sumOf = (at) => String(members.reduce((sum, member) => sum + Number(member[at]), 0));
   const paid = unitOf(Math.min(...ids) - 1, 'sell', fee ?? sumOf(0), day, row);
   const tickets = members.map(([sell, buy, got = null, bound = null], at) => ticketOf(ids[at], kind, got === null ? {} : { buy: unitOf(ids[at], 'buy', buy, got) }, [keyOf(sell, buy, 'sell', ...(got === null ? [] : ['buy']))], { bound }));
   const got = tickets.every(({ units }) => units.buy) ? { side: 'buy', cur: 'USD', amt: sumOf(1), alts: [{ rows: tickets.flatMap(({ units }) => units.buy.alts[0].rows) }] } : null;
-  const total = { identity: `${kind}:${tickets.map(({ id }) => `G${id}`).join('+')}`, transfer: false, orders: tickets.flatMap((item) => item.orders), units: { sell: paid, buy: got },
+  const total = { identity: totalId(kind, ...tickets.map(({ id }) => id)), transfer: false, orders: tickets.flatMap((item) => item.orders), units: { sell: paid, buy: got },
     keys: [keyOf(paid.amt, sumOf(1), 'sell', ...(got ? ['buy'] : []))], choices: [], otherCur: '', rest: got ? [] : tickets.map(({ units }) => units.buy).filter(Boolean) };
   return { id: Math.min(...ids), tickets, shared: [{ side: 'sell', unit: paid, members: tickets.map((_ticket, at) => at) }], split: paid.amt === sumOf(0), total };
 }
@@ -214,7 +217,7 @@ test('按合计配上的，几张单一起占着那张平盘单：别的调拨�
   const blocks = [block(100, [ONE, TWO])];
   const rivals = [transferIn(21, 101, whole), collect(22, 101, whole)];
   const { pairs } = run([order(3, 100, whole)], rivals, { blocks });
-  assert.deepEqual(pairs.map((pair) => [show(pair), pair.identity, pair.block]), [['3 卖 11 精准 0', 'transfer:G11+G12', 11]]);
+  assert.deepEqual(pairs.map((pair) => [show(pair), pair.identity, pair.block]), [['3 卖 11 精准 0', 'sum:["transfer:G11","transfer:G12"]', 11]]);
   assert.deepEqual(match([order(3, 100, whole)], [...rivals, looseIn(23, 104, whole)], { blocks }), ['3 买 23 模糊 4', '3 卖 11 精准 0']);
   assert.deepEqual(match([order(3, 100, whole)], rivals, { blocks: [block(100, [ONE, TWO], { kind: 'outbound' })] }), ['3 买 22 模糊 1', '3 卖 11 精准 0'], '几张出账单的，入账单可以来配');
   // 平盘单的另一边已经有网关单的，也不能按合计配。
@@ -510,13 +513,13 @@ test('多对1 以前按合计配过一边的：另一边这次才合成一笔到
   // 上一批一笔付款抵 G11+G12，按合计配给了 3；这一批两张单的收款合成一笔 300 到账。
   const got = (more) => { const own = block(100, [['100', '700', null, 3], ['200', '1400', null, 3]], { ids: [21, 22] });
     const unit = { ...unitOf(20, 'buy', '300', 101) };
-    return { ...own, shared: [{ side: 'buy', unit, members: [0, 1] }], total: { ...own.total, identity: 'transfer:G11+G12', orders: ['G11', 'G12'].map((no) => gatewayOf('transfer', no, '700', '100')), units: { sell: null, buy: unit }, keys: [keyOf('2100', '300', 'buy')] },
+    return { ...own, shared: [{ side: 'buy', unit, members: [0, 1] }], total: { ...own.total, identity: totalId('transfer', 11, 12), orders: ['G11', 'G12'].map((no) => gatewayOf('transfer', no, '700', '100')), units: { sell: null, buy: unit }, keys: [keyOf('2100', '300', 'buy')] },
       tickets: own.tickets.map((ticket, at) => ({ ...ticket, units: { sell: null, buy: null }, keys: [at ? keyOf('1400', '200', 'buy') : keyOf('700', '100', 'buy')] })), ...more }; };
   const prior = (...holders) => order(3, 100, { sell: '2100', buy: '300', need: { sell: false, buy: true }, holders: { sell: holders, buy: [] } });
-  assert.deepEqual(match([prior('transfer:G11+G12')], [], { blocks: [got()] }), ['3 买 21 模糊 1']);
+  assert.deepEqual(match([prior(totalId('transfer', 11, 12))], [], { blocks: [got()] }), ['3 买 21 模糊 1']);
   assert.deepEqual(match([prior()], [], { blocks: [got()] }), ['3 买 21 模糊 1'], '那一边是人工配的，没有记下网关单');
   assert.deepEqual(match([prior('transfer:G11', 'transfer:G12')], [], { blocks: [got()] }), ['3 买 21 模糊 1'], '那一边是人工配的，记着整组的几张单');
-  for (const holders of [['transfer:G11'], ['transfer:G11+G13'], ['transfer:G11', 'transfer:G13'], ['inbound:I9']]) assert.deepEqual(match([prior(...holders)], [], { blocks: [got()] }), [], holders.join());
+  for (const holders of [['transfer:G11'], [totalId('transfer', 11, 13)], ['transfer:G11', 'transfer:G13'], ['transfer:G11+G12'], ['inbound:I9']]) assert.deepEqual(match([prior(...holders)], [], { blocks: [got()] }), [], holders.join());
 });
 
 test('同一天、同样金额的几张单或几笔流水，有一处不同就不能当成一样的来配', () => {
@@ -526,6 +529,7 @@ test('同一天、同样金额的几张单或几笔流水，有一处不同就�
   for (const [name, orders, tickets, expected, more] of [
     ['平盘单的原币种写法', [{ ...order(1, 100), sell: cny }, { ...order(2, 100), sell: cnh }], [pay(11, 101, { row: { raw: 'CNH' } })], ['2 卖 11 模糊 1']],
     ['平盘单的另一边还能不能配', [order(1, 100, only('')), order(2, 100)], [transfer(11, 100, 100)], ['2 买 11 精准 0', '2 卖 11 精准 0']],
+    ['两行可选的，其中一行以前配没配过', [order(1, 100), order(2, 103)], [11, 12].map((id) => transferOut(id, [[[id * 10, 103, { paid: id === 11 }]], [[id * 10 + 1, 100]]])), ['1 卖 12 精准 0', '2 卖 11 精准 0']],
     ['平盘单由谁占着', [order(1, 100, only('transfer:G9')), order(2, 100, only('inbound:G9'))], [pay(11, 100)], ['2 卖 11 精准 0']],
     ['平盘单的原主对账ID', [order(1, 100, { mainId: 'M1' }), order(2, 100, { mainId: 'M2' })], [pay(11, 160, marked('M2'))], ['2 卖 11 模糊 60']],
     ['平盘单与流水人工取消过', [order(1, 100), order(2, 100)], [pay(11, 100)], ['2 卖 11 精准 0'], { vetoes }],
@@ -606,6 +610,10 @@ test('按合计找一张平盘单的：原主对账ID 相同的先配、不看�
   const blocks = (kind) => ({ blocks: [block(108, [ONE, TWO], { kind })] });
   assert.deepEqual(match([order(3, 100, total)], [collect(13, 100, total)], blocks('outbound')), ['3 买 13 精准 0', '3 卖 11 模糊 8']);
   assert.deepEqual(match([order(3, 100, total)], [collect(13, 100, total)], blocks('transfer')), ['3 买 13 精准 0'], '调拨单的另一边不拿别的网关单来顶');
+  // 两组的合计一样，买入以前由第一组的两张单配着：卖出要留给第一组，不能因为第二组也是这个合计就当成一样的。
+  const prior = order(3, 100, { ...total, need: { sell: true, buy: false }, holders: { sell: [], buy: ['transfer:G11', 'transfer:G12'] } });
+  const [first, second] = [block(120, [ONE, TWO]), block(120, [ONE, TWO], { ids: [21, 22] })];
+  assert.deepEqual([[first, second], [first], [second]].map((list) => match([prior], [loose], { blocks: list })), [[], [], ['3 卖 13 精准 0']]);
 });
 
 test('按合计找一张平盘单的：没到齐的那一边已有的流水，原主对账ID、字段规则指到别处的，不能配；不看它的日期与取消', () => {
@@ -625,7 +633,21 @@ test('按合计找一张平盘单的：没到齐的那一边已有的流水，�
   // 同一天，收款由规则指到别的单、指到这一张、没有指到。
   const rule = (ref) => ({ rule: { refs: [ref], single: true, lateDays: 14, earlyDays: 14 } });
   const near = order(3, 100, { sell: '2100', buy: '300', refs: ['k3'], pointed: { sell: false, buy: true } });
-  assert.deepEqual([found(near, rule('k9')), found(near, rule('k3')), found(near, {})], [[], ['3 卖 11 精准 0 rule'], ['3 卖 11 精准 0 date']]);
+  assert.deepEqual([found(near, rule('k9')), found(near, {})], [[], ['3 卖 11 精准 0 date']]);
+  // 规则只指到收款那张单、没有指到另一张：不当成规则指到的，也不改按日期配。
+  assert.deepEqual(found(near, rule('k3')), []);
+});
+
+test('只认一行时，以前批次配过的在前：又来的一行离得更近也顶不掉它；它自己够不着这张单、取消过的，才轮到又来的那一行', () => {
+  // 11 有两行可选：行 1 以前配过、晚 days 天，行 2 是又来的、同一天。
+  const choose = (days, first = {}, second = {}, target = {}, more = {}) => run([order(1, 100, target)], [transferOut(11, [[[1, 100 + days, { paid: true, ...first }]], [[2, 100, second]]])], more).pairs.map(({ rows, gap, step }) => `${rows.join('+')} ${gap} ${step}`);
+  assert.deepEqual([choose(3), choose(-9), choose(3, { paid: false })], [['1 3 date'], ['1 -9 date'], ['2 0 date']]);
+  assert.deepEqual(choose(20), ['2 0 date'], '晚 20 天，超出日期范围');
+  // 又来的那一行写着平盘单的原主对账ID：先认它。两行都写着的，仍是以前配过的在前。
+  assert.deepEqual(choose(3, {}, { mainId: 'M' }, { mainId: 'M' }), ['2 0 origin']);
+  assert.deepEqual(choose(20, { mainId: 'M' }, { mainId: 'M' }, { mainId: 'M' }), ['1 20 origin']);
+  // 取消过的那一行不算。
+  assert.deepEqual(choose(3, {}, {}, {}, { vetoes: [{ order: 1, row: 1 }] }), ['2 0 date']);
 });
 
 test('留着的一边逐张看：规则指到的是哪张就留哪张，与单号先后无关', () => {

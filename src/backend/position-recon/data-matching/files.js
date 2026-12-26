@@ -10,6 +10,7 @@ const { FORMAT_VERSION, attach, readMeta, assertMeta, invalidFile } = require('.
 const { FEATURE_NAME: WRITEOFF_NAME } = require('../definitions');
 const { FEATURE_NAME: FUND_NAME } = require('../fund-nature/definitions');
 const { FORMAT: FUND_FORMAT } = require('../fund-nature/files');
+const { REASON } = require('./definitions');
 
 const FORMAT = 'match-1';
 
@@ -39,13 +40,13 @@ const META = 'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITH
 //               note：没有网关单的原因（UNLINKED）
 // auto_id、auto_hit 是自动结果，final_id、hit 叠加了人工调整；没有配上的为空文本
 // pairs         平盘单的一边对一行流水。four：比了四个值（1）还是一边（0）；gap：相差几天，认不出为 NULL；many：日期范围内另有同样的平盘单或流水；
-//               identity：经哪张网关单配上的（links 的 key；几张单按合计配的是它们的单号拼起来；没有网关单的为空）；rule：用的是第几组字段规则
+//               identity：经哪张网关单配上的（links 的 key；几张单按合计配的写法见 identities.js；没有网关单的为空）；rule：用的是第几组字段规则
 // order_gaps    没有配上的平盘单的一边；reason 为 manual-diff 的是已经写了主对账ID、合计仍有差额的，不算没有配上
 //               order_gaps、flow_gaps 的 held：因为以前的批次已配、这次凑不齐才没有配的（原因写的可能是这一行自己的），不算这一行在这个批次里的结论
 // links         流水对着的网关单，照抄第②步批次的 match_links
 // vetoes        人工取消过的配对（BizId），以后的批次不再自动配成同一对
 // shared        互不相干的几张平盘单、不同的订单号写成了同一个主对账ID（自动结果里的）；orders：几个订单号
-// totals        渠道汇总：每个渠道、边、币种命中与不平的笔数、金额（流水是发生额）
+// totals        渠道汇总：每个渠道、边、币种命中与不平的笔数、金额（流水是发生额）；*_bad：其中金额无效、没有算进合计的笔数
 const RESULTS = `${META};
   CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, method TEXT NOT NULL, checked INTEGER NOT NULL, sides TEXT NOT NULL, note TEXT NOT NULL,
     own INTEGER NOT NULL, profile TEXT NOT NULL, counts TEXT NOT NULL DEFAULT '{}');
@@ -69,10 +70,11 @@ const RESULTS = `${META};
   CREATE TABLE vetoes (order_biz TEXT NOT NULL, flow_biz TEXT NOT NULL, auto INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (order_biz, flow_biz, auto)) WITHOUT ROWID;
   CREATE TABLE adjustments (row INTEGER PRIMARY KEY, data TEXT NOT NULL, ref INTEGER NOT NULL, biz_id TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (data, ref));
   CREATE TABLE shared (value TEXT PRIMARY KEY, orders INTEGER NOT NULL) WITHOUT ROWID;
-  CREATE TABLE totals (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, order_hits INTEGER NOT NULL, order_hit_amt TEXT NOT NULL, order_gaps INTEGER NOT NULL, order_gap_amt TEXT NOT NULL,
-    flow_hits INTEGER NOT NULL, flow_hit_amt TEXT NOT NULL, flow_gaps INTEGER NOT NULL, flow_gap_amt TEXT NOT NULL, PRIMARY KEY (ch, side, cur)) WITHOUT ROWID`;
+  CREATE TABLE totals (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, ${['order_hit', 'order_gap', 'flow_hit', 'flow_gap'].map((name) => `${name}s INTEGER NOT NULL, ${name}_amt TEXT NOT NULL, ${name}_bad INTEGER NOT NULL`).join(', ')},
+    PRIMARY KEY (ch, side, cur)) WITHOUT ROWID`;
 // 取数以后建：按 BizId、单号、主对账ID 找行（归类、以后的批次、回导都要用）。
 const INDEXES = `CREATE INDEX orders_biz ON orders (biz_id);
+  CREATE INDEX orders_repeated ON orders (biz_id, order_no) WHERE bad = '${REASON.BIZ_ID}';
   CREATE INDEX flows_biz ON flows (biz_id);
   CREATE INDEX flows_recon ON flows (recon_id) WHERE recon_id <> '';
   CREATE INDEX flows_link ON flows (link) WHERE link <> '';
@@ -80,7 +82,7 @@ const INDEXES = `CREATE INDEX orders_biz ON orders (biz_id);
 // 配完以后建。
 const PAIR_INDEXES = 'CREATE INDEX pairs_flow ON pairs (flow)';
 // 写完主对账ID 以后建。
-const FINAL_INDEXES = `CREATE INDEX orders_final ON orders (ch, final_id) WHERE final_id <> '';
+const FINAL_INDEXES = `CREATE INDEX orders_final ON orders (ch, final_id, grp) WHERE final_id <> '';
   CREATE INDEX flows_final ON flows (ch, final_id) WHERE final_id <> ''`;
 const CELLS = `CREATE TABLE order_cells (seq INTEGER PRIMARY KEY, cells TEXT NOT NULL);
   CREATE TABLE flow_cells (flow INTEGER PRIMARY KEY, cells TEXT NOT NULL)`;

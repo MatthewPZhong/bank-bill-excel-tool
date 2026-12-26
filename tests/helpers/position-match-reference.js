@@ -7,6 +7,8 @@ const assert = require('node:assert/strict');
 
 const SIDES = ['sell', 'buy'];
 const NO_DATE_DAYS = 100000; // 日期认不出的，相差天数按这么多算
+const MOST_MIXES = 200; // 按合计配的，一边超过这么多种搭配的只给一种
+const MOST_FACING = 5000; // 换着归：归得给的超过这么多处的不换
 const nothing = () => {};
 const otherSide = (side) => (side === 'sell' ? 'buy' : 'sell');
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -17,8 +19,12 @@ const sameMoney = (a, b) => has(a) && has(b) && a.cur === b.cur && a.amt === b.a
 const fourSame = (a, b) => SIDES.every((side) => sameMoney(a[side], b[side]));
 const moneyOf = ({ cur, amt }) => ({ cur, amt });
 const identityOf = (order) => order.key; // 单号相同、内容不同的是两张单，标识不同
-// 几张单合起来的标识：按合计配上一张平盘单后，由它们共同占着。
-const togetherOf = (orders) => { const list = [...orders].sort(byNumber); return `${list.some((order) => order.transfer) ? 'transfer' : list[0].kind}:${list.map((order) => order.no).join('+')}`; };
+// 几张单按合计配的标识：各单标识的 JSON 数组，单号里有 + 或引号也分得清；配上一张平盘单后由它们共同占着。
+const TOGETHER = 'sum:';
+const togetherOf = (orders) => TOGETHER + JSON.stringify([...orders].sort(byNumber).map(identityOf));
+// 一个标识说的是哪几张单；其中有没有调拨单。
+const gatesIn = (identity) => (identity.startsWith(TOGETHER) ? JSON.parse(identity.slice(TOGETHER.length)) : [identity].filter(Boolean));
+const hasTransfer = (identity) => gatesIn(identity).some((key) => key.startsWith('transfer:'));
 
 // 十进制文本相加（不经过浮点），出来仍是规范文本：没有多余的 0，也没有 -0。
 function addAmounts(texts) {
@@ -49,25 +55,62 @@ function connected(items, keysOf) {
   return groups;
 }
 
+// 算不算同一笔要看的（§5.1 第 4 条、§5.7 ③）：单号（为空的不看）、银行渠道、边、币种、发生额都相同，写在 key 里；至少一笔没有网关单的才算。
+// 已合并的先按换汇渠道合成一笔，用合计比，有一行对着网关单就算有；凑不齐的、发生额认不出的不看。返回 [{ list: 这一笔的行, ch, isLinked, key }]。
+function billsOf(rows) {
+  const sameOf = ({ recon, bank, side, cur }) => [recon, bank.toLowerCase(), side, cur];
+  return [...Map.groupBy(rows.filter(({ recon }) => recon !== ''), (row) => (row.merged ? JSON.stringify([row.ch, ...sameOf(row)]) : row)).values()]
+    .filter((list) => list.every(({ amt, merged, partial }) => amt !== null && !(merged && partial)))
+    .map((list) => ({ list, ch: list[0].ch, isLinked: list.some(({ gates }) => gates.length > 0), key: JSON.stringify([...sameOf(list[0]), addAmounts(list.map(({ amt }) => amt))]) }));
+}
+// 同一笔资金分在几个换汇渠道的（§5.7）：对着同一张调拨单的，不论哪一边、另外还对着谁；同一边、只对着同一张别的网关单的；算同一笔的两笔。
+// rows 是各渠道参与匹配的流水 { ch, side, cur, amt, recon, bank, merged, partial, gates: [{ key, kind }] }，cur 已归一，amt 认不出的为 null，partial 是已合并的这一笔凑不齐；返回里面这几种的行。
+function splitAcross(rows) {
+  const found = new Set();
+  const look = (keysOf) => {
+    const lists = Map.groupBy(rows.flatMap((row) => keysOf(row).map((key) => ({ key, row }))), ({ key }) => key);
+    for (const list of lists.values()) if (new Set(list.map(({ row }) => row.ch)).size > 1) for (const { row } of list) found.add(row);
+  };
+  look(({ gates }) => gates.filter(({ key }) => hasTransfer(key)).map(({ key }) => key));
+  look(({ gates, side }) => (gates.length === 1 && !hasTransfer(gates[0].key) ? [`${side} ${gates[0].key}`] : []));
+  const bills = billsOf(rows);
+  for (const bill of bills) if (bills.some((other) => other.key === bill.key && other.ch !== bill.ch && !(bill.isLinked && other.isLinked))) for (const row of bill.list) found.add(row);
+  return found;
+}
+
 // —— 归笔（§5.1）——
 
 const inPiece = (rows) => [...rows].sort((a, b) => byText(a.bizId, b.bizId) || byText(a.id, b.id)); // 一个 Piece 里几行的先后
+const namesOf = (rows) => inPiece(rows).map((row) => row.bizId);
+// 各行 BizId 从小到大排好逐个比，前面都相同的，短的在前。
+const byNames = (a, b) => { const at = a.findIndex((name, index) => name !== b[index]); return at < 0 ? a.length - b.length : at < b.length ? byText(a[at], b[at]) : 1; };
 const feeOf = (rows) => (rows.some((row) => !row.fee) ? '' : addAmounts(rows.map((row) => row.fee))); // 含费合计：有一行为空，整个就为空
 const isVaried = (alts) => new Set(alts.map((piece) => feeOf(piece.rows))).size > 1; // 几个可选的有几种含费合计
-// 一个 Piece 与它的合计。
+// 一个 Piece 与它的合计；keys 是它对着的网关单，各行的并集。
 function pieceOf(rows) {
   const bills = rows.map((row) => row.bill).filter((day) => day !== null);
   return { rows: inPiece(rows), cur: rows[0].cur, amt: addAmounts(rows.map((row) => row.amt)), fee: feeOf(rows),
-    bill: bills.length ? Math.min(...bills) : Number.MAX_SAFE_INTEGER, bizId: inPiece(rows)[0].bizId, keys: [...new Set(rows.flatMap((row) => row.orders))] };
+    bill: bills.length ? Math.min(...bills) : Number.MAX_SAFE_INTEGER, names: namesOf(rows), keys: [...new Set(rows.flatMap((row) => row.orders))] };
 }
-const pieceOrder = (a, b) => a.bill - b.bill || byText(a.bizId, b.bizId); // “先后”
-// 穷举：一个 Piece 对一张 ordersOf 给出的单，或者不对；free 是还没有给出去的单。最多能对上几个。
-function mostPairs([piece, ...rest], ordersOf, free) {
-  if (!piece) return 0;
-  return Math.max(mostPairs(rest, ordersOf, free), ...ordersOf(piece).filter((order) => free.includes(order)).map((order) => 1 + mostPairs(rest, ordersOf, free.filter((item) => item !== order))));
-}
+const pieceOrder = (a, b) => a.bill - b.bill || byNames(a.names, b.names); // “先后”
+// 交出去的 Piece：正式实现除了 rows 还带着这几项（bill 都认不出的为 Infinity），换着归时直接用；对照用到时都从 rows 重算。
+const given = ({ rows, cur, amt, fee, keys, bill, names }) => ({ rows, cur, amt, fee, keys, bill: bill === Number.MAX_SAFE_INTEGER ? Infinity : bill, bizId: names[0] });
+// 一笔流水；alts 要已经按先后排好。
+const asUnit = (side, alts) => ({ side, cur: alts[0].cur, amt: alts[0].fee, alts: alts.map(given) });
 
-// 一个对一张，对上的最多：按（能对几张，少的在前；先后）逐个定，取“取了它以后总数仍能最多”的里面 ordersOf 给出的最前面一张，没有的不取。返回 Map(Piece → 单)。
+// 一个 Piece 对一张 ordersOf 给出的、又在 free 里的单，或者不对：最多能对上几个。逐个找地方，要的那张有人占着的，占着的能换一张就让出来。
+function mostPairs(pieces, ordersOf, free) {
+  const holders = new Map();
+  const place = (piece, seen) => ordersOf(piece).some((order) => {
+    if (seen.has(order) || !free.includes(order)) return false;
+    seen.add(order);
+    if (holders.has(order) && !place(holders.get(order), seen)) return false;
+    holders.set(order, piece);
+    return true;
+  });
+  return pieces.filter((piece) => place(piece, new Set())).length;
+}
+// 哪个对哪张，对上的最多：按（能对几张，少的在前；先后）逐个定，取“取了它以后总数仍能最多”的里面 ordersOf 给出的最前面一张，没有的不取。返回 Map(Piece → 单)。
 function assignMost(list, ordersOf, some, onSwitch = nothing) {
   const chosen = new Map();
   let free = some;
@@ -86,161 +129,193 @@ function assignMost(list, ordersOf, some, onSwitch = nothing) {
   return chosen;
 }
 
-// 第 2 条：一组互相对着的网关单与 Piece，按含费金额（use 为 fee）或发生额（amt）比。
-// made 是归成的几笔 { kind: own 归给一张单 | whole 整组 | choices, side, orders, alts }，refused 是不能用的 [Piece, 原因]，swaps 是一小组里归出去的 [[Piece, 它归得给的几张单]]，seen 是走到的情形。
-function settle(side, orders, pieces, use) {
-  const result = { made: [], refused: [], swaps: [], seen: [] };
-  const give = (seen, kind, to, alts) => { result.made.push({ kind, side, orders: to, alts }); result.seen.push(seen); };
-  const refuse = (seen, list, reason) => { for (const piece of list) result.refused.push([piece, reason]); result.seen.push(seen); };
-  const equals = (order, piece) => sameMoney(order[side], { cur: piece.cur, amt: piece[use] });
-  const totalEquals = (some, list) => some.every((order) => has(order[side])) && new Set([...some.map((order) => order[side].cur), ...list.map((piece) => piece.cur)]).size === 1
-    && addAmounts(some.map((order) => order[side].amt)) === addAmounts(list.map((piece) => piece[use]));
+// 几张单的合计等于几个 Piece 的合计：币种全都相同，谁的金额都不缺。use 是比哪种金额：fee 含费，amt 发生额。
+const totalEquals = (side, some, list, use) => some.every((order) => has(order[side])) && list.every((piece) => piece[use]) && new Set([...some.map((order) => order[side].cur), ...list.map((piece) => piece.cur)]).size === 1
+  && addAmounts(some.map((order) => order[side].amt)) === addAmounts(list.map((piece) => piece[use]));
+
+// 第 2 条“归的办法”：一组互相对着的网关单与 Piece，按 use 那种金额归一遍。isWhole 是正在按整组合计归。
+// made 是归成的几笔 { kind: own 归给一张单 | whole 整组 | choices, side, orders, alts, use }，left 是没有归成的一堆一堆 { list, some: 它们还对着的、没有归出去的单, reason }，seen 是走到的情形。
+function giveOut(side, orders, pieces, use, isWhole) {
+  const result = { made: [], left: [], seen: [] };
+  const see = (seen) => { if (seen) result.seen.push(seen); };
+  const give = (seen, kind, to, alts) => { result.made.push({ kind, side, orders: to, alts, use }); see(seen); };
+  const leave = (seen, list, some, reason) => { result.left.push({ list, some, reason }); see(seen); };
+  const equals = (order, piece) => sameMoney(order[side], { cur: piece.cur, amt: piece[use] || null });
   // 另一边都相同：币种、金额分别比，没有的当作空。
   const sameOther = (some) => new Set(some.map((order) => JSON.stringify([order[otherSide(side)]?.cur || '', order[otherSide(side)]?.amt ?? '']))).size === 1;
-  const smallest = (some) => [...some].sort(byNumber)[0];
-  const asOne = (list) => pieceOf(list.flatMap((piece) => piece.rows));
+  const asOne = (list) => (list.length > 1 ? pieceOf(list.flatMap((piece) => piece.rows)) : list[0]);
 
   // 几张单、1 个 Piece。
   const giveOne = (name, some, piece) => {
-    const equal = some.filter((order) => equals(order, piece));
-    if (totalEquals(some, [piece])) give(`${name}：整组`, 'whole', some, [piece]);
-    else if (!equal.length) refuse(`${name}：都不等`, [piece], 'gateway-mismatch');
+    const equal = some.filter((order) => equals(order, piece)).sort(byNumber);
+    if (totalEquals(side, some, [piece], use)) give(`${name}：整组`, 'whole', some, [piece]);
+    else if (!equal.length) leave(`${name}：都不等`, [piece], some, 'gateway-mismatch');
     else if (equal.length === 1) give(`${name}：恰好一张`, 'own', equal, [piece]);
-    else if (sameOther(equal)) give(`${name}：另一边相同取最小`, 'own', [smallest(equal)], [piece]);
-    else if (equal.some((order) => order.transfer)) refuse(`${name}：含调拨单分不出`, [piece], 'gateway-ambiguous');
+    else if (sameOther(equal)) give(`${name}：另一边相同取最小`, 'own', [equal[0]], [piece]);
+    else if (equal.some((order) => order.transfer)) leave(`${name}：含调拨单分不出`, [piece], some, 'gateway-ambiguous');
     else give(`${name}：choices`, 'choices', equal, [piece]);
   };
 
-  if (orders.length === 1 && pieces.length === 1) give('一单一笔', 'own', orders, pieces);
-  else if (orders.length === 1) {
+  if (orders.length === 1) { // 第二遍里也会有 1 张单、1 个 Piece，同样要金额相等
     const alts = pieces.filter((piece) => equals(orders[0], piece));
-    if (totalEquals(orders, pieces)) give('一单几笔：合成一笔', 'own', orders, [asOne(pieces)]);
-    else if (!alts.length) refuse('一单几笔：都不等', pieces, 'gateway-mismatch');
+    if (totalEquals(side, orders, pieces, use)) give(pieces.length > 1 && '一单几笔：合成一笔', 'own', orders, [asOne(pieces)]);
+    else if (!alts.length) leave(pieces.length > 1 && '一单几笔：都不等', pieces, orders, 'gateway-mismatch');
     else {
       give('一单几笔：只认一行', 'own', orders, alts);
-      if (alts.length < pieces.length) refuse('一单几笔：其余重复', pieces.filter((piece) => !alts.includes(piece)), 'repeat');
+      if (alts.length < pieces.length) leave('一单几笔：其余重复', pieces.filter((piece) => !alts.includes(piece)), [], 'repeat');
     }
-  } else if (pieces.length === 1) giveOne('几单一笔', orders, pieces[0]);
-  else {
-    // 几张单几个 Piece：Piece 只归给它自己对着的单。equalTo 是它对着的、金额也相等的，单号从小到大。
-    const facing = (piece, some) => some.filter((order) => piece.keys.includes(order.key));
-    const equalTo = (piece) => facing(piece, orders).filter((order) => equals(order, piece)).sort(byNumber);
-    const leftOrders = new Set(orders);
-    const leftPieces = new Set(pieces);
-    if (pieces.some((piece) => !equalTo(piece).length && orders.some((order) => equals(order, piece)))) result.seen.push('几单几笔：金额相等却没有对着，不归给它');
-    for (const { items: list, keys } of connected(pieces.filter((piece) => equalTo(piece).length), (piece) => equalTo(piece).map((order) => order.key))) {
-      const some = orders.filter((order) => keys.has(order.key));
-      const most = mostPairs(list, equalTo, some);
-      // 一个对一张：对着的单少的在前，逐个定：取了它以后总数仍能最多的单里，单号最小的那张。
-      const chosen = assignMost(list, equalTo, some, () => result.seen.push('几单几笔：先到先得凑不成最多，换着对'));
-      // 说不准的单：没有它，最多仍能对上这么多。与对着它们的 Piece 连成一堆一堆，堆里的单另一边不全相同的，整堆留下。
-      const spare = some.filter((order) => mostPairs(list, equalTo, some.filter((item) => item !== order)) === most);
-      const spareTo = (piece) => equalTo(piece).filter((order) => spare.includes(order));
-      const heaps = connected(list.filter((piece) => spareTo(piece).length), (piece) => spareTo(piece).map((order) => order.key))
-        .map((heap) => ({ list: heap.items, some: spare.filter((order) => heap.keys.has(order.key)) }));
-      const unsure = heaps.filter((heap) => !sameOther(heap.some));
-      if (unsure.length) result.seen.push(`几单几笔：说不准的留下，${unsure.flatMap((heap) => heap.list).length < list.length ? '其余照归' : '全都留下'}`);
-      if (unsure.length < heaps.length) result.seen.push('几单几笔：对不满而另一边相同，照归');
-      // 其余的归出去；没有对上的，与它对着的单里单号最小的那张的一起。
-      const sure = list.filter((piece) => !unsure.some((heap) => heap.list.includes(piece)));
-      const altsOf = Map.groupBy(sure, (piece) => chosen.get(piece) || equalTo(piece)[0]);
-      for (const [order, alts] of altsOf) {
-        give(`几单几笔：${alts.length > 1 ? '一张有几个，只认一行' : '一个对一张'}`, 'own', [order], alts);
-        leftOrders.delete(order);
-        for (const piece of alts) leftPieces.delete(piece);
-      }
-      if (sure.length > altsOf.size && altsOf.size > 1) result.seen.push('几单几笔：多出来的与别的一起');
-      result.swaps.push(sure.map((piece) => [piece, equalTo(piece).filter((order) => altsOf.has(order))]));
+    return result;
+  }
+  if (pieces.length === 1) { giveOne('几单一笔', orders, pieces[0]); return result; }
+
+  // 几张单几个 Piece：Piece 只归给它自己对着的单。equalTo 是它对着的、金额也相等的，单号从小到大。
+  const facing = (piece, some) => some.filter((order) => piece.keys.includes(order.key));
+  const equalTo = (piece) => facing(piece, orders).filter((order) => equals(order, piece)).sort(byNumber);
+  const leftOrders = new Set(orders);
+  const leftPieces = new Set(pieces);
+  if (pieces.some((piece) => !equalTo(piece).length && orders.some((order) => equals(order, piece)))) result.seen.push('几单几笔：金额相等却没有对着，不归给它');
+  for (const { items: list, keys } of connected(pieces.filter((piece) => equalTo(piece).length), (piece) => equalTo(piece).map((order) => order.key))) {
+    const some = orders.filter((order) => keys.has(order.key));
+    const most = mostPairs(list, equalTo, some);
+    const chosen = assignMost(list, equalTo, some, () => result.seen.push('几单几笔：先到先得凑不成最多，换着对'));
+    // 说不准的单：没有它，最多仍能对上这么多。与对着它们的 Piece 连成一堆一堆，堆里的单另一边不全相同的，整堆留下；全相同的照对好的归，没有对上的那几张空着。
+    const spare = some.filter((order) => mostPairs(list, equalTo, some.filter((item) => item !== order)) === most);
+    const spareTo = (piece) => equalTo(piece).filter((order) => spare.includes(order));
+    const heaps = connected(list.filter((piece) => spareTo(piece).length), (piece) => spareTo(piece).map((order) => order.key))
+      .map((heap) => ({ list: heap.items, some: spare.filter((order) => heap.keys.has(order.key)) }));
+    const unsure = heaps.filter((heap) => !sameOther(heap.some));
+    if (unsure.length) result.seen.push(`几单几笔：说不准的留下，${unsure.flatMap((heap) => heap.list).length < list.length ? '其余照归' : '全都留下'}`);
+    if (unsure.length < heaps.length) result.seen.push('几单几笔：对不满而另一边相同，照归');
+    // 其余的归出去。没有对上的：正在按整组合计归的留下，否则与它对着的单里单号最小的那张的一起。
+    const sure = list.filter((piece) => !unsure.some((heap) => heap.list.includes(piece)) && (chosen.has(piece) || !isWhole));
+    if (isWhole && list.some((piece) => !chosen.has(piece))) result.seen.push('几单几笔：按整组合计归，多出来的留到下一步');
+    const altsOf = Map.groupBy(sure, (piece) => chosen.get(piece) || equalTo(piece)[0]);
+    for (const [order, alts] of altsOf) {
+      give(`几单几笔：${alts.length > 1 ? '一张有几个，只认一行' : '一个对一张'}`, 'own', [order], alts);
+      leftOrders.delete(order);
+      for (const piece of alts) leftPieces.delete(piece);
     }
-    // 留下的只按它们之间的“对着”重新连成一组一组；对着的单都已经归出去了的，自己一组。
-    const parts = connected([...leftPieces], (piece) => { const some = facing(piece, [...leftOrders]); return some.length ? some.map((order) => order.key) : [piece]; })
-      .map(({ items: list, keys }) => ({ list, some: orders.filter((order) => keys.has(order.key)) }));
-    for (const { list, some } of parts) {
-      if (!some.length) refuse('几单几笔：对着的都归出去了', list, 'gateway-mismatch');
-      else if (list.length === 1 && some.length > 1) giveOne('几单几笔：只剩一个', some, list[0]);
-      else if (!totalEquals(some, list)) refuse('几单几笔：留下的对不上', list, 'gateway-mismatch');
-      else if (some.length > 1) give('几单几笔：留下的整组', 'whole', some, [asOne(list)]);
-      else give('几单几笔：留下的合成一笔归给只剩的一张', 'own', some, [asOne(list)]);
-    }
-    const linked = parts.filter(({ some }) => some.length);
-    if (linked.length > 1) result.seen.push('几单几笔：留下的重新分成几组');
-    if (linked.filter(({ list, some }) => totalEquals(some, list)).length > 1) result.seen.push('几单几笔：留下的不止一组合计相等');
-    if (leftOrders.size && totalEquals([...leftOrders], [...leftPieces]) && parts.some(({ list, some }) => !totalEquals(some, list))) result.seen.push('几单几笔：留下的全部合计相等，分开看却不等');
+    if (sure.length > altsOf.size && altsOf.size > 1) result.seen.push('几单几笔：多出来的与别的一起');
+  }
+  // 留下的只按它们之间的“对着”重新连成一组一组；对着的单都已经归出去了的，自己一组。
+  const parts = connected([...leftPieces], (piece) => { const some = facing(piece, [...leftOrders]); return some.length ? some.map((order) => order.key) : [piece]; })
+    .map(({ items: list, keys }) => ({ list, some: orders.filter((order) => keys.has(order.key)) }));
+  for (const { list, some } of parts) {
+    if (!some.length) leave('几单几笔：对着的都归出去了', list, some, 'gateway-mismatch');
+    else if (list.length === 1 && some.length > 1) giveOne('几单几笔：只剩一个', some, list[0]);
+    else if (!totalEquals(side, some, list, use)) leave('几单几笔：留下的对不上', list, some, 'gateway-mismatch');
+    else if (some.length > 1) give('几单几笔：留下的整组', 'whole', some, [asOne(list)]);
+    else give('几单几笔：留下的合成一笔归给只剩的一张', 'own', some, [asOne(list)]);
+  }
+  const linked = parts.filter(({ some }) => some.length);
+  if (linked.length > 1) result.seen.push('几单几笔：留下的重新分成几组');
+  if (linked.filter(({ list, some }) => totalEquals(side, some, list, use)).length > 1) result.seen.push('几单几笔：留下的不止一组合计相等');
+  if (leftOrders.size && totalEquals(side, [...leftOrders], [...leftPieces], use) && parts.some(({ list, some }) => !totalEquals(side, some, list, use))) result.seen.push('几单几笔：留下的全部合计相等，分开看却不等');
+  return result;
+}
+// 先看整组：uses 里第一种合计相等的金额，照它归；每个 Piece 都归出去了才算数，否则 result 为 null。
+function giveWhole(side, orders, pieces, uses) {
+  const use = uses.find((kind) => totalEquals(side, orders, pieces, kind)) || null;
+  const result = use && giveOut(side, orders, pieces, use, true);
+  return { use, result: result && !result.left.length ? result : null };
+}
+// 第 2 条：一组怎么归。1 张单、1 个 Piece 直接归；整组合计相等又归得完的就是结果；否则先按含费金额归，对不上的每一堆再按发生额归一遍。
+function settle(side, orders, pieces) {
+  if (orders.length === 1 && pieces.length === 1) return { made: [{ kind: 'own', side, orders, alts: pieces, use: null }], left: [], seen: ['一单一笔'] };
+  const { use, result: whole } = giveWhole(side, orders, pieces, ['fee', 'amt']);
+  if (whole) return { ...whole, seen: [`先看整组：按${use === 'fee' ? '含费金额' : '发生额'}归完${use === 'amt' && new Set(pieces.map(({ fee, amt }) => fee === amt)).size > 1 ? '，有的有手续费、有的没有' : ''}`, ...whole.seen] };
+  const first = giveOut(side, orders, pieces, 'fee', false);
+  const result = { made: [...first.made], left: [], seen: [`先看整组：${use ? '合计相等却归不完' : '两种合计都不等'}，改走两遍`, ...first.seen] };
+  for (const heap of first.left) {
+    if (heap.reason === 'gateway-ambiguous' && giveOut(side, heap.some, heap.list, 'amt', false).made.length) result.seen.push('第二遍：按含费分不出的不再归，按发生额倒归得成');
+    if (heap.reason !== 'gateway-mismatch' || !heap.some.length) { result.left.push(heap); continue; }
+    const { use: total, result: all } = giveWhole(side, heap.some, heap.list, ['amt']);
+    const second = all || giveOut(side, heap.some, heap.list, 'amt', false);
+    const isOne = heap.some.length === 1 && heap.list.length === 1;
+    if (total && !all) result.seen.push('第二遍：发生额合计相等却归不完，再归一次');
+    if (all && all.seen.includes('几单几笔：按整组合计归，多出来的留到下一步')) result.seen.push('第二遍：发生额合计相等，多出来的留到下一步');
+    // 全都仍对不上的照第一遍的，原因相同。
+    if (!second.made.length && second.left.every(({ reason }) => reason === 'gateway-mismatch')) { result.left.push(heap); result.seen.push(`第二遍：${isOne ? '一对一，金额不等' : '全都对不上'}`); continue; }
+    result.made.push(...second.made);
+    result.left.push(...second.left);
+    result.seen.push(`第二遍：${isOne ? '一对一，金额相等' : !second.left.length ? '归完了' : second.made.length ? '归成了一部分' : '等于几张，分不出是哪张'}`, ...second.seen);
   }
   return result;
 }
 
+// 一张网关单、两边的 Unit 要找的四个值：§5.1 的表。没有网关单的 order 给 null。另一边没有金额、自己这边与网关单又不同的不成票，返回 null。
+function termsOf(order, units) {
+  const gate = (side) => (has(order?.[side]) ? moneyOf(order[side]) : null);
+  const moneys = (side) => [...new Set(units[side].alts.map(({ rows }) => feeOf(rows)))].map((amt) => ({ cur: units[side].cur, amt })); // 各种含费合计，按先后
+  // 一段：counts 的各边用流水，其余用网关单；每种组合一项，先按卖出、再按买入的先后。
+  const part = (counts) => { const [sells, buys] = SIDES.map((side) => (counts.includes(side) ? moneys(side) : [gate(side)])); return sells.flatMap((sell) => buys.map((buy) => ({ sell, buy, counts }))); };
+  const sides = SIDES.filter((side) => units[side]);
+  if (sides.length > 1) return { keys: [sides, ...sides.filter((side) => gate(otherSide(side))).map((side) => [side])].flatMap(part), otherCur: '' };
+  const [side] = sides;
+  if (!order || gate(otherSide(side))) return { keys: part(sides), otherCur: '' };
+  const [{ rows }] = units[side].alts;
+  return [feeOf(rows), addAmounts(rows.map((row) => row.amt))].some((amt) => sameMoney(order[side], { cur: units[side].cur, amt })) ? { keys: part(sides), otherCur: order[otherSide(side)]?.cur || '' } : null;
+}
+
 function referenceBundle({ rows, orders }, on = nothing) {
   const gateways = new Map(orders.map((order) => [order.key, order]));
-  const blocked = [];
-  const refuse = (list, reason) => { if (list.length) { blocked.push({ rows: list, reason, note: '' }); on(`不能配：${reason}`); } };
-  const made = [];
-  const swaps = [];
-  for (const side of SIDES) {
-    // 1. 合成 Piece。
-    const pieces = [...Map.groupBy(rows.filter((row) => row.side === side), (row) => (row.merged && row.reconId ? JSON.stringify([row.reconId, row.channelKey, row.cur]) : row)).values()].map(pieceOf);
-    if (pieces.some((piece) => piece.rows.length > 1)) on('合并账单合成一个 Piece');
-    // 2. 与网关单对：先用含费金额，一笔都没有归成的全部改用发生额。
-    for (const group of connected(pieces.filter((piece) => piece.keys.length), (piece) => piece.keys)) {
-      const facing = [...group.keys].map((key) => gateways.get(key));
-      const byFee = group.items.every((piece) => piece.fee !== '') ? settle(side, facing, group.items, 'fee') : null;
-      const result = byFee && (byFee.made.length || byFee.refused.some(([, reason]) => reason !== 'gateway-mismatch')) ? byFee : settle(side, facing, group.items, 'amt');
-      if (result !== byFee && result.made.length) on(byFee ? '改用发生额才归成' : '含费金额为空，直接用发生额');
-      result.seen.forEach(on);
-      made.push(...result.made);
-      swaps.push(...result.swaps.map((list) => ({ side, list })));
-      for (const [piece, reason] of result.refused) refuse(piece.rows, reason);
-    }
-    // 4. 没有网关单的。
-    const twin = (piece) => (piece.rows[0].reconId ? JSON.stringify([piece.rows[0].reconId, piece.rows[0].channelKey, piece.cur, piece.amt]) : piece);
-    for (const alts of Map.groupBy(pieces.filter((piece) => !piece.keys.length), twin).values()) {
-      made.push({ kind: 'free', side, orders: [], alts });
-      on(alts.length > 1 ? '没有网关单：只认一行' : '没有网关单：一个一笔');
-    }
-  }
-  const items = made.flatMap((item) => {
+  const [tickets, blocks, blocked] = [[], [], []];
+  // 没有归成的：有 bad 的行不论从哪条路来的，都写它自己的原因。
+  const refuse = (list, reason) => {
+    for (const row of list) { blocked.push({ rows: [row], reason: row.bad || reason, note: '' }); on(`不能配：${row.bad || reason}`); }
+    if (list.some((row) => row.bad) && reason !== 'merged-incomplete') on(`bad：没有归成（${reason}），写自己的原因`);
+  };
+  const rowsIn = (some) => some.flatMap((item) => item.alts.flatMap((piece) => piece.rows));
+  // 6. 有一行 bad 的 Piece 整个去掉，还有剩下的照用；一个不剩的，这一笔不用。3. 剩下的含费合计不同的，都留着。
+  const usable = (item) => {
     const alts = [...item.alts].sort(pieceOrder);
-    // 6. 有一行 bad 的（哪一个 Piece 的都算），整个 Unit 不用。
-    const all = alts.flatMap((piece) => piece.rows);
-    if (all.some((row) => row.bad)) {
-      for (const row of all) refuse([row], row.bad || 'gateway-mismatch');
-      on(`bad：${item.kind}`);
-      if (alts.some((piece) => piece.rows.every((row) => !row.bad))) on(`bad：只有一部分 Piece 有，整个不用，${isVaried(alts) ? '含费合计不同' : '含费合计相同'}`);
-      return [];
-    }
-    // 3. 含费合计不同的都留着：moneys 是各种含费合计，按先后；Unit 的取最前面一个的。
-    const moneys = [...new Set(alts.map((piece) => piece.fee))].map((amt) => ({ cur: alts[0].cur, amt }));
-    if (moneys.length > 1) on(`含费合计不同：${item.kind === 'free' ? '没有网关单' : '对着网关单'}`);
-    return [{ ...item, alts, moneys, unit: { side: item.side, ...moneys[0], alts: alts.map((piece) => ({ rows: piece.rows })) } }];
-  });
+    const kept = alts.filter((piece) => piece.rows.every((row) => !row.bad));
+    for (const piece of alts) if (!kept.includes(piece)) refuse(piece.rows, 'merged-incomplete');
+    if (kept.length < alts.length) on(`bad：${item.kind}，${kept.length ? '去掉以后其余照用' : '一个不剩'}`);
+    if (!kept.length) return [];
+    if (isVaried(alts) && !isVaried(kept)) on('bad：去掉以后只剩一种含费合计');
+    if (isVaried(kept)) on(`含费合计不同：${item.kind === 'free' ? '没有网关单' : '对着网关单'}`);
+    return [{ ...item, alts: kept, unit: asUnit(item.side, kept) }];
+  };
+  const unitsBy = (some) => ({ sell: some.find((item) => item.side === 'sell')?.unit || null, buy: some.find((item) => item.side === 'buy')?.unit || null });
+  const ticketOf = (order, units, more) => ({ identity: order ? identityOf(order) : '', transfer: order ? order.transfer : false, orders: order ? [order] : [], units, keys: [], choices: [], otherCur: '', ...more });
 
-  // 5. 凑成票；keys 的写法见 §5.1 的表。
-  const tickets = [];
-  const blocks = [];
-  const keysOf = (sells, buys, counts) => sells.flatMap((sell) => buys.map((buy) => ({ sell, buy, counts }))); // 一段：每种组合一项，先按卖出、再按买入的先后
-  const oneSide = (side, mine, theirs) => (side === 'sell' ? keysOf(mine, [theirs], ['sell']) : keysOf([theirs], mine, ['buy'])); // 只算自己这一边的一段
-  const ticketOf = (order, own, more) => ({ identity: order ? identityOf(order) : '', transfer: order ? order.transfer : false, orders: order ? [order] : [],
-    units: { sell: own.find((item) => item.side === 'sell')?.unit || null, buy: own.find((item) => item.side === 'buy')?.unit || null }, keys: [], choices: [], otherCur: '', ...more });
+  // 1. 合成 Piece。
+  const pieces = [...Map.groupBy(rows, (row) => (row.merged && row.reconId ? JSON.stringify([row.side, row.reconId, row.channelKey, row.cur]) : row)).values()].map(pieceOf);
+  const linked = pieces.filter((piece) => piece.keys.length);
+  if (pieces.some((piece) => piece.rows.length > 1)) on('合并账单合成一个 Piece');
+  if (linked.some((piece) => piece.rows.some((row) => row.orders.length < piece.keys.length))) on('合并账单的几行对着的不同');
+  // 2. 与网关单对：卖出、买入分开，一组一组归。
+  const groups = SIDES.flatMap((side) => connected(linked.filter((piece) => piece.rows[0].side === side), (piece) => piece.keys).map(({ items: list, keys }) => {
+    const some = [...keys].map((key) => gateways.get(key));
+    const { made, left, seen } = settle(side, some, list);
+    seen.forEach(on);
+    for (const heap of left) refuse(heap.list.flatMap((piece) => piece.rows), heap.reason);
+    return { side, some, made: made.flatMap(usable) };
+  }));
+
+  // 5. 凑成票：共用流水的几张单先成 Block。
+  const items = groups.flatMap(({ made }) => made);
   const ownOf = (order) => items.filter((item) => item.kind === 'own' && item.orders[0] === order);
   const shared = items.filter((item) => item.kind === 'whole');
   for (const group of connected(shared, (item) => item.orders.map((order) => order.key))) {
     const members = [...new Set(group.items.flatMap((item) => item.orders))];
     const flows = (side) => [...group.items, ...members.flatMap(ownOf)].filter((item) => item.side === side);
     if (!members.every((order) => has(order.sell) && has(order.buy))) {
-      refuse([...flows('sell'), ...flows('buy')].flatMap((item) => item.alts.flatMap((piece) => piece.rows)), 'gateway-ambiguous');
+      refuse(rowsIn(SIDES.flatMap(flows)), 'gateway-ambiguous');
       on('整组：有单缺金额，不成立');
       continue;
     }
     // 独有的一边有几种含费合计的，分不出是哪一种：这一笔不用，这一边当作没有流水。
-    for (const item of members.flatMap(ownOf).filter(({ moneys }) => moneys.length > 1)) {
-      refuse(item.alts.flatMap((piece) => piece.rows), 'gateway-ambiguous');
+    for (const item of members.flatMap(ownOf).filter(({ alts }) => isVaried(alts))) {
+      refuse(rowsIn([item]), 'gateway-ambiguous');
       items.splice(items.indexOf(item), 1);
       on('整组：独有的一边有几种含费合计');
     }
     const inside = members.map((order) => {
-      const own = ownOf(order);
-      const money = (side) => moneyOf(own.find((item) => item.side === side)?.unit || order[side]);
-      return ticketOf(order, own, { keys: [{ sell: money('sell'), buy: money('buy'), counts: SIDES.filter((side) => flows(side).some((item) => item.orders.includes(order))) }] });
+      const units = unitsBy(ownOf(order));
+      const money = (side) => moneyOf(units[side] || order[side]);
+      return ticketOf(order, units, { keys: [{ sell: money('sell'), buy: money('buy'), counts: SIDES.filter((side) => flows(side).some((item) => item.orders.includes(order))) }] });
     });
     const split = group.items.every(({ side, unit, orders: some }) => some.every((order) => order[side].cur === unit.cur) && addAmounts(some.map((order) => order[side].amt)) === unit.amt);
     // 按合计找一张平盘单用的票：每张票都有流水的一边用流水合计，否则用网关金额合计。
@@ -249,134 +324,298 @@ function referenceBundle({ rows, orders }, on = nothing) {
       const parts = counts.includes(side) ? flows(side).map((item) => item.unit) : members.map((order) => order[side]);
       return new Set(parts.map((part) => part.cur)).size === 1 ? { cur: parts[0].cur, amt: addAmounts(parts.map((part) => part.amt)) } : null;
     };
-    const unit = (side) => (counts.includes(side) ? { side, ...sum(side), alts: [{ rows: inPiece(flows(side).flatMap((item) => item.unit.alts[0].rows)) }] } : null);
-    const total = counts.length && sum('sell') && sum('buy') ? { identity: togetherOf(members), transfer: false, orders: members, units: { sell: unit('sell'), buy: unit('buy') },
+    // 这一边的每一笔各取一个 Piece，全部搭配各合成一个：认哪一行到配对时才定。搭配太多的只给一种，各笔都取最前的。
+    const mixed = (side) => {
+      const lists = flows(side).map((item) => item.alts);
+      const isTooMany = lists.reduce((count, alts) => count * alts.length, 1) > MOST_MIXES;
+      if (isTooMany) on('整组：搭配太多，只给一种');
+      const mixes = (isTooMany ? lists.map(([first]) => [first]) : lists).reduce((some, alts) => some.flatMap((inside) => alts.map((piece) => [...inside, ...piece.rows])), [[]]);
+      return { side, ...sum(side), alts: mixes.map(pieceOf).sort(pieceOrder).map(given) };
+    };
+    const total = counts.length && sum('sell') && sum('buy') ? { identity: togetherOf(members), transfer: false, orders: members, units: Object.fromEntries(SIDES.map((side) => [side, counts.includes(side) ? mixed(side) : null])),
       keys: [{ sell: sum('sell'), buy: sum('buy'), counts }], choices: [], otherCur: '',
       rest: SIDES.filter((side) => !counts.includes(side)).flatMap((side) => flows(side).map((item) => item.unit)) } : null; // 没到齐的那一边已有的几笔
-    blocks.push({ tickets: inside, shared: group.items.map(({ side, unit: whole, orders: some }) => ({ side, unit: whole, members: some.map((order) => members.indexOf(order)) })), split, total });
+    blocks.push({ tickets: inside, shared: group.items.map(({ side, unit, orders: some }) => ({ side, unit, members: some.map((order) => members.indexOf(order)) })), split, total });
     on(`整组：${split ? '能' : '不能'}拆开配`); on(`整组：${total ? '有' : '没有'} total`);
     if (total?.rest.length) on('整组：total 有没到齐的一边');
+    if (total && counts.some((side) => total.units[side].alts.length > 1)) on('整组：total 有几种搭配');
     if (new Set(group.items.map((item) => item.side)).size > 1) on('整组：两边都有共用');
     if (members.some((order) => ownOf(order).length)) on('整组：有独有的一边');
   }
-  const inBlocks = new Set(shared.flatMap((item) => item.orders));
-  for (const order of orders) {
-    const own = inBlocks.has(order) ? [] : ownOf(order);
-    if (own.length === 2) {
-      const [sells, buys] = SIDES.map((side) => own.find((item) => item.side === side).moneys);
-      const parts = [keysOf(sells, buys, ['sell', 'buy']), has(order.buy) ? oneSide('sell', sells, moneyOf(order.buy)) : [], has(order.sell) ? oneSide('buy', buys, moneyOf(order.sell)) : []].filter((keys) => keys.length);
-      tickets.push(ticketOf(order, own, { keys: parts.flat() }));
-      on(`票：两边都有流水，${parts.length} 段 keys`);
-      if (sells.length > 1 || buys.length > 1) on(`票：两边都有流水，${sells.length > 1 && buys.length > 1 ? '两边都有' : '一边有'}几种含费合计`);
-    } else if (own.length) {
-      const [{ side, unit, alts, moneys }] = own;
-      const theirs = order[otherSide(side)];
-      if (has(theirs)) {
-        tickets.push(ticketOf(order, own, { keys: oneSide(side, moneys, moneyOf(theirs)) }));
-        on('票：另一边取网关单');
-        if (moneys.length > 1) on('票：另一边取网关单，几种含费合计');
-      } else if ([alts[0].fee, alts[0].amt].some((amt) => sameMoney(order[side], { cur: unit.cur, amt }))) {
-        tickets.push(ticketOf(order, own, { keys: oneSide(side, moneys, null), otherCur: theirs?.cur || '' }));
-        on(`票：网关单另一边没有金额，${theirs?.cur ? '有' : '没有'}币种`);
-        if (moneys.length > 1) on('票：网关单另一边没有金额，几种含费合计');
-      } else {
-        refuse(alts.flatMap((piece) => piece.rows), 'gateway-mismatch');
-        on('票：网关单另一边没有金额，自己这边又不等');
-      }
-    }
+  const inBlocks = new Set(shared.flatMap((item) => item.orders)); // 不成立的整组也算
+  for (const order of orders.filter((item) => !inBlocks.has(item) && ownOf(item).length)) {
+    const [own, units] = [ownOf(order), unitsBy(ownOf(order))];
+    const terms = termsOf(order, units);
+    if (!terms) { refuse(rowsIn(own), 'gateway-mismatch'); on('票：网关单另一边没有金额，自己这边又不等'); continue; }
+    tickets.push(ticketOf(order, units, terms));
+    const [theirs, varied] = [order[otherSide(own[0].side)], own.filter(({ alts }) => isVaried(alts)).length];
+    const name = own.length > 1 ? '两边都有流水' : has(theirs) ? '另一边取网关单' : '网关单另一边没有金额';
+    on(`票：${name}${own.length > 1 ? `，${new Set(terms.keys.map(({ counts }) => counts.join())).size} 段 keys` : has(theirs) ? '' : `，${theirs?.cur ? '有' : '没有'}币种`}`);
+    if (varied) on(`票：${name}，${own.length > 1 ? (varied > 1 ? '两边都有' : '一边有') : ''}几种含费合计`);
   }
-  for (const { kind, side, unit, moneys, orders: some } of items) {
-    if (kind === 'free') tickets.push(ticketOf(null, [{ side, unit }], { keys: oneSide(side, moneys, null) }));
-    if (kind !== 'choices') continue;
+  for (const { side, unit, orders: some } of items.filter((item) => item.kind === 'choices')) {
     const others = some.map((order) => order[otherSide(side)]).filter(has).map(moneyOf);
-    const each = new Map(others.map((money) => [JSON.stringify(money), oneSide(side, moneys, money)[0]])); // choices 的只有一个 Piece，含费合计只有一种
-    if (!each.size) { refuse(unit.alts.flatMap((piece) => piece.rows), 'gateway-ambiguous'); on('票：choices 一项都没有'); continue; }
-    tickets.push(ticketOf(null, [{ side, unit }], { orders: some, choices: [...each.values()] }));
+    const each = new Map(others.map((money) => [JSON.stringify(money), { [side]: moneyOf(unit), [otherSide(side)]: money, counts: [side] }])); // choices 的只有一个 Piece，含费合计只有一种
+    if (!each.size) { refuse(rowsIn([unit]), 'gateway-ambiguous'); on('票：choices 一项都没有'); continue; }
+    tickets.push(ticketOf(null, unitsBy([{ side, unit }]), { orders: some, choices: [...each.values()] }));
     if (each.size < some.length) on('票：choices 去掉重复或没有金额的');
   }
-  // 7. 归法不止一种的几笔：归出去的几张单里，成了票（不在 Block 里）、这一边的一笔还在的；它们的 Piece 含费合计都相同，而且至少有一个归得给两张以上。
-  const pools = swaps.flatMap(({ side, list }) => {
-    const ticketFor = (order) => tickets.find((ticket) => ticket.orders.length === 1 && ticket.orders[0] === order && ticket.units[side]);
-    const inside = list.filter(([piece, some]) => some.some((order) => ticketFor(order)?.units[side].alts.some((alt) => alt.rows === piece.rows)));
-    // 正式实现的 Piece 另带先后用的 bill（都认不出的为 Infinity）、bizId。
-    const facing = new Map(inside.map(([piece, some]) => [{ rows: piece.rows, bizId: piece.bizId, bill: piece.bill === Number.MAX_SAFE_INTEGER ? Infinity : piece.bill }, some.map(ticketFor).filter(Boolean)]));
-    if (inside.length < list.length) on('换着归：有的整笔不用了，或在 Block 里');
-    if (![...facing.values()].some((some) => some.length > 1)) return [];
-    if (new Set(inside.map(([piece]) => piece.fee)).size > 1) { on('换着归：含费合计不同，不换'); return []; }
-    on('换着归：归法不止一种');
-    return [{ side, tickets: [...new Set([...facing.values()].flat())].sort((a, b) => byNumber(a.orders[0], b.orders[0])), facing }];
+
+  // 4. 没有网关单的：单号等几项都相同的几个是一笔。与归成了的、有网关单的一个 Piece 又都相同的，是同一笔，只认有网关单的。
+  const used = new Set(rowsIn([...tickets, ...blocks.flatMap((block) => block.tickets)].flatMap(({ units }) => [units.sell, units.buy]).concat(blocks.flatMap((block) => block.shared.map(({ unit }) => unit))).filter(Boolean)));
+  const twin = (piece) => { const [{ side, reconId, channelKey }] = piece.rows; return reconId ? JSON.stringify([side, reconId, channelKey, piece.cur, piece.amt]) : piece; };
+  for (const [key, alts] of Map.groupBy(pieces.filter((piece) => !linked.includes(piece)), twin)) {
+    const same = linked.filter((piece) => twin(piece) === key);
+    if (same.some((piece) => piece.rows.every((row) => used.has(row)))) { refuse(rowsIn([{ alts }]), 'repeat'); on('没有网关单：有网关单的是同一笔，重复'); continue; }
+    if (same.length) on('没有网关单：同一笔有网关单的没有归成，照常');
+    on(alts.length > 1 ? '没有网关单：只认一行' : '没有网关单：一个一笔');
+    for (const { side, unit } of usable({ kind: 'free', side: alts[0].rows[0].side, orders: [], alts })) { const units = unitsBy([{ side, unit }]); tickets.push(ticketOf(null, units, termsOf(null, units))); }
+  }
+
+  // 7. 归法不止一种的几笔：归给一张单（不在 Block 里）的 Piece 与这一组的单，按归得给连成一组一组；这一边空着的也在里面，两边都空着的另建一张空票。
+  const spares = new Map();
+  const ticketFor = (order) => {
+    const found = tickets.find((ticket) => ticket.orders.length === 1 && ticket.orders[0] === order);
+    if (!found && !spares.has(order)) spares.set(order, ticketOf(order, { sell: null, buy: null }));
+    return found || spares.get(order);
+  };
+  const pools = groups.flatMap(({ side, some, made }) => {
+    const canTake = (order, { piece, use }) => piece.rows.every((row) => row.orders.includes(order.key)) && sameMoney(order[side], { cur: piece.cur, amt: piece[use] });
+    const placed = made.filter((item) => item.kind === 'own' && item.use).flatMap(({ orders: [home], alts, use }) => alts.map((piece) => ({ piece, use, home })));
+    // 归给 Block 里的单的不参与。原来归给的那张总是归得给：合并的几行对着的不同时，会有一行没有对着它。
+    const open = some.filter((order) => !inBlocks.has(order));
+    const list = placed.filter(({ home }) => open.includes(home)).map((item) => ({ ...item, to: open.filter((order) => order === item.home || canTake(order, item)).sort(byNumber) }));
+    if (list.some((item) => item.to.length > 1 && !canTake(item.home, item))) on('换着归：有一行没有对着原来那张，仍在里面');
+    if (list.length && some.some((order) => inBlocks.has(order))) on('换着归：在 Block 里的不参与');
+    return connected(list, ({ to }) => to.map((order) => order.key)).flatMap(({ items: together }) => {
+      if (!together.some(({ to }) => to.length > 1) || together.reduce((sum, { to }) => sum + to.length, 0) > MOST_FACING) return [];
+      if (isVaried(together.map(({ piece }) => piece))) { on('换着归：含费合计不同，不换'); return []; }
+      const members = [...new Set(together.flatMap(({ to }) => to))].sort(byNumber).map(ticketFor);
+      on('换着归：归法不止一种');
+      if (members.some(({ units }) => !units.sell && !units.buy)) on('换着归：有空票');
+      if (members.some(({ units }) => !units[side] && units[otherSide(side)])) on('换着归：有这一边空着、另一边有流水的票');
+      if (together.some(({ piece }) => !linked.includes(piece))) on('换着归：有几行合成的 Piece');
+      return [{ side, tickets: members, facing: new Map(together.map(({ piece, to }) => [given(piece), to.map(ticketFor)])) }];
+    });
   });
+  if ([...spares.values()].some((ticket) => SIDES.every((side) => pools.some((pool) => pool.side === side && pool.tickets.includes(ticket))))) on('换着归：两边用同一张空票');
   return { tickets, blocks, pools, blocked };
 }
 
-// 第 7 条的后半：看着平盘单定这几笔谁归谁，直接改票上的 units。票要已经定好 bound。
-function referenceDeal(pools, orders, on = nothing) {
-  const said = { origin: (piece) => piece.rows.some((row) => row.mainId !== ''), rule: (piece) => piece.rows.some((row) => row.rule) };
-  const points = { origin: (piece, order) => order.mainId !== '' && piece.rows.some((row) => row.mainId === order.mainId) && !piece.rows.some((row) => row.mainId !== '' && row.mainId !== order.mainId),
-    rule: (piece, order) => piece.rows.every((row) => row.rule && row.rule.refs.some((ref) => order.refs.includes(ref))) };
-  for (const { side, tickets, facing } of pools) {
+// 第 7 条的后半：看着这一批的平盘单，把归法不止一种的几笔重归一次。每张票（空票也算）都要已经有 bounds 与 bound；直接改这些票，返回换好以后的全部票。
+function referenceDeal({ tickets, pools }, orders, on = nothing) {
+  const KINDS = [['origin', '原值'], ['rule', '规则']];
+  // 一个 Piece 指到 some 里的哪几张平盘单，两种指向分开看。
+  const aimed = {
+    origin: ({ rows }, some) => { const ids = new Set(rows.map((row) => row.mainId).filter(Boolean)); return ids.size === 1 ? some.filter((order) => ids.has(order.mainId)) : []; },
+    rule: ({ rows }, some) => some.filter((order) => rows.every((row) => row.rule && row.rule.refs.some((ref) => order.refs.includes(ref))))
+  };
+  const hasAim = ({ rows }) => rows.some((row) => row.mainId !== '' || row.rule); // 有指向，不论有没有指到
+  const isEmpty = ({ units }) => !units.sell && !units.buy;
+  const listed = [...new Set([...tickets, ...pools.flatMap((pool) => pool.tickets)])];
+  const wereEmpty = new Set(listed.filter(isEmpty));
+  const namesOf = (unit) => (unit ? unit.alts.map(({ rows }) => rows.map(({ id }) => id).sort().join()).sort().join(' ') : '');
+  // 一张票归到 units 这样的流水时，side 那一边要找的平盘单；bound 不为空的只有那一张。
+  const wantedBy = (ticket, units, side, bound) => {
     const other = otherSide(side);
-    const pieces = [...facing].map(([{ rows }, some]) => ({ ...pieceOf(rows), rows, some })).sort(pieceOrder);
-    const money = { cur: pieces[0].cur, amt: pieces[0].fee };
-    // 一张票要找的平盘单：这一边与这几笔相同，另一边与它 counts 含这一边的某一项相同；bound 的只有那一张。
-    const wanted = (ticket) => orders.filter((order) => sameMoney(order[side], money) && (ticket.bound !== null ? order.id === ticket.bound
-      : ticket.keys.some((key) => key.counts.includes(side) && (key[other] ? sameMoney(key[other], order[other]) : !ticket.otherCur || order[other].cur === ticket.otherCur))));
-    const due = (ticket) => Math.min(Infinity, ...wanted(ticket).filter((order) => order.need[side] && order.days.settle !== null).map((order) => order.days.settle));
-    const line = [...tickets].sort((a, b) => (due(a) === due(b) ? byNumber(a.orders[0], b.orders[0]) : due(a) - due(b)));
-    if (line.some((ticket, at) => ticket !== tickets[at])) on('换着归：交割日期早的在前，不按单号');
-    const facedBy = (piece) => line.filter((ticket) => piece.some.includes(ticket));
-    const given = new Map(); // Piece → 票
-    const free = () => line.filter((ticket) => ![...given.values()].includes(ticket));
-    const left = () => pieces.filter((piece) => !given.has(piece));
-    // 一笔在这一步指到的票：同一张票另一边的流水也指到这张平盘单的在前，指到别的在后。
-    const aimed = (step, piece) => facedBy(piece).flatMap((ticket) => {
-      const targets = wanted(ticket).filter((order) => points[step](piece, order));
-      const alts = ticket.units[other]?.alts || [];
-      const rank = targets.some((order) => alts.some((alt) => points[step](alt, order))) ? 0 : alts.some(said[step]) ? 2 : 1;
-      return targets.length ? [{ ticket, rank }] : [];
-    }).sort((a, b) => a.rank - b.rank);
-    for (const step of ['origin', 'rule']) {
-      for (const piece of pieces.filter((item) => !given.has(item))) {
-        const open = aimed(step, piece).filter(({ ticket }) => free().includes(ticket));
-        const found = open.find(({ ticket }) => {
-          given.set(piece, ticket);
-          if (mostPairs(left(), facedBy, free()) === free().length) return true;
-          given.delete(piece);
-          on('换着归：归给它别的票就没有了，不归');
-          return false;
-        });
-        if (found) on(`换着归：${step} 指到的先定`);
-        if (found?.rank === 0) on('换着归：另一边的流水也指到这张平盘单');
-        if (found && open.some(({ rank }) => rank > found.rank)) on('换着归：指到几张票，另一边定下是哪张');
+    const { keys, otherCur } = termsOf(ticket.orders[0], units);
+    const isSame = (key, order) => sameMoney(key[side], order[side]) && (bound !== null ? order.id === bound : key[other] ? sameMoney(key[other], order[other]) : !otherCur || order[other].cur === otherCur);
+    return orders.filter((order) => keys.some((key) => key.counts.includes(side) && isSame(key, order)));
+  };
+
+  // 卖出、买入各换一遍，再照样来一遍。
+  for (const time of [1, 2]) for (const pool of SIDES.flatMap((side) => pools.filter((item) => item.side === side))) {
+    const [side, other] = [pool.side, otherSide(pool.side)];
+    const pieces = [...pool.facing].map(([{ rows }, some]) => ({ ...pieceOf(rows), some })).sort(pieceOrder);
+    if (pool.tickets.some(isEmpty)) on('换：有空票');
+    if (pieces.some(({ rows }) => rows.length > 1 && !rows.every((row) => row.merged))) on('换：有几行合成的 Piece');
+    // 各张票这一边要找的平盘单，与另一边指到其中的谁；换这一边的时候都不会变。
+    const line = pool.tickets.map((ticket) => {
+      const bound = ticket.units[other] ? null : ticket.bounds[side];
+      const wanted = wantedBy(ticket, { ...ticket.units, [side]: asUnit(side, [pieces[0]]) }, side, bound); // 几笔的含费合计都相同，拿哪一笔来看都一样
+      const theirs = ticket.units[other]?.alts || [];
+      // 另一边的几笔里，单独就能按原值认到平盘单的，写的是哪几个值。
+      const mains = theirs.flatMap((piece) => aimed.origin(piece, wantedBy(ticket, { [side]: null, [other]: asUnit(other, [pieceOf(piece.rows)]) }, other, ticket.bounds[other]))).map((order) => order.mainId);
+      const needed = wanted.filter((order) => order.need[side]);
+      const earliest = (days) => Math.min(...days.map((day) => day ?? Infinity), Infinity); // 没有的、认不出的排最后
+      const sure = bound !== null ? wanted : theirs.flatMap((piece) => aimed.origin(piece, wanted)); // 另一边按原值指到的，或以前就配给了的那一张
+      return { ticket, wanted, mains, gate: ticket.orders[0], hasNeed: needed.length > 0, isHalf: theirs.length > 0 || bound !== null, due: earliest(needed.map((order) => order.days.settle)), arrived: earliest(theirs.flatMap(({ rows }) => rows.map((row) => row.bill))),
+        isAimed: bound !== null || theirs.some(hasAim), sure, aims: [...sure, ...theirs.filter((piece) => bound === null && !aimed.origin(piece, wanted).length).flatMap((piece) => aimed.rule(piece, wanted))] };
+    });
+    // 原值在它归得给的哪张票上指得到，就只看原值；都指不到的看规则。
+    const kindOf = new Map(pieces.map((piece) => [piece, line.some(({ ticket, wanted }) => piece.some.includes(ticket) && aimed.origin(piece, wanted).length) ? 'origin' : 'rule']));
+    // 票的先后。甲：交割日期早的在前，再按另一边的流水哪张先到，再按单号；乙：平盘单还缺这一边的、另一边已有流水或已配给了谁的在前，再按甲。
+    const byDay = (a, b) => (a === b ? 0 : a - b);
+    const first = (a, b) => byDay(a.due, b.due) || byDay(a.arrived, b.arrived) || byNumber(a.gate, b.gate);
+    const second = (a, b) => b.hasNeed - a.hasNeed || b.isHalf - a.isHalf || first(a, b);
+    const facedBy = (piece) => line.filter(({ ticket }) => piece.some.includes(ticket));
+    // 一笔指到这张票要找的哪几张平盘单，不算 used 里的；般配不般配：与另一边指到的有共同的一张 0，另一边没有指向 1，其余 2。
+    const pointsTo = (piece, { wanted }, used = []) => aimed[kindOf.get(piece)](piece, wanted).filter((order) => !used.includes(order));
+    const fitOf = (piece, at, used) => (pointsTo(piece, at, used).some((order) => at.aims.includes(order)) ? 0 : at.isAimed ? 2 : 1);
+    const isFirm = (piece, at, used) => pointsTo(piece, at, used).some((order) => at.sure.includes(order)); // 般配 0 里准的
+    const isAimedAt = (piece, at) => pointsTo(piece, at).length > 0 && fitOf(piece, at) < 2;
+    const isAvoided = (piece, at) => hasAim(piece) && at.isAimed && fitOf(piece, at) > 0;
+
+    const given = new Map(); // Piece → line 里的一项
+    const kept = new Set(); // 留到最后一步的 Piece
+    const left = () => pieces.filter((piece) => !given.has(piece) && !kept.has(piece));
+    const open = (some) => some.filter((at) => ![...given.values()].includes(at)); // 还空着的
+    // 归给它以后，some 里其余空着的仍各有一笔（没有给 some 的：全部仍凑得满 M 张）才归。
+    const most = mostPairs(pieces, facedBy, line);
+    const tryGive = (piece, at, some = null) => {
+      given.set(piece, at);
+      const isFine = some ? mostPairs(left(), facedBy, open(some)) === open(some).length : given.size + mostPairs(left(), facedBy, open(line)) === most;
+      if (!isFine) { given.delete(piece); on('换：归给它别的票就凑不满，不归'); }
+      return isFine;
+    };
+
+    // 1. 有指到的先归：般配 0 的先做完，再做 1 的。一张平盘单只让一笔这样归，记下是哪张，后面的不再算指到它。
+    const because = new Map(); // line 里的一项 → 归好时记下的平盘单
+    // at 上已经有前面的一笔：那一笔照记下的平盘单看，能同样好地改归别的空票，两笔都归得成，就让它改过去。
+    const tryMove = (piece, at) => {
+      const [[holder], order] = [[...given].find(([, item]) => item === at), because.get(at)];
+      const gradeAt = (item) => [item.aims.includes(order) ? 0 : item.isAimed ? 2 : 1, item.sure.includes(order)].join();
+      for (const next of open(facedBy(holder)).filter((item) => pointsTo(holder, item).includes(order) && gradeAt(item) === gradeAt(at)).sort(second)) {
+        given.set(holder, next);
+        if (tryGive(piece, at)) { because.delete(at); because.set(next, order); return true; }
+        given.set(holder, at);
+      }
+      return false;
+    };
+    for (const fit of [0, 1]) for (const [kind, name] of KINDS) for (const piece of left().filter((item) => kindOf.get(item) === kind)) {
+      const used = [...because.values()];
+      const hits = facedBy(piece).filter((at) => pointsTo(piece, at, used).length && fitOf(piece, at, used) === fit).sort(second);
+      const some = open(hits);
+      if (!some.length && open(facedBy(piece)).some((at) => pointsTo(piece, at).length && fitOf(piece, at) === fit)) on('换：①指到的平盘单已经归好一笔，不再算');
+      // 准的先试完，再试其余的；都是空着的在前，挪得开的在后。
+      const tries = [true, false].flatMap((firm) => { const part = hits.filter((at) => isFirm(piece, at, used) === firm); return [...open(part).map((at) => [at, tryGive]), ...part.filter((at) => !some.includes(at)).map((at) => [at, tryMove])]; });
+      const taken = tries.find(([item, way]) => way(piece, item));
+      if (!taken) continue;
+      const at = taken[0];
+      if (taken[1] === tryMove) on('换：①前面的一笔挪开');
+      const points = pointsTo(piece, at, used).filter((order) => fit === 1 || (isFirm(piece, at, used) ? at.sure : at.aims).includes(order)).sort((a, b) => byText(a.no, b.no) || a.id - b.id);
+      because.set(at, points[0]);
+      on(`换：①${name}指到的，般配 ${fit}`);
+      if (points.length > 1) on('换：①指到几张平盘单，记先后在前的');
+      if (fit === 0 && !at.ticket.units[other]) on('换：①另一边以前就配给了它指到的那张');
+      if (some.includes(at) && [...some].sort(first)[0] !== at) on('换：①指到几张票，按乙不按甲');
+      if (some.includes(at) && some[0] !== at && isFirm(piece, at, used)) on('换：①指到几张票，准的在前，不按乙');
+    }
+    for (const piece of left()) if (open(facedBy(piece)).some((at) => pointsTo(piece, at).length && fitOf(piece, at) === 2)) on('换：①指到了却般配 2，不归');
+    // 2. 其余的填哪几张：按乙逐张看，合不来的最后看，选得上的就选。
+    const choose = (order) => open(line).sort(order).reduce((some, at) => (mostPairs(left(), facedBy, [...some, at]) > some.length ? [...some, at] : some), []);
+    const mainsIn = ({ rows }) => new Set(rows.map((row) => row.mainId).filter(Boolean));
+    const others = left();
+    // 合不来的：另一边认得到平盘单，对着它的各笔写的却都是别的值。
+    const clashes = new Set(open(line).filter((at) => at.mains.length && others.filter((piece) => piece.some.includes(at.ticket)).every((piece) => { const own = mainsIn(piece); return own.size > 1 || (own.size === 1 && !at.mains.some((main) => own.has(main))); })));
+    const byClash = (a, b) => clashes.has(a) - clashes.has(b);
+    const third = (a, b) => byClash(a, b) || second(a, b);
+    const chosen = choose(third);
+    const isOther = (some) => some.some((at) => !chosen.includes(at));
+    if (isOther(choose((a, b) => byClash(a, b) || b.isHalf - a.isHalf || first(a, b)))) on('换：②平盘单不缺这一边的，后填');
+    if (isOther(choose(second))) on('换：②合不来的，后填');
+    if (isOther(choose((a, b) => byClash(a, b) || b.hasNeed - a.hasNeed || first(a, b)))) on('换：②另一边已有流水或已配给了谁的，先填');
+    if (isOther(choose((a, b) => byClash(a, b) || b.hasNeed - a.hasNeed || b.isHalf - a.isHalf || byDay(a.arrived, b.arrived) || byNumber(a.gate, b.gate)))) on('换：②交割日期早的，先填');
+    if (isOther(choose((a, b) => byClash(a, b) || b.hasNeed - a.hasNeed || b.isHalf - a.isHalf || byDay(a.due, b.due) || byNumber(a.gate, b.gate)))) on('换：②另一边的流水先到的，先填');
+    if (open(line).sort(third).slice(0, chosen.length).some((at) => !chosen.includes(at))) on('换：②没有流水归得给的，跳过');
+    // 3. 用哪几笔去填：没有指到过的在前，指到过的在后，逐个看能不能一笔对一张归进选中的票。指到过而没有选中的，留到最后一步。
+    const hadAim = (piece) => facedBy(piece).some((at) => isAimedAt(piece, at));
+    const [aimless, repeats] = [left().filter((piece) => !hadAim(piece)), left().filter(hadAim)];
+    const fillers = [...aimless, ...repeats].reduce((some, piece) => (mostPairs([...some, piece], facedBy, chosen) > some.length ? [...some, piece] : some), []);
+    for (const piece of repeats) if (!fillers.includes(piece)) kept.add(piece);
+    if (kept.size) on('换：③指到过的，留到最后');
+    if (repeats.length > kept.size) on(`换：③指到过的，${aimless.length ? '别的不够，' : ''}拿去填别的票`);
+    if (kept.size && aimless.some((piece) => repeats.some((item) => kept.has(item) && pieceOrder(item, piece) < 0))) on('换：③没有指到过的先填，不论先后');
+    // 4. 有指向的，避开另一边另有指向的票；按乙从后往前，把前面的让给别的。
+    for (const piece of left().filter(hasAim)) {
+      const some = open(chosen).filter((at) => facedBy(piece).includes(at)).sort(second).reverse();
+      const free = some.filter((at) => !isAvoided(piece, at));
+      const at = free.find((item) => tryGive(piece, item, chosen));
+      if (at && free.length < some.length) on('换：④避开，归给别的');
+      if (at && at !== free.at(-1)) on('换：④从后往前，把前面的让给别的');
+      if (!at && free.length < some.length) on('换：④要避开的都避不开，先放着');
+    }
+    // 5. 其余的一笔对一张，把选中的都填上。
+    const rest = open(chosen);
+    if (rest.length) on('换：⑤其余的一笔对一张');
+    for (const [piece, at] of assignMost(left(), (item) => rest.filter((at) => facedBy(item).includes(at)).sort(first), rest)) given.set(piece, at);
+    // 6. 多出来的与已经填上的一张一起，只认一行：有指到的，先看第 1 步里就是因为这张平盘单归好的那张票。
+    const filled = new Set(given.values());
+    for (const piece of pieces.filter((item) => !given.has(item))) {
+      const some = facedBy(piece).filter((at) => filled.has(at));
+      const points = some.filter((at) => isAimedAt(piece, at)).map((at) => ({ at, isSame: pointsTo(piece, at).includes(because.get(at)), fit: fitOf(piece, at), isFirm: isFirm(piece, at) }));
+      const rank = (withSame, withFirm = true) => [...points].sort((a, b) => (withSame && b.isSame - a.isSame) || a.fit - b.fit || (withFirm && b.isFirm - a.isFirm) || second(a.at, b.at))[0];
+      const far = ({ due }) => (piece.bill === Number.MAX_SAFE_INTEGER || due === Infinity ? Infinity : Math.abs(piece.bill - due));
+      const nearest = (list) => [...list].sort((a, b) => byDay(far(a), far(b)) || first(a, b))[0];
+      const free = some.filter((at) => !isAvoided(piece, at));
+      const at = points.length ? rank(true).at : nearest(free.length ? free : some);
+      given.set(piece, at);
+      if (points.length) {
+        on(`换：⑥多出来的，有指到的，般配 ${rank(true).fit}`);
+        if (rank(true).isSame) on('换：⑥多出来的，与因为同一张平盘单归好的一起');
+        if (rank(false).at !== at) on('换：⑥多出来的，与因为同一张平盘单归好的一起，不按般配');
+        if (rank(true, false).at !== at) on('换：⑥多出来的，准的在前，不按乙');
+      } else {
+        on('换：⑥多出来的，日期最近的');
+        if (some.some((item) => pointsTo(piece, item).length)) on('换：⑥多出来的，指到的都般配 2，当作没有指到');
+        if (at !== nearest(some)) on('换：⑥多出来的，避开另有指向的票');
+        if (at !== [...(free.length ? free : some)].sort(first)[0]) on('换：⑥多出来的，日期最近的不是甲里最前的');
       }
     }
-    for (const [piece, ticket] of assignMost(left(), (piece) => facedBy(piece).filter((ticket) => free().includes(ticket)), free())) given.set(piece, ticket);
-    const extra = left();
-    for (const piece of extra) {
-      const [aim] = ['origin', 'rule'].flatMap((step) => aimed(step, piece));
-      const far = (ticket) => (piece.bill === Number.MAX_SAFE_INTEGER || due(ticket) === Infinity ? Infinity : Math.abs(piece.bill - due(ticket)));
-      const least = Math.min(...facedBy(piece).map(far));
-      given.set(piece, aim ? aim.ticket : facedBy(piece).find((ticket) => far(ticket) === least));
-      on(`换着归：多出来的${aim ? '指到哪张归哪张' : '归日期最近的'}`);
+
+    for (const at of line) {
+      const alts = pieces.filter((piece) => given.get(piece) === at);
+      if (alts.length && !at.ticket.units[side]) on('换：空着的一边归到了流水');
+      const unit = alts.length ? asUnit(side, alts) : null;
+      if (time === 2 && namesOf(unit) !== namesOf(at.ticket.units[side])) on('换：第二遍与头一遍归得不同');
+      at.ticket.units = { ...at.ticket.units, [side]: unit };
     }
-    for (const ticket of tickets) ticket.units = { ...ticket.units, [side]: { ...ticket.units[side], alts: pieces.filter((piece) => given.get(piece) === ticket).map(({ rows }) => ({ rows })) } };
   }
+
+  const dealt = listed.filter((ticket) => !isEmpty(ticket));
+  if (listed.some((ticket) => isEmpty(ticket) && !wereEmpty.has(ticket))) on('换：两边都空了的票，去掉');
+  if (dealt.some((ticket) => wereEmpty.has(ticket))) on('换：空票归到了流水，加进来');
+  for (const ticket of dealt.filter((item) => pools.some((pool) => pool.tickets.includes(item)))) {
+    const sides = SIDES.filter((side) => ticket.units[side]);
+    const bound = sides.length > 1 ? null : ticket.bounds[sides[0]];
+    if (bound !== ticket.bound) on(`换：bound 重定，${bound === null ? '不再绑定' : '绑定了'}`);
+    Object.assign(ticket, termsOf(ticket.orders[0], ticket.units), { bound });
+  }
+  return dealt;
+}
+// 给待确认的流水留着的（§5.4 的 shadows）：它们与已确认的一起归笔（第一个参数是归出来的，还没有换着归），含它们的票、整组各张票与 total 要找的四个值；
+// 含它们的 pool（在哪张票的哪一边都算），里面各张票（空票也算）再按在 pool 里的各边都归到了流水看一次，换着归以后归到哪张都留得住。isWaiting(行) 说是不是待确认的。返回 [Key]。
+function waitingKeys({ tickets, blocks, pools }, isWaiting) {
+  const isIn = (unit) => Boolean(unit) && unit.alts.some(({ rows }) => rows.some(isWaiting));
+  const holds = ({ units }) => SIDES.some((side) => isIn(units[side]));
+  const kept = [...tickets.filter(holds),
+    ...blocks.filter((block) => [...block.shared.map(({ unit }) => unit), ...block.tickets.flatMap(({ units }) => [units.sell, units.buy])].some(isIn)).flatMap((block) => [...block.tickets, block.total])].filter(Boolean);
+  const moved = pools.filter((pool) => pool.tickets.some(holds)).flatMap((pool) => pool.tickets);
+  const swapped = [...new Set(moved)].flatMap((ticket) => {
+    const units = { ...ticket.units };
+    for (const { side, tickets: some, facing } of pools) if (some.includes(ticket)) units[side] = asUnit(side, [pieceOf([...facing.keys()][0].rows)]); // 几笔的含费合计都相同，拿哪一笔来看都一样
+    return termsOf(ticket.orders[0], units).keys;
+  });
+  return [...kept.flatMap((ticket) => [...ticket.keys, ...ticket.choices]), ...swapped];
 }
 
-// 与各数组先后无关的写法：行只留 id，Block 的 members、Pool 的票换成网关单标识，blocked 逐行写原因。一个 Piece 里几行的先后、alts 的先后、total 的 transfer（一律为假）不比。
+// 与各数组先后无关的写法：行只留 id，Block 的 members 换成网关单标识，blocked 逐行写原因。一个 Piece 里几行的先后、alts 的先后、total 的 transfer（一律为假）不比。
+// pools 里的票写标识与它是不是 tickets 里的那一张；空票另列，同一张单只有一张。
 function canonicalBundle({ tickets, blocks, pools, blocked }) {
   const sorted = (list) => list.map((item) => [JSON.stringify(item), item]).sort((a, b) => byText(a[0], b[0])).map(([, item]) => item);
   const money = (value) => (value ? moneyOf(value) : null);
   const key = ({ sell, buy, counts }) => ({ sell: money(sell), buy: money(buy), counts: [...counts].sort(byText) });
   const piece = ({ rows }) => rows.map((row) => row.id).sort(byText);
   const unit = (value) => (value ? { side: value.side, ...moneyOf(value), alts: sorted(value.alts.map(piece)) } : null);
-  const ticket = (value) => ({ identity: value.identity, transfer: value.transfer, orders: value.orders.map((order) => order.key).sort(byText),
-    units: { sell: unit(value.units.sell), buy: unit(value.units.buy) }, keys: value.keys.map(key), choices: sorted(value.choices.map(key)), otherCur: value.otherCur });
+  const gate = (value) => ({ identity: value.identity, transfer: value.transfer, orders: value.orders.map((order) => order.key).sort(byText), units: { sell: unit(value.units.sell), buy: unit(value.units.buy) } });
+  const ticket = (value) => ({ ...gate(value), keys: value.keys.map(key), choices: sorted(value.choices.map(key)), otherCur: value.otherCur });
+  const known = (value) => [value.identity, tickets.includes(value)];
   return {
     tickets: sorted(tickets.map(ticket)),
     blocks: sorted(blocks.map((block) => ({ tickets: sorted(block.tickets.map(ticket)), split: block.split, total: block.total ? { ...ticket(block.total), transfer: null, rest: sorted(block.total.rest.map(unit)) } : null,
       shared: sorted(block.shared.map(({ side, unit: whole, members }) => ({ side, unit: unit(whole), members: members.map((at) => block.tickets[at].orders[0].key).sort(byText) }))) }))),
-    pools: sorted(pools.map(({ side, tickets: some, facing }) => ({ side, tickets: some.map(({ identity }) => identity).sort(byText), facing: sorted([...facing].map(([alt, to]) => [piece(alt), to.map(({ identity }) => identity).sort(byText)])) }))),
+    pools: sorted(pools.map(({ side, tickets: some, facing }) => ({ side, tickets: sorted(some.map(known)), facing: sorted([...facing].map(([alt, to]) => [piece(alt), sorted(to.map(known))])) }))),
+    empties: sorted([...new Set(pools.flatMap((pool) => pool.tickets))].filter((value) => !tickets.includes(value)).map(gate)),
     blocked: sorted(blocked.flatMap(({ rows, reason }) => rows.map((row) => ({ row: row.id, reason }))))
   };
 }
@@ -409,8 +648,8 @@ function createDates({ dates, direction }) {
   // 一笔几行的：每一行都有才算；全都精准才精准；取最晚到账的。
   const combine = (list) => (list.some((date) => date === null) ? null
     : { exact: list.every((date) => date.exact), gap: list.some((date) => date.gap === null) ? null : Math.max(...list.map((date) => date.gap)) });
-  // 几个可选的取最好的：先精准，再同上，都相同取 BizId 最小的。
-  const better = (a, b) => compareLists([a.exact ? 0 : 1, ...rank(a.gap)], [b.exact ? 0 : 1, ...rank(b.gap)]) || byText(inPiece(a.piece.rows)[0].bizId, inPiece(b.piece.rows)[0].bizId);
+  // 几个可选的取最好的：先精准，再同上，都相同的比整串 BizId。
+  const better = (a, b) => compareLists([a.exact ? 0 : 1, ...rank(a.gap)], [b.exact ? 0 : 1, ...rank(b.gap)]) || byNames(namesOf(a.piece.rows), namesOf(b.piece.rows));
   return { rowGap, ruleGap, freeGap, combine, best: (list) => [...list].sort(better)[0] || null };
 }
 // 每一轮的范围 [最早, 最晚]，一轮比一轮宽；精准的总在第一轮。
@@ -506,6 +745,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
       const unitOf = (side) => ticket.units[side] || block.shared.find((item) => item.side === side && item.members.includes(at))?.unit || null;
       return entryOf(ticket, { sell: unitOf('sell'), buy: unitOf('buy') }, group);
     }).sort((a, b) => a.id - b.id);
+    group.isRuled = group.members.every(({ own }) => own === 'rule'); // 每张票都有被指到的，才按规则配
     // 能拆开配：每张票的四个值都有平盘单，同样四个值的票有几张，平盘单就至少有几张（bound 的只看那一张）。
     group.splits = block.split && group.members.every(({ keys: [key], bound }) => key && (bound !== null
       || group.members.filter((other) => other.bound === null && other.keys.length && fourSame(other.keys[0], key)).length <= orders.filter((order) => fourSame(key, order)).length));
@@ -521,11 +761,10 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
   }
   // 一边可用的 Piece：这一边算进 counts 的，含费合计还要与所用的 key 相同。
   const usable = ({ units }, side, order, step, key) => listed(units[side], order, step).filter((piece) => !key.counts.includes(side) || paidAs(units[side], side, key).includes(piece));
-  // 条件 3：平盘单的一边现在由 who 里的几张占着，这张票还能不能用（两边都看）。调拨单的、按合计而里面有调拨单的，要空着，或里面有它自己（按合计的，这几张单都在里面的也行）；其他网关单的不能是调拨单；没有网关单的不看。
+  // 条件 3：平盘单的一边现在由 who 里的几张占着，这张票还能不能用（两边都看）。调拨单的、按合计而里面有调拨单的，要空着，或里面有它自己（按合计的，这几张单都在里面的也行）；其他网关单的，里面不能有调拨单；没有网关单的不看。
   function welcome({ whole, ticket, identity }, who) {
-    const inside = new Set(who);
-    if (whole ? identity.startsWith('transfer:') : ticket.transfer) return !inside.size || inside.has(identity) || (whole && ticket.orders.every((gate) => inside.has(gate.key)));
-    return !ticket.orders.length || !who.some((name) => name.startsWith('transfer:'));
+    if (ticket.transfer || (whole && ticket.orders.some((gate) => gate.transfer))) return !who.length || who.includes(identity) || (whole && ticket.orders.every((gate) => who.includes(gate.key)));
+    return !ticket.orders.length || !who.some(hasTransfer);
   }
   // 条件 1–5 与“可用的 Piece”：能配给它的为空文本，不能的为原因。
   function refusal(entry, order, step, key = keyFor(entry, order)) {
@@ -537,18 +776,21 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     if (entry.flows.some((unit) => !listed(unit, order, step).length)) return 'piece';
     if (key.counts.some((side) => !usable(entry, side, order, step, key).length)) return 'paid';
     if (key.counts.some((side) => usable(entry, side, order, step, key).every((piece) => vetoed(piece, order)))) return 'veto';
-    return step === 'rule' && entry.owner !== entry && entry.own !== 'rule' ? 'part' : ''; // 条件 5
+    return step === 'rule' && entry.owner !== entry && !entry.owner.isRuled ? 'part' : ''; // 条件 5
   }
-  // 一边的日期：可用、又没有被取消过的 Piece 里最好的一个，连同用的是哪个 Piece；都没有的为 null。
-  function dateOf(entry, order, key, side, step, onlySingle = false) {
+  // 一边的日期：可用、没有被取消过、有日期的 Piece 里，先取以前配过的行最多的，再取最好的一个，连同用的是哪个 Piece；都没有的为 null。取定以后才看它在不在这一轮的范围内。
+  const priorIn = ({ rows }) => rows.filter((row) => row.paid).length;
+  function dateOf(entry, order, key, side, step, onlySingle = false, isPriorFirst = true) {
     const byRule = step === 'rule' && isPointed(entry.units[side]);
     const wanted = (piece) => !onlySingle || (byRule && piece.rows.every((row) => row.rule.single));
     const dayOf = (row) => (byRule ? dates.ruleGap(side, row, order, row.rule) : dates.rowGap(side, row, order) || (step === 'origin' ? dates.freeGap(side, row, order) : null));
-    return dates.best(usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order) && wanted(piece)).flatMap((piece) => {
+    const dated = usable(entry, side, order, step, key).filter((piece) => !vetoed(piece, order) && wanted(piece)).flatMap((piece) => {
       const date = dates.combine(piece.rows.map(dayOf));
       const single = byRule && piece.rows.every((row) => row.rule.single);
       return date ? [{ gap: date.gap, exact: date.exact || single, piece }] : [];
-    }));
+    });
+    const most = Math.max(0, ...dated.map(({ piece }) => priorIn(piece)));
+    return dates.best(isPriorFirst ? dated.filter(({ piece }) => priorIn(piece) === most) : dated);
   }
   const within = (range, date) => Boolean(date) && (!range || date.exact || (date.gap >= range[0] && date.gap <= range[1]));
   const valueOf = (order, sides) => sides.reduce((sum, { side, date }) => [sum[0] + (date.exact ? 1 : 0), sum[1] + 1, sum[2] + (date.gap === null ? NO_DATE_DAYS : Math.abs(date.gap)),
@@ -560,6 +802,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     if (reason) { if (reason !== 'key') on(`挡住：${reason}`); return []; }
     const dated = key.counts.map((side) => ({ side, date: dateOf(entry, order, key, side, step, onlySingle) })).filter(({ date }) => date);
     const sides = dated.filter(({ date }) => within(range, date));
+    if (!sides.length && key.counts.some((side) => within(range, dateOf(entry, order, key, side, step, onlySingle, false)))) on('以前配过的那一行不在这一轮，别的行在也不配');
     return sides.length ? [{ order, entry, key, sides, value: valueOf(order, dated) }] : [];
   }));
 
@@ -595,7 +838,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
   const manyOf = ({ order, entry, key }, side, piece, used) => orders.some((other) => !used.includes(other) && fits(entry, other, key) && dated(side, piece, other))
     || entries.some((other) => other !== entry && (entry.owner === entry || other.owner !== entry.owner) && other.stage === entry.stage
       && itemsOf(other).some((item) => fits(other, order, item) && item.counts.includes(side) && paidAs(other.units[side], side, item).some((alt) => dated(side, alt, order))));
-  function record({ step, stage }, edge, side, date, block, used) {
+  function record({ step, stage, single }, edge, side, date, block, used) {
     const { order, entry } = edge;
     const many = manyOf(edge, side, date.piece, used);
     order.taken[side] = true;
@@ -607,6 +850,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
     if (date.piece.rows.length > 1 && date.piece.rows.some((row) => row.bill === null && row.value === null)) on('配上的一笔有几行，有的日期认不出');
     if (date.piece.rows.some((row) => row.raw !== order[side].raw)) on('配上的原币种写法不同');
     if (entry.units[side].alts.some((piece) => vetoed(piece, order))) on('取消过一个，改认别的 Piece');
+    if (dateOf(entry, order, edge.key, side, step, single, false).piece !== date.piece) on(`认以前配过的那一行，不认日期更好的：${block === null ? step : entry.whole ? '按合计' : '拆开配'}`);
   }
   function commit(header, edge) {
     const { order, entry, key } = edge;
@@ -656,7 +900,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
       if (!plan) { // 差在哪里：各认各的原值、不看条件 5 时本来配得上的
         if (step === 'origin' && planFor(orders)?.best) on('整组：几张平盘单各对上一个原值，不配');
         const open = step === 'rule' ? planFor(orders, ['', 'part']) : null;
-        if (open?.best) on(`整组：${open.members.length > 1 ? '只有一部分票' : '按合计的那张票没有'}被指到，不按规则配`);
+        if (open?.best) on(`整组：只有一部分票被指到，${open.members.length > 1 ? '拆开配' : '按合计找'}也不行`);
         continue;
       }
       const found = decide(header, plan.edges, plan.best);
@@ -664,6 +908,7 @@ function runMatch({ profile, orders: givenOrders, tickets, blocks, shadows, veto
       group.done = true;
       on(nameOf(header));
       on(plan.members.length > 1 ? '整组：拆开配上' : '整组：按 total 配上');
+      if (plan.members.length === 1 && found[0].sides.some(({ side, date }) => date.piece !== group.total.units[side].alts[0])) on(`整组：按合计配，${step} 认的不是最前面的一种搭配`);
       if (bounds.length) on('整组：里面有 bound 的配上');
       if (step !== 'origin') continue;
       if (origins.length > 1) on(`整组：原值有几个，配成的${found[0].order.mainId === origins[0] ? '是最小的' : '不是最小的'}`);
@@ -762,4 +1007,4 @@ function verifyMatch(input, result, on = nothing) {
   if (!same(refused(expected.ambiguous), refused(result.ambiguous))) fail('ambiguous 不对', refused(expected.ambiguous), refused(result.ambiguous));
 }
 
-module.exports = { referenceBundle, referenceDeal, canonicalBundle, verifyMatch, referenceMatch };
+module.exports = { connected, gatesIn, hasTransfer, billsOf, splitAcross, referenceBundle, referenceDeal, waitingKeys, canonicalBundle, verifyMatch, referenceMatch };

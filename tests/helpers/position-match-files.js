@@ -1,6 +1,7 @@
 'use strict';
 
 // 平盘对账数据匹配·测试用的批次文件：不经过第①、②步，照它们的表结构直接写出两个批次，再调用第③步的任务。渠道、单号、金额均为虚构。
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { WRITEOFF_HEADERS, STATEMENT_HEADERS, PROCESS_STATUS, CONFIRM_STATUS, RUN_MARK_PREFIX } = require('../../src/backend/position-recon/definitions');
@@ -64,6 +65,8 @@ function writeOrderBatch(filePath, { orders, writeoffs = [], batchNo = '2026-12v
   });
   return { path: filePath, batchNo };
 }
+// 对着几张网关单的，关联号是定长的摘要，与第②步写的一样（match-rows.js 的 linkOf）。
+const linkOf = (keys) => (keys.length > 1 ? `list:${createHash('sha256').update(JSON.stringify(keys)).digest('hex').slice(0, 24)}` : keys.join(''));
 function writeFlowBatch(filePath, { flows, batchNo = '2026-12v1' }) {
   const db = base.createFile(filePath);
   db.exec(`${fund.DDL.META}; ${fund.DDL.FINAL_CELLS}; ${fund.DDL.MATCH}`);
@@ -75,7 +78,7 @@ function writeFlowBatch(filePath, { flows, batchNo = '2026-12v1' }) {
     const insertLink = db.prepare('INSERT INTO match_links (link, n, key, kind, order_no, sell_cur, sell_amt, buy_cur, buy_amt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
     const links = new Set();
     flows.forEach((item, index) => {
-      const link = item.link.map(({ key }) => key).join('|');
+      const link = linkOf(item.link.map(({ key }) => key));
       if (link && !links.has(link)) {
         links.add(link);
         item.link.forEach(({ key, kind, no, sell, buy }, n) => { const [left, right] = [sell, buy].map((money) => (money ? [money[0] === 'CNH' ? 'CNY' : money[0], money[1] === null ? null : String(money[1])] : ['', null])); insertLink.run(link, n, key, kind, no, ...left, ...right); });
