@@ -4,8 +4,8 @@
 // 并记下哪些不能自动配。挂接名：wo 第①步批次，fund 第②步批次，scratch 用完即删的中间库。两边都可能有上千万行，边读边写，不整表进内存。
 const { W, WRITEOFF_HEADERS, ORDER_TYPES, PROCESS_STATUS } = require('../../../backend/position-recon/definitions');
 const { textOf, dayOf } = require('../../../backend/position-recon/cells');
-const { invalidFile } = require('../../../backend/position-recon/files');
-const { currencyKey, comparableAmount } = require('../../../backend/position-recon/fund-nature/values');
+const { readMeta, invalidFile } = require('../../../backend/position-recon/files');
+const { currencyKey, comparableAmount, sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { DIRECTION, classifyType } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { O, F, STATEMENT_HEADERS, BANK_HEADERS, SIDES, SIDE_LABELS, methodOf, KIND, REASON, ORDER_DATES, FLOW_DATES } = require('../../../backend/position-recon/data-matching/definitions');
 const { profileFor, compileRules } = require('../../../backend/position-recon/data-matching/config');
@@ -13,11 +13,14 @@ const { usedDates } = require('../../../backend/position-recon/data-matching/dat
 const { flowTuple, orderTuple, flowNeedles, orderNeedles } = require('../../../backend/position-recon/data-matching/rules');
 const { flowIdOf } = require('../../../backend/position-recon/data-matching/files');
 const { compareCanonicalDecimals } = require('../../financial-decimal');
+const { groupRows } = require('../fund-nature/scan');
 
 const CHECK_EVERY = 5000;
 const MAIN_BILL_NO = WRITEOFF_HEADERS.indexOf('主对账单号');
 
 // 中间表。rule_orders、rule_flows：各组字段规则拿来比的值（rules.js）；rule_extras：不参加比较的行里「包含」要找的值，只用来认最长的；order_picks、flow_picks：主对账ID 取别的列时那一列的值。
+// bill_hits：处理过的渠道账单认到的流水，by_key 1 按业务主键、0 按单号，hit 1 是第①步这次销掉的；bill_rest：要按单号认的渠道账单的一边；bill_keys：其中认到了的（unclear 0）、对着不止一笔分不出的（unclear 1）。
+// cut_flows：已合并、同一笔里有行第②步没有带来的，合计算不出整笔是多少。
 const SCRATCH_DDL = `
   CREATE TABLE scratch.order_states (order_no TEXT PRIMARY KEY, total INTEGER NOT NULL, done INTEGER NOT NULL, hit INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE scratch.key_states (order_no TEXT NOT NULL, biz_key TEXT NOT NULL, total INTEGER NOT NULL, done INTEGER NOT NULL, hit INTEGER NOT NULL, PRIMARY KEY (order_no, biz_key)) WITHOUT ROWID;
@@ -25,7 +28,11 @@ const SCRATCH_DDL = `
   CREATE TABLE scratch.rule_flows (grp INTEGER NOT NULL, eq TEXT NOT NULL, sub TEXT NOT NULL, flow INTEGER NOT NULL);
   CREATE TABLE scratch.rule_extras (grp INTEGER NOT NULL, at INTEGER NOT NULL, value TEXT NOT NULL);
   CREATE TABLE scratch.order_picks (seq INTEGER PRIMARY KEY, value TEXT NOT NULL);
-  CREATE TABLE scratch.flow_picks (flow INTEGER PRIMARY KEY, value TEXT NOT NULL)`;
+  CREATE TABLE scratch.flow_picks (flow INTEGER PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE scratch.bill_hits (flow INTEGER NOT NULL, by_key INTEGER NOT NULL, hit INTEGER NOT NULL, PRIMARY KEY (flow, by_key, hit)) WITHOUT ROWID;
+  CREATE TABLE scratch.bill_rest (recon_id TEXT NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, bill INTEGER NOT NULL, hit INTEGER NOT NULL);
+  CREATE TABLE scratch.bill_keys (recon_id TEXT NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, unclear INTEGER NOT NULL, PRIMARY KEY (recon_id, side, cur, amt)) WITHOUT ROWID;
+  CREATE TABLE scratch.cut_flows (flow INTEGER PRIMARY KEY)`;
 
 const INSERT_EXTRA = 'INSERT INTO scratch.rule_extras (grp, at, value) VALUES (?, ?, ?)';
 
@@ -169,6 +176,7 @@ function loadFlows(db, { channels, checkCancel }) {
   const insertTuple = db.prepare('INSERT INTO scratch.rule_flows (grp, eq, sub, flow) VALUES (?, ?, ?, ?)');
   const insertExtra = db.prepare(INSERT_EXTRA);
   const insertPick = db.prepare('INSERT INTO scratch.flow_picks (flow, value) VALUES (?, ?)');
+  const insertCut = db.prepare('INSERT INTO scratch.cut_flows (flow) VALUES (?)');
   let count = 0;
   let pending = 0;
   for (const row of db.prepare(`SELECT m.*, c.cells FROM fund.match_flows m LEFT JOIN fund.final_cells c ON c.src = m.src AND c.seq = m.seq ORDER BY m.src, m.seq`).iterate()) {
@@ -178,6 +186,8 @@ function loadFlows(db, { channels, checkCancel }) {
     const channel = byName.get(row.fx);
     if (!channel && !row.pending) throw invalidFile(`第②步批次里的流水换汇渠道「${row.fx}」不在所选的渠道里，请重新运行第②步`);
     const cells = JSON.parse(row.cells);
+    // 原值里的 FundType、fxChannel 是第②步改正前的；字段规则、主对账ID 取这两列时用确认后的。
+    if (!row.pending) { cells[F.fundType] = row.type; cells[F.fxChannel] = row.fx; }
     const id = flowIdOf(row.src, row.seq);
     const side = row.amt === null ? '' : { [DIRECTION.DEBIT]: 'sell', [DIRECTION.CREDIT]: 'buy' }[row.dir] || '';
     const cur = currencyKey(row.cur);
@@ -188,6 +198,7 @@ function loadFlows(db, { channels, checkCancel }) {
     const [bad, note] = kind === KIND.MATCHING ? flowProblem(row, { side, cur, fee, reconId, feeText: textOf(cells[F.extraFee]) }) : ['', kind === KIND.PENDING ? row.reason : ''];
     insert.run(id, channel ? channel.id : 0, row.biz_id, kind, row.type, side, cur, row.cur, row.amt, fee, reconId, row.channel, row.bank_key, row.bill_date, row.value_date, row.merged, row.link, row.note,
       idText(textOf(cells[F.fxReconId])), bad, note);
+    if (row.merged && row.partial === 2) insertCut.run(id);
     if (!channel) continue;
     for (const rule of channel.rules) {
       if (rule.side !== side) continue;
@@ -201,15 +212,27 @@ function loadFlows(db, { channels, checkCancel }) {
   return { flows: count, pending };
 }
 
-// 处理过的「渠道账单」对应的流水不参与（spec I6）：业务主键等于 BizId；对不上的，主对账单号等于 ReconciliationId，方向、币种、金额也相同而且只有一行。
-// 卖出币种、金额对 Debit 的流水，买入币种、金额对 Credit 的。返回找不到流水的行数。
+// 取到的行数，与前两步确认时记下的相同。
+function checkCounts(db, { orders, flows, pending }) {
+  const listed = db.prepare('SELECT COUNT(*) AS n FROM wo.matching_rows').get().n;
+  if (orders !== listed) throw invalidFile(`第①步批次里的平盘交易对账单有 ${orders} 行，匹配表有 ${listed} 行，请到第①步重新确认`);
+  const meta = readMeta(db, 'fund');
+  const [saved, waiting] = [meta.matchFlows, meta.matchPending].map((value) => (/^\d+$/.test(value) ? Number(value) : null));
+  if (saved === null || waiting === null) throw invalidFile('第②步批次没有记下留给这一步的流水行数，请到第②步重新确认');
+  if (flows !== saved || pending !== waiting) throw invalidFile(`第②步确认时记下的银行流水是 ${saved} 行（其中待确认 ${waiting} 行），批次里是 ${flows} 行（其中待确认 ${pending} 行），请到第②步重新确认`);
+}
+
+// 处理过的「渠道账单」对应的流水不参与（spec I6）。分两遍认，与渠道账单、流水的先后无关：
+//   1 业务主键等于 BizId 的
+//   2 第 1 遍没认到的，看主对账单号等于 ReconciliationId，方向、币种、金额（发生额或含手续费）也相同的：第 1 遍认走的不算，恰好一笔才认；已合并的几行是一笔，按合计比，或几张渠道账单与它的各行一一相同
+// 卖出币种、金额对 Debit 的流水，买入币种、金额对 Credit 的。返回找不到流水、或有一边对着不止一笔的行数。
+const IS_OPEN = `kind IN ('${KIND.MATCHING}', '${KIND.RECEIPT}')`; // 归在别的类里的（待确认、渠道不核对）不用再剔除，也不算找不到
 function closeChannelBills(db, { checkCancel }) {
-  // 已经归在别的类里的（待确认、渠道不核对、前面一行渠道账单剔除过）不用再剔除，也不算找不到。
-  const open = `kind IN ('${KIND.MATCHING}', '${KIND.RECEIPT}') AS isOpen`;
-  const byBizId = db.prepare(`SELECT id, ${open} FROM flows WHERE biz_id = ?`);
-  const byReconId = db.prepare(`SELECT id, ${open} FROM flows WHERE recon_id = ? AND recon_id <> '' AND side = ? AND cur = ? AND (amt = ? OR fee = ?) ORDER BY isOpen DESC LIMIT 2`);
-  const close = db.prepare("UPDATE flows SET kind = ?, bad = '', bad_note = '' WHERE id = ?");
+  const byBizId = db.prepare('SELECT id FROM flows WHERE biz_id = ?');
+  const insertHit = db.prepare('INSERT OR IGNORE INTO scratch.bill_hits (flow, by_key, hit) VALUES (?, ?, ?)');
+  const insertRest = db.prepare('INSERT INTO scratch.bill_rest (recon_id, side, cur, amt, bill, hit) VALUES (?, ?, ?, ?, ?, ?)');
   let missing = 0;
+  let rest = 0;
   let count = 0;
   for (const row of db.prepare(`SELECT w.biz_key, w.cells, f.seq IS NOT NULL AS hit FROM wo.writeoff_rows w LEFT JOIN wo.final_rows f ON f.seq = w.seq
     WHERE (w.participated = 0 OR f.seq IS NOT NULL) AND instr(w.cells, '${ORDER_TYPES.CHANNEL_BILL}') > 0 ORDER BY w.seq`).iterate()) {
@@ -217,20 +240,64 @@ function closeChannelBills(db, { checkCancel }) {
     if (count % CHECK_EVERY === 0) checkCancel();
     const cells = JSON.parse(row.cells);
     if (textOf(cells[W.orderType]) !== ORDER_TYPES.CHANNEL_BILL) continue;
-    const kind = row.hit ? KIND.WRITTEN_OFF : KIND.PROCESSED;
-    let found = row.biz_key === '' ? [] : byBizId.all(row.biz_key);
+    const found = row.biz_key === '' ? [] : byBizId.all(row.biz_key);
+    for (const { id } of found) insertHit.run(id, 1, row.hit);
+    if (found.length) continue;
     const no = idText(textOf(cells[MAIN_BILL_NO]));
-    if (!found.length && no !== '') {
-      found = [['sell', W.sellCurrency, W.sellAmount], ['buy', W.buyCurrency, W.buyAmount]].flatMap(([side, currency, amount]) => {
-        const { amt } = readAmount(cells[amount]);
-        const rows = amt === null ? [] : byReconId.all(no, side, currencyKey(textOf(cells[currency])), amt, amt);
-        return rows.length === 2 && rows[1].isOpen ? [] : rows.slice(0, 1);
-      });
-    }
-    for (const { id, isOpen } of found) if (isOpen) close.run(kind, id);
-    if (!found.length) missing += 1;
+    const sides = no === '' ? [] : [['sell', W.sellCurrency, W.sellAmount], ['buy', W.buyCurrency, W.buyAmount]]
+      .map(([side, currency, amount]) => [side, currencyKey(textOf(cells[currency])), readAmount(cells[amount]).amt]).filter(([, , amt]) => amt !== null);
+    if (!sides.length) { missing += 1; continue; }
+    rest += 1;
+    for (const [side, cur, amt] of sides) insertRest.run(no, side, cur, amt, rest, row.hit);
   }
+  if (rest) missing += rest - findBillsByNo(db, { insertHit, checkCancel });
+  // 几张渠道账单认到同一行的，有一张是这次销掉的就算这次销掉。
+  db.exec(`UPDATE flows SET kind = CASE x.hit WHEN 1 THEN '${KIND.WRITTEN_OFF}' ELSE '${KIND.PROCESSED}' END, bad = '', bad_note = '' FROM (SELECT flow, MAX(hit) AS hit FROM scratch.bill_hits GROUP BY flow) x
+    WHERE flows.id = x.flow AND flows.${IS_OPEN}`);
   return missing;
+}
+// 第 2 遍。返回认到了几张：有一边认到，另一边也没有对着不止一笔、分不出的。
+function findBillsByNo(db, { insertHit, checkCancel }) {
+  const flowsOf = db.prepare(`SELECT id, bank_key, merged, amt, fee, ${IS_OPEN} AS open, NOT EXISTS (SELECT 1 FROM scratch.bill_hits h WHERE h.flow = flows.id AND h.by_key = 1) AS isLeft,
+    EXISTS (SELECT 1 FROM scratch.cut_flows c WHERE c.flow = flows.id) AS isCut FROM flows WHERE recon_id = ? AND recon_id <> '' AND side = ? AND cur = ? ORDER BY bank_key, id`);
+  const keep = db.prepare('INSERT INTO scratch.bill_keys (recon_id, side, cur, amt, unclear) VALUES (?, ?, ?, ?, ?)');
+  // 同一个单号、方向、币种的流水各是哪几笔：已合并的按银行渠道合起来，其余一行一笔。amts：整笔的发生额、含手续费的金额，有行没有带来的算不出。有一行第 1 遍认走了的不算。
+  function listBills(rows) {
+    const groups = Map.groupBy(rows, (row) => (row.merged ? `M ${row.bank_key}` : row.id));
+    return [...groups.values()].filter((list) => list.every(({ isLeft }) => isLeft)).map((list) => ({ rows: list, isTaken: false,
+      amts: list.some(({ isCut }) => isCut) ? [] : [...new Set([sumAmounts(list.map(({ amt }) => amt)), ...(list.some(({ fee }) => fee === '') ? [] : [sumAmounts(list.map(({ fee }) => fee))])])] }));
+  }
+  let count = 0;
+  for (const [, list] of groupRows(db.prepare('SELECT recon_id, side, cur, amt, COUNT(*) AS n, MAX(hit) AS hit FROM scratch.bill_rest GROUP BY recon_id, side, cur, amt ORDER BY recon_id, side, cur, amt').iterate(),
+    (row) => JSON.stringify([row.recon_id, row.side, row.cur]))) {
+    count += 1;
+    if (count % CHECK_EVERY === 0) checkCancel();
+    const [{ recon_id: no, side, cur }] = list;
+    const bills = listBills(flowsOf.all(no, side, cur));
+    const byAmount = new Map();
+    for (const bill of bills) for (const amt of bill.amts) { if (!byAmount.has(amt)) byAmount.set(amt, []); byAmount.get(amt).push(bill); }
+    const wanted = new Map(list.map((row) => [row.amt, { ...row, found: byAmount.get(row.amt) || [], unclear: null }]));
+    for (const item of wanted.values()) {
+      if (!item.found.length) continue;
+      // 不止一笔的分不出是哪笔；都已经归在别的类里的，不用分。
+      item.unclear = item.found.length > 1 && item.found.some(({ rows }) => rows.some(({ open }) => open)) ? 1 : 0;
+      if (item.found.length > 1) continue;
+      item.found[0].isTaken = true;
+      for (const { id } of item.found[0].rows) insertHit.run(id, 0, item.hit);
+    }
+    // 渠道账单按子账单一张一张记的：这一笔的每一行都有一张金额相同、又没有别的可对的，才认。
+    const rest = bills.filter(({ rows, amts, isTaken }) => !isTaken && (rows.length > 1 || !amts.length));
+    const facing = new Map(); // 金额 → 有几行（发生额或含手续费）是它
+    for (const { rows } of rest) for (const { amt, fee } of rows) for (const value of new Set([amt, fee])) facing.set(value, (facing.get(value) || 0) + 1);
+    const isCovered = (value) => { const item = wanted.get(value); return Boolean(item) && !item.found.length && item.n >= facing.get(value); };
+    for (const { rows } of rest) {
+      const column = ['amt', 'fee'].find((name) => rows.every((row) => isCovered(row[name])));
+      if (column) for (const row of rows) { const item = wanted.get(row[column]); item.unclear = 0; insertHit.run(row.id, 0, item.hit); }
+    }
+    for (const { amt, unclear } of wanted.values()) if (unclear !== null) keep.run(no, side, cur, amt, unclear);
+  }
+  return db.prepare(`SELECT COUNT(*) AS n FROM (SELECT r.bill FROM scratch.bill_rest r CROSS JOIN scratch.bill_keys k ON k.recon_id = r.recon_id AND k.side = r.side AND k.cur = r.cur AND k.amt = r.amt
+    GROUP BY r.bill HAVING MAX(k.unclear) = 0)`).get().n;
 }
 
 // —— 日期能不能用（spec I14）——
@@ -239,17 +306,17 @@ const ORDER_DATE_COLUMNS = Object.freeze({ settle: ['settle', ORDER_DATES.settle
   sellValue: ['sell_value', STATEMENT_HEADERS[O.sellValueDate]], buyValue: ['buy_value', STATEMENT_HEADERS[O.buyValueDate]] });
 // 每一边至少要有一行启用的日期，两头都有认得出的；一行都没有的停下，点名是哪几列。认不出的行数按列写进运行结果：流水的卖出、买入相加，平盘单一张只算一次。
 function checkDates(db, channels) {
-  const countNulls = (columns) => ['COUNT(*) AS total', ...columns.map((column) => `COALESCE(SUM(${column} IS NULL), 0) AS ${column}`)].join(', ');
-  const ordersOf = db.prepare(`SELECT ${countNulls(Object.values(ORDER_DATE_COLUMNS).map(([column]) => column))} FROM orders WHERE ch = ? AND kind = '${KIND.MATCHING}'`);
-  const flowsOf = db.prepare(`SELECT ${countNulls(Object.keys(FLOW_DATES))} FROM flows WHERE ch = ? AND kind = '${KIND.MATCHING}' AND side = ?`);
+  const countNulls = (columns) => ['COUNT(*) AS total', ...columns.map((column) => `SUM(${column} IS NULL) AS ${column}`)].join(', ');
+  const ordersOf = new Map(db.prepare(`SELECT ch, ${countNulls(Object.values(ORDER_DATE_COLUMNS).map(([column]) => column))} FROM orders WHERE kind = '${KIND.MATCHING}' GROUP BY ch`).all().map((row) => [row.ch, row]));
+  const flowsOf = new Map(db.prepare(`SELECT ch, side, ${countNulls(Object.keys(FLOW_DATES))} FROM flows WHERE kind = '${KIND.MATCHING}' GROUP BY ch, side`).all().map((row) => [`${row.ch} ${row.side}`, row]));
   const unreadable = new Map();
   for (const { id, name, checked, sides, profile } of channels) {
     if (!checked) continue;
     const missingRows = new Map();
     const orders = ordersOf.get(id);
     for (const side of sides) {
-      const flows = flowsOf.get(id, side);
-      if (!orders.total || !flows.total) continue;
+      const flows = flowsOf.get(`${id} ${side}`);
+      if (!orders || !flows) continue;
       const { lines, flow: flowDates, order: orderDates } = usedDates(profile, side);
       const columns = [...flowDates.map((key) => ({ at: `flow ${key}`, label: `银行流水的 ${FLOW_DATES[key]}`, missing: flows[key], total: flows.total })),
         ...orderDates.map((key) => ({ at: `order ${key}`, label: `平盘单的${ORDER_DATE_COLUMNS[key][1]}`, missing: orders[ORDER_DATE_COLUMNS[key][0]], total: orders.total }))];
@@ -265,4 +332,4 @@ function checkDates(db, channels) {
   return [...unreadable].map(([label, list]) => ({ label, rows: list.reduce((total, { rows }) => total + rows, 0), channels: list }));
 }
 
-module.exports = { SCRATCH_DDL, compileChannels, writeChannels, loadOrders, settleRepeats, loadFlows, closeChannelBills, checkDates, readAmount };
+module.exports = { SCRATCH_DDL, compileChannels, writeChannels, loadOrders, loadFlows, checkCounts, settleRepeats, closeChannelBills, checkDates, readAmount };

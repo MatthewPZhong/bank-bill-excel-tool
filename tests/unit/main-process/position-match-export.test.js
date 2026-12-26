@@ -32,7 +32,7 @@ const WORLD = () => ({
   flows: [flow({ biz: 'F1-out', sell: SELL, link: gateway('T1', SELL, BUY), main: 'OLD-9', recon: 'R1', 'Recon Amount': { v: -1234.5, f: '#,##0.00', t: '-1234.5' }, 'Payee CardNo': '000123' }),
     flow({ biz: 'F1-in', buy: BUY, link: gateway('T1', SELL, BUY), main: 'N1', FundType: 'FundTransfer-in' }),
     flow({ biz: 'F2', sell: ['USD', 199], fee: 1, link: gateway('T2', ['USD', 200], ['EUR', 180.5]), bill: '12-13' }), flow({ biz: 'F9', sell: ['USD', 300.5], link: [gateway('T7', ['USD', 150], ['CNH', 1]), gateway('T8', ['USD', 150], ['CNH', 2])], fxChannel: 'FX-OLD' }),
-    flow({ biz: 'F4-out', fx: 'FX-B', sell: ['USD', 40] }), flow({ biz: 'F4-in', fx: 'FX-B', buy: ['HKD', 312], recon: 'R4' }), flow({ biz: 'F-wait', buy: ['HKD', 9], pending: true, reason: 'no-transfer', fx: '', recon: 'R-w', fxChannel: 'FX-NEW' }),
+    flow({ biz: 'F4-out', fx: 'FX-B', sell: ['USD', 40] }), flow({ biz: 'F4-in', fx: 'FX-B', buy: ['HKD', 312], recon: 'R4' }), flow({ biz: 'F-wait', buy: ['HKD', 9], pending: true, reason: 'no-transfer', fx: 'FX-A', recon: 'R-w', fxChannel: 'FX-NEW' }),
     flow({ biz: 'F-z', fx: 'FX-Z', buy: ['HKD', 9] })]
 });
 // 一张工作表：首行是表头，其余按列名取值。
@@ -74,7 +74,7 @@ test('待确认表：六张工作表；匹配明细同一渠道里按相差天�
   assert.deepEqual(channels.rows.map((row) => only(row, ['换汇渠道', '是否核对', '边', '币种', '平盘单命中笔数', '平盘单命中金额', '平盘单不平笔数', '平盘单不平金额', '银行流水命中行数', '银行流水命中发生额', '银行流水不平行数', '银行流水不平发生额'])), [
     ['FX-A', '核对', '卖出', 'USD', 2, 300, 1, 300, 2, 299, 1, 300.5], ['FX-A', '核对', '买入', 'CNY', 0, 0, 1, 2100, 0, 0, 0, 0], ['FX-A', '核对', '买入', 'EUR', 0, 0, 1, 180.5, 0, 0, 0, 0],
     ['FX-A', '核对', '买入', 'HKD', 1, 780, 0, 0, 1, 780, 0, 0], ['FX-B', '核对', '卖出', 'USD', 1, 40, 0, 0, 1, 40, 0, 0], ['FX-Z', '不核对', ...Array(10).fill(null)]]);
-  assert.equal(channels.rows[0].说明, '平盘单：参与匹配 3、已销账 1、以前已处理 1、买卖同币种 1、重复的行 1；银行流水：参与匹配 4');
+  assert.equal(channels.rows[0].说明, '平盘单：参与匹配 3、已销账 1、以前已处理 1、买卖同币种 1、重复的行 1；银行流水：参与匹配 4、资金性质待确认 1');
   assert.equal(channels.rows[5].说明, '汇总轧差核对，本期不做；平盘单：渠道不核对 1；银行流水：渠道不核对 1');
 
   const listed = tableOf(sheets.单独列示);
@@ -121,6 +121,14 @@ test('平盘对账单匹配表：所选渠道的全部平盘单 31 列加 8 列�
     ['P-same', '未处理', '未命中', null], ['P4', '未处理', '精准命中', 'N4'], ['P5', '未处理', '未命中', null], ['P-off', '已销账', '未命中', null], ['P-old', '以前已处理', '未命中', null], ['P1', '未处理', '精准命中', 'N1']]);
   assert.ok(table.every((row) => row.对账批次 === '2026-12v1' && row.结果确认状态 === '已确认' && row.修复状态 === '未修复' && row.修复后主对账ID === '/'));
   world.orders.forEach((item, index) => assertSame(cells[index], D.STATEMENT_HEADERS, item.cells));
+});
+
+test('平盘对账单匹配表：销账处理状态与销账命中类型照第①步写；以前已处理的是哪几行这里重新认，它们的命中类型留空', async () => {
+  // 同一个订单号里 P-old 对着以前已处理的那一行、P-new 对着这次销账的那一行；已发布的版本按订单号记，两行都是已销账、精准命中。
+  const run = runMatching(dir, { orders: [order({ biz: 'P-old', no: 'N-mix' }), order({ biz: 'P-new', no: 'N-mix' }), order({ biz: 'P1', no: 'N1' })],
+    writeoffs: [writeoff({ no: 'N-mix', key: 'P-old', done: true }), writeoff({ no: 'N-mix', key: 'P-new', hit: true })] });
+  const { sheets: [sheets] } = await exportMatching(run, 'matching');
+  assert.deepEqual(tableOf(sheets.平盘对账单匹配表).rows.map((row) => only(row, ['BizId', '销账处理状态', '销账命中类型'])), [['P-old', '以前已处理', null], ['P-new', '已销账', '精准命中'], ['P1', '未处理', null]]);
 });
 
 test('平盘订单修复表：写了主对账ID 的平盘单各一行，15 列按约定取值；重复的行只写一次', async () => {

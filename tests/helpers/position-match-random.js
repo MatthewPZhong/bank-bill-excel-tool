@@ -3,7 +3,7 @@
 // 平盘对账数据匹配·随机造归笔与配对的输入（只给测试用），并统计走到过哪些情形。
 // 数据很小，但金额只有几种、日期挤在 7/8/14/15 天的边上，各种情形撞得很密。渠道、单号、金额均为虚构；同一个种子结果相同。
 const { normalizeProfile } = require('../../src/backend/position-recon/data-matching/config');
-const { referenceBundle, verifyMatch } = require('./position-match-reference');
+const { referenceBundle, referenceDeal, verifyMatch } = require('./position-match-reference');
 
 const SIDES = ['sell', 'buy'];
 const MOST = 7; // 一批里平盘单、票各不超过这么多，穷举才快
@@ -14,6 +14,9 @@ const amountOf = (cents) => String(cents / 100);
 const centsOf = (amt) => Math.round(Number(amt) * 100);
 const moneyOf = ([cur, cents]) => ({ cur, amt: cents === null ? null : amountOf(cents) });
 const sameMoney = (a, b) => a[0] === b[0] && a[1] === b[1];
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const rowsOf = (unit) => unit.alts.flatMap((piece) => piece.rows);
+const earliest = (rows) => Math.min(...rows.map((row) => row.bill ?? 1e9)); // 最早的 BillDate，都认不出的排最后
 
 function randomizer(seed) { // mulberry32
   let state = seed >>> 0;
@@ -74,9 +77,12 @@ function addCluster({ chance, pick, int, some }, make) {
   // 只有一边的网关单，自己这一边的金额常常全都一样：一行流水同时等于好几张。
   if (kind !== 'transfer' && chance(0.4)) amounts[used[0]] = [10000];
   const missing = pick([0.1, 0.1, 0.1, 0.1, 0.9]); // 网关单缺这一边或金额取不到的，偶尔整团都是
+  // 有的整团另一边都取不到金额，自己这一边却都相同，只有一行对着它们。
+  const isBlank = kind !== 'transfer' && missing === 0.9 && chance(0.5);
+  if (isBlank) amounts[used[0]] = [10000];
   const gateways = [];
   for (let index = 0, count = pick([1, 1, 1, 2, 2, 2, 3, 3, 4]); index < count; index += 1) {
-    const money = (side) => (chance(missing / 2) ? null : [chance(0.04) ? 'GBP' : curs[side], chance(missing / 2) ? null : pick(amounts[side])]);
+    const money = (side) => (isBlank && side === used[0] ? [curs[side], 10000] : chance(missing / 2) ? null : [chance(0.04) ? 'GBP' : curs[side], chance(missing / 2) ? null : pick(amounts[side])]);
     gateways.push(make.gateway(kind, money('sell'), money('buy'), index && chance(0.05) ? gateways[index - 1].no : undefined));
   }
   // 有一正一负抵掉的：合计等于一行流水，其中一张也等于它。
@@ -86,7 +92,7 @@ function addCluster({ chance, pick, int, some }, make) {
       gateways.push(make.gateway(kind, money.sell, money.buy));
     }
   }
-  let mode = '';
+  let mode = isBlank ? 'one' : '';
   for (const side of used) {
     const own = (gateway) => (gateway[side]?.amt ? centsOf(gateway[side].amt) : pick(amounts[side]));
     const style = pick(['plain', 'plain', 'plain', 'inside', 'outside', 'mixed']); // 手续费含在网关单的金额里、不含，还是有的含有的不含
@@ -94,12 +100,12 @@ function addCluster({ chance, pick, int, some }, make) {
       const outside = style === 'outside' || (style === 'mixed' && chance(0.5));
       const extra = style === 'plain' ? 0 : pick([100, 100, 200, -100]);
       const made = make.row(side, [chance(0.03) ? 'GBP' : curs[side], outside ? cents + extra : cents], facing.map((gateway) => gateway.key), { extra });
-      if (chance(0.03)) Object.assign(made, { fee: '', bad: 'bad-fee' }); else if (chance(0.04)) made.bad = pick(['bad-prior', 'bad-merged']);
+      if (chance(0.03)) Object.assign(made, { fee: '', bad: 'bad-fee' }); else if (chance(mode === 'one' ? 0.12 : 0.04)) made.bad = pick(['bad-prior', 'bad-merged']);
       if (chance(0.1) && Number(made.fee) > 60) splitRow(make, made, pick([[2000], [2000, 3000]]), chance(0.2) ? { channelKey: 'BANK-C' } : {});
     };
     const andOthers = (gateway) => (chance(0.3) ? [gateway, ...some(gateways.filter((item) => item !== gateway), 1 + int(2))] : [gateway]);
     const modes = ['each', 'each', 'each', 'extra', 'extra', 'sum', 'sum', 'sum', 'split', 'split', 'free', 'free', 'free', 'one'];
-    if (!mode || chance(0.5)) mode = pick(kind === 'transfer' ? modes : [...modes, 'one', 'one', 'one']);
+    if (!mode || chance(0.5)) mode = pick(kind === 'transfer' ? modes : [...modes, 'one', 'one', 'one', 'one']);
     if (mode === 'each' || mode === 'extra') { // 一张单一行；extra 另有一两行多出来的
       const tight = chance(0.4); // 流水都对着全部的单
       for (const gateway of gateways) if (!chance(0.12)) flow(own(gateway) + (chance(0.06) ? 700 : 0), tight ? gateways : andOthers(gateway));
@@ -130,10 +136,74 @@ function addLoose({ chance, pick, int }, make) {
     if (chance(0.15) && made.fee) for (const part of splitRow(make, made, [2000])) if (chance(0.5)) part.reconId = 'R2';
   }
 }
+const KINDS = { inbound: 'buy', outbound: 'sell', payout: 'sell' }; // 只有一边的几种网关单，是哪一边
+// 同一个金额的几张单与几行交叉对着，先到先得常常凑不齐，要换着对。random：每行多半对着两张；chain：一行连着前后两张，比单少一行，中间的单号小、中间的行后到；
+// crowd：两行都只对着第一张，另一行对着全部。有时旁边另有别的金额的单与行。
+function addCrossed({ chance, pick, int, some }, make) {
+  const [kind, style] = [pick(['transfer', 'inbound', 'inbound', 'outbound', 'payout']), pick(['random', 'random', 'chain', 'chain', 'crowd'])];
+  const side = KINDS[kind] || pick(SIDES);
+  const others = chance(style === 'chain' ? 0.8 : 0.5) ? [78000] : [78000, 79000, 80000]; // 另一边都相同，或各不相同
+  const gateway = (cents, letter = pick(['A', 'B', 'C'])) => {
+    const money = { [side]: ['USD', cents], [otherSide(side)]: ['HKD', pick(others)] };
+    return make.gateway(kind, money.sell, money.buy, `${letter}${100 + int(900)}-${make.gateways.length}`);
+  };
+  const extra = pick([0, 0, 100]); // 手续费不在网关单金额里的，要改用发生额比
+  const flow = (cents, facing, more) => make.row(side, ['USD', cents + extra], facing.map(({ key }) => key), { extra, ...more });
+  const count = pick(style === 'random' ? [2, 3, 3, 4, 4, 5] : [3, 4, 4, 5]);
+  const inner = (at, last) => Math.min(at, last - at, 2); // 离两头多远
+  const gateways = Array.from({ length: count }, (_item, at) => gateway(10000, style === 'chain' && chance(0.8) ? 'CBA'[inner(at, count - 1)] : undefined));
+  if (style === 'chain') {
+    for (let at = 0; at + 1 < count; at += 1) flow(10000, gateways.slice(at, at + 2), chance(0.8) ? { bill: 100 + inner(at, count - 2) * 2 } : {});
+    for (let left = pick([0, 0, 0, 0, 1, 2, 2, 3]); left; left -= 1) flow(10000, some(gateways.slice(1, -1), 2));
+  } else if (style === 'crowd') for (const facing of [[gateways[0]], [gateways[0]], gateways]) flow(10000, facing);
+  else for (let left = Math.max(2, count + pick([-1, 0, 0, 0, 1, 1])); left; left -= 1) flow(10000, some(gateways, pick([1, 2, 2, 2, 2, 3])));
+  if (!chance(0.5)) return;
+  const more = pick([[20000], [20000, 30000]]).map((cents) => gateway(cents));
+  for (const item of more) flow(pick([10000, 20000, 20000, 30000]), [item, ...some(gateways, pick([0, 1, 1]))]);
+  if (chance(0.5)) flow(pick([10000, 20000, 50000]), more);
+}
+// 一行把几摊连在一起：它对上自己那张单以后，剩下的分成几摊，各摊自己看。sums：几行合起来抵这一摊的单，几摊的金额凑得上，却没有对着；
+// each：一行抵一张，多一行或少一行，几摊常常是同一个金额，却不相连。
+function addParts({ chance, pick, int, some }, make) {
+  const [kind, style] = [pick(['transfer', 'inbound', 'outbound']), pick(['sums', 'sums', 'each'])];
+  const side = KINDS[kind] || pick(SIDES);
+  const gateway = (cents) => { const money = { [side]: ['USD', cents], [otherSide(side)]: ['HKD', chance(0.8) ? cents * 7.8 : 80000] }; return make.gateway(kind, money.sell, money.buy); };
+  const flow = (cents, facing) => make.row(side, ['USD', cents], facing.map(({ key }) => key));
+  const hub = gateway(40000);
+  const links = [];
+  for (let left = pick([2, 2, 3]); left; left -= 1) {
+    const orders = pick(style === 'each' ? [[10000], [10000], [10000, 10000]] : [[10000], [20000], [10000, 20000], [10000, 10000], [20000, 20000]]).map(gateway);
+    const cuts = orders.length === 1 || chance(0.3) ? [5000] : [];
+    const total = sumOf(orders.map((order) => centsOf(order[side].amt))) + (chance(0.35) ? pick([10000, -10000, 700]) : 0);
+    const amounts = style === 'each' ? Array.from({ length: Math.max(1, orders.length + pick([-1, 0, 0, 1, 1])) }, () => 10000) : [...cuts, total - sumOf(cuts)].filter((cents) => cents > 0);
+    amounts.forEach((cents, index) => flow(cents, index ? some(orders, 1 + int(orders.length)) : orders));
+    links.push(orders[0]);
+  }
+  flow(40000, [hub, ...links]);
+  if (chance(0.3)) flow(pick([40000, 5000]), [hub]);
+}
+// 一笔有几行发生额相同、手续费不同的：一张单的一边或两边都是；几张调拨单共用一行付款（收款）的，各自的另一边也是。
+function addFees({ chance, pick }, make) {
+  const kind = pick(['transfer', 'transfer', 'transfer', 'inbound', 'outbound']);
+  const money = (side, times) => (side === 'sell' ? ['USD', 10000 * times] : ['HKD', 78000 * times]);
+  const gateways = Array.from({ length: kind === 'transfer' ? pick([1, 1, 1, 2, 2, 3]) : 1 }, (_item, at) => make.gateway(kind, money('sell', at + 1), money('buy', at + 1)));
+  const [first, isBlank] = [gateways[0], gateways.length === 1 && chance(0.12)]; // 有的网关单两边都取不到金额，有的一边取不到
+  for (const side of SIDES) if (isBlank || chance(0.06)) first[side].amt = null;
+  const shared = gateways.length > 1 ? pick(SIDES) : '';
+  if (shared) make.row(shared, money(shared, sumOf(gateways.map((_item, at) => at + 1))), gateways.map(({ key }) => key));
+  gateways.forEach(({ key }, at) => {
+    for (const side of (KINDS[kind] ? [KINDS[kind]] : SIDES).filter((one) => one !== shared && chance(0.85))) {
+      const [cur, cents] = money(side, at + 1);
+      const extras = isBlank ? [0] : pick([[0], [0, 100], [100, 200], [100, 200], [100, 200], [100, 200, 100], [100, 200, 300]]);
+      const rows = extras.map((extra) => make.row(side, [cur, cents + extra], [key], { extra }));
+      if (chance(0.15)) Object.assign(pick(rows), pick([{ bad: 'bad-prior' }, { bad: 'bad-merged' }, { fee: '', bad: 'bad-fee' }]));
+    }
+  });
+}
 function randomBundleInput(seed) {
   const r = randomizer(seed);
   const make = factory(r);
-  for (let left = r.pick([1, 1, 2, 3]); left; left -= 1) if (r.chance(0.2)) addLoose(r, make); else addCluster(r, make);
+  for (let left = r.pick([1, 2, 2, 3, 4]); left; left -= 1) r.pick([addLoose, addLoose, addCluster, addCluster, addCluster, addCluster, addCluster, addCluster, addCrossed, addParts, addFees])(r, make);
   // 只传有流水对着的网关单。
   return { rows: r.shuffle(make.rows), orders: r.shuffle(make.gateways.filter((gateway) => make.rows.some((row) => row.orders.includes(gateway.key)))) };
 }
@@ -141,36 +211,68 @@ function randomBundleInput(seed) {
 // —— 配对的输入 ——
 
 const OFFSETS = [0, 0, 0, 0, 0, 1, 2, 5, 7, 7, 8, 8, 14, 15, 21, -1, -2, -5, -7, -7, -8, -8, -14, -15];
-// 一批怎么造（各取其中一个）。moods 主要靠什么配；palettes 用到哪几组四个值（shapes 的下标）；lineups 有哪几种票；mainly 只有一边有流水的票多半是哪一边，几张票才抢同几张平盘单；
-// orders、tickets 各几张；平盘单从第 100 天起隔 step 天一张，另加 spreads 以内的随机天数；offsets 流水比平盘单晚几天，集中在 0、7、8、14、15 天的边上；
-// front 照着第一张平盘单造的机会，这些流水另用 ahead 里的天数；twin 与前一张平盘单同一个订单号的机会；held 被以前的批次占着的机会；
-// alts 一笔有几行可选；several 只有一行的改成合并的两行的机会；far 对着网关单的流水超出日期范围的机会。
+// 一批怎么造。数组的各取其中一个，小数是机会。
+// - moods 主要靠什么配；palettes 用到哪几组四个值（shapes 的下标），inOrder 按次序取、不随便挑；lineups 有哪几种票；mainly 只有一边有流水的票多半是哪一边，几张票才抢同几张平盘单；orders、tickets 各几张。
+// - 日期：平盘单从第 100 天起隔 step 天一张，另加 spreads 以内的随机天数；offsets 流水比平盘单晚几天，集中在 0、7、8、14、15 天的边上；front 照着第一张平盘单造的，另用 ahead 里的天数；far 对着网关单的流水超出日期范围。
+// - 平盘单：twin 与前一张同一个订单号，paired 多半两张两张的；held 被以前的批次占着；unfit 不能自动配。
+// - 流水：twoSided 调拨单两边都有；alts 一笔有几行可选；several 只有一行的改成合并的两行；single 规则只指到一个订单号时算唯一的；veto 有人工取消过的。
+// - 以前配过的：bound 调拨单的另一边以前配过，tied 多对1 里的，gone 其中那张平盘单这次不在。
+// - 多对1：kinds 是哪种单；both 两边都共用；own 各张单自己的另一边有流水；apart 几张单照着相邻的两张平盘单（null 为随便挑，可以重复）；fills 原主对账ID 与规则怎么填（见 fillBlock），share 填的机会（null 为与别的流水一样）。
 const USUAL = {
   moods: ['date', 'date', 'date', 'date', 'rule', 'rule', 'rule', 'origin', 'origin', 'mixed'],
   curs: [['USD', 'HKD', 'EUR'], ['USD', 'CNY', 'HKD'], ['CNY', 'USD', 'EUR']],
   palettes: [[0], [0, 0, 0, 0, 1], [0, 0, 1, 1, 2], [0, 1, 2], [0, 2, 2], [0, 0, 3, 3, 1], [0, 0, 1, 4, 5], [4, 5, 4, 5, 1], [0, 0, 4, 4], [0, 1, 2, 3, 4, 5]],
   lineups: [['transfer'], ['gateway'], ['loose'], ['block'], ['transfer', 'direct'], ['loose', 'loose', 'gateway'], ['choices', 'choices', 'gateway', 'loose'],
     ['block', 'block', 'transfer', 'loose'], ['transfer', 'gateway', 'loose', 'direct'], ['transfer', 'gateway', 'loose', 'loose', 'choices', 'direct', 'block']],
-  mainly: ['sell', 'buy', ''], orders: [1, 2, 3, 3, 4, 4, 5, 5, 6, MOST], tickets: [1, 2, 3, 4, 5, 6, MOST, MOST], step: 0, spreads: [1, 1, 6, 12, 12, 30],
-  offsets: OFFSETS, ahead: OFFSETS, front: 0, twin: 0.15, held: 0.07, alts: [1, 1, 1, 1, 2, 2, 3], several: 0.35, far: 0
+  mainly: ['sell', 'buy', ''], inOrder: false, orders: [1, 2, 3, 3, 4, 4, 5, 5, 6, MOST], tickets: [1, 2, 3, 4, 5, 6, MOST, MOST], step: 0, spreads: [1, 1, 6, 12, 12, 30],
+  offsets: OFFSETS, ahead: OFFSETS, front: 0, twin: 0.15, paired: false, held: 0.07, alts: [1, 1, 1, 1, 2, 2, 3], several: 0.35, far: 0, twoSided: 0.5, unfit: 0.04, bound: 0.25, tied: 0.45, gone: 0.2, veto: 0.4, single: 0.6,
+  kinds: ['transfer', 'transfer', 'inbound', 'outbound'], both: 0.25, own: [1, 1, 1, 0.5, 0.5, 0, 0, 0, 0], apart: null, fills: ['', '', '', 'shared', 'each', 'one'], share: null
 };
-// 一半的输入专门造一种。sparse：平盘单隔几天一张、范围收窄、只有卖出相同，好几张票只够得着同一张，票够数也未必每张都配得上；
-// raw：四个值、日期都一样，只有 CNY、CNH 的写法不同；rows：几行一笔的多，靠原主对账ID 配；block：多对1；choices：分不出是哪张网关单；
-// late：有网关单的多半超出日期范围，没有网关单的在范围内，看留不留着。
+const WITH_OWN = { kinds: ['transfer'], both: 0.05, own: [1, 1, 1, 0.5], apart: 0.7, held: 0.02, veto: 0.1 }; // 多对1 的几张调拨单，各自的收款（付款）多半都在
+// 多对1 按原主对账ID 配：平盘单两张两张是同一个订单号、同一个原值。
+const NAMED = { ...WITH_OWN, moods: ['named'], unfit: 0.01, own: [1, 1, 1, 1, 0.5], apart: 0.5, paired: true, share: { mainId: 1, rule: 0 } };
+// 对着网关单的流水多半超出日期范围，没有网关单的在范围内，看给前者留不留着。
+const LATE = { moods: ['date', 'date', 'rule', 'rule', 'origin'], spreads: [1, 1, 6], offsets: [0, 0, 1, 2, 5, 7, -1, -2, 8], alts: [1, 1, 1, 2], several: 0.15, held: 0.03, far: 0.6 };
+// 一笔有几种含费合计、多半超出日期范围，没有网关单的多半与它同一边（两张平盘单只有这一边的金额不同）。
+const LATE_FEES = { ...LATE, moods: ['date', 'date', 'rule'], inOrder: true, lineups: [['fees', 'loose']], orders: [2, 2, 3], tickets: [3, 4, 5], veto: 0.6 };
+// 一多半的输入专门造一种。
+// - fees：一笔有几行、手续费不同，每种含费合计多半都有平盘单；mirror：两笔由几行合成，日期是同样的几个、行的先后不同，有的认不出；rows：几行一笔的多，靠原主对账ID 配。
+// - block：多对1；origins：按原主对账ID 配的，各笔的原值相同、不同、只有一部分有；ladder：同上，两个原值一个只能按合计配、一个能拆开配；aimed：按规则配的，各张单都被指到，或只有一部分。
+// - late、whole、lateSells、lateBuys、tied：配不上的要不要给它留着；whole 是多对1 只能按合计找一张的，lateSells、lateBuys 是一笔有几种含费合计的，tied 是几张调拨单以前配过另一边的。
+// - choices：分不出是哪张网关单。
+// - pools：几行同额的流水对着几张单，谁归给谁都对得上，看着平盘单定。
+// - sparse：平盘单隔几天一张、范围收窄、只有卖出相同，好几张票只够得着同一张，票够数也未必每张都配得上；raw：四个值、日期都一样，只有 CNY、CNH 的写法不同。
 const SPECIAL = {
+  fees: { moods: ['date', 'date', 'rule', 'rule', 'origin', 'mixed'], palettes: [[0, 3], [0, 1], [0, 6], [0, 3, 1, 6], [0, 3, 2]], lineups: [['fees'], ['fees', 'fees', 'loose'], ['fees', 'gateway', 'transfer']], orders: [2, 3, 3, 4, 5], tickets: [1, 2, 3, 4],
+    spreads: [1, 1, 6, 12], several: 0.15, held: 0.04, far: 0.2, bound: 0.7 },
+  origins: { ...NAMED, palettes: [[0], [0], [0], [0, 1], [0, 3], [0, 0, 4]], lineups: [['block'], ['block'], ['block', 'loose'], ['block', 'transfer']], orders: [2, 4, 4, 4], tickets: [1, 1, 1, 2], alts: [1, 2, 2, 2, 3],
+    fills: ['shared', 'shared', 'shared', 'each', 'each', 'mixed', 'mixed', 'cross', 'cross', 'cross'] },
+  ladder: { ...NAMED, palettes: [[4, 4, 0, 0], [4, 4, 0, 0], [0, 0, 4, 4]], inOrder: true, lineups: [['block']], orders: [4], tickets: [1], own: [1], alts: [2], veto: 0, fills: ['cross'] },
+  aimed: { ...WITH_OWN, moods: ['aimed'], palettes: [[0, 1], [0, 3], [0, 0, 1]], lineups: [['block', 'loose', 'loose']], orders: [2, 2, 3], tickets: [3, 4, 5, 6], spreads: [1, 1, 6], single: 0.2, fills: ['shared', 'each', 'one', 'one', 'one', 'one', 'one'], share: { mainId: 0, rule: 1 } },
+  mirror: { moods: ['origin', 'origin', 'mixed', 'date'], palettes: [[0], [0, 0, 1]], lineups: [['mirrored'], ['mirrored', 'loose'], ['mirrored', 'gateway']], orders: [1, 2, 3], tickets: [1, 2, 3], twin: 0.6, held: 0 },
+  pools: { moods: ['origin', 'origin', 'named', 'rule', 'rule', 'mixed', 'date'], palettes: [[0, 1], [0, 3], [0, 0, 1], [0, 1, 2], [0]], inOrder: true, lineups: [['swapped'], ['swapped'], ['swapped', 'loose'], ['swapped', 'transfer']], orders: [2, 2, 3, 4], tickets: [1, 1, 2],
+    spreads: [1, 6, 12, 30], alts: [1], several: 0.15, held: 0.03, bound: 0.4, twoSided: 0.8 },
   sparse: { moods: ['date'], palettes: [[0, 1, 2]], lineups: [['loose'], ['loose'], ['gateway', 'transfer']], mainly: ['sell'], orders: [2, 3, 3, 4], tickets: [3, 4, 5, 6], step: 4, spreads: [1],
     offsets: [-7, -5, -1, -1, 0, 1, 2, 5], front: 0.6, ahead: [-7, -6, -5, 1], alts: [1], several: 0.1 },
   raw: { moods: ['date'], curs: [['CNY', 'USD', 'EUR']], palettes: [[0]], lineups: [['loose'], ['gateway', 'direct', 'loose']], mainly: ['sell'], orders: [1, 2, 3], tickets: [3, 4, 5],
     spreads: [1], offsets: [0, 0, 0, 0, 1, -1], ahead: [0, 0, 0, 0, 1, -1], several: 0.7 },
   rows: { moods: ['origin', 'origin', 'mixed'], lineups: [['transfer', 'gateway', 'loose', 'direct', 'direct']], several: 0.8 },
-  block: { palettes: [[4, 5, 4, 5, 1], [4, 4, 5], [0, 0, 1, 4, 5], [0, 0, 1]], lineups: [['block'], ['block', 'block', 'loose', 'gateway', 'transfer'], ['block', 'loose']], held: 0.12 },
-  choices: { moods: ['rule', 'origin'], palettes: [[0, 1, 2], [0, 0, 1], [0, 3, 3]], lineups: [['choices', 'choices', 'loose', 'gateway'], ['choices', 'transfer']], twin: 0.35 },
-  late: { moods: ['date', 'date', 'rule', 'rule', 'origin'], palettes: [[0], [0, 0, 1], [4, 5, 4], [4, 4, 0]], lineups: [['block', 'loose', 'loose'], ['transfer', 'loose', 'loose'], ['transfer', 'block', 'gateway', 'loose', 'loose']],
-    orders: [1, 2, 2, 3, 4], tickets: [3, 4, 5, 6], spreads: [1, 1, 6], offsets: [0, 0, 1, 2, 5, 7, -1, -2, 8], alts: [1, 1, 1, 2], several: 0.15, held: 0.03, far: 0.6 }
+  block: { palettes: [[4, 5, 4, 5, 1], [4, 4, 5], [0, 0, 1, 4, 5], [0, 0, 1]], lineups: [['block'], ['block', 'block', 'loose', 'gateway', 'transfer'], ['block', 'loose']], held: 0.12, gone: 0.4 },
+  choices: { moods: ['rule', 'origin'], palettes: [[0, 1, 2], [0, 0, 1], [0, 3, 3]], lineups: [['choices', 'choices', 'loose', 'gateway'], ['choices', 'transfer'], ['choices', 'loose', 'loose']], tickets: [4, 5, 6, MOST], twin: 0.35 },
+  late: { ...LATE, palettes: [[0], [0, 0, 1], [4, 5, 4], [4, 4, 0]], lineups: [['transfer', 'loose'], ['transfer', 'loose', 'loose'], ['transfer', 'block', 'gateway', 'loose', 'loose']], orders: [1, 2, 2, 3, 4], tickets: [3, 4, 5, 6], twoSided: 0.9, gone: 0.6 },
+  whole: { ...LATE, moods: ['aimed', 'aimed', 'date'], palettes: [[4], [4, 4, 5]], lineups: [['block', 'loose']], kinds: ['transfer'], both: 0, own: [0.5, 1], alts: [1, 2], orders: [1, 1, 2, 3], tickets: [3, 4, 5], far: 0.4, tied: 0.15,
+    fills: ['', 'one', 'one', 'spare', 'spare'], share: { mainId: 0, rule: 1 } },
+  lateSells: { ...LATE_FEES, palettes: [[0, 3]], mainly: ['sell'] },
+  lateBuys: { ...LATE_FEES, palettes: [[0, 1]], mainly: ['buy'] },
+  tied: { ...LATE, moods: ['date'], palettes: [[0], [0, 0, 1], [4], [4, 4, 5]], lineups: [['block', 'loose'], ['block', 'loose', 'loose']], kinds: ['transfer'], both: 0, own: [0], orders: [2, 2, 3], tickets: [2, 3, 4, 5], far: 0.2, tied: 0.4, gone: 0.6 }
 };
-const FOCUS = ['', '', '', '', '', '', '', 'sparse', 'sparse', 'raw', 'rows', 'block', 'block', 'choices', 'late', 'late'];
-// 流水有原主对账ID、有字段规则指到的机会。
-const FILLED = { date: { mainId: 0.08, rule: 0.04 }, rule: { mainId: 0.08, rule: 0.8 }, origin: { mainId: 0.85, rule: 0.04 }, mixed: { mainId: 0.5, rule: 0.5 } };
+// 各占几份；'' 为不专门造。
+const FOCUS = Object.entries({ '': 7, sparse: 2, raw: 1, rows: 1, block: 2, choices: 2, late: 2, pools: 3, whole: 3, lateSells: 2, lateBuys: 2, tied: 2, fees: 3, origins: 3, ladder: 3, aimed: 3, mirror: 1 }).flatMap(([name, share]) => Array(share).fill(name));
+// 流水有原主对账ID、有字段规则指到的机会；order 是平盘单有原主对账ID 的机会。
+const FILLED = {
+  date: { mainId: 0.08, rule: 0.04, order: 0.1 }, rule: { mainId: 0.08, rule: 0.8, order: 0.1 }, aimed: { mainId: 0.04, rule: 0.6, order: 0.1 },
+  origin: { mainId: 0.85, rule: 0.04, order: 0.75 }, named: { mainId: 0.85, rule: 0.04, order: 1 }, mixed: { mainId: 0.5, rule: 0.5, order: 0.75 }
+};
 
 function randomProfile({ chance, pick }, narrow) {
   const base = { direction: pick(['late', narrow ? 'either' : 'late', 'early', 'either']), nearDays: pick([7, 7, 7, 7, 0, 3, 14, 20]) };
@@ -197,37 +299,43 @@ function addOrders({ chance, pick, int }, { plan, mood, palette, onlySell, order
     const days = { settle: day(settle), bill: day(settle - pick([0, 0, 1, 2, -1, 9])), trade: day(settle - pick([0, 1, 2])), create: day(settle - pick([0, 1, 3])),
       sellValue: day(settle + pick([0, 1, 2])), buyValue: day(settle + pick([0, 1, 2, 5])) };
     // 有几张是同一个业务订单号的：原主对账ID、规则指到的也多半一起。
-    const twin = index && chance(plan.twin) ? orders[index - 1] : null;
+    const twin = index && chance(plan.paired ? [0.1, 0.9][index % 2] : plan.twin) ? orders[index - 1] : null;
     const no = twin ? twin.no : `P${100 + index}`;
-    const shape = pick(palette);
+    const shape = plan.inOrder ? palette[index % palette.length] : pick(palette);
     const side = (money) => ({ raw: money[0] === 'CNY' ? pick(['CNY', 'CNH']) : money[0], ...moneyOf(money) });
-    orders.push({ id: 10 + index * 2, no, sell: side(shape.sell), buy: side(shape.buy), days, need: { sell: true, buy: !onlySell }, holder: { sell: '', buy: '' },
-      mainId: twin ? twin.mainId : chance(FILLED[mood].mainId < 0.5 ? 0.1 : 0.75) ? `M${index}` : '', pointed: { sell: false, buy: false },
+    orders.push({ id: 10 + index * 2, no, sell: side(shape.sell), buy: side(shape.buy), days, need: { sell: true, buy: !onlySell }, holders: { sell: [], buy: [] },
+      mainId: twin ? twin.mainId : chance(FILLED[mood].order) ? `M${index}` : '', pointed: { sell: false, buy: false },
       refs: mood === 'date' && !chance(0.1) ? [] : [...(chance(0.9) ? [`k${no}`] : []), ...(chance(0.5) ? ['shared'] : [])] });
     if (onlySell && chance(0.4)) orders[index].buy.amt = null;
   }
 }
 
 // 几种票的造法：大部分造出流水与网关单再归笔，direct 是直接造的。aims 记着每行流水是照着哪张平盘单造的。
-function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orders, tickets, blocks, aims, sideOf, shapeOf }, make) {
+function ticketMakers({ chance, pick, int, some, shuffle }, { plan, shapes, palette, orders, tickets, blocks, pools, aims, sideOf, shapeOf }, make) {
   const aimAt = () => (chance(plan.front) ? orders[0] : pick(orders));
-  const daysNear = ({ days }, isFar = false) => {
-    const [off, none] = [isFar ? pick([15, 20, 30, -15, -25]) : pick(days === orders[0].days ? plan.ahead : plan.offsets), chance(0.03)];
+  const daysNear = ({ days }, far = false) => {
+    const [off, none] = [far ? pick([15, 20, 30, -15, -25]) : pick(days === orders[0].days ? plan.ahead : plan.offsets), chance(0.03)];
     const day = (base, gap) => (base === null || none || chance(0.05) ? null : base + gap);
-    return { bill: day(days.settle, off), value: day(days.bill, isFar || chance(0.6) ? off : pick(plan.offsets)) };
+    return { bill: day(days.settle, off), value: day(days.bill, far || chance(0.6) ? off : pick(plan.offsets)) };
   };
-  const flow = (aim, side, money, keys = [], more = {}) => {
-    const row = make.row(side, money, keys, { ...daysNear(aim, plan.far > 0 && keys.length > 0 && chance(plan.far)), mainId: '', rule: null, ...more });
-    aims.set(row.id, aim);
+  const isFar = (keys) => keys.length > 0 && chance(plan.far); // 对着网关单的，有时超出日期范围
+  const flow = (aim, side, money, keys = [], more = {}, far = isFar(keys)) => {
+    const row = make.row(side, money, keys, { ...daysNear(aim, far), mainId: '', rule: null, ...more });
+    aims.set(row.id, [aim]);
     return row;
   };
-  // 一到三行可选的；只有一行的，有时改成合并的两行，币种写法、日期未必相同。
+  // 一行改成合并的几行，币种写法、日期未必相同。
+  const cut = (row, cuts = [2000]) => splitRow(make, row, cuts).map((part) => {
+    aims.set(part.id, aims.get(row.id));
+    if (part.cur === 'CNY') part.raw = pick(['CNY', 'CNH']);
+    return chance(0.4) ? Object.assign(part, daysNear(aims.get(row.id)[0])) : part;
+  });
+  // 一到三行可选的；只有一行的，有时改成合并的两行。
   const flows = (aim, side, money, keys) => {
     const [reconId, count] = [`R${int(1000)}`, pick(plan.alts)];
     for (let index = 0; index < count; index += 1) {
       const row = flow(aim, side, money, keys, { reconId, channelKey: 'BANK-A' });
-      if (count > 1 || !chance(plan.several)) continue;
-      for (const part of splitRow(make, row, [2000])) { aims.set(part.id, aim); if (part.cur === 'CNY') part.raw = pick(['CNY', 'CNH']); if (chance(0.4)) Object.assign(part, daysNear(aim)); }
+      if (count === 1 && chance(plan.several)) cut(row);
     }
   };
   const nudge = ([cur, cents]) => [cur, cents + pick([100, 300])]; // 与网关单差一点手续费
@@ -241,11 +349,12 @@ function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orde
   const things = {
     loose() { const aim = aimAt(); const side = sideOf(); flows(aim, side, shapeOf(aim)[side], []); },
     gateway() { oneSided(kindOf, 0.3); },
-    transfer() { // 两边都有流水的占一半；流水有时比网关单多一点，退到第 2、3 项 keys 才对得上
-      if (chance(0.5)) { oneSided(() => 'transfer', 0.125); return; }
+    transfer() { // 流水有时比网关单多一点，退到第 2、3 段 keys 才对得上；有时网关单照着另一张平盘单，几段都有平盘单
+      if (!chance(plan.twoSided)) { oneSided(() => 'transfer', 0.35); return; }
       const aim = aimAt(); const shape = shapeOf(aim);
-      const { key } = make.gateway('transfer', shape.sell, shape.buy);
-      for (const side of SIDES) flows(aim, side, chance(0.3) ? nudge(shape[side]) : shape[side], [key]);
+      const told = chance(0.25) ? shapeOf(pick(orders)) : shape;
+      const { key } = make.gateway('transfer', told.sell, told.buy);
+      for (const side of SIDES) flows(aim, side, told === shape && chance(0.4) ? nudge(shape[side]) : shape[side], [key]);
     },
     choices() { // 一行流水同时等于两三张网关单（有时是发生额等于），另一边不同，多半也各有平盘单
       const aim = aimAt(); const near = shapeOf(aim); const extra = chance(0.25) ? 100 : 0;
@@ -257,24 +366,93 @@ function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orde
       });
       flow(aim, side, near[side], keys, { extra });
     },
+    fees() { // 一笔有几行发生额相同、手续费不同：每种含费合计各照着一张平盘单造，网关单写的是发生额。调拨单有时两边都有流水，一边或两边是这样的
+      const aim = aimAt(); const shape = shapeOf(aim);
+      const side = SIDES.find((at) => orders.some((order) => order[at].cur === shape[at][0] && order[at].amt !== null && centsOf(order[at].amt) !== shape[at][1]) && chance(0.8)) || sideOf();
+      const kind = pick(['', '', kindOf(side), 'transfer', 'transfer', 'transfer']);
+      const used = kind === 'transfer' && chance(0.4) ? SIDES : [side];
+      const varied = used.length > 1 ? pick([['sell'], ['buy'], SIDES, SIDES]) : used;
+      // 这一边币种相同、金额不同的平盘单，另一边相同的在前；没有的，随便差一点。
+      const kindsOf = (at) => {
+        const rivals = shuffle(orders).filter((order) => order[at].cur === shape[at][0] && order[at].amt !== null).map((order) => ({ order, isNear: sameMoney([order[otherSide(at)].cur, centsOf(order[otherSide(at)].amt)], shape[otherSide(at)]) }));
+        const found = new Map([[shape[at][1], aim]]);
+        for (const { order } of rivals.sort((a, b) => b.isNear - a.isNear)) if (!found.has(centsOf(order[at].amt))) found.set(centsOf(order[at].amt), order);
+        if (found.size < 2) found.set(shape[at][1] + 500, aim);
+        const list = [...found].slice(0, pick([2, 2, 3]));
+        return chance(0.3) ? [...list, pick(list)] : list; // 有时同一种有两个
+      };
+      // 有时手续费不在平盘单的金额里，两边都有流水的要退到只算另一边的那一段。
+      const outside = used.length > 1 && varied.length === 1 && chance(0.4);
+      const kinds = Object.fromEntries(varied.map((at) => [at, outside ? [100, 200].map((extra) => [shape[at][1] + extra, aim]) : kindsOf(at)]));
+      const paid = (at) => Math.min(...kinds[at].map(([cents]) => cents)) - 100; // 发生额
+      const other = otherSide(side);
+      const own = Object.fromEntries(SIDES.map((at) => [at, kinds[at] ? [shape[at][0], paid(at)] : shape[at]]));
+      if (used.length === 1 && chance(0.25)) own[other] = lose(shape[other]);
+      const keys = kind ? [make.gateway(kind, own.sell, own.buy).key] : [];
+      for (const at of used) {
+        if (!kinds[at]) { flows(aim, at, !outside && chance(0.4) ? nudge(shape[at]) : shape[at], keys); continue; }
+        const reconId = `R${int(1000)}`;
+        const [several, far] = [chance(plan.several) ? int(kinds[at].length) : -1, isFar(keys)]; // 其中一个由几行合成；要晚都晚，偶尔只晚一个
+        kinds[at].forEach(([cents, target], index) => {
+          const row = flow(target, at, [shape[at][0], cents], keys, { extra: cents - paid(at), reconId, channelKey: 'BANK-A' }, far || chance(0.15));
+          if (index === several) cut(row);
+        });
+      }
+    },
+    mirrored() { // 两笔四个值相同，各由几行合成，日期是同样的几个、行的先后不同，里面有的认不出；有时两种日期分开看相同，搭配却不同
+      const aim = aimAt(); const side = sideOf(); const shape = shapeOf(aim); const known = daysNear(aim);
+      const days = [known, { bill: null, value: chance(0.6) ? null : known.value }, ...(chance(0.3) ? [daysNear(aim)] : [])];
+      const kind = pick(['', kindOf(side)]);
+      const swapped = days.map(({ bill }, index) => ({ bill, value: days[(index + 1) % days.length].value }));
+      for (const list of [days, chance(0.5) ? swapped : [...days].reverse()]) {
+        const keys = kind ? [make.gateway(kind, shape.sell, shape.buy).key] : [];
+        const row = flow(aim, side, shape[side], keys, { reconId: `M${make.rows.length}`, channelKey: 'BANK-A' });
+        cut(row, list.length > 2 ? [2000, 3000] : [2000]).forEach((part, index) => Object.assign(part, list[index]));
+      }
+    },
+    swapped() { // 两三张单自己这一边都相同，几行都对着它们，谁归给谁都对得上；有时多一行，有时各行对着的不一样多，有的改成合并的两行。调拨单另一边的流水多半各归各的
+      const exact = ({ sell, buy }) => ({ sell: [sell.cur, centsOf(sell.amt)], buy: [buy.cur, centsOf(buy.amt)] });
+      const usable = orders.filter((order) => order.buy.amt !== null);
+      const near = exact(pick(usable.length ? usable : [{ ...orders[0], buy: { cur: shapes[0].buy[0], amt: amountOf(shapes[0].buy[1]) } }]));
+      const rivals = (side) => usable.filter((order) => sameMoney(exact(order)[side], near[side]));
+      const side = [...SIDES].sort((a, b) => rivals(b).length - rivals(a).length)[0]; const other = otherSide(side);
+      const kind = pick(['transfer', kindOf(side)]);
+      const targets = rivals(side).length > 1 ? some(rivals(side), pick([2, 2, 3])) : [pick(orders), pick(orders)];
+      const members = targets.map((aim) => ({ aim, shape: usable.includes(aim) ? exact(aim) : near }));
+      const keys = members.map(({ shape }) => make.gateway(kind, near === shape || side === 'sell' ? near.sell : shape.sell, side === 'buy' ? near.buy : shape.buy).key);
+      const facing = (index) => (chance(0.75) ? keys : [keys[index], ...some(keys.filter((_key, at) => at !== index), int(2))]);
+      const aimed = [...members.keys(), ...(chance(0.5) ? [int(members.length)] : [])];
+      const extra = pick([0, 0, 0, 100]);
+      for (const index of shuffle(aimed)) {
+        const row = flow(members[index].aim, side, near[side], facing(index), { extra: chance(0.9) ? extra : 0, reconId: `S${make.rows.length}`, channelKey: 'BANK-A' });
+        if (chance(0.15)) cut(row);
+      }
+      if (kind !== 'transfer' || !chance(plan.twoSided)) return;
+      const isSame = members.every(({ shape }) => sameMoney(shape[other], members[0].shape[other]));
+      for (const index of shuffle([...members.keys()])) if (chance(0.9)) flow(members[index].aim, other, members[index].shape[other], isSame && chance(0.7) ? keys : [keys[index]]);
+    },
     block() { // 两三张单共用流水：一边或两边共用，另一边各有各的、只有一部分有，或都没有
-      const kind = pick(['transfer', 'transfer', 'inbound', 'outbound']);
-      const side = kind === 'inbound' ? 'buy' : kind === 'outbound' ? 'sell' : pick(SIDES); const other = otherSide(side);
+      const kind = pick(plan.kinds);
+      const side = kind === 'inbound' ? 'buy' : kind === 'outbound' ? 'sell' : sideOf(); const other = otherSide(side);
       // 照着两张合计的那种平盘单造的，拆开的两张多半没有对应的平盘单，要按合计找。
       const doubled = orders.flatMap((aim) => [[4, 0], [5, 1]].filter(([at]) => SIDES.every((one) => aim[one].cur === shapes[at][one][0] && aim[one].amt === amountOf(shapes[at][one][1])))
         .map(([, second]) => [{ aim, shape: shapes[0] }, { aim, shape: shapes[second] }]));
       const whole = doubled.length > 0 && chance(0.75);
-      const each = some([...orders, ...orders], pick([2, 2, 2, 3])).map((aim) => ({ aim, shape: shapeOf(aim) }));
+      const start = int(Math.floor(orders.length / 2)) * 2;
+      const chosen = chance(plan.apart) ? orders.slice(start, start + 2) : some(plan.apart === null ? [...orders, ...orders] : orders, pick([2, 2, 2, 3]));
+      const each = chosen.map((aim) => ({ aim, shape: shapeOf(aim) }));
       const members = whole ? pick(doubled) : each.filter(({ shape }) => shape[side][0] === each[0].shape[side][0]);
       const keys = members.map(({ shape }) => make.gateway(kind, shape.sell, shape.buy).key);
       const total = (at) => [members[0].shape[at][0], sumOf(members.map(({ shape }) => shape[at][1]))];
       const aim = whole || chance(0.7) ? members[0].aim : pick(orders);
-      flow(aim, side, chance(0.15) ? nudge(total(side)) : total(side), keys); // 差一点的不能拆开配
+      // 共用的一行照着里面全部的平盘单；差一点的不能拆开配。
+      const share = (at) => aims.set(flow(aim, at, at === side && chance(0.15) ? nudge(total(at)) : total(at), keys).id, [aim, ...members.map((member) => member.aim)]);
+      share(side);
       if (kind !== 'transfer') return;
       const sameCur = members.every(({ shape }) => shape[other][0] === members[0].shape[other][0]);
-      const share = pick([1, 1, 1, 0.5, 0.5, 0, 0, 0, 0]);
-      if (sameCur && chance(0.25)) flow(aim, other, total(other), keys);
-      else members.forEach((member, index) => { if (chance(share)) flows(member.aim, other, member.shape[other], [keys[index]]); });
+      const own = pick(plan.own);
+      if (sameCur && chance(plan.both)) share(other);
+      else members.forEach((member, index) => { if (chance(own)) flows(member.aim, other, member.shape[other], [keys[index]]); });
     }
   };
   // 归笔出来的票。
@@ -282,7 +460,7 @@ function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orde
     const [rowsBefore, gatewaysBefore] = [make.rows.length, make.gateways.length];
     build();
     const found = referenceBundle({ rows: make.rows.slice(rowsBefore), orders: make.gateways.slice(gatewaysBefore) });
-    tickets.push(...found.tickets); blocks.push(...found.blocks);
+    tickets.push(...found.tickets); blocks.push(...found.blocks); pools.push(...found.pools);
   };
   // 直接造的一张：几个可选的，每个一到三行；两边都有、一边有，有没有网关单都可以。
   const direct = () => {
@@ -299,7 +477,7 @@ function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orde
         const cuts = pick([[], [], [4000], [3000, 3000]]);
         return { rows: [...cuts, shape[at][1] - sumOf(cuts)].map((cents) => flow(aim, at, [shape[at][0], cents], keys, { merged: cuts.length > 0 })) };
       });
-      units[at] = { side: at, ...moneyOf(shape[at]), alts };
+      units[at] = { side: at, ...moneyOf(shape[at]), alts: alts.map(({ rows }) => ({ rows: rows.sort((a, b) => byText(a.bizId, b.bizId)) })).sort((a, b) => earliest(a.rows) - earliest(b.rows) || byText(a.rows[0].bizId, b.rows[0].bizId)) };
     }
     const four = Object.fromEntries(SIDES.map((at) => [at, alone && at === other ? null : moneyOf(shape[at])]));
     tickets.push({ identity: gateway ? gateway.key : '', transfer: kind === 'transfer', orders: gateway ? [gateway] : [], units,
@@ -310,17 +488,22 @@ function ticketMakers({ chance, pick, int, some }, { plan, shapes, palette, orde
 
 const pointedBy = (orders, refs) => orders.filter((order) => refs.some((ref) => order.refs.includes(ref)));
 // 各行的原主对账ID 与字段规则：多半照着原来那张平盘单填，也有指到别张、几行不一致、只有一部分填了的。
-function fillRows({ chance, pick }, { mood, orders, aims }, units) {
-  const ruleFor = (aim) => {
-    const refs = pick([aim.refs.slice(0, 1), aim.refs.slice(0, 1), aim.refs, ['shared'], [...pick(orders).refs, ...aim.refs], [`k${pick(orders).no}`]]);
-    return { refs: refs.length ? [...new Set(refs)] : ['k-none'], single: new Set(pointedBy(orders, refs).map((order) => order.no)).size <= 1 && chance(0.6),
+function fillRows(r, { plan, mood, orders, blocks, aims }, units) {
+  const { chance, pick } = r;
+  const ruleFor = ([aim, ...others]) => { // others：共用的一行照着的另外几张
+    const refs = others.length && chance(0.6) ? others.flatMap((order) => order.refs.slice(0, 1))
+      : pick([aim.refs.slice(0, 1), aim.refs.slice(0, 1), aim.refs, ['shared'], [...pick(orders).refs, ...aim.refs], [`k${pick(orders).no}`]]);
+    return { refs: refs.length ? [...new Set(refs)] : ['k-none'], single: new Set(pointedBy(orders, refs).map((order) => order.no)).size <= 1 && chance(plan.single),
       lateDays: pick([14, 14, 14, 5, 0, 30]), earlyDays: pick([14, 14, 14, 5, 0, 30]) };
   };
   for (const unit of units) {
     const [hasMain, hasRule] = [chance(FILLED[mood].mainId), chance(FILLED[mood].rule)];
-    for (const { rows } of unit.alts) {
+    const only = unit.alts.length > 1 && chance(0.4) ? pick(unit.alts) : null; // 几个可选的里只有一个填了
+    for (const piece of unit.alts) {
+      if (only && piece !== only) continue;
+      const { rows } = piece;
       const aim = aims.get(rows[0].id);
-      const [mainId, rule] = [chance(0.75) ? aim.mainId : pick([...orders.map((order) => order.mainId), 'M-else']), ruleFor(aim)];
+      const [mainId, rule] = [chance(0.75) ? aim[0].mainId : pick([...orders.map((order) => order.mainId), 'M-else']), ruleFor(aim)];
       const odd = rows.length > 1 && chance(0.3) ? pick(rows) : null; // 几行里有一行没有原值
       for (const row of rows) {
         if (hasMain && row !== odd) row.mainId = mainId;
@@ -328,75 +511,106 @@ function fillRows({ chance, pick }, { mood, orders, aims }, units) {
       }
     }
   }
+  for (const block of blocks) fillBlock(r, { orders, aims, share: plan.share || FILLED[mood] }, block, pick(plan.fills));
 }
-// 平盘单被规则指到的一边；不能自动配的一边；以前的批次占着的一边，占着的可能是这里某张调拨单的、别的网关单的，或没有网关单的。
+// 多对1 的另外几种填法（没有写的不动）：shared 只有共用的那一笔，规则指到里面全部的平盘单；each 只有各自的那几笔，各照各的平盘单；one 只有其中一张单自己的；spare 只有其中一张单自己几行可选的里最后那一行；
+// mixed 全都写同一个原值，其中一行另写一个；cross 各自的那几笔，几行轮流写两张平盘单的原值，哪一个都可能配得成。
+function fillBlock({ chance, pick, int }, { orders, aims, share }, { tickets, shared }, style) {
+  const own = tickets.flatMap(({ units: { sell, buy } }) => [sell, buy]).filter(Boolean);
+  if (!style || !own.length) return;
+  const common = shared.map(({ unit }) => unit);
+  const several = own.filter(({ alts }) => alts.length > 1);
+  const filled = { shared: common, each: own, one: [pick(own)], spare: several.slice(0, 1), mixed: [...common, ...own], cross: own }[style];
+  const [hasMain, hasRule, first] = [chance(share.mainId), chance(share.rule), aims.get(rowsOf(common[0])[0].id)[0]];
+  for (const unit of [...common, ...own]) {
+    for (const row of rowsOf(unit)) {
+      const [aim, ...others] = aims.get(row.id);
+      const refs = (others.length ? others : [aim]).flatMap((order) => order.refs.slice(0, 1));
+      row.mainId = hasMain && filled.includes(unit) ? (style === 'mixed' ? first : aim).mainId : '';
+      row.rule = hasRule && filled.includes(unit) && refs.length && (style !== 'spare' || unit.alts.at(-1).rows.includes(row)) ? { refs: [...new Set(refs)], single: refs.length === 1 && chance(0.5), lateDays: pick([14, 14, 30]), earlyDays: pick([14, 14, 5]) } : null;
+    }
+  }
+  if (!hasMain) return;
+  const named = [...new Set(orders.map((order) => order.mainId))];
+  if (style === 'mixed') {
+    const mainId = pick([...named, 'L-else', 'N-else']);
+    for (const row of pick(pick(several.length ? several : own).alts).rows) row.mainId = mainId;
+  } else if (style === 'cross') {
+    const first = int(2); // 一半的机会各笔都从同一个写起
+    for (const { alts } of own) { const from = chance(0.5) ? first : int(2); alts.forEach(({ rows }, at) => { for (const row of rows) row.mainId = named[(at + from) % Math.min(named.length, 2)]; }); }
+  }
+}
+// 平盘单被规则指到的一边；不能自动配的一边；以前的批次占着的一边，占着的可能是这里某张调拨单的、别的网关单的，或没有网关单的；人工归在一起的整组，几张单一起占着。
 function fillOrders({ chance, pick }, { plan, orders }, all, rows) {
   for (const order of orders) {
     for (const side of SIDES) {
       order.pointed[side] = chance(0.03) || rows.some((row) => row.side === side && row.rule && pointedBy([order], row.rule.refs).length);
-      if (chance(0.04)) order.need[side] = false;
+      if (chance(plan.unfit)) order.need[side] = false;
       if (!chance(plan.held)) continue;
       order.need[side] = false;
-      order.holder[side] = pick(['transfer:T0', 'inbound:I0', 'inbound:I0', '', ...all.filter((ticket) => ticket.transfer).map((ticket) => ticket.identity)]);
+      const names = ['transfer:T0', 'inbound:I0', 'inbound:I0', '', ...all.filter((ticket) => ticket.transfer).map((ticket) => ticket.identity)];
+      order.holders[side] = [...new Set(Array.from({ length: chance(0.25) ? 2 : 1 }, () => pick(names)).filter(Boolean))].sort();
     }
-    if (chance(0.04)) { order.need = { sell: false, buy: false }; if (chance(0.5)) order.buy.amt = null; }
+    if (chance(plan.unfit)) { order.need = { sell: false, buy: false }; if (chance(0.5)) order.buy.amt = null; }
   }
 }
 // bound：调拨单的另一边以前配给了某张平盘单（那一边现在占着），或那张这次不在。
-function fillBound({ chance, pick }, { orders, tickets, blocks }) {
+function fillBound({ chance, pick }, { plan, orders, tickets, blocks }) {
   for (const { block, ticket, at } of [...tickets.map((ticket) => ({ ticket })), ...blocks.flatMap((block) => block.tickets.map((ticket, at) => ({ block, ticket, at })))]) {
     ticket.bound = null;
     const sides = SIDES.filter((side) => ticket.units[side] || block?.shared.some((item) => item.side === side && item.members.includes(at)));
-    if (!ticket.transfer || sides.length > 1 || !chance(block ? 0.45 : 0.25)) continue;
-    const [side] = sides; const other = otherSide(side); const key = ticket.keys[0][side];
-    const free = orders.filter((order) => !order.holder[other] && order.need[side]);
+    if (!ticket.transfer || sides.length > 1 || !chance(block ? plan.tied : plan.bound)) continue;
+    const [side] = sides; const other = otherSide(side); const key = pick(ticket.keys)[side]; // 几种含费合计的，以前对上的可能是任何一种
+    const free = orders.filter((order) => !order.holders[other].length && order.need[side]);
     const same = free.filter((order) => order[side].cur === key.cur && order[side].amt === key.amt);
     const changed = same.filter((order) => order[other].amt !== ticket.keys[0][other]?.amt); // 以前对上的另一边，与网关单的金额不同
-    const bound = chance(0.2) ? null : pick([chance(block ? 0.8 : 0.4) ? changed : [], chance(0.1) ? [] : same, free].find((list) => list.length) || [null]);
-    if (bound) { bound.need[other] = false; bound.holder[other] = ticket.identity; }
+    const bound = chance(plan.gone) ? null : pick([chance(block ? 0.8 : 0.4) ? changed : [], chance(0.1) ? [] : same, free].find((list) => list.length) || [null]);
+    if (bound) { bound.need[other] = false; bound.holders[other] = chance(0.2) ? ['inbound:I0', ticket.identity] : [ticket.identity]; }
     ticket.bound = bound ? bound.id : -1;
   }
   // 几张调拨单以前按合计配过另一边：都绑定到同一张平盘单，那一边由它们几张一起占着。
   for (const { tickets: inside, shared, total } of blocks) {
-    if (!total || inside.some(({ transfer, bound }) => !transfer || bound !== null) || shared.length !== 1 || total.keys[0].counts.length !== 1 || !chance(0.35)) continue;
+    if (!total || inside.some(({ transfer, bound }) => !transfer || bound !== null) || shared.length !== 1 || total.keys[0].counts.length !== 1 || !chance(plan.tied * 1.5)) continue;
     const [side] = total.keys[0].counts; const other = otherSide(side); const key = total.keys[0];
-    const prior = pick(orders.filter((order) => order.need[side] && !order.holder[other] && order[side].cur === key[side].cur && order[side].amt === key[side].amt));
+    const prior = pick(orders.filter((order) => order.need[side] && !order.holders[other].length && order[side].cur === key[side].cur && order[side].amt === key[side].amt));
     if (!prior) continue;
     prior.need[other] = false;
-    prior.holder[other] = pick([total.identity, total.identity, total.identity, '', inside[0].identity]);
+    const each = inside.map((ticket) => ticket.identity);
+    prior.holders[other] = pick([[total.identity], [total.identity], [total.identity], each, each, [], [each[0]], each.slice(1)]);
     if (key[other]) prior[other] = { ...prior[other], cur: key[other].cur, raw: key[other].cur, amt: key[other].amt };
     for (const ticket of inside) ticket.bound = prior.id;
   }
 }
-// 票的 id 按（最早 BillDate，最小 BizId）排；Block 的 id 是里面最小的。
+// 票的 id 按（最早 BillDate、最小 BizId、网关单标识）排；Block 的 id 是里面最小的。
 function numberTickets({ tickets, blocks }) {
   const rankOf = (ticket, shared) => {
-    const rows = [ticket.units.sell, ticket.units.buy, ...shared].filter(Boolean).flatMap((unit) => unit.alts.flatMap((piece) => piece.rows));
-    return { ticket, bill: Math.min(...rows.map((row) => row.bill ?? 1e9)), bizId: rows.map((row) => row.bizId).sort()[0] };
+    const rows = [ticket.units.sell, ticket.units.buy, ...shared].filter(Boolean).flatMap(rowsOf);
+    return { ticket, bill: earliest(rows), bizId: rows.map((row) => row.bizId).sort()[0] };
   };
   const inBlocks = blocks.flatMap(({ tickets: inside, shared }) => inside.map((ticket, at) => rankOf(ticket, shared.filter((item) => item.members.includes(at)).map((item) => item.unit))));
-  const ranked = [...tickets.map((ticket) => rankOf(ticket, [])), ...inBlocks].sort((a, b) => a.bill - b.bill || (a.bizId < b.bizId ? -1 : a.bizId > b.bizId ? 1 : 0));
+  const ranked = [...tickets.map((ticket) => rankOf(ticket, [])), ...inBlocks].sort((a, b) => a.bill - b.bill || byText(a.bizId, b.bizId) || byText(a.ticket.identity, b.ticket.identity) || byText(a.ticket.orders[0]?.key ?? '', b.ticket.orders[0]?.key ?? ''));
   ranked.forEach(({ ticket }, index) => { ticket.id = 100 + index * 3; });
   for (const block of blocks) block.id = Math.min(...block.tickets.map((ticket) => ticket.id));
   for (const list of [tickets, blocks]) list.sort((a, b) => a.id - b.id);
 }
 
-function randomMatchInput(seed) {
+// 归好、换好、编好号的一批。isDealt 为假的专门造归法不止一种的，停在换着归以前，另有 pools，给 pools.js 用。
+function randomMatchInput(seed, isDealt = true) {
   const r = randomizer(seed);
   const { chance, pick, int } = r;
-  const focus = pick(FOCUS);
+  const focus = isDealt ? pick(FOCUS) : 'pools';
   const plan = { ...USUAL, ...SPECIAL[focus] };
   const [sellCur, buyCur, thirdCur] = pick(plan.curs);
   const cents = pick([78000, 78050]);
-  // 这一批用到的几组四个值：同一组，只有卖出相同（买入金额或币种不同），只有买入相同，两张合计。
-  const shapes = [[10000, buyCur, cents], [10000, buyCur, cents + 1000], [10000, thirdCur, cents], [10500, buyCur, cents], [20000, buyCur, cents * 2], [20000, buyCur, cents * 2 + 1000]]
+  // 这一批用到的几组四个值：同一组，只有卖出相同（买入金额或币种不同），只有买入相同，两张合计，卖出、买入都与第一组不同。
+  const shapes = [[10000, buyCur, cents], [10000, buyCur, cents + 1000], [10000, thirdCur, cents], [10500, buyCur, cents], [20000, buyCur, cents * 2], [20000, buyCur, cents * 2 + 1000], [10500, buyCur, cents + 1000]]
     .map(([sell, cur, buy]) => ({ sell: [sellCur, sell], buy: [cur, buy] }));
   const palette = pick(plan.palettes).map((at) => shapes[at]);
   const onlySell = !focus && chance(0.08); // 只核对付款的渠道：买入那一边都不核对，有的没有金额
   const mainly = onlySell ? 'sell' : pick(plan.mainly); // 只有一边有流水的票多半是同一边，几张票才抢同几张平盘单
   const sideOf = () => (mainly && chance(0.85) ? mainly : pick(SIDES));
   const shapeOf = ({ sell, buy }) => (chance(0.12) || buy.amt === null ? pick(palette) : { sell: [sell.cur, centsOf(sell.amt)], buy: [buy.cur, centsOf(buy.amt)] });
-  const world = { plan, mood: pick(plan.moods), shapes, palette, onlySell, sideOf, shapeOf, orders: [], tickets: [], blocks: [], aims: new Map() };
+  const world = { plan, mood: pick(plan.moods), shapes, palette, onlySell, sideOf, shapeOf, orders: [], tickets: [], blocks: [], pools: [], aims: new Map() };
   const { orders, tickets, blocks, aims } = world;
 
   addOrders(r, world);
@@ -404,18 +618,20 @@ function randomMatchInput(seed) {
   const lineup = pick(plan.lineups);
   for (let left = pick(plan.tickets); left; left -= 1) {
     const name = pick(lineup);
-    if (tickets.length + sumOf(blocks.map((block) => block.tickets.length)) + (name === 'block' ? 3 : 1) <= MOST) makers[name]();
+    if (tickets.length + sumOf(blocks.map((block) => block.tickets.length)) + ({ block: 3, swapped: 3, mirrored: 2 }[name] || 1) <= MOST) makers[name]();
   }
   const all = [...tickets, ...blocks.flatMap((block) => block.tickets)];
   const units = [...all.flatMap((ticket) => [ticket.units.sell, ticket.units.buy]).filter(Boolean), ...blocks.flatMap((block) => block.shared.map((item) => item.unit))];
-  const rows = units.flatMap((unit) => unit.alts.flatMap((piece) => piece.rows));
+  const rows = units.flatMap(rowsOf);
   fillRows(r, world, units);
   fillOrders(r, world, all, rows);
   fillBound(r, world);
+  if (!isDealt) return { orders, tickets, pools: world.pools };
+  referenceDeal(world.pools, orders);
   numberTickets(world);
 
   const vetoes = [];
-  for (let left = rows.length && chance(0.4) ? 1 + int(3) : 0; left; left -= 1) { const row = pick(rows); vetoes.push({ order: (chance(0.8) ? aims.get(row.id) : pick(orders)).id, row: row.id }); }
+  for (let left = rows.length && chance(plan.veto) ? 1 + int(3) : 0; left; left -= 1) { const row = pick(rows); vetoes.push({ order: (chance(0.8) ? aims.get(row.id)[0] : pick(orders)).id, row: row.id }); }
   const shadows = [];
   for (let left = chance(0.2) ? 1 + int(2) : 0; left; left -= 1) {
     const { sell, buy } = shapeOf(pick(orders));
@@ -428,36 +644,57 @@ function randomMatchInput(seed) {
 
 const BUNDLE_CASES = ['合并账单合成一个 Piece', '改用发生额才归成', '含费金额为空，直接用发生额', '一单一笔', '一单几笔：合成一笔', '一单几笔：只认一行', '一单几笔：其余重复', '一单几笔：都不等',
   '几单一笔：整组', '几单一笔：恰好一张', '几单一笔：另一边相同取最小', '几单一笔：choices', '几单一笔：含调拨单分不出', '几单一笔：都不等',
-  '几单几笔：p=n 依次取', '几单几笔：p<n 另一边相同 依次取', '几单几笔：p≤n 取不到留下', '几单几笔：p>n、n=1 只认一行', '几单几笔：p>n、n=1 没有对着的留下', '几单几笔：p>n、n>1 依次取',
-  '几单几笔：p>n、n>1 取不到的重复', '几单几笔：p<n 另一边不同都留下', '几单几笔：留下的整组', '几单几笔：留下的合成一笔归给只剩的一张', '几单几笔：留下的对不上',
-  'alts 含费合计不同', '没有网关单：一个一笔', '没有网关单：只认一行', 'bad：own', 'bad：whole', 'bad：choices', 'bad：free',
-  '整组：有单缺金额，不成立', '整组：能拆开配', '整组：不能拆开配', '整组：有 total', '整组：没有 total', '整组：两边都有共用', '整组：有独有的一边',
-  ...[3, 2, 1].map((count) => `票：两边都有流水，${count} 项 keys`), '票：另一边取网关单', '票：网关单另一边没有金额，有币种', '票：网关单另一边没有金额，没有币种',
-  '票：网关单另一边没有金额，自己这边又不等', '票：choices 去掉重复或没有金额的',
+  '几单几笔：一个对一张', '几单几笔：一张有几个，只认一行', '几单几笔：多出来的与别的一起', '几单几笔：先到先得凑不成最多，换着对', '几单几笔：说不准的留下，其余照归', '几单几笔：说不准的留下，全都留下', '几单几笔：对不满而另一边相同，照归',
+  '几单几笔：金额相等却没有对着，不归给它', '几单几笔：留下的整组', '几单几笔：留下的合成一笔归给只剩的一张', '几单几笔：留下的对不上', ...['整组', 'choices', '含调拨单分不出', '都不等'].map((name) => `几单几笔：只剩一个：${name}`),
+  '几单几笔：对着的都归出去了', '几单几笔：留下的重新分成几组', '几单几笔：留下的不止一组合计相等', '几单几笔：留下的全部合计相等，分开看却不等',
+  '没有网关单：一个一笔', '没有网关单：只认一行', '含费合计不同：没有网关单', '含费合计不同：对着网关单', 'bad：own', 'bad：whole', 'bad：choices', 'bad：free',
+  'bad：只有一部分 Piece 有，整个不用，含费合计相同', 'bad：只有一部分 Piece 有，整个不用，含费合计不同',
+  '整组：有单缺金额，不成立', '整组：能拆开配', '整组：不能拆开配', '整组：有 total', '整组：没有 total', '整组：两边都有共用', '整组：有独有的一边', '整组：独有的一边有几种含费合计', '整组：total 有没到齐的一边',
+  '换着归：归法不止一种', '换着归：含费合计不同，不换', '换着归：有的整笔不用了，或在 Block 里',
+  ...[3, 2, 1].map((count) => `票：两边都有流水，${count} 段 keys`), '票：两边都有流水，一边有几种含费合计', '票：两边都有流水，两边都有几种含费合计', '票：另一边取网关单', '票：另一边取网关单，几种含费合计',
+  '票：网关单另一边没有金额，有币种', '票：网关单另一边没有金额，没有币种', '票：网关单另一边没有金额，几种含费合计', '票：网关单另一边没有金额，自己这边又不等', '票：choices 去掉重复或没有金额的', '票：choices 一项都没有',
   ...['gateway-mismatch', 'gateway-ambiguous', 'repeat', 'bad-fee', 'bad-prior', 'bad-merged'].map((reason) => `不能配：${reason}`)];
+const POOL_CASES = [...['交割日期早的在前，不按单号', '归给它别的票就没有了，不归', 'origin 指到的先定', 'rule 指到的先定', '另一边的流水也指到这张平盘单', '指到几张票，另一边定下是哪张', '多出来的指到哪张归哪张', '多出来的归日期最近的'].map((name) => `换着归：${name}`)];
+// 两笔同一边同金额，各由几行合成、里面有的日期认不出的，看输入就知道：日期是同样的几个，只是行的先后不同；或两种日期分开看相同，行上的搭配不同。
+const [MIRRORED, SWAPPED] = ['两笔日期相同、行的先后不同，有的行认不出', '两笔日期分开看相同、行上的搭配不同，有的行认不出'];
+function twinsOf({ tickets }) {
+  const pieces = tickets.flatMap(({ units }) => [units.sell, units.buy]).filter(Boolean).flatMap((unit) => unit.alts.map(({ rows }) => ({ money: [unit.side, unit.cur, unit.amt].join(), rows })))
+    .filter(({ rows }) => rows.length > 1 && rows.some((row) => row.bill === null));
+  const sorted = (list) => [...list].sort().join();
+  const [days, bills, values] = [(row) => `${row.bill} ${row.value}`, (row) => String(row.bill), (row) => String(row.value)].map((textOf) => ({ rows }) => rows.map(textOf));
+  const pairs = pieces.flatMap((a) => pieces.filter((b) => a.money === b.money && days(a).join() !== days(b).join() && sorted(bills(a)) === sorted(bills(b)) && sorted(values(a)) === sorted(values(b))).map((b) => sorted(days(a)) === sorted(days(b))));
+  return [...(pairs.includes(true) ? [MIRRORED] : []), ...(pairs.includes(false) ? [SWAPPED] : [])];
+}
 const MATCH_CASES = [
   ...['origin/four/block', 'origin/four/transfer', 'origin/four/sell', 'origin/four/buy', 'origin/one/sell', 'origin/one/buy'],
   ...['rule', 'date'].flatMap((step) => ['block', 'transfer', 'sell', 'buy'].map((pass) => `${step}/four/${pass}`)),
   ...SIDES.flatMap((side) => [`rule/one/${side}/single`, ...['rule', 'date'].flatMap((step) => [`${step}/one/${side}/exactOnly`, `${step}/one/${side}`])]),
   ...['four', 'one'].flatMap((stage) => [0, 1, 2, 3].map((round) => `第 ${round} 轮：${stage}`)),
-  ...['need', 'pointed', 'holder', 'origin', 'piece', 'veto'].map((reason) => `挡住：${reason}`), ...['half', 'shadow', 'ticket', 'block', 'choices', 'total'].map((by) => `留着的一边：${by}`),
+  ...['need', 'pointed', 'holder', 'origin', 'piece', 'paid', 'veto'].map((reason) => `挡住：${reason}`), ...['half', 'shadow', 'ticket', 'block', 'choices', 'total'].map((by) => `留着的一边：${by}`),
   '一群：另一边不止一种，够每张都配上', '一群：不够，整群不配', 'ambiguous', '调拨：范围外的一边一并算上', '调拨：没有日期的一边不算',
-  '整组：拆开配上', '整组：按 total 配上', '整组：里面有 bound 的配上', '用上 bound', '用上 choices：origin', '用上 choices：rule', 'choices 落在几项，不用', ...[1, 2, 3].map((at) => `用第 ${at} 项 keys`),
+  '整组：拆开配上', '整组：按 total 配上', '整组：里面有 bound 的配上', '用上 bound', '用上 choices：origin', '用上 choices：rule', 'choices 落在几项，不用', ...[1, 2, 3].map((at) => `用第 ${at} 段 keys`),
+  '整组：几张平盘单各对上一个原值，不配', '整组：原值有几个，配成的是最小的', '整组：原值有几个，配成的不是最小的', '整组：原值有几个，几张平盘单都对上同一个', '整组：原值有几个，不止一个配得成', '整组：原值有几个，按小的合计配上，大的还能拆开配', '整组：原值只有共用那一笔有',
+  '整组：只有一部分票被指到，不按规则配', '整组：按合计的那张票没有被指到，不按规则配', '留着的一边：Block 按规则配，这张票自己按日期看', '不留着：Block 按规则配，没有被指到的票不留被指到的平盘单',
+  '几种含费合计都有平盘单：four', '几种含费合计都有平盘单：one', '几种含费合计：配上的不是最前面的一种', '几种含费合计：两边都有', '几种含费合计：bound', '几种含费合计：origin 只认其中一部分', '几种含费合计：rule 只认其中一部分', '留着的一边：几种含费合计里的一种',
+  '几种含费合计：同一种的不止一个', MIRRORED, SWAPPED, '配上的一笔有几行，有的日期认不出',
   ...['four', 'one', 'block'].flatMap((stage) => ['有', '没有'].map((many) => `多候选：${stage} ${many}`)), 'gap 为 null', '配上的一笔有几行', '配上的原币种写法不同', '取消过一个，改认别的 Piece',
   ...['调拨单', '调拨单，另看币种', '其他网关单', '其他网关单，另看币种', '没有网关单'].map((kind) => `只比一边：${kind}`)];
 
-// 收集器。note 收一份输入与结果：归笔的（有 rows）按对照实现走到的情形记；配对的用 verifyMatch 边核对边记，对不上照样抛错。
+// 收集器。note 收一份输入与结果：归笔的（有 rows）、换着归的（有 pools）按对照实现走到的情形记；配对的用 verifyMatch 边核对边记，对不上照样抛错。
 // missing 给出一次都没有走到的，只列收过的那一种；counts 给出各走到几次。
 function createCoverage() {
-  const kinds = { bundle: { cases: BUNDLE_CASES, counts: new Map() }, match: { cases: MATCH_CASES, counts: new Map() } };
+  const kinds = { bundle: { cases: BUNDLE_CASES, counts: new Map() }, pool: { cases: POOL_CASES, counts: new Map() }, match: { cases: MATCH_CASES, counts: new Map() } };
   const used = new Set();
   return {
     note(input, result) {
-      const kind = input.rows ? 'bundle' : 'match';
+      const kind = input.rows ? 'bundle' : input.pools ? 'pool' : 'match';
       const { counts } = kinds[kind];
       const on = (name) => counts.set(name, (counts.get(name) || 0) + 1);
       used.add(kind);
-      if (kind === 'bundle') referenceBundle(input, on); else verifyMatch(input, result, on);
+      if (kind === 'bundle') { referenceBundle(input, on); return; }
+      if (kind === 'pool') { const { pools, orders } = structuredClone(input); referenceDeal(pools, orders, on); return; }
+      verifyMatch(input, result, on);
+      twinsOf(input).forEach(on);
     },
     counts: (kind) => Object.fromEntries(kinds[kind].counts),
     missing: () => Object.keys(kinds).filter((kind) => !used.size || used.has(kind)).flatMap((kind) => kinds[kind].cases.filter((name) => !kinds[kind].counts.has(name)))

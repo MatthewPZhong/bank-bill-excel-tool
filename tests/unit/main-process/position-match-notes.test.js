@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { order, gateway, flow, runMatching, orderGaps, flowGaps, pairsOf } = require('../../helpers/position-match-files');
+const { P, F, order, gateway, flow, writeoff, runMatching, adjustMatching, confirmMatching, orderGaps, flowGaps, pairsOf } = require('../../helpers/position-match-files');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-match-notes-'));
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -18,8 +18,9 @@ const ruleConfig = (field, operator, orderField) => ({ general: { rules: [{ side
 const BY_REF = ruleConfig('CustomerRef', '包含', '业务订单号');
 const BY_MERCHANT = ruleConfig('MerchantId', '等于', 'MerchantId(SELL)');
 // 没有配上的各写了什么：{ 'P1 sell': 'none …', F1: 'fee …' }。没说 both 的只核对付款。
-function notesOf({ both = false, ...input }) {
-  const result = runMatching(dir, { ...(both ? {} : { channels: SELL_ONLY }), ...input });
+const run = ({ both = false, ...input }) => runMatching(dir, { ...(both ? {} : { channels: SELL_ONLY }), ...input });
+const notesOf = (input) => readNotes(run(input));
+function readNotes(result) {
   return Object.assign(Object.fromEntries([...orderGaps(result).map(({ order: biz, side, reason, note }) => [`${biz} ${side}`, `${reason} ${note}`]), ...flowGaps(result).map(({ flow: biz, reason, note }) => [biz, `${reason} ${note}`])]), { pairs: pairsOf(result) });
 }
 const pick = (notes, ...names) => names.map((name) => notes[name]);
@@ -75,6 +76,15 @@ test('共用流水的几张单：整组没有配上是卡在哪一张，两头�
     [`date-range ${ahead}${total}`, `date-range 对得上的有流水 F1（网关单 T1、T2 的合计），但 T1、T2 共用流水，要整组都配上：${total}`]);
 });
 
+test('共用流水的几张单合起来才接近、才对得上的：写成这几张单的合计，不写成其中一行流水', () => {
+  // F1 一行付 T3、T4 两张单，两行收款合起来 624，其中 G3 自己只有 234。
+  const [T3, T4] = [gateway('T3', ['USD', 50], ['HKD', 400]), gateway('T4', ['USD', 50], ['HKD', 390])];
+  const flows = (bill) => [flow({ biz: 'F1', sell: SELL, link: [T3, T4], bill }), flow({ biz: 'G3', buy: ['HKD', 234], link: T3, bill }), flow({ biz: 'G4', buy: ['HKD', 390], link: T4, bill })];
+  assert.equal(notesOf({ both: true, orders: [P1], flows: flows('12-10') })['P1 buy'], 'amount 最接近的是网关单 T3、T4 的合计：买入 HKD 624，与 HKD 780 差 156');
+  const late = notesOf({ both: true, orders: [order({ biz: 'P1', no: 'N1', buy: ['HKD', 624] })], flows: [...flows('12-31'), flow({ biz: 'G9', buy: ['HKD', 624] })] });
+  assert.equal(late.G9, 'one-side 平盘单 N1 的币种金额相同，但只比得了一边，平盘单留给四个值都相同、还没有配上的网关单 T3、T4 的合计');
+});
+
 test('共用流水的两张单四个值相同：平盘单不够两张；够两张、其中一张的日期哪张都对不上', () => {
   const flows = [flow({ biz: 'F1', sell: ['USD', 200], link: [link('T1'), link('T2')] })];
   const short = 'T1、T2 都是卖出 USD 100、买入 HKD 780，这样的平盘单不够 2 张；也没有合计卖出 USD 200、买入 HKD 1560 的平盘单';
@@ -87,6 +97,54 @@ test('共用流水的两张单四个值相同：平盘单不够两张；够两�
 test('按合计配上、另一边没有到齐：到了的那一行与平盘单缺的那一边都写明还差哪张', () => {
   const notes = notesOf({ both: true, orders: [order({ biz: 'P3', no: 'N3', sell: ['USD', 150], buy: ['HKD', 1170] })], flows: [flow({ biz: 'F1', sell: ['USD', 150], link: [link('T1'), link('T2', ...HALF)] }), flow({ biz: 'F2', buy: BUY, link: link('T1') })] });
   assert.deepEqual(notes, { pairs: ['P3 sell F1'], 'P3 buy': 'none 网关单 T1、T2 共用流水，已经按合计配给平盘单 N3，买入那边 T2 还没有流水', F2: 'none 网关单 T1、T2 共用流水，要整组都配上：已经按合计配给平盘单 N3，买入那边 T2 还没有流水' });
+});
+
+test('同一笔的几行手续费不同，都没有配上：平盘单那一头按每一行自己的含费金额写', () => {
+  // F1 含费 101、F2 含费 102；P1 卖 102，早 39 天。
+  const again = (more) => [flow({ biz: 'F1', sell: SELL, fee: 1, recon: 'R1', ...more }), flow({ biz: 'F2', sell: SELL, fee: 2, recon: 'R1', ...more })];
+  const orders = [order({ biz: 'P1', no: 'N1', sell: ['USD', 102], settle: '11-01' })];
+  const late = 'date-range 流水 F2 的币种金额相同，晚 39 天，超出日期范围';
+  // 流水这一头拿金额对得上的 F2 说；另有 P2 卖 101、早 20 天的，F1 离得近，拿 F1 说，平盘单 P1 那头照样写 F2。
+  for (const more of [{}, { link: link('T1') }]) {
+    assert.deepEqual(notesOf({ orders, flows: again(more) }), { pairs: [], 'P1 sell': late, F1: 'repeat 与流水 F2 是同一笔，只认一行', F2: 'date-range 平盘单 N1 的币种金额相同，晚 39 天，超出日期范围' });
+    assert.deepEqual(notesOf({ orders: [...orders, order({ biz: 'P2', no: 'N2', sell: ['USD', 101], settle: '11-20' })], flows: again(more) }), { pairs: [], 'P1 sell': late, 'P2 sell': 'date-range 流水 F1 的币种金额相同，晚 20 天，超出日期范围',
+      F1: 'date-range 平盘单 N2 的币种金额相同，晚 20 天，超出日期范围', F2: 'repeat 与流水 F1 是同一笔，只认一行' });
+  }
+});
+
+test('同一笔的几行都没有配上：拿最有可能配上的那一行写原因，在日期范围内的在前，再看差得少的，都一样的才看 BizId', async () => {
+  const again = (first, second) => [flow({ biz: 'F1', sell: SELL, recon: 'R1', bill: first }), flow({ biz: 'F2', sell: SELL, recon: 'R1', bill: second })];
+  const late = (days) => `的币种金额相同，晚 ${days} 天，超出日期范围`;
+  assert.deepEqual(notesOf({ orders: [P1], flows: again('12-31', '12-28') }), { pairs: [], 'P1 sell': `date-range 流水 F2 ${late(18)}`, F1: 'repeat 与流水 F2 是同一笔，只认一行', F2: `date-range 平盘单 N1 ${late(18)}` });
+  assert.deepEqual(notesOf({ orders: [P1], flows: again('12-28', '12-28') }).F2, 'repeat 与流水 F1 是同一笔，只认一行');
+  // P2 已经配给 F9，不拿它比：F1 离 P2 近，F2 离还空着的 P1 近。
+  const busy = notesOf({ orders: [order({ biz: 'P1', no: 'N1', settle: '11-01' }), order({ biz: 'P2', no: 'N2' })], flows: [flow({ biz: 'F9', sell: SELL, link: link('T9') }), ...again('12-11', '12-05')] });
+  assert.deepEqual(pick(busy, 'F1', 'F2'), ['repeat 与流水 F2 是同一笔，只认一行', `date-range 平盘单 N1 ${late(34)}`]);
+  // 两张单共用付款 F9，T1 自己的收款有两行：G1 早 21 天，G2 早 26 天。
+  const both = [link('T1', ...HALF), link('T2', ...HALF)];
+  const got = (biz, bill) => flow({ biz, buy: HALF[1], link: both[0], recon: 'R1', bill });
+  const shared = notesOf({ both: true, orders: [order({ biz: 'P1', no: 'N1', sell: HALF[0], buy: HALF[1], settle: '12-31' })], flows: [flow({ biz: 'F9', sell: SELL, link: both }), got('G1', '12-10'), got('G2', '12-05')] });
+  assert.equal(shared.G2, 'repeat 与流水 G1 是同一笔，只认一行');
+  // F2 早 3 天、在范围内，人工取消过；F1 晚 15 天，方向在前却超出范围。
+  const flows = again('12-25', '12-07');
+  const batches = [confirmMatching(await adjustMatching(run({ orders: [P1], flows }), [P('P1', ''), F('F2', '')]), '2026-12v1')];
+  assert.deepEqual(notesOf({ orders: [P1], flows, batches }), { pairs: [], 'P1 sell': 'manual-cancel 以前人工取消过与流水 F2 的匹配，不再自动配', F1: 'repeat 与流水 F2 是同一笔，只认一行', F2: 'manual-cancel 以前人工取消过与平盘单 N1 的匹配，不再自动配' });
+});
+
+test('调拨单的付款由字段规则指到一张平盘单、收款指到别的：写明收款指到的是哪张，收款的金额不同的不说成相同', () => {
+  const rule = (side) => ({ side, enabled: true, conditions: [{ field: 'CustomerRef', operator: '等于', orderField: '业务订单号' }] });
+  const config = { general: { rules: [rule('sell'), rule('buy')] } };
+  const P9 = order({ biz: 'P9', no: 'N9', sell: ['USD', 999], buy: ['HKD', 7792] });
+  const away = '字段规则指到的是平盘单 N9，不改配别的';
+  for (const [amount, forFlow, forOrder] of [[780, '平盘单 N1 的币种金额相同，但', '流水 G1 的币种金额相同，但'], [779, '', '']]) {
+    const notes = notesOf({ both: true, config, orders: [P1, P9], flows: [flow({ biz: 'F1', sell: SELL, link: link('T1'), CustomerRef: 'N1' }), flow({ biz: 'G1', buy: ['HKD', amount], link: link('T1'), CustomerRef: 'N9' })] });
+    assert.deepEqual(pick(notes, 'pairs', 'F1', 'P1 sell'), [[], `rule-failed 字段规则第 1 组指到平盘单 N1：平盘单 N1 的币种金额相同，但同一张网关单的流水 G1 要一起配：${forFlow}${away}`,
+      `rule-failed 字段规则第 1 组有流水 F1 指到它：流水 F1 的币种金额相同，但同一张网关单的流水 G1 要一起配：${forOrder}${away}`], String(amount));
+  }
+  // 两张调拨单共用付款、收款只到了一张：没到齐的那一边不要求一起配，但指到了别处的，整组不配。
+  const total = '网关单 T1、T2 共用流水，要整组都配上：T1 没有卖出 USD 100、买入 HKD 780 的平盘单；按合计找的平盘单 N3 的币种金额相同，但同一组的流水 G1，';
+  const notes = notesOf({ both: true, config, orders: [order({ biz: 'P3', no: 'N3', sell: ['USD', 150], buy: ['HKD', 1170] }), P9], flows: [flow({ biz: 'F1', sell: ['USD', 150], link: [link('T1'), link('T2', ...HALF)] }), flow({ biz: 'G1', buy: BUY, link: link('T1'), CustomerRef: 'N9' })] });
+  assert.deepEqual(pick(notes, 'pairs', 'F1', 'G1'), [[], `rule-failed ${total}${away}`, `rule-failed ${total}${away}`]);
 });
 
 test('调拨单：另一边由别的调拨单占着、另一边配上了这一边差手续费、两边要一起配', () => {
@@ -129,6 +187,24 @@ test('只比得了一边的：平盘单留给四个值都相同、还没有配�
   assert.deepEqual(pick(notes, 'F1', 'P1 sell'), ['one-side 平盘单 N1 的币种金额相同，但只比得了一边，平盘单留给四个值都相同、还没有配上的流水 F2、第②步待确认的流水 F3', 'date-range 流水 F2 的币种金额相同，晚 21 天，超出日期范围']);
 });
 
+test('只比得了一边的：本来就配不了这张平盘单的网关单，不说成是留给它的', () => {
+  // N1 的买入由 T1 配着，卖出留着是因为 T3 的收款还没有确认；T4 的付款四个值也相同，却配不了 N1。
+  const orders = [order({ biz: 'P1', no: 'N1', settle: '12-01', 备注: 'R1' }), order({ biz: 'P2', no: 'N2', 备注: 'R1' })];
+  const flows = (F9) => [flow({ biz: 'G1', buy: BUY, link: link('T1'), bill: '12-01' }), flow({ biz: 'F3', sell: SELL, link: link('T3') }), flow({ biz: 'G3', buy: BUY, link: link('T3'), pending: true }),
+    flow({ biz: 'F4', sell: SELL, link: link('T4'), bill: '12-31' }), flow({ biz: 'F9', sell: SELL, bill: '12-01', ...F9 })];
+  const waited = '的币种金额相同，但只比得了一边，平盘单留给四个值都相同、还有流水在第②步没有确认的网关单';
+  const notes = notesOf({ both: true, orders, flows: flows({}) });
+  assert.deepEqual([notes.pairs, ...pick(notes, 'F9', 'P1 sell')], [['P1 buy G1', 'P2 sell F3'], `one-side 平盘单 N1 ${waited}`, `one-side 流水 F9 ${waited}`]);
+  // N1 的两边都空着，但有字段规则指到它：没有写单号的 T4 配不了它。
+  const ruled = notesOf({ both: true, config: ruleConfig('CustomerRef', '等于', '备注'), orders, flows: flows({ CustomerRef: 'R1' }).slice(1) });
+  assert.deepEqual([ruled.pairs, ruled['P1 sell']], [[], `rule-failed 字段规则第 1 组有流水 F9 指到它：流水 F9 ${waited}`]);
+  // 留的时候还配得了、后来买入才被 T1 占去的，照样写当时留给了谁。
+  const late = notesOf({ both: true, orders: [order({ biz: 'P1', no: 'N1' })], flows: [flow({ biz: 'F2', sell: SELL, link: link('T2'), bill: '12-31' }), flow({ biz: 'F9', sell: SELL, bill: '12-11' }),
+    flow({ biz: 'G1', buy: BUY, link: gateway('T1', ['USD', null], BUY), bill: '11-27' })] });
+  assert.deepEqual([late.pairs, ...pick(late, 'F9', 'F2')], [['P1 buy G1'], 'one-side 平盘单 N1 的币种金额相同，但只比得了一边，平盘单留给四个值都相同、还没有配上的流水 F2',
+    'taken 平盘单 N1 的币种金额相同，但平盘单的买入由调拨单 T1 配着，调拨单的两边只能配同一张平盘单']);
+});
+
 test('只比得了一边的：留给的网关单在另一边还有流水没有确认，这一边没有可点名的，不说成是这一边待确认', () => {
   // T1 的收款已确认、付款待确认；没有网关单的收款 F9 不去占 N2。
   const notes = notesOf({ both: true, orders: [P1, order({ biz: 'P2', no: 'N2' })], flows: [flow({ biz: 'F1', buy: BUY, link: link('T1') }), flow({ biz: 'S1', sell: SELL, link: link('T1'), pending: true }), flow({ biz: 'F9', buy: BUY, bill: '12-11' })] });
@@ -143,10 +219,133 @@ test('金额不同的写最接近的：差的正好是手续费的优先，其�
   assert.equal(notesOf({ orders: twelve((n) => (n === 11 ? 1000 : 900 - n)), flows: [flow({ biz: 'F1', sell: ['USD', 999], link: link('T1', ['USD', 999]) })] }).F1, 'amount 最接近的是平盘单 N11：卖出 USD 1000，与 USD 999 差 1');
 });
 
+test('金额不同的，另有金额相同、只是不能自动配或已经处理掉的：接在后面写出来，两头都是', () => {
+  const off = (biz) => flow({ biz, sell: ['USD', 99], link: link('T9') }); // 自己差 1，对着的网关单与平盘单相同
+  const near = 'amount 最接近的是流水 F9：卖出 USD 99，与 USD 100 差 1';
+  const two = [link('T1'), link('T2', SELL, ['HKD', 781])];
+  const orders = [P1];
+  assert.equal(notesOf({ orders, flows: [off('F9'), flow({ biz: 'F1', sell: SELL, link: two })] })['P1 sell'], `${near}；币种金额相同的有流水 F1，不能自动配：分不出是哪张网关单的`);
+  assert.equal(notesOf({ orders, flows: [off('F9'), flow({ biz: 'F1', sell: SELL, link: link('T1'), pending: true })] })['P1 sell'], `${near}；第②步还没确认资金性质的流水 F1 与它相同`);
+  assert.equal(notesOf({ orders, flows: [off('F9')] })['P1 sell'], near);
+  // 这一边相同、另一边不同的，也一样。
+  const half = flow({ biz: 'F2', sell: SELL, link: link('T2', SELL, ['HKD', 781]) });
+  assert.equal(notesOf({ orders, flows: [half, flow({ biz: 'F1', sell: SELL, link: link('T1'), type: 'FX-buy' })] })['P1 sell'],
+    'amount 流水 F2 的卖出相同，但它对着的买入是 HKD 781；币种金额相同的有流水 F1，不能自动配：FundType 与方向相反');
+  // 流水那头：金额相同的平盘单已经销账、只处理了一部分。
+  const flows = [flow({ biz: 'F1', sell: SELL, link: link('T1') })];
+  const near2 = 'amount 最接近的是平盘单 N2：卖出 USD 99，与 USD 100 差 1';
+  const cheap = order({ biz: 'P2', no: 'N2', sell: ['USD', 99] });
+  assert.equal(notesOf({ orders: [P1, cheap], flows, writeoffs: [writeoff({ no: 'N1', key: 'K1', hit: true })] }).F1, `${near2}；币种金额相同的有平盘单 N1，第①步已经销账`);
+  assert.equal(notesOf({ orders: [P1, cheap], flows, writeoffs: [writeoff({ no: 'N1', key: 'K1' }), writeoff({ no: 'N1', key: 'K2', done: true })] }).F1, `${near2}；平盘单 N1 的币种金额相同，但它不能自动配：同一订单号只销账了一部分`);
+  assert.equal(notesOf({ orders: [cheap], flows }).F1, near2);
+});
+
 test('没有网关单、有手续费的流水：发生额与平盘单相同的写差在手续费，只看同一个渠道的', () => {
   const channels = [...SELL_ONLY, { channel: 'FX-B', method: SELL_ONLY[0].method }];
   const near = notesOf({ channels, orders: [P1], flows: [flow({ biz: 'F1', sell: SELL, fee: 2 })] });
   assert.deepEqual(pick(near, 'P1 sell', 'F1'), ['fee 最接近的是流水 F1：卖出 USD 102，与 USD 100 差 2，正好是手续费', 'fee 最接近的是平盘单 N1：卖出 USD 100，与 USD 102 差 2，正好是手续费']);
   const apart = notesOf({ channels, orders: [P1], flows: [flow({ biz: 'F1', sell: SELL, fee: 2, fx: 'FX-B' })] });
   assert.deepEqual(pick(apart, 'P1 sell', 'F1'), ['none 没有卖出 USD 100（买入 HKD 780）的流水', 'none 没有卖出 USD 102 的平盘单']);
+});
+
+test('共用流水的几张单：只有一张有流水被字段规则指到时整组不配，点名还差哪张', () => {
+  // A、B 共用付款 300，各有自己的收款；规则看收款的 CustomerRef。
+  const [a, b] = [link('A'), link('B', ['USD', 200], ['HKD', 1560])];
+  const config = { general: { rules: [{ side: 'buy', enabled: true, conditions: [{ field: 'CustomerRef', operator: '等于', orderField: '业务订单号' }] }] } };
+  const input = (ref) => ({ both: true, config, orders: [P1, order({ biz: 'P2', no: 'N2', sell: ['USD', 200], buy: ['HKD', 1560] })],
+    flows: [flow({ biz: 'F1', sell: ['USD', 300], link: [a, b] }), flow({ biz: 'F2', buy: BUY, link: a, CustomerRef: 'N1' }), flow({ biz: 'F3', buy: ['HKD', 1560], link: b, CustomerRef: ref })] });
+  assert.deepEqual(notesOf(input('N2')).pairs, ['P1 sell F1', 'P1 buy F2', 'P2 sell F1', 'P2 buy F3']);
+  const notes = notesOf(input('没有这张'));
+  const text = '共用流水，要整组都配上：B 没有流水被字段规则指到，每张单都要有才能一起配';
+  assert.deepEqual([notes.pairs, ...pick(notes, 'F1', 'F2', 'P1 buy', 'P2 buy')], [[], `rule-failed 网关单 A、B ${text}`, `rule-failed 网关单 A、B ${text}`,
+    `rule-failed 字段规则第 1 组有流水 F2 指到它：流水 F2（网关单 A、B ${text}）`, `none 对得上的有流水 F3（网关单 B），但 A、B ${text}`]);
+});
+
+test('几行合成一笔、超出日期范围的只有其中一行：点名那一行，写它自己差几天', () => {
+  const [late, early] = ['的币种金额相同，同一笔里的流水 F1 晚 16 天，超出日期范围', '的币种金额相同，同一笔里的流水 F1 早 20 天，超出日期范围'];
+  const half = (biz, amount, bill, more) => flow({ biz, sell: ['USD', amount], bill, ...more });
+  for (const more of [{ link: link('T1') }, { merged: true, recon: 'R1' }]) {
+    const notes = notesOf({ orders: [P1], flows: [half('F1', 40, '11-20', more), half('F2', 60, '12-13', more)] });
+    assert.deepEqual(pick(notes, 'F1', 'F2', 'P1 sell'), [`date-range 平盘单 N1 ${early}`, `date-range 平盘单 N1 ${early}`, `date-range 流水 F1 等 2 行${early}`]);
+  }
+  // 两行都超出的，写差得最多的那行；一行就是最晚到账的，照常只写天数；有一行日期认不出的，写那一行。
+  const both = notesOf({ orders: [P1], flows: [half('F1', 40, '11-20', { link: link('T1') }), half('F2', 60, '12-26', { link: link('T1') })] });
+  assert.equal(both['P1 sell'], `date-range 流水 F1 等 2 行${early}`);
+  const last = notesOf({ orders: [P1], flows: [half('F1', 40, '12-26', { link: link('T1') }), half('F2', 60, '12-10', { link: link('T1') })] });
+  assert.equal(last['P1 sell'], `date-range 流水 F1 等 2 行${late.replace('同一笔里的流水 F1 ', '')}`);
+  // 共用流水的整组里也一样：A 的付款是两行。
+  const [a, b] = [link('A'), link('B', ...HALF)];
+  const block = notesOf({ both: true, orders: [P1, order({ biz: 'P2', no: 'N2', sell: HALF[0], buy: HALF[1] })], flows: [half('F1', 40, '11-20', { link: a }), half('F2', 60, '12-13', { link: a }), flow({ biz: 'F3', sell: HALF[0], link: b }), flow({ biz: 'G1', buy: ['HKD', 1170], link: [a, b] })] });
+  assert.equal(block.F2, `date-range 网关单 A、B 共用流水，要整组都配上：A 对着的平盘单 N1 ${early}`);
+});
+
+test('配给了别的：按流水自己的金额说；几张单共用的、合计才相同的、人工归组的，不拿平盘单的金额当流水的', async () => {
+  const [a, b] = [link('A'), link('B', ...HALF)];
+  const P2 = order({ biz: 'P2', no: 'N2', sell: HALF[0], buy: HALF[1] });
+  const shared = [flow({ biz: 'F1', sell: ['USD', 150], link: [a, b] })];
+  // F1 是 150，拆给 N1、N2：同样是 100 的那张，相同的是网关单 A；正好 150 的那张，相同的是流水自己；另一边不同的不算。
+  const third = (sell, buy) => notesOf({ orders: [P1, P2, order({ biz: 'P3', no: 'N3', sell, buy })], flows: shared })['P3 sell'];
+  assert.equal(third(SELL, BUY), 'taken 网关单 A 的币种金额相同，但它的流水 F1 配给了平盘单 N1、平盘单 N2');
+  assert.equal(third(['USD', 150], ['HKD', 1170]), 'taken 流水 F1 的币种金额相同，但它配给了平盘单 N1、平盘单 N2');
+  assert.equal(third(['USD', 150], ['HKD', 999]), 'none 没有卖出 USD 150（买入 HKD 999）的流水');
+  // 人工把 N1（100）与一行 60 元的归在一起：再来一张 100 的，没有这样的流水；再来一张 60 的，就是它。
+  const loose = flow({ biz: 'F9', sell: ['USD', 60], link: link('T9', ['USD', 60], ['HKD', 468]) });
+  const batches = [confirmMatching(await adjustMatching(run({ orders: [P1], flows: [loose] }), [P('P1', 'M'), F('F9', 'M')]), '2026-12v1')];
+  const again = (sell, buy) => notesOf({ orders: [P1, order({ biz: 'P3', no: 'N3', sell, buy })], flows: [loose], batches })['P3 sell'];
+  assert.equal(again(SELL, BUY), 'none 没有卖出 USD 100（买入 HKD 780）的流水');
+  assert.equal(again(['USD', 60], ['HKD', 468]), 'taken 流水 F9 的币种金额相同，但它配给了平盘单 N1');
+  assert.equal(again(['USD', 60], ['HKD', 999]), 'none 没有卖出 USD 60（买入 HKD 999）的流水');
+  // 以前一笔两行配走的，这次少一行：60 元的那行不等于 100，相同的是它的网关单。没有网关单的合并账单，两行都在的写合起来的。
+  const twoRows = (more) => [flow({ biz: 'F1', sell: ['USD', 60], ...more }), flow({ biz: 'F2', sell: ['USD', 40], ...more })];
+  const next = (more, left, orders) => { const flows = twoRows(more); return notesOf({ orders, flows: flows.slice(0, left), batches: [confirmMatching(run({ orders: [P1], flows }), '2026-12v2')] })['P3 sell']; };
+  const P3 = order({ biz: 'P3', no: 'N3' });
+  assert.match(next({ link: link('T1') }, 1, [P1, P3]), /^taken 网关单 T1 的币种金额相同，但它的流水 F1 在批次 2026-12v2 里已经配给平盘单 N1（主对账ID N1）/);
+  assert.match(next({ merged: true, recon: 'R1' }, 2, [P3]), /^taken 流水 F1 等 2 行的币种金额相同，但它在批次 2026-12v2 里已经配给平盘单 N1（主对账ID N1）/);
+});
+
+test('对着的网关单相同、流水自己的金额不同：写明是网关单的，另写流水自己是多少', () => {
+  const pending = (biz, amount, more) => flow({ biz, sell: ['USD', amount], pending: true, ...more });
+  const none = 'none 没有卖出 USD 100（买入 HKD 780）的流水；第②步还没确认资金性质的流水';
+  assert.equal(notesOf({ orders: [P1], flows: [pending('F1', 40, { link: link('T1') }), pending('F2', 60, { link: link('T1') })] })['P1 sell'], `${none} F1（USD 40）、F2（USD 60），对着的网关单 T1 与它相同`);
+  assert.equal(notesOf({ orders: [P1], flows: [pending('F1', 40, { merged: true, recon: 'R1' }), pending('F2', 60, { merged: true, recon: 'R1' })] })['P1 sell'], `${none} F1 等 2 行与它相同`);
+  // 只比得了一边的 F1，平盘单留给网关单 T2：待确认的 F2 自己只有 7 元。
+  const kept = notesOf({ orders: [P1], flows: [flow({ biz: 'F1', sell: SELL }), pending('F2', 7, { link: link('T2') })] });
+  assert.equal(kept.F1, 'one-side 平盘单 N1 的币种金额相同，但只比得了一边，平盘单留给四个值都相同、还没有配上的网关单 T2（第②步待确认的流水 F2）');
+  // 几张单共用的一行付款 150：最接近的是网关单 A 的 100。
+  const near = notesOf({ orders: [order({ biz: 'P1', no: 'N1', sell: ['USD', 99] })], flows: [flow({ biz: 'F1', sell: ['USD', 150], link: [link('A'), link('B', ...HALF)] })] });
+  assert.equal(near['P1 sell'], 'amount 最接近的是网关单 A（流水 F1 由几张单共用）：卖出 USD 100，与 USD 99 差 1');
+});
+
+test('第①步已经处理掉的：流水、平盘单都不说成没有；调拨单的另一边是它的也写明', () => {
+  const done = (key, more) => writeoff({ no: `W-${key}`, key, 订单类型: '渠道账单', ...more });
+  const flows = [flow({ biz: 'F1', sell: SELL, link: link('T1') }), flow({ biz: 'G1', buy: BUY, link: link('T1') })];
+  assert.equal(notesOf({ both: true, orders: [P1], flows, writeoffs: [done('G1', { hit: true })] })['P1 buy'], 'none 调拨单 T1 的买入那边是流水 G1，第①步已经销账');
+  assert.equal(notesOf({ orders: [P1], flows, writeoffs: [done('F1', { done: true })] })['P1 sell'], 'none 币种金额相同的有流水 F1，第①步的全量表里以前已经处理过');
+  const gone = [order({ biz: 'P1', no: 'N1' }), order({ biz: 'P2', no: 'N2', sell: ['EUR', 7] })];
+  const closed = (amount) => notesOf({ orders: gone, flows: [flow({ biz: 'F1', sell: SELL, link: link('T1', SELL, ['HKD', amount]) })], writeoffs: [writeoff({ no: 'N1', key: 'K1', hit: true })] }).F1;
+  assert.deepEqual([closed(780), closed(781)], ['none 币种金额相同的有平盘单 N1，第①步已经销账', 'none 没有卖出 USD 100、买入 HKD 781 的平盘单']);
+});
+
+test('同一种情况的很多个：点名前几个，个数写全；没有数过的不写个数', () => {
+  const many = (count, make) => Array.from({ length: count }, (_value, index) => make(String(index + 1).padStart(2, '0')));
+  // 6 张平盘单的买入各不相同，只有一行没有网关单的付款：第 6 张也是分不出是哪张。
+  const each = notesOf({ orders: many(6, (n) => order({ biz: `P${n}`, no: `N${n}`, buy: ['HKD', 700 + Number(n)] })), flows: [flow({ biz: 'F1', sell: SELL })] });
+  assert.equal(each.F1, 'one-side 没有网关单能给出另一边的金额，只比得了卖出；平盘单 N01、平盘单 N02、平盘单 N03 等 6 个的另一边各不相同，流水又不够每张都配上');
+  assert.deepEqual(new Set(many(6, (n) => each[`P${n} sell`])), new Set(['one-side 流水 F1 的币种金额相同，但只比得了一边，候选的几张平盘单另一边各不相同，分不出是哪张']));
+  const six = notesOf({ orders: [P1, order({ biz: 'P2', no: 'N2' })], flows: many(6, (n) => flow({ biz: `F${n}`, sell: ['USD', n === '06' ? 50 : 10], link: link('T1') })) });
+  assert.equal(six['P2 sell'], 'taken 币种金额相同的流水 F01、流水 F02、流水 F03 等 6 个配给了平盘单 N1');
+  const waiting = notesOf({ orders: [P1], flows: many(12, (n) => flow({ biz: `F${n}`, sell: SELL, link: link(`T${n}`), pending: true })) });
+  assert.equal(waiting['P1 sell'], 'none 没有卖出 USD 100（买入 HKD 780）的流水；第②步还没确认资金性质的流水 F01、F02、F03 等与它相同');
+  const bad = notesOf({ orders: [P1], flows: many(12, (n) => flow({ biz: `F${n}`, sell: SELL, link: link(`T${n}`), fee: 'bad' })) });
+  assert.equal(bad['P1 sell'], 'none 币种金额相同的有流水 F01、F02、F03 等，不能自动配：手续费认不出');
+});
+
+test('共用流水的整组里有流水被字段规则指到、没有配成：流水的原因都是规则指到的没配成', () => {
+  const [a, b] = [link('A'), link('B', ...HALF)];
+  const orders = [P1, order({ biz: 'P2', no: 'N2', sell: HALF[0], buy: HALF[1] })];
+  const flows = (ref) => [flow({ biz: 'F1', sell: ['USD', 150], link: [a, b], CustomerRef: ref }), flow({ biz: 'G1', buy: BUY, link: a }), flow({ biz: 'G2', buy: HALF[1], link: b })];
+  const notes = notesOf({ both: true, config: BY_REF, orders, flows: flows('N1') });
+  const text = '共用流水，要整组都配上：B 对着的平盘单 N2 的币种金额相同，但字段规则指到的是平盘单 N1，不改配别的';
+  assert.deepEqual([notes.pairs, ...pick(notes, 'F1', 'G1', 'G2', 'P2 sell')], [[], ...Array(3).fill(`rule-failed 网关单 A、B ${text}`), `taken 对得上的有流水 F1（网关单 B），但 A、B ${text}`]);
+  assert.equal(notesOf({ both: true, orders: [P1], flows: flows('') }).F1.split(' ')[0], 'none', '没有规则指到的照旧');
 });

@@ -1,7 +1,7 @@
 'use strict';
 
 // 平盘对账数据匹配·运行（在后台线程执行，🔴 资金口径，spec §4、techdoc §5–§6）：只读第①、②步与以前③步的批次文件，写出一份运行结果。
-// 次序：取数归类 → 沿用以前的批次 → 字段规则 → 归笔配对 → 主对账ID → 没配上的原因 → 核对汇总。任一步失败整份作废，不留半份结果。
+// 次序：取数归类 → 读以前的批次 → 字段规则 → 定下沿用哪些 → 归笔配对 → 主对账ID → 没配上的原因 → 核对汇总。任一步失败整份作废，不留半份结果。
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -42,21 +42,24 @@ function runDataMatching(payload, { checkCancel }) {
     load.writeChannels(db, channels);
     const { orders, unlisted } = load.loadOrders(db, { channels, checkCancel });
     const { flows, pending } = load.loadFlows(db, { channels, checkCancel });
+    load.checkCounts(db, { orders, flows, pending });
     db.exec(DDL.INDEXES);
     load.settleRepeats(db, channels);
     const missingBills = load.closeChannelBills(db, { checkCancel });
     const unreadable = load.checkDates(db, channels);
     db.exec('COMMIT');
-    prior.applyPrior(db, { channels, batches, checkCancel });
+    prior.readPrior(db, { channels, batches, checkCancel });
     rules.applyRules(db, { channels, checkCancel, ...limits });
+    pairing.prepareOrders(db);
+    prior.settlePrior(db, { channels, batches, checkCancel });
     pairing.pairAll(db, { channels, checkCancel, ...limits });
     db.exec(DDL.PAIR_INDEXES);
     mainIds.assignIds(db, { channels });
     explain.explainGaps(db, { channels, checkCancel });
     appendNotes(db);
     db.exec(DDL.FINAL_INDEXES);
-    // 沿用过、或据以判定“已配过”的批次。其中有被删掉的，这份结果就不能再用了。
-    const priorBatches = db.prepare('SELECT DISTINCT batch FROM (SELECT batch FROM scratch.prior_orders UNION SELECT batch FROM scratch.prior_flows UNION SELECT batch FROM scratch.rivals) ORDER BY batch').all().map(({ batch }) => batches[batch].batchNo);
+    // 结果靠了哪些批次：沿用过的，据以判定“已配过”“取消过”的。其中有被删掉的，这份结果就不能再用了。
+    const priorBatches = prior.usedBatches(db).map((batch) => batches[batch].batchNo);
     const base = { unlisted, missingBills, unreadable, unchecked: channels.filter(({ checked }) => !checked).map(({ name }) => name), priorBatches };
     stats = { ...base, ...summarize(db, { checkCancel, expected: { orders, flows, pending } }) };
     // runId：这一次运行的标识，回导调整、结果确认复制文件时原样带着。

@@ -26,8 +26,8 @@ const SCRATCH_DDL = `CREATE TABLE scratch.overlay (src INTEGER NOT NULL, seq INT
   CREATE TABLE scratch.open_bills (grp INTEGER NOT NULL, src INTEGER NOT NULL, seq INTEGER NOT NULL, amt TEXT, amt_fee TEXT, PRIMARY KEY (grp, src, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.order_hits (seq INTEGER NOT NULL, no TEXT NOT NULL, oseq INTEGER NOT NULL, fields TEXT NOT NULL);
   CREATE TABLE scratch.bill_nos (no TEXT PRIMARY KEY) WITHOUT ROWID;
-  CREATE TABLE scratch.bill_rows (no TEXT NOT NULL, src INTEGER NOT NULL, ch INTEGER NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, known INTEGER NOT NULL, inside INTEGER NOT NULL, fx TEXT NOT NULL);
-  CREATE TABLE scratch.short_bills (no TEXT NOT NULL, channel TEXT NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, PRIMARY KEY (no, channel, dir, cur)) WITHOUT ROWID;
+  CREATE TABLE scratch.bill_rows (no TEXT NOT NULL, src INTEGER NOT NULL, ch INTEGER NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, known INTEGER NOT NULL, picked INTEGER NOT NULL, inside INTEGER NOT NULL, fx TEXT NOT NULL);
+  CREATE TABLE scratch.short_bills (no TEXT NOT NULL, channel TEXT NOT NULL, dir INTEGER NOT NULL, cur TEXT NOT NULL, lost INTEGER NOT NULL, PRIMARY KEY (no, channel, dir, cur)) WITHOUT ROWID;
   CREATE TEMP TABLE fx_types (id INTEGER NOT NULL, src INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (src, id));
   CREATE TEMP TABLE my_fx (fx TEXT PRIMARY KEY) WITHOUT ROWID;
   CREATE TEMP TABLE my_channels (ch INTEGER PRIMARY KEY)`;
@@ -95,8 +95,8 @@ function findOrders(db, { dictionaries, kinds }) {
   }
 }
 
-// 3 已合并的子账单：同一笔（ReconciliationId、方向、币种、渠道相同）里有行没有带上、还没确认或在别的换汇渠道的，记进 short_bills；
-// 同一个 ReconciliationId、渠道里有认不出方向、币种或金额的，说不准是哪一笔的，这个渠道的都算（dir 0、cur 空）。
+// 3 已合并的子账单：同一笔（ReconciliationId、方向、币种、渠道相同）里有行没有带上（lost）、还没确认或在别的换汇渠道的，记进 short_bills；
+// 同一个 ReconciliationId、渠道里有认不出方向、币种或金额的，说不准是哪一笔的，这个渠道的都算（dir 0、cur 空，lost）。
 function findShortBills(db, { dictionaries }) {
   const schemas = dictionaries.map((_dictionary, src) => (src === 0 ? 'bank' : 'buyer'));
   for (const [src, schema] of schemas.entries()) {
@@ -104,23 +104,24 @@ function findShortBills(db, { dictionaries }) {
   }
   if (!db.prepare('SELECT 1 FROM scratch.bill_nos LIMIT 1').get()) return;
   for (const [src, schema] of schemas.entries()) {
-    db.prepare(`INSERT INTO scratch.bill_rows (no, src, ch, dir, cur, known, inside, fx) SELECT b.recon_id, ?, b.ch, b.dir, b.cur, b.amt IS NOT NULL AND b.cur <> '', p.pending IS 0, COALESCE(p.fx, '')
+    db.prepare(`INSERT INTO scratch.bill_rows (no, src, ch, dir, cur, known, picked, inside, fx) SELECT b.recon_id, ?, b.ch, b.dir, b.cur, b.amt IS NOT NULL AND b.cur <> '', p.seq IS NOT NULL, p.pending IS 0, COALESCE(p.fx, '')
       FROM ${schema}.bank b LEFT JOIN scratch.picked p ON p.src = ? AND p.seq = b.seq WHERE b.merged = 1 AND b.recon_id IN (SELECT no FROM scratch.bill_nos)
       ${src === 0 ? '' : 'AND NOT EXISTS (SELECT 1 FROM bank.bank m WHERE m.biz_id = b.biz_id)'}`).run(src, src);
   }
-  const insert = db.prepare('INSERT OR IGNORE INTO scratch.short_bills (no, channel, dir, cur) VALUES (?, ?, ?, ?)');
+  const insert = db.prepare('INSERT OR IGNORE INTO scratch.short_bills (no, channel, dir, cur, lost) VALUES (?, ?, ?, ?, ?)');
   let current = null;
-  let bills = new Map(); // 渠道、方向、币种 → { channel, dir, cur, fx, isShort }；一个单号的行可以很多，只留每一笔的结论
-  const close = () => { for (const { channel, dir, cur, isShort } of bills.values()) if (isShort) insert.run(current, channel, dir, cur); };
+  let bills = new Map(); // 渠道、方向、币种 → { channel, dir, cur, fx, isShort, isLost }；一个单号的行可以很多，只留每一笔的结论
+  const close = () => { for (const { channel, dir, cur, isShort, isLost } of bills.values()) if (isShort) insert.run(current, channel, dir, cur, isLost ? 1 : 0); };
   for (const row of db.prepare('SELECT * FROM scratch.bill_rows ORDER BY no').iterate()) {
     if (row.no !== current) { close(); current = row.no; bills = new Map(); }
     const channel = dictionaries[row.src].channels.get(row.ch).key;
-    if (!row.known || !KNOWN_DIRECTIONS.includes(row.dir)) { insert.run(row.no, channel, 0, ''); continue; }
+    if (!row.known || !KNOWN_DIRECTIONS.includes(row.dir)) { insert.run(row.no, channel, 0, '', 1); continue; }
     const cur = currencyKey(row.cur);
     const key = JSON.stringify([channel, row.dir, cur]);
-    if (!bills.has(key)) bills.set(key, { channel, dir: row.dir, cur, fx: row.fx, isShort: false });
+    if (!bills.has(key)) bills.set(key, { channel, dir: row.dir, cur, fx: row.fx, isShort: false, isLost: false });
     const bill = bills.get(key);
     if (!row.inside || row.fx !== bill.fx) bill.isShort = true;
+    if (!row.picked) bill.isLost = true;
   }
   close();
 }
@@ -193,7 +194,8 @@ function writeMatchRows(db, { mapping, assigned, mine, config, kinds, hasBuyer, 
   checkCancel();
 
   const readTransfer = transferReader(db);
-  const isShort = db.prepare("SELECT 1 FROM scratch.short_bills WHERE no = ? AND channel = ? AND ((dir = 0 AND cur = '') OR (dir = ? AND cur = ?)) LIMIT 1");
+  const lostOf = db.prepare("SELECT MAX(lost) AS lost FROM scratch.short_bills WHERE no = ? AND channel = ? AND ((dir = 0 AND cur = '') OR (dir = ? AND cur = ?))");
+  const partialOf = (...bill) => { const { lost } = lostOf.get(...bill); return lost === null ? 0 : 1 + lost; };
   const insertLink = db.prepare('INSERT OR IGNORE INTO match_links (link, n, key, kind, order_no, sell_cur, sell_amt, buy_cur, buy_amt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const insertFlow = db.prepare(`INSERT INTO match_flows (src, seq, biz_id, fx, pending, reason, type, old_type, dir, cur, amt, amt_fee, recon_id, bill_date, value_date, merged, partial, channel, bank_key, link, note)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -223,7 +225,7 @@ function writeMatchRows(db, { mapping, assigned, mine, config, kinds, hasBuyer, 
         else if (row.kind) ({ orders, note } = ordersOf(row, matches, family));
         else note = UNLINKED.NOT_FOUND;
       }
-      const partial = row.merged && row.reconId && isShort.get(row.reconId, channel.key, row.dir, currencyKey(row.cur)) ? 1 : 0;
+      const partial = row.merged && row.reconId ? partialOf(row.reconId, channel.key, row.dir, currencyKey(row.cur)) : 0;
       insertFlow.run(src, row.seq, row.bizId, row.fx, row.pending, row.reason, row.type, row.oldType, row.dir, row.cur, row.amt, row.amtFee, row.reconId, row.billDate, row.valueDate, row.merged, partial,
         channel.label, channel.key, linkOf(orders), note);
       written[row.pending ? 'pending' : 'flows'] += 1;

@@ -55,7 +55,7 @@ function dropBlankGroups(db) {
 }
 
 function writeIds(db) {
-  db.exec(`UPDATE orders SET auto_id = x.value, final_id = x.value, auto_hit = x.hit, hit = x.hit FROM (SELECT g.seq, v.value, ${hitOf(`(SELECT MAX(${HIT_LEVEL}) FROM pairs p WHERE p.oseq = g.seq)`)} AS hit
+  db.exec(`UPDATE orders SET auto_id = x.value, final_id = x.value, auto_hit = x.hit, hit = x.hit, grp = x.grp FROM (SELECT g.seq, g.grp, v.value, ${hitOf(`(SELECT MAX(${HIT_LEVEL}) FROM pairs p WHERE p.oseq = g.seq)`)} AS hit
       FROM scratch.order_groups g CROSS JOIN scratch.group_ids v ON v.grp = g.grp) x WHERE orders.seq = x.seq;
     UPDATE flows SET auto_id = x.value, final_id = x.value, auto_hit = x.hit, hit = x.hit FROM (SELECT flow, value, ${hitOf('level')} AS hit FROM (SELECT p.flow, MIN(o.auto_id) AS value, MAX(${HIT_LEVEL.replace('hit', 'p.hit')}) AS level
       FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq GROUP BY p.flow)) x WHERE flows.id = x.flow;

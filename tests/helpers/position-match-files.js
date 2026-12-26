@@ -59,7 +59,7 @@ function writeOrderBatch(filePath, { orders, writeoffs = [], batchNo = '2026-12v
     const insertStatus = db.prepare('INSERT INTO matching_rows (seq, channel, process_status, hit_label, confirm_status) VALUES (?, ?, ?, ?, ?)');
     orders.forEach(({ channel, no, cells }, index) => {
       insertRow.run(index, channel, no, JSON.stringify(cells));
-      insertStatus.run(index, channel, closed.has(no) ? PROCESS_STATUS.WRITTEN_OFF : PROCESS_STATUS.PENDING, closed.has(no) ? '精准命中' : '未命中', CONFIRM_STATUS.CONFIRMED);
+      insertStatus.run(index, channel, closed.has(no) ? PROCESS_STATUS.WRITTEN_OFF : PROCESS_STATUS.PENDING, closed.has(no) ? '精准命中' : '', CONFIRM_STATUS.CONFIRMED);
     });
   });
   return { path: filePath, batchNo };
@@ -68,7 +68,7 @@ function writeFlowBatch(filePath, { flows, batchNo = '2026-12v1' }) {
   const db = base.createFile(filePath);
   db.exec(`${fund.DDL.META}; ${fund.DDL.FINAL_CELLS}; ${fund.DDL.MATCH}`);
   inTransaction(db, () => {
-    base.writeMeta(db, { format: fund.FORMAT, kind: 'batch', batchNo });
+    base.writeMeta(db, { format: fund.FORMAT, kind: 'batch', batchNo, matchFlows: flows.length, matchPending: flows.filter(({ pending }) => pending).length });
     const insertFlow = db.prepare(`INSERT INTO match_flows (src, seq, biz_id, fx, pending, reason, type, old_type, dir, cur, amt, amt_fee, recon_id, bill_date, value_date, merged, partial, channel, bank_key, link, note)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const insertCells = db.prepare('INSERT INTO final_cells (src, seq, cells) VALUES (?, ?, ?)');
@@ -81,7 +81,7 @@ function writeFlowBatch(filePath, { flows, batchNo = '2026-12v1' }) {
         item.link.forEach(({ key, kind, no, sell, buy }, n) => { const [left, right] = [sell, buy].map((money) => (money ? [money[0] === 'CNH' ? 'CNY' : money[0], money[1] === null ? null : String(money[1])] : ['', null])); insertLink.run(link, n, key, kind, no, ...left, ...right); });
       }
       insertFlow.run(0, index, item.biz, item.fx, item.pending ? 1 : 0, item.reason, item.type, item.type, item.dir, item.currency, item.amount, item.total, item.recon, dayOf(item.bill), dayOf(item.value),
-        item.merged ? 1 : 0, item.partial ? 1 : 0, item.bank, item.bank.toLowerCase(), link, item.note);
+        item.merged ? 1 : 0, Number(item.partial), item.bank, item.bank.toLowerCase(), link, item.note);
       insertCells.run(0, index, JSON.stringify(item.cells));
     });
   });

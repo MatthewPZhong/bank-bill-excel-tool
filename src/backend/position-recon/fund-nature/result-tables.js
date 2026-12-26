@@ -86,7 +86,7 @@ function settleReceipts(db) {
       AND (o.unit > 0 OR EXISTS (SELECT 1 FROM results r WHERE r.src = o.src AND r.seq = o.seq AND r.outcome = ?)) ORDER BY o.src, o.seq`).iterate(DIRECTION.CREDIT, OUTCOME.PENDING)) {
       if (numbers.has(row.reconId) && (!row.unit || units.has(row.unit)) && !bills.has(row.grp)) others.push(row);
     }
-    kept.push(...mergeBills(others));
+    for (const row of mergeBills(others)) kept.push(row);
   }
   // 一组不成立了，空出来的那几笔又可能是别的组里哪一行的：反复看，直到没有新的。
   const moved = new Set(); // 换到别的单上的流水
@@ -105,8 +105,8 @@ function settleReceipts(db) {
       units.delete(unit);
       const goneIds = gone.flatMap((row) => row.bizIds);
       const note = `原来算作这一笔的流水 ${goneIds.slice(0, 3).join('、')}${goneIds.length > 3 ? ` 等 ${goneIds.length} 行` : ''}，人工认定不是`;
-      opened.push(...own.map((receipt) => ({ ...receipt, note })));
-      free.push(...changed.filter((row) => row.isFilled));
+      for (const receipt of own) opened.push({ ...receipt, note });
+      for (const row of changed) if (row.isFilled) free.push(row);
       for (const row of gone) if (!row.isDenied) moved.add(row);
     }
     stillHere = allotKept(opened, [...free.filter((row) => row.unit), ...kept]);

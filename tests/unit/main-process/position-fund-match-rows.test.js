@@ -28,6 +28,7 @@ function flowsOf({ query }) {
   return Object.fromEntries(query('SELECT * FROM match_flows ORDER BY src, seq').map((row) => [row.biz_id, { ...row,
     links: (links.get(row.link) || []).map((item) => `${item.kind} ${item.order_no} ${money(item.sell_cur, item.sell_amt)} / ${money(item.buy_cur, item.buy_amt)}`) }]));
 }
+const countsOf = ({ query }) => Object.fromEntries(query("SELECT key, value FROM meta WHERE key IN ('matchFlows', 'matchPending') ORDER BY key").map(({ key, value }) => [key, JSON.parse(value)]));
 const brief = (flows) => Object.fromEntries(Object.entries(flows).map(([bizId, { links, note }]) => [bizId, links.length ? links : note]));
 
 test('四种网关单各取哪两边：流水自己这一边与它同币种，另一边是判定换汇时用的那一组；金额为空、0、认不出的没有金额', async (t) => {
@@ -38,7 +39,7 @@ test('四种网关单各取哪两边：流水自己这一边与它同币种，�
       inboundRow({ recon: 'I3', currency: 'USD', origin: 'EUR', amount: 7, originAmount: 'N/A' })],
     outbound: [outboundRow({ recon: 'O1', currency: 'EUR', origin: 'EUR', amount: 90, originAmount: 91 }), outboundRow({ recon: 'O2', currency: 'USD', origin: 'EUR', amount: 100, originAmount: 92 }),
       outboundRow({ recon: 'O3', currency: 'EUR', origin: 'USD', amount: 90, originAmount: 100, debit: 'USD', debitAmount: 101 }), outboundRow({ recon: 'O4', currency: 'EUR', origin: 'USD', amount: 90, originAmount: 100, debit: 'USD' }),
-      outboundRow({ recon: 'O5', type: 'AchReturn', currency: 'EUR', origin: 'EUR', amount: 80, originAmount: 81 })],
+      outboundRow({ recon: 'O5', type: 'AchReturn', currency: 'EUR', origin: 'EUR', amount: 80, originAmount: 81 }), outboundRow({ recon: 'I1', no: 'SAME-NO', currency: 'USD', origin: 'EUR', amount: 5, originAmount: 3 })], // 与入账的 I1 单号相同
     payout: [payoutRow({ recon: 'P1', source: 'USD', target: 'HKD', sourceAmount: 10, targetAmount: '78.00' })],
     bank: [bankRow({ biz: 'OUT', type: 'FundTransfer-out', debit: 1000, recon: 'M1' }), bankRow({ biz: 'IN', type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'M1', ...UBS }),
       bankRow({ biz: 'I1', type: 'Inbound', credit: 5, recon: 'I1' }), bankRow({ biz: 'I2', type: 'Wire Return', credit: 6, recon: 'I2' }), bankRow({ biz: 'I3', type: 'Inbound', credit: 7, recon: 'I3' }),
@@ -63,9 +64,9 @@ test('没有网关单的写明原因：账户类、不校验的、没找到的�
   const { confirm } = setup(t);
   const fx = 'FX-HSBC';
   const config = { skipCheck: { enabled: true, types: ['AchReturn&FX'] }, customRules: [] };
-  const batch = await confirm({ config, outbound: [],
+  const batch = await confirm({ config, outbound: [outboundRow({ recon: 'S1', type: 'AchReturn', currency: 'USD', origin: 'EUR', amount: 5, originAmount: 4 })],
     inbound: [inboundRow({ recon: 'I1', origin: 'EUR', amount: 5, originAmount: 4 }), inboundRow({ recon: 'I2' })],
-    bank: [bankRow({ biz: 'SELL', type: 'FX-sell', debit: 5 }), bankRow({ biz: 'REV', type: 'Reversal&FX', debit: 5, fx }), bankRow({ biz: 'SKIP', type: 'AchReturn&FX', debit: 5, fx }),
+    bank: [bankRow({ biz: 'SELL', type: 'FX-sell', debit: 5 }), bankRow({ biz: 'REV', type: 'Reversal&FX', debit: 5, fx }), bankRow({ biz: 'SKIP', type: 'AchReturn&FX', debit: 5, recon: 'S1', fx }),
       bankRow({ biz: 'LOST', type: 'Inbound&FX', credit: 5, recon: 'I9', fx }), bankRow({ biz: 'THEIRS', type: 'Inbound&FX', credit: 5, recon: 'I1', fx, ...UBS }), bankRow({ biz: 'TIN', type: 'Fundtransfer-in&FX', credit: 5, recon: 'X', fx, ...UBS }),
       bankRow({ biz: 'RETYPED', type: 'Inbound', credit: 5, recon: 'I1' }), bankRow({ biz: 'PLAIN', type: 'Inbound', credit: 5, recon: 'I2' }), bankRow({ biz: 'KEPTFX', type: 'Inbound', credit: 5, recon: 'I1', CustomerRef: 'I2' }),
       bankRow({ biz: 'NOTFX', type: 'Inbound', credit: 5, recon: 'I2' }), bankRow({ biz: 'OTHERFX', type: 'Inbound&FX', credit: 5, fx: 'FX-UBS', ...UBS })]
@@ -98,6 +99,12 @@ test('一行对上几张单、几行对上一张单：都连上；内容相同�
   const both = ['inbound X1 EUR 4 / USD 5', 'inbound X2 EUR 5 / USD 6'];
   assert.deepEqual(brief(flows), { A: both, B: ['inbound X3 EUR 6 / USD 7'], C: ['inbound X3 EUR 6 / USD 7'], D: both });
   assert.deepEqual([flows.A.link === flows.D.link, flows.B.link === flows.C.link, batch.query('SELECT COUNT(*) AS n FROM match_links')[0].n], [true, true, 3], '同样的几张单只存一份');
+  // 几行各对着的单有相同的，也有不同的：各是各的一份，不会带成别的行的。
+  const order = (recon, no, amount) => inboundRow({ recon, no, origin: 'EUR', amount, originAmount: amount - 1 });
+  const row = (biz, ...numbers) => bankRow({ biz, type: 'Inbound', credit: 5, recon: numbers[0], CustomerRef: numbers[1] || '' });
+  const mixed = await confirm({ inbound: [order('I1', 'X1', 5), order('I2', 'X2', 6), order('I3', 'X3', 7)], bank: [row('A', 'I1', 'I2'), row('B', 'I1', 'I3'), row('C', 'I1'), row('D', 'I3', 'I1'), row('E', 'I2')] });
+  const [X1, X2, X3] = ['inbound X1 EUR 4 / USD 5', 'inbound X2 EUR 5 / USD 6', 'inbound X3 EUR 6 / USD 7'];
+  assert.deepEqual(brief(flowsOf(mixed)), { A: [X1, X2], B: [X1, X3], C: [X1], D: [X1, X3], E: [X2] });
 });
 
 test('待确认的另外标出：写建议值，照样连上网关单；人工定为保持原值的按原值算，沿用本次对上的单', async (t) => {
@@ -107,9 +114,11 @@ test('待确认的另外标出：写建议值，照样连上网关单；人工�
       bankRow({ biz: 'DIFF', type: 'Inbound&FX', credit: 5, recon: 'I1', fx: 'FX-SCB' })] };
   const first = await run(tables);
   assert.deepEqual(first.rows.map((row) => [row.biz_id, row.outcome, row.reason]), [['OUT', 'changed', ''], ['IN', 'pending', 'not-transfer-type'], ['DIFF', 'pending', 'fx-channel-differs']]);
-  const flows = flowsOf(await confirmRun(first));
+  const waiting = await confirmRun(first);
+  const flows = flowsOf(waiting);
   assert.deepEqual(Object.values(flows).map((row) => [row.biz_id, row.pending, row.reason, row.type, row.fx, ...row.links]), [['OUT', 0, '', 'Fundtransfer-out&FX', 'FX-HSBC', 'transfer T1 USD 1000 / HKD 7800'],
     ['IN', 1, 'not-transfer-type', 'Fundtransfer-in&FX', 'FX-HSBC', 'transfer T1 USD 1000 / HKD 7800'], ['DIFF', 1, 'fx-channel-differs', 'Inbound&FX', 'FX-HSBC', 'inbound IN-I1 EUR 4 / USD 5']]);
+  assert.deepEqual(countsOf(waiting), { matchFlows: 3, matchPending: 2 }, '留给第③步几行、其中待确认几行，写进批次');
   // 保持原值：DIFF 原来就是我的换汇渠道，仍参加，订单照样是它的；IN 原来不是换汇，不带。
   const kept = flowsOf(await confirmRun(await adjust(first, [{ action: '保持原值', biz: 'DIFF' }, { action: '保持原值', biz: 'IN' }])));
   assert.deepEqual(Object.values(kept).map((row) => [row.biz_id, row.pending, row.fx, ...row.links]), [['OUT', 0, 'FX-HSBC', 'transfer T1 USD 1000 / HKD 7800'], ['DIFF', 0, 'FX-SCB', 'inbound IN-I1 EUR 4 / USD 5']]);
@@ -152,8 +161,8 @@ test('已合并的子账单：同一笔的行没有都带上的标出来；补�
   const batch = await confirm(tables, [{ action: '保持原值', biz: 'C2' }]);
   const flows = batch.query('SELECT src, biz_id, pending, fx, partial FROM match_flows ORDER BY src, seq');
   assert.deepEqual(flows.filter((item) => /^C/.test(item.biz_id)).map((item) => [item.pending, item.fx]), [[0, 'FX-HSBC'], [0, 'FX-SCB']]);
-  assert.deepEqual(Object.fromEntries(flows.map((item) => [item.biz_id, item.partial])), { A1: 0, A2: 0, B1: 1, C1: 1, C2: 1, D1: 1, D2: 1, E1: 0, E2: 0, F1: 0, G1: 1, H1: 0, I1: 1, I2: 1, I3: 1, I4: 1, J1: 0, J2: 0 },
-    '差的行不是换汇、在别的换汇渠道、金额认不出的都算不齐，同单号有借贷两列都填的，各币种都算不齐；币种、方向不同、没有标已合并的不是同一笔');
+  assert.deepEqual(Object.fromEntries(flows.map((item) => [item.biz_id, item.partial])), { A1: 0, A2: 0, B1: 2, C1: 1, C2: 1, D1: 2, D2: 2, E1: 0, E2: 0, F1: 0, G1: 2, H1: 0, I1: 2, I2: 2, I3: 2, I4: 2, J1: 0, J2: 0 },
+    '差的行不是换汇、在别的换汇渠道、金额认不出的都算不齐，同单号有借贷两列都填的，各币种都算不齐；币种、方向不同、没有标已合并的不是同一笔。只是在别的换汇渠道的（1），各行都带来了');
   assert.ok(flows.every((item) => item.src === 0), '补导的里 A1、G1 与本次的是同一笔');
 });
 

@@ -34,7 +34,7 @@ const META = 'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITH
 // channels      所选渠道，一个不漏。sides：核对哪几边（JSON）；note：不核对的原因；own：用的是不是渠道专属配置；profile：这次用的那一套配置（JSON）；counts：各归类的行数（JSON）
 // orders        第①步批次里所选渠道的全部平盘单。kind 归类（definitions.js KIND），same_as：重复的行算在哪一行上；*_cur 归一币种、*_raw 原写法、
 //               *_amt 比较用的金额（空、0、负数、认不出为 NULL）；各日期是日序号，认不出为 NULL；main_id 原主对账ID（「/」写成空）；
-//               bad、bad_note：不能自动配的原因；*_status、writeoff_hit 照抄第①步匹配表
+//               bad、bad_note：不能自动配的原因；*_status、writeoff_hit 照抄第①步匹配表；grp：自动配在一起、写同一个主对账ID 的几张是一组，没有配上的为 NULL
 // flows         第②步批次带来的全部流水，id 见 flowIdOf。ch 为 0：待确认的流水，换汇渠道不是所选的；amt 发生额，fee 含手续费（没有手续费的等于 amt，不能用的为空文本）；
 //               note：没有网关单的原因（UNLINKED）
 // auto_id、auto_hit 是自动结果，final_id、hit 叠加了人工调整；没有配上的为空文本
@@ -52,7 +52,7 @@ const RESULTS = `${META};
   CREATE TABLE orders (seq INTEGER PRIMARY KEY, ch INTEGER NOT NULL, order_no TEXT NOT NULL, biz_id TEXT NOT NULL, kind TEXT NOT NULL, same_as INTEGER,
     sell_cur TEXT NOT NULL, sell_raw TEXT NOT NULL, sell_amt TEXT, buy_cur TEXT NOT NULL, buy_raw TEXT NOT NULL, buy_amt TEXT,
     settle INTEGER, bill INTEGER, trade INTEGER, created INTEGER, sell_value INTEGER, buy_value INTEGER, main_id TEXT NOT NULL, bad TEXT NOT NULL, bad_note TEXT NOT NULL,
-    process_status TEXT NOT NULL, writeoff_hit TEXT NOT NULL, confirm_status TEXT NOT NULL,
+    process_status TEXT NOT NULL, writeoff_hit TEXT NOT NULL, confirm_status TEXT NOT NULL, grp INTEGER,
     auto_id TEXT NOT NULL DEFAULT '', auto_hit TEXT NOT NULL DEFAULT '', final_id TEXT NOT NULL DEFAULT '', hit TEXT NOT NULL DEFAULT '');
   CREATE TABLE flows (id INTEGER PRIMARY KEY, ch INTEGER NOT NULL, biz_id TEXT NOT NULL, kind TEXT NOT NULL, type TEXT NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, raw TEXT NOT NULL,
     amt TEXT, fee TEXT NOT NULL, recon_id TEXT NOT NULL, bank TEXT NOT NULL, bank_key TEXT NOT NULL, bill INTEGER, value INTEGER, merged INTEGER NOT NULL, link TEXT NOT NULL,

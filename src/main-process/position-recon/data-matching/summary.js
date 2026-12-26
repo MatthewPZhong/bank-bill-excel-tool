@@ -98,17 +98,27 @@ function scanFlows(db, { totals, checkCancel }) {
   return rows;
 }
 
-// 配在一起的两头渠道、边、主对账ID 都相同；自动命中的每组，平盘单与流水含手续费的合计相等。一张单对一行、金额本来就相等的不用再加。
+// 配在一起的两头渠道、边、主对账ID 都相同；自动命中的，一张调拨单只对着一张平盘单，每组平盘单与流水含手续费的合计按币种分别相等。一张单对一行、金额本来就相等的不用再加。
 function checkPairs(db, { checkCancel }) {
   const money = (column) => `CASE p.side WHEN 'sell' THEN o.sell_${column} ELSE o.buy_${column} END`;
   const joined = 'FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq CROSS JOIN flows f ON f.id = p.flow WHERE p.active = 1';
   const wrong = db.prepare(`SELECT o.order_no, f.biz_id ${joined} AND (o.final_id <> f.final_id OR o.ch <> f.ch OR f.side <> p.side OR o.kind <> '${KIND.MATCHING}' OR f.kind <> '${KIND.MATCHING}') LIMIT 1`).get();
   if (wrong) fail(`平盘单 ${wrong.order_no} 与银行流水 ${wrong.biz_id} 配在一起，渠道、方向或主对账ID 却不同`);
   const auto = `p.hit <> '${HIT.MANUAL}'`;
+  const spread = db.prepare(`SELECT p.identity, COUNT(DISTINCT p.oseq) AS n FROM pairs p CROSS JOIN orders o ON o.seq = p.oseq WHERE p.active = 1 AND ${auto} AND p.identity LIKE 'transfer:%' GROUP BY o.ch, p.identity HAVING n > 1 LIMIT 1`).get();
+  if (spread) fail(`调拨单 ${spread.identity.slice('transfer:'.length)} 自动配给了 ${spread.n} 张平盘单`);
   const member = (table) => `SELECT DISTINCT ${table === 'orders' ? `o.seq, ${money('cur')} AS cur, ${money('amt')} AS amt` : 'f.id, f.cur, f.fee AS amt'}
     FROM orders o CROSS JOIN pairs p ON p.oseq = o.seq AND p.side = ? AND p.active = 1 AND ${auto} CROSS JOIN flows f ON f.id = p.flow WHERE o.ch = ? AND o.final_id = ? AND o.final_id <> ''`;
   const [ordersOf, flowsOf] = [db.prepare(member('orders')), db.prepare(member('flows'))];
-  const total = (rows) => { const sum = createSum(); const curs = new Set(); for (const { cur, amt } of rows) { curs.add(cur); if (amt === null || amt === '') return '认不出'; sum.add(amt); } return `${[...curs].sort().join('+')} ${sum.value()}`; };
+  function total(rows) {
+    const sums = new Map();
+    for (const { cur, amt } of rows) {
+      if (amt === null || amt === '') return '认不出';
+      if (!sums.has(cur)) sums.set(cur, createSum());
+      sums.get(cur).add(amt);
+    }
+    return [...sums.keys()].sort().map((cur) => `${cur} ${sums.get(cur).value()}`).join('、');
+  }
   let count = 0;
   for (const { ch, final_id: finalId, side } of db.prepare(`SELECT DISTINCT o.ch, o.final_id, p.side ${joined} AND ${auto} AND (${money('cur')} <> f.cur OR ${money('amt')} IS NOT f.fee
       OR EXISTS (SELECT 1 FROM pairs q WHERE q.oseq = p.oseq AND q.side = p.side AND q.flow <> p.flow AND q.active = 1) OR EXISTS (SELECT 1 FROM pairs q WHERE q.flow = p.flow AND q.oseq <> p.oseq AND q.active = 1))`).iterate()) {
@@ -139,9 +149,11 @@ function countRest(db) {
   const reasons = (table) => Object.fromEntries(db.prepare(`SELECT reason, COUNT(*) AS n FROM ${table} WHERE active = 1 GROUP BY reason ORDER BY reason`).all().map(({ reason, n }) => [reason, n]));
   const returned = db.prepare(`SELECT type, COUNT(*) AS n FROM flows WHERE kind = '${KIND.MATCHING}' AND final_id <> '' GROUP BY type`).all().filter(({ type }) => isReturn(type)).reduce((sum, { n }) => sum + n, 0);
   const overwritten = (table) => one(`SELECT COUNT(*) AS n FROM ${table} WHERE kind = '${KIND.MATCHING}' AND final_id <> '' AND main_id <> '' AND main_id <> final_id`);
-  // 人工填过这个值的，是有意归在一起；人工挪走以后只剩一个订单号的，已经不共用了。
-  const shared = `FROM shared s WHERE NOT EXISTS (SELECT 1 FROM adjustments a WHERE a.value = s.value)
-    AND (SELECT COUNT(DISTINCT o.order_no) FROM channels c CROSS JOIN orders o ON o.ch = c.id AND o.final_id = s.value AND o.final_id <> '') > 1`;
+  // 写着这个值的仍有不止一组、不止一个订单号。值没有改过的，照自动结果各算各的组；人工改成这个值的，算并进了同渠道已有的那些，同渠道没有的算一组。
+  const isKept = (row) => `${row}.auto_id = ${row}.final_id`;
+  const shared = `FROM shared s WHERE (SELECT COUNT(DISTINCT o.order_no) > 1 AND COUNT(DISTINCT CASE WHEN ${isKept('o')} THEN o.grp
+      WHEN NOT EXISTS (SELECT 1 FROM orders k WHERE k.ch = o.ch AND k.final_id = o.final_id AND k.final_id <> '' AND ${isKept('k')}) THEN -o.ch END) > 1
+    FROM channels c CROSS JOIN orders o ON o.ch = c.id AND o.final_id = s.value AND o.final_id <> '')`;
   return {
     pairRows: one('SELECT COUNT(*) AS n FROM pairs WHERE active = 1'), reasons: { order: reasons('order_gaps'), flow: reasons('flow_gaps') }, returned, overwritten: { orders: overwritten('orders'), flows: overwritten('flows') },
     differences: one(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT o.ch, o.final_id FROM order_gaps g CROSS JOIN orders o ON o.seq = g.oseq WHERE g.active = 1 AND g.reason = '${REASON.MANUAL_DIFF}')`),

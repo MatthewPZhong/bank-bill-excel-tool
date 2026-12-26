@@ -114,7 +114,7 @@ function combineOrders(kind, flow, matches) {
   if (other) return pending(REASON.ORDERS, `${name(mine[0])}，${mine[0].text}；订单 ${show(other.match.fields[0])}，${other.text}。对上的 ${mine.length} 张单结论不同`);
   const mixed = mine.find((item) => item.match.mixed);
   if (mixed) return pending(REASON.FLOWS, `${name(mixed)}，${mixed.text}；但这张单对上的 ${mixed.match.flows} 行流水结论不同`);
-  const flows = Math.max(...mine.map((item) => item.match.flows || 1));
+  const flows = mine.reduce((most, item) => Math.max(most, item.match.flows || 1), 1);
   return { kind: mine[0].kind, reason: '', text: `${name(mine[0])}${count}，${mine[0].text}${flows > 1 ? `（这张单对上 ${flows} 行流水，结论一致）` : ''}` };
 }
 

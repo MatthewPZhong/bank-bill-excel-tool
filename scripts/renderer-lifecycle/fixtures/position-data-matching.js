@@ -172,13 +172,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       await pm.press('RunBtn'); out.asked = [pm.title(), pm.message(), pm.count('run')]; await pm.click('confirm');
       pm.period = null; pm.problem = '平盘渠道分工表里没有「平盘对账方式」'; await pm.reenter(); out.period = pm.status();
       pm.period = '2026-12'; pm.problem = ''; pm.staleRun = true; await pm.reenter(); out.stale = [pm.status(), pm.disabled()];`);
-    assert.equal(result.basis, `${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。同账期另有更新的批次 2026-12v4，换汇渠道与现在的分工不同，没有用（「平盘订单销账处理」）。银行流水里有 3 行待确认、2 行未命中，不参与匹配，对应的平盘单会显示缺一边，建议先到「平盘资金性质校验」处理。可点击【开始运行】。`);
+    assert.equal(result.basis, `${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。同账期另有更新的批次 2026-12v4，换汇渠道与现在的分工不同，没有用（「平盘订单销账处理」）。银行流水里有 3 行待确认，不参与匹配，对应的平盘单会显示缺一边；2 行未命中，没有改成换汇的不会带进来，原来就是换汇的只比得了流水自己这一边。建议先到「平盘资金性质校验」处理。可点击【开始运行】。`);
     assert.deepEqual(result.late, ['运行失败', '「平盘资金性质校验」批次 2026-12v1 的数据文件已丢失', '运行失败：「平盘资金性质校验」批次 2026-12v1 的数据文件已丢失']);
     const problem = '「平盘资金性质校验」没有可用的批次：须是账期 2026-12、换汇渠道与现在的分工完全相同的，请先到那边运行并确认。';
     assert.deepEqual(result.blocked, [`${SCOPE}${problem}`, [false, false, true, false, true]]);
     assert.deepEqual(result.asked, ['无法运行', problem, 1]);
     assert.equal(result.period, '平盘渠道分工表里没有「平盘对账方式」。');
-    assert.deepEqual(result.stale, [`${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。运行之后依据的批次、分工、账期或配置变过，或沿用过的批次已删除，之前的结果不能再用，请重新点击【开始运行】。`, [false, false, true, false, true]]);
+    assert.deepEqual(result.stale, [`${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，之前的结果不能再用，请重新点击【开始运行】。`, [false, false, true, false, true]]);
     assert.deepEqual(result.errors, []);
   });
 
@@ -379,7 +379,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.originals, [['平盘渠道分工表.xlsx', '平盘渠道分工表', '当前导入、2026-12v1', '2 KB', '导出'], ['待确认表.xlsx', '待确认表（调整）', '2026-12v1', '', '未存储']]);
     assert.deepEqual(result.original, { id: 'a', feature: 'data-matching' });
     assert.deepEqual(result.asked, ['删除批次', '确认删除批次 2026-12v1？', ['2 个换汇渠道，平盘单 9 张（全部对上 6 张，只对上一边 2 张，没有对上 1 张）'],
-      '匹配结果，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。以后运行不再沿用这个批次的配对与人工调整，也认不出重复的流水是不是已经在它里面配过；现有的待确认结果沿用过它的，要重新运行。']);
+      '匹配结果，以及只有这个批次用到的原始文件会一起删除，不能恢复。批次号不会重复使用。以后运行不再沿用这个批次的配对与人工调整，也认不出重复的流水是不是已经在它里面配过。用到它的待确认结果要重新运行；用到它的已确认批次，主面板不再显示已确认，仍可在数据管理里导出。']);
     assert.deepEqual(result.deleted, { target: 'batch', batchId: 1, feature: 'data-matching' });
     assert.equal(result.none, '还没有匹配结果。运行并确认后，数据按账期、批次保存在这里。');
     assert.deepEqual(result.errors, []);

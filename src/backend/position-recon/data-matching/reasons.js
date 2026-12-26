@@ -25,23 +25,27 @@ function pickReason(candidates) {
   return candidates.filter(Boolean).map((item, index) => ({ item, rank: [...rank(item), index] })).sort((left, right) => left.rank[0] - right.rank[0] || left.rank[1] - right.rank[1] || left.rank[2] - right.rank[2])[0]?.item || null;
 }
 
-// 一笔流水与平盘单的一边币种金额相同，却没有配上：对方是谁（name），卡在哪里。按下面的先后取第一个，都不是的为 null。isOrder：name 是平盘单；side：平盘单的哪一边；gap：相差几天；inRange：在不在日期范围内，isRule 按字段规则自己的天数看。state：
-//   bad 平盘单不能自动配的原因；otherCur：{ order, gateway } 网关单的另一边只知道币种，与平盘单的不同；elsewhere 这笔流水那张网关单的另一边配给了谁；ruled 字段规则指到的是别的平盘单，这里写是哪几张；
+// 一笔流水与平盘单的一边币种金额相同，却没有配上：对方是谁（name），卡在哪里。按下面的先后取第一个，都不是的为 null。isOrder：name 是平盘单；side：平盘单的哪一边；gap：相差几天；inRange：在不在日期范围内，isRule 按字段规则自己的天数看；
+// out：几行合成的一笔里超出范围的那一行 { bizId, gap }，它差的天数就是 gap 的为 null。state（taken、rivals 是写好的名字，没有的为空文本）：
+//   bad 平盘单不能自动配的原因；otherCur：{ order, gateway } 网关单的另一边只知道币种，与平盘单的不同；elsewhere 这笔流水那张网关单的另一边已经配给了谁；ruled 字段规则指到的是别的平盘单，这里写是哪几张；
 //   taken 平盘单的这一边配给了谁；closed 这一边在以前的批次里配过；vetoed 人工取消过这一对；holder 占着平盘单另一边、不让这笔来配的网关单；pointed 字段规则把别的流水指到了平盘单；rivals 只比得了一边时，平盘单留给了谁；isWaited 留给的网关单还有流水在第②步没有确认（同一边没有可点名的）；unclear 只比得了一边时，几张候选的平盘单分不出是哪张
-function blockingReason({ name, isOrder, side, gap, inRange, isRule = false, state }) {
+function blockingReason({ name, isOrder, side, gap, inRange, out = null, isRule = false, state }) {
   const whose = isOrder ? '' : `但平盘单的${SIDE_LABELS[side]}`;
   const same = `${named(name)}的币种金额相同，`;
   if (state.bad) return { reason: REASON.NONE, note: `${same}但它不能自动配：${REASON_LABELS[state.bad]}` };
   if (state.otherCur) return { reason: REASON.AMOUNT, note: `${named(name)}的${SIDE_LABELS[side]}相同，但${SIDE_LABELS[otherSide(side)]}的币种不同：平盘单是${state.otherCur.order ? ` ${state.otherCur.order}` : '（币种为空）'}，网关单上是 ${state.otherCur.gateway}` };
-  if (state.elsewhere) return { reason: REASON.TAKEN, note: `${same}但它那张网关单的另一边${state.elsewhere}` };
+  if (state.elsewhere) return { reason: REASON.TAKEN, note: `${same}但${state.elsewhere}` };
   if (state.ruled) return { reason: REASON.TAKEN, note: `${same}但${state.ruled}` };
-  if (state.taken.length) return { reason: REASON.TAKEN, note: `${same}${whose}已经配给${listNames(state.taken)}` };
+  if (state.taken) return { reason: REASON.TAKEN, note: `${same}${whose}已经配给${state.taken}` };
   if (state.closed) return { reason: REASON.TAKEN, note: `${same}${whose || '这一边'}在以前的批次里已经配过` };
   if (state.vetoed) return { reason: REASON.MANUAL_CANCEL, note: `以前人工取消过与${named(name)}的匹配，不再自动配` };
   if (state.holder) return { reason: REASON.TAKEN, note: `${same}但平盘单的${SIDE_LABELS[otherSide(side)]}由${state.holder}配着，调拨单的两边只能配同一张平盘单` };
-  if (!inRange) return { reason: REASON.DATE, days: gap, note: `${same}${gapText(gap)}${gap === null ? '' : isRule ? '，超过这组规则的天数' : '，超出日期范围'}` };
+  if (!inRange) {
+    const days = out ? out.gap : gap;
+    return { reason: REASON.DATE, days, note: `${same}${out ? `同一笔里的流水 ${out.bizId} ` : ''}${gapText(days)}${days === null ? '' : isRule ? '，超过这组规则的天数' : '，超出日期范围'}` };
+  }
   if (state.pointed) return { reason: REASON.TAKEN, note: `${same}但有字段规则指到${isOrder ? '它' : '平盘单'}的别的流水，留给那一行` };
-  if (state.rivals.length) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还没有配上的${listNames(state.rivals)}` };
+  if (state.rivals) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还没有配上的${state.rivals}` };
   if (state.isWaited) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还有流水在第②步没有确认的网关单` };
   if (state.unclear) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，候选的几张平盘单另一边各不相同，分不出是哪张` };
   return null;

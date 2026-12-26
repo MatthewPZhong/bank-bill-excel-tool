@@ -164,7 +164,8 @@ async function runFundConfirm(payload, { checkCancel }) {
         CROSS JOIN ${schema}.bank_cells c ON c.seq = r.seq`).run(src, src, OUTCOME.CHANGED, OUTCOME.PENDING, src);
       checkCancel();
     });
-    writeMeta(db, { format: FORMAT, kind: 'batch', batchNo, period, version });
+    // matchFlows、matchPending：留给第③步的流水有几行、其中待确认几行，那一步读的时候要核对。
+    writeMeta(db, { format: FORMAT, kind: 'batch', batchNo, period, version, matchFlows: taken.flows + taken.pending, matchPending: taken.pending });
     stats = summarizeResults(db);
     // 改动的、待确认的，加上留给第③步、而两者都不是的。
     const others = db.prepare('SELECT COUNT(*) AS n FROM match_flows m WHERE NOT EXISTS (SELECT 1 FROM scratch.overlay o WHERE o.src = m.src AND o.seq = m.seq)').get().n;

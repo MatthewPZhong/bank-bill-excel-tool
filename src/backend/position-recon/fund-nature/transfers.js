@@ -254,7 +254,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
     }
   }
   const claims = new Map(); // 流水 → { how: 'reference' | 'main', items: [各单的这一笔], text }
-  const claim = (flow, entry) => { const current = claims.get(flow); if (current) current.items.push(...entry.items); else claims.set(flow, { ...entry, items: [...entry.items] }); };
+  const claim = (flow, entry) => { const current = claims.get(flow); if (current) for (const item of entry.items) current.items.push(item); else claims.set(flow, { ...entry, items: [...entry.items] }); };
   const usable = (flow, { direction, currency }, withBuyers) => flow.direction === direction && flow.currency === currency && flow.amount !== null && (withBuyers || flow.src === 0);
   const groupFlows = (group, withBuyers) => flowsOf(group.reference).filter((flow) => usable(flow, group, withBuyers) && (isTransferType(flow) || group.keys.has(flow.channelKey) || group.keys.has(null)));
 
@@ -644,7 +644,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
 function billFlow(rows) {
   const [first] = rows;
   const directions = rows.map((row) => row.typeDirection).filter(Boolean);
-  return { ...first, ...sumBills(rows), rows, src: Math.max(...rows.map((row) => row.src)), bizId: `${first.bizId} 等 ${rows.length} 行（已合并）`,
+  return { ...first, ...sumBills(rows), rows, src: rows.reduce((src, row) => Math.max(src, row.src), 0), bizId: `${first.bizId} 等 ${rows.length} 行（已合并）`,
     typeDirection: directions.includes(first.direction) ? first.direction : directions[0] || 0, skip: rows.every((row) => row.skip) };
 }
 function matchTransfers({ flows, ...input }) {

@@ -2,24 +2,28 @@
 
 // 平盘对账数据匹配·归笔与配对的落库运算（在后台线程运行，🔴 资金口径，spec §4.4–§4.8）。规则在 backend 的 bundles.js、match.js，这里只管分批：
 //   1 流水按共同的网关单、合并组连成一组一组，逐组归笔；归不成的写进 flow_gaps
-//   2 票与平盘单按“会不会互相影响”（四个值相同、只比一边的那一边相同、绑定的那一张）连成一批一批，逐批配对，结果写进 pairs
+//   2 票与平盘单按“会不会互相影响”（四个值相同、只比一边的那一边相同、绑定的那一张）连成一批一批，逐批先定下换着归的几笔（pools.js）再配对，结果写进 pairs
 //   3 没有配上的一笔一笔记进 open_units，由 reasons.js 查原因
 // 归笔只看流水与网关单，结果固定，所以第 1、2 步各做一遍，不把中间结果存下来。整表不进内存，只有几个整数数组。
 const { SIDES, otherSide, KIND, HIT, REASON, SOURCE } = require('../../../backend/position-recon/data-matching/definitions');
 const { bundle, numberTickets } = require('../../../backend/position-recon/data-matching/bundles');
+const { dealPools } = require('../../../backend/position-recon/data-matching/pools');
 const { matchGroup } = require('../../../backend/position-recon/data-matching/match');
+const { createGaps, combineGaps, better } = require('../../../backend/position-recon/data-matching/dates');
 const { sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { groupRows } = require('../fund-nature/scan');
 
 const CHECK_EVERY = 1000;
 const BATCH_ROWS = 20000; // 互不影响的几批凑到这么多行一起配
 const MAX_LINKED_ROWS = 200000;
+const MAX_COMPARED = 100000; // 同一笔的几行乘平盘单的几种日期，超过这么多就不比哪一行最近
 
 // order_ranks：平盘单的先后（业务订单号、BizId），配对时按它取“单号靠前的”。flow_groups：归笔的组，第②步待确认的流水（pending）也分进来。
 // shadow_groups：含待确认流水的组；shadows：给它们留着的平盘单的四个值与边。
 // open_units：没有配上的一笔流水。data（JSON）：rows 流水、cur、amt 含手续费、gross 发生额；identity 网关单；others 另一边可能的币种金额（不知道的为空）；otherCur 另一边只知道币种时的币种；
-//   choices 分不出是哪张网关单时各张的另一边；bound、boundNote 见 bounds；order 同一张票的另一边配给了哪张平盘单（rank）；partner 同一张票另一边的一行流水，没有的为 null；unclear 分不出是哪张时的几张平盘单（rank）。block：它在哪一组共用流水的单里。
-// open_blocks：共用流水、有流水没配上的一组。data：parts 各张单的单号、四个值、bound 与各边是哪几行流水；uneven 与它那几张单的合计不等的那笔共用流水；total 按合计找的那一张；order 已经按合计配给了哪张平盘单（rank）
+//   choices 分不出是哪张网关单时各张的另一边；bound、boundNote 见 bounds；order 同一张票的另一边配给了哪张平盘单（rank）；partner 同一张票另一边的一行流水，没有的为 null；unclear 分不出是哪张时的几张平盘单（rank），unclearTotal 一共几张。block：它在哪一组共用流水的单里。
+//   isTwin：只认一行的几行手续费不同时，别的几种含费合计也各记一条，只供平盘单那头找，流水那头不另写原因
+// open_blocks：共用流水、有流水没配上的一组。data：parts 各张单的单号、四个值、bound 与各边是哪几行流水；uneven 与它那几张单的合计不等的那笔共用流水；total 按合计找的那一张（rest 没到齐那一边已有的几笔）；order 已经按合计配给了哪张平盘单（rank）
 const SCRATCH_DDL = `
   CREATE TABLE scratch.order_ranks (n INTEGER PRIMARY KEY, seq INTEGER NOT NULL, ch INTEGER NOT NULL);
   CREATE TABLE scratch.flow_ranks (n INTEGER PRIMARY KEY, flow INTEGER NOT NULL, pending INTEGER NOT NULL);
@@ -52,7 +56,9 @@ function joinByKey(sets, rows) {
   }
 }
 
-const IN_BUNDLE = `kind = '${KIND.MATCHING}' AND bad IN ('', '${REASON.FEE_INVALID}', '${REASON.MERGED}') AND NOT EXISTS (SELECT 1 FROM scratch.flow_prior x WHERE x.flow = flows.id)`;
+// 能拿去归笔的流水（不看以前的批次有没有占着）。
+const isBundled = (table) => `${table}.kind = '${KIND.MATCHING}' AND ${table}.bad IN ('', '${REASON.FEE_INVALID}', '${REASON.MERGED}')`;
+const IN_BUNDLE = `${isBundled('flows')} AND NOT EXISTS (SELECT 1 FROM scratch.flow_prior x WHERE x.flow = flows.id)`;
 // 第②步待确认、可能对着网关单的流水。
 const IS_WAITING = `kind = '${KIND.PENDING}' AND cur <> '' AND (link <> '' OR (merged = 1 AND recon_id <> '')) AND EXISTS (SELECT 1 FROM scratch.sides s WHERE s.ch = flows.ch AND s.side = flows.side)`;
 const fourKey = (ch, sell, buy) => `${ch}|4|${sell.cur} ${sell.amt}|${buy.cur} ${buy.amt}`;
@@ -61,16 +67,18 @@ const fourSql = (table) => `${table}.ch || '|4|' || ${table}.sell_cur || ' ' || 
 
 // —— 1 流水分组 ——
 
-// 同一笔已合并的子账单里，有的行不进归笔（沿用了、方向或种类不对、可能重复），剩下的凑不齐。
+// 同一笔已合并的子账单里，有的行不进归笔（沿用了、方向或种类不对、可能重复、第①步处理过），剩下的凑不齐。
 function closeBrokenBills(db) {
   db.exec(`CREATE TABLE scratch.broken_bills (ch INTEGER NOT NULL, recon_id TEXT NOT NULL, bank_key TEXT NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, PRIMARY KEY (ch, recon_id, bank_key, side, cur)) WITHOUT ROWID;
-    INSERT OR IGNORE INTO scratch.broken_bills SELECT ch, recon_id, bank_key, side, cur FROM flows WHERE kind = '${KIND.MATCHING}' AND merged = 1 AND recon_id <> '' AND NOT (${IN_BUNDLE})`);
+    INSERT OR IGNORE INTO scratch.broken_bills SELECT ch, recon_id, bank_key, side, cur FROM flows WHERE merged = 1 AND recon_id <> ''
+      AND (kind IN ('${KIND.WRITTEN_OFF}', '${KIND.PROCESSED}') OR (kind = '${KIND.MATCHING}' AND NOT (${IN_BUNDLE})))`);
   db.prepare(`UPDATE flows SET bad = '${REASON.MERGED}', bad_note = ? WHERE ${IN_BUNDLE} AND merged = 1 AND recon_id <> '' AND bad = ''
     AND EXISTS (SELECT 1 FROM scratch.broken_bills b WHERE b.ch = flows.ch AND b.recon_id = flows.recon_id AND b.bank_key = flows.bank_key AND b.side = flows.side AND b.cur = flows.cur)`)
-    .run('同一笔的其他子账单这次不能一起配（以前的批次已配、方向或种类不对，或可能重复）');
+    .run('同一笔的其他子账单这次不能一起配（以前的批次已配、第①步处理过、方向或种类不对，或可能重复）');
 }
 // 由共同的网关单、合并组连起来的流水是一组。返回组数。待确认的只给 prepareShadows 用：归笔时去掉它们，别的行归出来的结果不变（bundles.js 自己会按共同的网关单再分开）。
-function groupFlows(db) {
+// 一组太大的在归笔以前就停下。
+function groupFlows(db, { channels, maxLinkedRows }) {
   db.exec(`INSERT INTO scratch.flow_ranks (flow, pending) SELECT id, kind = '${KIND.PENDING}' FROM flows WHERE (${IN_BUNDLE}) OR (${IS_WAITING}) ORDER BY id;
     INSERT INTO scratch.flow_keys (key, n) SELECT f.ch || '|K|' || l.key, r.n FROM scratch.flow_ranks r CROSS JOIN flows f ON f.id = r.flow CROSS JOIN links l ON l.link = f.link
       WHERE f.link <> '' AND NOT EXISTS (SELECT 1 FROM scratch.used_links u WHERE u.flow = f.id AND u.key = l.key);
@@ -80,6 +88,13 @@ function groupFlows(db) {
   const sets = createSets(count + 1); // n 从 1 起
   joinByKey(sets, db.prepare('SELECT key, n FROM scratch.flow_keys ORDER BY key').iterate());
   const numberOf = new Int32Array(count + 1);
+  const sizes = new Int32Array(count + 1);
+  for (let n = 1; n <= count; n += 1) sizes[sets.find(n)] += 1;
+  const large = sizes.findIndex((size) => size > maxLinkedRows);
+  if (large > 0) {
+    const { ch, bizId } = db.prepare('SELECT f.ch, f.biz_id AS bizId FROM scratch.flow_ranks r CROSS JOIN flows f ON f.id = r.flow WHERE r.n = ?').get(large);
+    throw new Error(`换汇渠道「${channels.find(({ id }) => id === ch).name}」里由相同的网关单或 ReconciliationId 连在一起的流水有 ${sizes[large]} 行（例如 BizId ${bizId}），超过一次能处理的 ${maxLinkedRows} 行，请检查这些流水的单号，或把账期分开运行`);
+  }
   const insert = db.prepare('INSERT INTO scratch.flow_groups (grp, n, flow) VALUES (?, ?, ?)');
   const insertShadow = db.prepare('INSERT OR IGNORE INTO scratch.shadow_groups (grp) VALUES (?)');
   let groups = 0;
@@ -97,22 +112,28 @@ function groupFlows(db) {
 const IS_MATCHING = `f.kind = '${KIND.MATCHING}'`;
 const FLOW_COLUMNS = `f.id, f.ch, f.biz_id AS bizId, f.side, f.cur, f.raw, f.amt, f.fee, f.recon_id AS reconId, f.bank_key AS channelKey, f.merged, f.bad, f.link, f.bill, f.value, f.main_id AS mainId, r.lid`;
 const moneyOf = (cur, amt) => (cur === '' && amt === null ? null : { cur, amt });
-function createReaders(db, rules) {
+// 调拨单的这一边只能配给哪张平盘单（prior.js 的 bounds）：{ id, note }，id 为 -1 是那张这次不在；没有限制的为 null。
+function createBounds(db) {
+  if (!db.prepare('SELECT 1 FROM scratch.bounds LIMIT 1').get()) return () => null;
+  const boundOf = db.prepare('SELECT seq, note FROM scratch.bounds WHERE ch = ? AND key = ? AND side = ?');
+  const rankOf = db.prepare('SELECT n FROM scratch.order_ranks WHERE seq = ?');
+  return (ch, key, side) => { const found = boundOf.get(ch, key, side); return found ? { id: found.seq === null ? -1 : rankOf.get(found.seq).n, note: found.note } : null; };
+}
+// isUsed(网关单, 边)：以前用掉的（used_links）现在还算不算用掉；试配原主对账ID 时，那一行放出来了就不算。
+function createReaders(db, rules, { boundOf = createBounds(db), isUsed = () => true } = {}) {
   const linkOf = db.prepare('SELECT key, kind, order_no AS no, sell_cur, sell_amt, buy_cur, buy_amt FROM links WHERE link = ? ORDER BY n');
   const leftOf = db.prepare('SELECT grp, single FROM scratch.rule_lefts WHERE id = ?');
   const refsOf = db.prepare('SELECT rid FROM scratch.rule_pairs WHERE lid = ? ORDER BY rid');
-  const boundOf = db.prepare('SELECT seq, note FROM scratch.bounds WHERE ch = ? AND key = ? AND side = ?');
-  const rankOf = db.prepare('SELECT n FROM scratch.order_ranks WHERE seq = ?');
   const usedOf = db.prepare('SELECT key FROM scratch.used_links WHERE flow = ?');
-  const [hasBounds, hasUsed] = ['bounds', 'used_links'].map((table) => Boolean(db.prepare(`SELECT 1 FROM scratch.${table} LIMIT 1`).get()));
+  const hasUsed = Boolean(db.prepare('SELECT 1 FROM scratch.used_links LIMIT 1').get());
   const ruleOf = new Map(rules.map((rule) => [rule.grp, rule]));
   const cached = (cache, key, load) => { if (!cache.has(key)) { if (cache.size >= BATCH_ROWS) cache.clear(); cache.set(key, load()); } return cache.get(key); };
   const [links, lefts] = [new Map(), new Map()];
   const gatewaysOf = (link) => (link === '' ? [] : cached(links, link, () => linkOf.all(link).map((row) => ({ key: row.key, kind: row.kind, no: row.no, transfer: row.kind === 'transfer',
     sell: moneyOf(row.sell_cur, row.sell_amt), buy: moneyOf(row.buy_cur, row.buy_amt) }))));
   // 一行流水对着的网关单，去掉以前的批次里已经用掉的。
-  function gatewaysFor({ id, link }) {
-    const used = hasUsed && link !== '' ? usedOf.all(id).map(({ key }) => key) : [];
+  function gatewaysFor({ id, link, side }) {
+    const used = hasUsed && link !== '' ? usedOf.all(id).map(({ key }) => key).filter((key) => isUsed(key, side)) : [];
     return used.length ? gatewaysOf(link).filter(({ key }) => !used.includes(key)) : gatewaysOf(link);
   }
   const ruleFor = (lid) => (lid === null ? null : cached(lefts, lid, () => {
@@ -129,9 +150,9 @@ function createReaders(db, rules) {
     for (const { ticket, sides } of [...result.tickets.map((item) => ({ ticket: item, sides: SIDES.filter((side) => item.units[side]) })),
       ...result.blocks.flatMap((block) => block.tickets.map((item) => ({ ticket: item, sides: item.keys[0].counts })))]) {
       ticket.bound = null;
-      if (!hasBounds || !ticket.transfer || sides.length !== 1) continue;
-      const found = boundOf.get(ch, ticket.identity, sides[0]);
-      if (found) Object.assign(ticket, { bound: found.seq === null ? -1 : rankOf.get(found.seq).n, boundNote: found.note });
+      if (!ticket.transfer || sides.length !== 1) continue;
+      const found = boundOf(ch, ticket.identity, sides[0]);
+      if (found) Object.assign(ticket, { bound: found.id, boundNote: found.note });
     }
     return result;
   }
@@ -228,26 +249,28 @@ function planBatches(db, { channels, sets, sizes, orderCount, maxLinkedRows, bat
 
 // —— 3 逐批配对 ——
 
-// 人工取消过、两头这次都在的配对。
-function prepareVetoes(db) {
-  db.exec(`INSERT OR IGNORE INTO scratch.run_vetoes (n, flow) SELECT r.n, f.id FROM vetoes v CROSS JOIN orders o ON o.biz_id = v.order_biz AND o.kind = '${KIND.MATCHING}' CROSS JOIN scratch.order_ranks r ON r.seq = o.seq
+// 平盘单的先后，与人工取消过、两头这次都在的配对。试配原主对账ID（prior-origin.js）也要用，先于 pairAll 做。
+function prepareOrders(db) {
+  db.exec(`INSERT INTO scratch.order_ranks (seq, ch) SELECT seq, ch FROM orders WHERE kind = '${KIND.MATCHING}' ORDER BY order_no, biz_id, seq;
+    CREATE UNIQUE INDEX scratch.order_ranks_seq ON order_ranks (seq);
+    INSERT OR IGNORE INTO scratch.run_vetoes (n, flow) SELECT r.n, f.id FROM vetoes v CROSS JOIN orders o ON o.biz_id = v.order_biz AND o.kind = '${KIND.MATCHING}' CROSS JOIN scratch.order_ranks r ON r.seq = o.seq
       CROSS JOIN flows f ON f.biz_id = v.flow_biz WHERE v.active = 1`);
 }
 function createOrderReader(db, channels) {
   const has = (table) => Boolean(db.prepare(`SELECT 1 FROM scratch.${table} LIMIT 1`).get());
-  const lookups = { prior: has('order_prior') && db.prepare('SELECT side, identity FROM scratch.order_prior WHERE seq = ?'), pointed: has('pointed') && db.prepare('SELECT side FROM scratch.pointed WHERE seq = ?'),
+  const lookups = { prior: has('order_prior') && db.prepare('SELECT side, holders FROM scratch.order_prior WHERE seq = ?'), pointed: has('pointed') && db.prepare('SELECT side FROM scratch.pointed WHERE seq = ?'),
     refs: has('order_refs') && db.prepare('SELECT rid FROM scratch.order_refs WHERE seq = ? ORDER BY rid'), vetoes: has('run_vetoes') && db.prepare('SELECT flow FROM scratch.run_vetoes WHERE n = ? ORDER BY flow'),
     shadows: has('shadows') && db.prepare('SELECT side FROM scratch.shadows WHERE key = ?') };
   const sidesOf = new Map(channels.map(({ id, sides }) => [id, sides]));
   const all = (name, key) => (lookups[name] ? lookups[name].all(key) : []);
   return {
     orderOf(row) {
-      const [need, holder, pointed] = [{}, { sell: '', buy: '' }, { sell: false, buy: false }];
+      const [need, holders, pointed] = [{}, { sell: [], buy: [] }, { sell: false, buy: false }];
       for (const side of SIDES) need[side] = row.bad === '' && sidesOf.get(row.ch).includes(side);
-      for (const { side, identity } of all('prior', row.seq)) { need[side] = false; holder[side] = identity; }
+      for (const prior of all('prior', row.seq)) { need[prior.side] = false; holders[prior.side] = JSON.parse(prior.holders); }
       for (const { side } of all('pointed', row.seq)) pointed[side] = true;
       return { id: row.n, no: row.no, sell: { cur: row.sell_cur, raw: row.sell_raw, amt: row.sell_amt }, buy: { cur: row.buy_cur, raw: row.buy_raw, amt: row.buy_amt },
-        days: { settle: row.settle, bill: row.bill, trade: row.trade, create: row.created, sellValue: row.sell_value, buyValue: row.buy_value }, need, holder, pointed,
+        days: { settle: row.settle, bill: row.bill, trade: row.trade, create: row.created, sellValue: row.sell_value, buyValue: row.buy_value }, need, holders, pointed,
         mainId: row.shared ? '' : row.main_id, refs: all('refs', row.seq).map(({ rid }) => rid) };
     },
     vetoesOf: (n) => all('vetoes', n).map(({ flow }) => ({ order: n, row: flow })),
@@ -256,24 +279,56 @@ function createOrderReader(db, channels) {
 }
 const ORDER_COLUMNS = 'o.seq, o.ch, o.order_no AS no, o.sell_cur, o.sell_raw, o.sell_amt, o.buy_cur, o.buy_raw, o.buy_amt, o.settle, o.bill, o.trade, o.created, o.sell_value, o.buy_value, o.main_id, o.bad';
 
-// 没有配上的一笔。只认一行的，取有字段规则指到平盘单的、再取 BizId 最小的那个 Piece 当代表，其余算多出来的。
+const CLEAR = Object.freeze({ unclear: Object.freeze([]), unclearTotal: 0 });
+const bizIdOf = (piece) => piece.rows.map((row) => row.bizId).sort()[0];
+// 只认一行的几行，写原因以前排好，最前面的当代表：有字段规则指到平盘单的在前；再看离金额相同、这一边还空着的平盘单（orders）最近差几天，在范围内的在前；都一样的按 BizId。
+function sortRepeats({ tickets, blocks }, { profile, orders }) {
+  // 几张单共用的那一笔只会有一行可选，不用排。
+  const repeated = [...tickets, ...blocks.flatMap((block) => block.tickets)].flatMap(({ units }) => SIDES.map((side) => units[side])).filter((unit) => unit && unit.alts.length > 1);
+  if (!repeated.length) return;
+  const daysOf = new Map(); // 边、币种、金额 → 平盘单的几种日期
+  for (const { side, order } of orders) {
+    const key = `${side} ${order[side].cur} ${order[side].amt}`;
+    if (!daysOf.has(key)) daysOf.set(key, new Map());
+    daysOf.get(key).set(Object.values(order.days).join(), order.days);
+  }
+  const gaps = createGaps(profile);
+  const compare = (left, right) => (left === null || right === null ? Number(left === null) - Number(right === null) : Number(right.isIn) - Number(left.isIn) || better(left, right, profile.direction));
+  const nearestOf = (side, { rows }, targets) => targets.reduce((best, days) => {
+    const found = combineGaps(rows.map((row) => gaps.rowGap(side, row, days)));
+    const near = { isIn: found !== null, ...(found || combineGaps(rows.map((row) => gaps.freeGap(side, row, days)))) };
+    return compare(near, best) < 0 ? near : best;
+  }, null);
+  for (const unit of repeated) {
+    const list = unit.alts.map((piece) => ({ piece, isRuled: piece.rows.every((row) => row.rule), bizId: bizIdOf(piece), targets: [...(daysOf.get(`${unit.side} ${unit.cur} ${piece.fee}`) || new Map()).values()] }));
+    const isMany = list.reduce((sum, { targets }) => sum + targets.length, 0) > MAX_COMPARED;
+    for (const item of list) item.near = isMany ? null : nearestOf(unit.side, item.piece, item.targets);
+    unit.alts = list.sort((left, right) => Number(right.isRuled) - Number(left.isRuled) || compare(left.near, right.near) || (left.bizId < right.bizId ? -1 : 1)).map(({ piece }) => piece);
+  }
+}
+
+// 没有配上的一笔。只认一行的，排在最前的那个 Piece 当代表（先要做 sortRepeats），其余算多出来的。
 function createOpenWriter(db) {
   const insertUnit = db.prepare('INSERT INTO scratch.open_units (ch, side, block, data) VALUES (?, ?, ?, ?)');
   const insertBlock = db.prepare('INSERT INTO scratch.open_blocks (ch, data) VALUES (?, ?)');
   const insertGap = db.prepare('INSERT INTO flow_gaps (flow, auto, active, reason, note) VALUES (?, 1, 1, ?, ?)');
-  const bizIdOf = (piece) => piece.rows.map((row) => row.bizId).sort()[0];
   const repeat = (unit, kept, note) => { for (const piece of unit.alts) if (piece !== kept) for (const { id } of piece.rows) insertGap.run(id, REASON.REPEAT, note); };
   const noteOf = (kept) => `与流水 ${bizIdOf(kept)} 是同一笔，只认一行`;
-  const isRuled = (piece) => piece.rows.every((row) => row.rule);
-  const firstOf = (unit) => [...unit.alts].sort((left, right) => Number(isRuled(right)) - Number(isRuled(left)) || (bizIdOf(left) < bizIdOf(right) ? -1 : 1))[0];
-  function open(ch, unit, extra, block = null) {
+  const firstOf = ({ alts: [piece] }) => piece;
+  // infoFor(amt)：含费合计是 amt 时的其余各项。几行的手续费不同时，金额用当代表的那一行自己的，别的每种也各取一行另记（isTwin）。
+  function open(ch, unit, infoFor, block = null) {
     const kept = firstOf(unit);
     repeat(unit, kept, noteOf(kept));
-    insertUnit.run(ch, unit.side, block, JSON.stringify({ rows: kept.rows.map(({ id }) => id), cur: unit.cur, amt: unit.amt, gross: sumAmounts(kept.rows.map(({ amt }) => amt)), ...extra }));
+    const firsts = new Map(); // 含费合计 → 其中排在最前的
+    for (const piece of unit.alts) if (!firsts.has(piece.fee)) firsts.set(piece.fee, piece);
+    for (const piece of firsts.values()) {
+      const amt = unit.alts.length === 1 ? unit.amt : piece.fee;
+      insertUnit.run(ch, unit.side, block, JSON.stringify({ rows: piece.rows.map(({ id }) => id), cur: unit.cur, amt, gross: sumAmounts(piece.rows.map((row) => row.amt)), ...infoFor(amt), isTwin: piece !== kept }));
+    }
   }
-  const infoOf = (ticket, side) => {
+  const infoOf = (ticket, side) => (amt) => {
     const other = otherSide(side);
-    const { cur, amt } = ticket.units[side];
+    const { cur } = ticket.units[side];
     // 调拨单两边都有流水时，另一边可能是流水的，也可能是网关单上的；自己这一边不是这笔流水的那一项不算。
     const others = new Map(ticket.keys.filter((key) => key[other] && key[side] && key[side].cur === cur && key[side].amt === amt).map((key) => [`${key[other].cur} ${key[other].amt}`, key[other]]));
     return { identity: ticket.identity, others: [...others.values()], otherCur: ticket.otherCur, choices: ticket.choices.map((key) => key[other]), bound: ticket.bound, boundNote: ticket.boundNote,
@@ -287,14 +342,14 @@ function createOpenWriter(db) {
       const list = members.map((index) => tickets[index].orders[0][side]);
       return { side, nos: members.map((index) => parts[index].no), cur: unit.cur, amt: unit.amt, gross: sumAmounts(firstOf(unit).rows.map(({ amt }) => amt)), sum: list.every(({ cur }) => cur === unit.cur) ? sumAmounts(list.map(({ amt }) => amt)) : null };
     });
-    return { parts, uneven: totals.find(({ sum, amt }) => sum !== amt) || null, total: total && { identity: total.identity, sell: total.keys[0].sell, buy: total.keys[0].buy, rows: rowsOf((side) => total.units[side]) }, order };
+    return { parts, uneven: totals.find(({ sum, amt }) => sum !== amt) || null, total: total && { identity: total.identity, sell: total.keys[0].sell, buy: total.keys[0].buy, rows: rowsOf((side) => total.units[side]), rest: total.rest.map((unit) => ({ side: unit.side, rows: firstOf(unit).rows.map(({ id }) => id) })) }, order };
   }
   return {
-    // 归好的一组里没有配上的。matched：票 id 与边 → { order, rows }；unclear：票 id → 平盘单 rank；done：配上了的 Block → 平盘单 rank（按合计的只有一张）。
+    // 归好的一组里没有配上的。matched：票 id 与边 → { order, rows }；unclear：票 id → { unclear, unclearTotal }；done：配上了的 Block → 平盘单 rank（按合计的只有一张）。
     write(ch, { tickets, blocks }, matched = new Map(), unclear = new Map(), done = new Map()) {
-      const settle = (ticket, side, unit, extra = {}) => {
+      const settle = (ticket, side, unit) => {
         const found = matched.get(`${ticket.id} ${side}`);
-        if (!found) { const other = matched.get(`${ticket.id} ${otherSide(side)}`); open(ch, unit, { ...infoOf(ticket, side), order: other ? other.order : null, unclear: unclear.get(ticket.id) || [], ...extra }); return; }
+        if (!found) { const other = matched.get(`${ticket.id} ${otherSide(side)}`); open(ch, unit, (amt) => ({ ...infoOf(ticket, side)(amt), order: other ? other.order : null, ...(unclear.get(ticket.id) || CLEAR) })); return; }
         const kept = unit.alts.find((piece) => piece.rows.some(({ id }) => found.rows.includes(id)));
         repeat(unit, kept, noteOf(kept));
       };
@@ -302,14 +357,14 @@ function createOpenWriter(db) {
       for (const block of blocks) {
         // 按合计配上的，只有各张单都有流水的那几边用掉了，别的照样没有配上。
         let id = null;
-        const settleShared = (unit, extra) => {
+        const settleShared = (unit, infoFor) => {
           const kept = done.has(block.id) && unit.alts.find((piece) => piece.rows.some(({ id }) => matched.has(id)));
           if (kept) { repeat(unit, kept, noteOf(kept)); return; }
           if (id === null) id = insertBlock.run(ch, JSON.stringify(blockData(block, done.get(block.id) ?? null))).lastInsertRowid;
-          open(ch, unit, { order: null, unclear: [], ...extra }, id);
+          open(ch, unit, (amt) => ({ order: null, ...CLEAR, ...infoFor(amt) }), id);
         };
         for (const ticket of block.tickets) for (const side of SIDES) if (ticket.units[side]) settleShared(ticket.units[side], infoOf(ticket, side));
-        for (const { unit } of block.shared) settleShared(unit, { identity: '', others: [], otherCur: '', choices: [], bound: null, partner: null });
+        for (const { unit } of block.shared) settleShared(unit, () => ({ identity: '', others: [], otherCur: '', choices: [], bound: null, partner: null }));
       }
     }
   };
@@ -332,8 +387,9 @@ function matchBatches(db, { channels, readers, checkCancel }) {
     const [{ ch }] = orderRows;
     const list = orderRows.map(orderReader.orderOf);
     const seqOf = new Map(orderRows.map(({ n, seq }) => [n, seq]));
-    const [tickets, blocks] = [[], []];
-    for (const [, rows] of groupRows(flowRows, (row) => row.grp)) { const found = readers.bundleGroup(rows); tickets.push(...found.tickets); blocks.push(...found.blocks); }
+    const [tickets, blocks, pools] = [[], [], []];
+    for (const [, rows] of groupRows(flowRows, (row) => row.grp)) { const found = readers.bundleGroup(rows); for (const [to, from] of [[tickets, found.tickets], [blocks, found.blocks], [pools, found.pools]]) for (const item of from) to.push(item); }
+    dealPools(pools, list);
     numberTickets({ tickets, blocks });
     const { pairs, ambiguous } = matchGroup({ profile: profileOf.get(ch), orders: list, tickets, blocks, shadows: list.flatMap((order) => orderReader.shadowsOf(ch, order)), vetoes: list.flatMap(({ id }) => orderReader.vetoesOf(id)) });
     const ruleOf = new Map(flowRows.filter(({ lid }) => lid !== null).map((row) => [row.id, row.lid]));
@@ -345,7 +401,9 @@ function matchBatches(db, { channels, readers, checkCancel }) {
       for (const flow of rows) insertPair.run(seqOf.get(order), side, flow, exact ? HIT.EXACT : HIT.FUZZY, step, stage === 'four' ? 1 : 0, gap, many ? 1 : 0, identity, step === SOURCE.RULE && ruleOf.has(flow) ? readers.ruleNumber(ruleOf.get(flow)) : null,
           step === SOURCE.DATE && ruledSides.has(`${ch} ${side}`) ? '字段规则没对上' : '');
     }
-    writer.write(ch, { tickets, blocks }, matched, new Map(ambiguous.map((item) => [item.ticket, item.orders])), done);
+    const used = new Set(pairs.map(({ order, side }) => `${order} ${side}`));
+    sortRepeats({ tickets, blocks }, { profile: profileOf.get(ch), orders: list.flatMap((order) => SIDES.filter((side) => order.need[side] && !used.has(`${order.id} ${side}`)).map((side) => ({ side, order }))) });
+    writer.write(ch, { tickets, blocks }, matched, new Map(ambiguous.map((item) => [item.ticket, { unclear: item.orders, unclearTotal: item.total }])), done);
   }
   // 渠道里没有任何平盘单可以配的那些组。
   db.exec('INSERT INTO scratch.grouped (grp) SELECT grp FROM scratch.batch_groups ORDER BY grp');
@@ -356,20 +414,19 @@ function matchBatches(db, { channels, readers, checkCancel }) {
     if (count % CHECK_EVERY === 0) checkCancel();
     const found = readers.bundleGroup(rows);
     numberTickets(found);
+    sortRepeats(found, { profile: profileOf.get(rows[0].ch), orders: [] });
     writer.write(rows[0].ch, found);
   }
 }
 
+// 先要做 prepareOrders。
 function pairAll(db, { channels, checkCancel, batchRows = BATCH_ROWS, maxLinkedRows = MAX_LINKED_ROWS }) {
   closeBrokenBills(db);
   // 不进归笔的：方向或种类不对、可能重复、以前的批次已配（held）。沿用的已经写进 pairs。
   db.exec(`INSERT INTO flow_gaps (flow, auto, active, reason, note, held) SELECT id, 1, 1, bad, bad_note, EXISTS (SELECT 1 FROM scratch.flow_prior x WHERE x.flow = flows.id) FROM flows WHERE kind = '${KIND.MATCHING}' AND NOT (${IN_BUNDLE})
-      AND NOT EXISTS (SELECT 1 FROM scratch.flow_prior x WHERE x.flow = flows.id AND x.state = 'carry') ORDER BY id;
-    INSERT INTO scratch.order_ranks (seq, ch) SELECT seq, ch FROM orders WHERE kind = '${KIND.MATCHING}' ORDER BY order_no, biz_id, seq;
-    CREATE UNIQUE INDEX scratch.order_ranks_seq ON order_ranks (seq)`);
-  prepareVetoes(db);
+      AND NOT EXISTS (SELECT 1 FROM scratch.flow_prior x WHERE x.flow = flows.id AND x.state = 'carry') ORDER BY id`);
   const orderCount = db.prepare('SELECT COUNT(*) AS n FROM scratch.order_ranks').get().n;
-  const groups = groupFlows(db);
+  const groups = groupFlows(db, { channels, maxLinkedRows });
   const sets = createSets(orderCount + groups + 1);
   const readers = createReaders(db, channels.flatMap((channel) => channel.rules));
   prepareShadows(db, { readers, checkCancel });
@@ -378,4 +435,4 @@ function pairAll(db, { channels, checkCancel, batchRows = BATCH_ROWS, maxLinkedR
   matchBatches(db, { channels, readers, checkCancel });
 }
 
-module.exports = { SCRATCH_DDL, BATCH_ROWS, MAX_LINKED_ROWS, createSets, joinByKey, fourKey, pairAll };
+module.exports = { SCRATCH_DDL, BATCH_ROWS, MAX_LINKED_ROWS, FLOW_COLUMNS, ORDER_COLUMNS, createSets, joinByKey, fourKey, isBundled, createReaders, createOrderReader, prepareOrders, pairAll };

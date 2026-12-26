@@ -300,6 +300,32 @@ test('原主对账ID 那次就指着组外的：那次没有这样配，同样�
   assert.deepEqual(pairsOf(auto), ['P1 sell F-out', 'P1 buy F-in', 'P2 sell F2']);
   const again = (batch) => matchedRows(run({ ...input('M'), batches: [batch] })).map((row) => `${row.order} ${row.side} ${row.flow} ${row.source}`);
   assert.deepEqual(again(confirmMatching(auto, '2026-12v1')), ['P1 sell F-out prior', 'P1 buy F-in origin', 'P2 sell F2 prior']);
-  // 那次 F2 还没有写着 M，这次写上了：P1 的卖出、F2 都放开重配。P1 的买入是调拨单的，出账单顶不上来，F2 按日期仍配给 P2；F-out 晚了 16 天，按日期配不回去。
-  assert.deepEqual(again(confirmed(input(null), '2026-12v2')), ['P1 buy F-in origin', 'P2 sell F2 date']);
+  // 那次 F2 还没有写着 M，这次写上了：P1 与 T1 本来就按原主对账ID 配得上，都照旧（F-out 晚了 16 天，放开了按日期配不回去）。
+  assert.deepEqual(again(confirmed(input(null), '2026-12v2')), ['P1 sell F-out prior', 'P1 buy F-in origin', 'P2 sell F2 prior']);
+});
+
+test('几张互不相干的单写成同一个主对账ID：回导与自动结果相同的值，仍要再问；真的归成一组的不再问', async () => {
+  const config = { general: { mainId: { source: 'order', field: '备注' } } };
+  const world = pair();
+  const auto = run({ ...world, config, orders: [order({ biz: 'P1', no: 'N1', 备注: 'Z' }), order({ biz: 'P2', no: 'N2', sell: ['USD', 200], buy: ['HKD', 1560], 备注: 'Z' }), order({ biz: 'P3', no: 'N3', sell: ['USD', 5] })], flows: [...world.flows, flow({ biz: 'F3', sell: ['USD', 6] })] });
+  assert.deepEqual([auto.stats.shared, auto.stats.sharedNames], [1, ['Z']]);
+  const same = await adjustMatching(auto, [F('F1', 'Z'), P('P2', 'Z')]);
+  assert.deepEqual([same.outcome.summary.same, same.stats.shared, same.stats.sharedNames], [2, 1, ['Z']]);
+  // 不同订单号的那张挪走，剩下的两张在两个渠道、是同一个订单号：不用再问。
+  const channels = ['FX-A', 'FX-B'].map((channel) => ({ channel, method: '换汇下发类-逐笔核对' }));
+  const one = (biz, no, amount, channel) => [order({ biz, no, channel, sell: ['USD', amount], 备注: 'Z' }), flow({ biz: `F-${biz}`, sell: ['USD', amount], fx: channel })];
+  const rows = [one('Q1', 'N1', 11, 'FX-A'), one('Q2', 'N1', 12, 'FX-B'), one('Q3', 'N3', 13, 'FX-A')];
+  const twin = run({ channels, config, orders: rows.map(([item]) => item), flows: rows.map(([, item]) => item) });
+  assert.equal(twin.stats.shared, 1);
+  assert.equal((await adjustMatching(twin, [P('Q3', 'Y'), F('F-Q3', 'Y')])).stats.shared, 0);
+  // 只动其中一张、或往 Z 里另归一行，剩下的仍互不相干，还要再问。
+  const joined = await adjustMatching(auto, [F('F3', 'Z')]);
+  assert.deepEqual([idsOf(joined).P1, joined.stats.shared], ['Z manual', 1]);
+  const third = [order({ biz: 'P4', no: 'N4', sell: ['USD', 300], buy: ['HKD', 2340], 备注: 'Z' }), flow({ biz: 'F4', sell: ['USD', 300] })];
+  const three = run({ ...world, config, orders: [order({ biz: 'P1', no: 'N1', 备注: 'Z' }), order({ biz: 'P2', no: 'N2', sell: ['USD', 200], buy: ['HKD', 1560], 备注: 'Z' }), third[0], order({ biz: 'P3', no: 'N3', sell: ['USD', 5] })], flows: [...world.flows, third[1], flow({ biz: 'F3', sell: ['USD', 6] })] });
+  const cancelled = await adjustMatching(three, [P('P4', ''), F('F4', '')]);
+  assert.deepEqual([idsOf(cancelled).P1, idsOf(cancelled).P4, cancelled.stats.shared], ['Z manual', '', 1]);
+  // 另外两张都取消，再把 P3 归进 P1 的 Z：是人工定的一组，不用再问。
+  const merged = await adjustMatching(three, [P('P4', ''), F('F4', ''), P('P2', ''), F('F2', ''), P('P3', 'Z'), F('F3', 'Z')]);
+  assert.deepEqual([idsOf(merged).P1, idsOf(merged).P3, merged.stats.shared], ['Z manual', 'Z manual', 0]);
 });

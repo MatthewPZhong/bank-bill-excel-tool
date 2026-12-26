@@ -75,7 +75,7 @@ const RESULTS = `${META};
   CREATE TABLE channels (id INTEGER PRIMARY KEY, label TEXT NOT NULL, fx TEXT NOT NULL, owner TEXT NOT NULL, rows INTEGER NOT NULL, note TEXT NOT NULL)`;
 const FINAL_CELLS = 'CREATE TABLE final_cells (src INTEGER NOT NULL, seq INTEGER NOT NULL, cells TEXT NOT NULL, PRIMARY KEY (src, seq)) WITHOUT ROWID';
 // 第③步「平盘对账数据匹配」要用的流水（spec I45），确认时写。match_flows：最后是换汇值、换汇渠道属于我的，另有仍待确认的（pending 1，fx、type 是建议值，没有建议的是原值）。
-//   type / old_type 确认后与原来的 FundType；partial：已合并的子账单里，同一笔的还有别的行不在这里（或在别的换汇渠道、还没确认）；channel 银行渠道-地区，bank_key 比较用的写法；
+//   type / old_type 确认后与原来的 FundType；partial：已合并的子账单里，同一笔不齐的：1 别的行也在这里，只是在别的换汇渠道或还没确认，2 有行不在这里，或同单号里有行认不出；channel 银行渠道-地区，bank_key 比较用的写法；
 //   link 对着哪几张网关单（match_links），没有的为空，原因在 note（data-matching/definitions.js UNLINKED）。其余各列同 bank。
 // match_links：一个 link 一张单一行，同样的几张单只存一份。key 是这张单的标识（种类、单号与用到的各列内容）；两边的币种归一后存，金额为空、0 或认不出的为 NULL。
 const MATCH = `CREATE TABLE match_flows (src INTEGER NOT NULL, seq INTEGER NOT NULL, biz_id TEXT NOT NULL, fx TEXT NOT NULL, pending INTEGER NOT NULL, reason TEXT NOT NULL, type TEXT NOT NULL,

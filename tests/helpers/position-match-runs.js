@@ -4,7 +4,7 @@
 // 期望的结果一团一团地算：归笔照对照实现（position-match-reference.js），配对用正式的纯函数、同时由对照实现核对它没有配错（一样好的配法有几种时，
 // 对照不规定取哪一种），再与落库的结果逐条比。渠道、单号、金额均为虚构；同一个种子结果相同。
 const { randomizer, randomProfile, numberTickets } = require('./position-match-random');
-const { referenceBundle, verifyMatch } = require('./position-match-reference');
+const { referenceBundle, referenceDeal, verifyMatch } = require('./position-match-reference');
 const { matchGroup } = require('../../src/backend/position-recon/data-matching/match');
 const { BOTH, P, F, order, writeoff, flow, gateway, dayOf, dateText, matchedRows, orderGaps, flowGaps } = require('./position-match-files');
 
@@ -156,18 +156,19 @@ function expectedOf({ profile, channels, clusters }) {
     const rows = kept.map(rowOf);
     const moneyOf = (money) => (money ? { cur: curOf(money[0]), amt: amountText(money[1]) } : null);
     const gatewaysOf = (items) => [...new Map(items.flatMap(({ link }) => link).map((gate) => [gate.key, { key: gate.key, kind: gate.kind, no: gate.no, transfer: gate.kind === 'transfer', sell: moneyOf(gate.sell), buy: moneyOf(gate.buy) }])).values()];
-    const { tickets, blocks, blocked } = referenceBundle({ rows, orders: gatewaysOf(kept) });
+    const { tickets, blocks, pools, blocked } = referenceBundle({ rows, orders: gatewaysOf(kept) });
     for (const { rows: list, reason } of blocked) for (const { id } of list) flowGaps.push([id, reason]);
     for (const ticket of [...tickets, ...blocks.flatMap((block) => block.tickets)]) ticket.bound = null;
-    numberTickets({ tickets, blocks });
     const list = ranked.map((item, index) => {
       const bad = SIDES.some((side) => sides.includes(side) && !item[side][1]);
       const each = (value) => Object.fromEntries(SIDES.map((side) => [side, value(side)]));
       return { id: index + 1, no: item.no, sell: { cur: curOf(item.sell[0]), raw: item.sell[0], amt: amountText(item.sell[1]) }, buy: { cur: curOf(item.buy[0]), raw: item.buy[0], amt: amountText(item.buy[1]) },
-        days: { settle: numberOf(item.day), bill: numberOf(item.billDay), trade: numberOf(item.tradeDay), create: numberOf(item.tradeDay), sellValue: numberOf(item.valueDay), buyValue: numberOf(item.valueDay) }, need: each((side) => !bad && sides.includes(side)), holder: { sell: '', buy: '' },
+        days: { settle: numberOf(item.day), bill: numberOf(item.billDay), trade: numberOf(item.tradeDay), create: numberOf(item.tradeDay), sellValue: numberOf(item.valueDay), buyValue: numberOf(item.valueDay) }, need: each((side) => !bad && sides.includes(side)), holders: { sell: [], buy: [] },
         mainId: item.main && item.main !== '/' && !usesTwice(item.main) ? item.main : '', pointed: each((side) => mine.some((entry) => entry.side === side && ruled.get(entry.biz)?.hits.includes(item))),
         refs: [...refId].filter(([value]) => rules.some((rule) => value === `${rule.index} ${item.refs[rule.at]}`)).map(([, id]) => id) };
     });
+    referenceDeal(pools, list);
+    numberTickets({ tickets, blocks });
     // 第②步待确认的流水留着的：与已确认的一起归笔，归出来含待确认流水的票（共用流水的几张单整组算，连同按合计找的那张）要找的四个值；还有它们对着的网关单自己的四个值。
     const waiting = flows.filter((item) => item.pending && sides.includes(item.side));
     const isWaiting = (unit) => Boolean(unit) && unit.alts.some((piece) => piece.rows.some(({ id }) => waiting.some(({ biz }) => biz === id)));

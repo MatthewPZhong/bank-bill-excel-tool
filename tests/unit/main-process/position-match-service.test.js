@@ -110,7 +110,7 @@ test('依据哪个批次：渠道完全相同的最近一个；同账期另有�
   const state = match.getState();
   ({ basis } = state);
   assert.deepEqual([basis.order.batchNo, basis.order.note, state.stage, state.run, state.staleRun], ['2026-12v3', '', STAGES.READY, null, true]);
-  for (const result of [await confirmNow({ getState: () => ({ run: { revision: 'x' } }), confirm: match.confirm }), await match.importAdjustments({ filePath: '不用读到' }), match.resolveExport()]) assert.match(result.message, /运行之后依据的批次、分工、账期或配置变过，或沿用过的批次已删除/);
+  for (const result of [await confirmNow({ getState: () => ({ run: { revision: 'x' } }), confirm: match.confirm }), await match.importAdjustments({ filePath: '不用读到' }), match.resolveExport()]) assert.match(result.message, /运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除/);
   assert.equal(ok(await match.run()).run.stats.orderCount, 1);
 
   // 最新那个的数据文件丢了：点名停下，不悄悄退回 v1；删掉它以后才用 v1。
@@ -164,7 +164,7 @@ test('不能运行的其他原因：分工表没有对账方式、所选渠道�
   assert.deepEqual([list('match', 'runs'), list('match', 'staging')], [[], []]);
 });
 
-test('配置：保存后原来的结果作废；不合格的不保存；换分工、删掉沿用过的批次之后，原来的结果不能再用', async (t) => {
+test('配置：保存后原来的结果作废；不合格的不保存；换分工、删掉用到的批次之后，原来的结果不能再用', async (t) => {
   const context = await ready(t, { rows: [['FX-A', 'Alex', BOTH], ['FX-B', 'Blake', BOTH]] });
   const { match, writeoff, ok, list, settings } = context;
   const { config, options, channels } = match.getConfig();
@@ -193,10 +193,19 @@ test('配置：保存后原来的结果作废；不合格的不保存；换分�
   const [batch] = match.listData().batches;
   assert.match(ok(await match.deleteData({ target: 'batch', batchId: batch.id })).message, /已删除批次 2026-12v1/);
   assert.deepEqual([match.getState().staleRun, match.getState().run], [true, null]);
-  assert.match(match.resolveExport().message, /沿用过的批次已删除/);
+  assert.match(match.resolveExport().message, /结果用到的以前批次已删除/);
   ok(await match.run());
   // 删过批次，序号也不重复用。
   assert.match(ok(await confirmNow(match)).message, /批次 2026-12v2/);
+
+  // 已经确认的也一样：用到的批次删掉以后不再是「已确认」，主面板不能直接导出；数据管理里照样能导。
+  ok(await match.run());
+  const newest = ok(await confirmNow(match)).batch;
+  assert.deepEqual([newest.batchNo, match.getState().stage, match.resolveExport().status], ['2026-12v3', STAGES.CONFIRMED, 'choose']);
+  ok(await match.deleteData({ target: 'batch', batchId: match.listData().batches.find(({ batchNo }) => batchNo === '2026-12v2').id }));
+  assert.deepEqual([match.getState().stage, match.listData().batches.map(({ batchNo }) => batchNo)], [STAGES.READY, ['2026-12v3']]);
+  assert.match(match.resolveExport().message, /批次 2026-12v3 确认之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除。要导出这个批次，请到【配置\/数据管理】/);
+  ok(match.resolveExport({ source: 'batch', batchId: newest.id, section: 'gaps' }));
 });
 
 test('确认：核对的须是界面上那一份；互不相干的几张单写成同一个主对账ID 时再问一次；分工表的原始文件存一份进批次', async (t) => {

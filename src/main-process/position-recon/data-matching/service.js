@@ -47,7 +47,7 @@ function notices({ unchecked, unreadable, missingBills }) {
   return [
     unchecked.length ? `${listed(unchecked)} 的平盘对账方式不是逐笔核对，没有核对` : '',
     ...unreadable.map(({ label, rows, channels }) => `${label} 有 ${rows} 行认不出日期（${listed(channels.map((channel) => `${channel.name} ${channel.rows} 行`))}），请核对这一列`),
-    missingBills ? `第①步处理过的渠道账单有 ${missingBills} 行找不到对应的银行流水，没有剔除` : ''
+    missingBills ? `第①步处理过的渠道账单有 ${missingBills} 行找不到对应的银行流水，或对着不止一笔、分不出是哪笔，没有剔除` : ''
   ].filter(Boolean);
 }
 // 界面用的统计：不平的原因换成名称，行数多的在前。
@@ -106,18 +106,26 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
     return basis.order.problem || basis.flow.problem;
   }
   const readiness = (snap) => ({ missing: [], selection: snap.selection, period: snap.period });
-  const stageOf = (snap, run, latest) => stageFor({ ...readiness(snap), run, confirmed: Boolean(latest) && latest.inputFingerprint === snap.fingerprint });
+  // 结果靠了的本步批次都还在（指纹里没有它们，在这里认）：待确认的结果、已确认的批次都一样看。
+  function keepsPriors({ stats }) {
+    const batches = new Set(catalog.listBatches().map((batch) => batch.batchNo));
+    return stats.priorBatches.every((batchNo) => batches.has(batchNo));
+  }
+  // 按现在的依据已经确认的那个批次，没有的为 null。更早的不顶替。
+  function confirmedBatch(snap) {
+    const latest = catalog.latestBatchFor(snap.fingerprint);
+    return latest && keepsPriors(latest) ? latest : null;
+  }
+  const stageOf = (snap, run) => stageFor({ ...readiness(snap), run, confirmed: confirmedBatch(snap) !== null });
   const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: statsView(run.stats), adjustments: run.adjustments, adjustFile: run.stats.adjustFile || null, createdAt: run.createdAt, revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version, channels: batch.channels, stats: statsView(batch.stats), confirmedAt: batch.confirmedAt } : null);
-  // 只判断、不删除（见 ../service.js currentRun）。换了分工表、依据的批次有了新的或被删掉，指纹就变了；沿用过的本步批次被删掉的，在这里认出来。
+  // 只判断、不删除（见 ../service.js currentRun）。换了分工表、依据的批次有了新的或被删掉，指纹就变了。
   function currentRun(snap) {
     const run = catalog.getRun();
-    if (!run || run.inputFingerprint !== snap.fingerprint) return null;
-    const batches = new Set(catalog.listBatches().map((batch) => batch.batchNo));
-    return run.stats.priorBatches.every((batchNo) => batches.has(batchNo)) ? run : null;
+    return run && run.inputFingerprint === snap.fingerprint && keepsPriors(run) ? run : null;
   }
   const rewritingRun = () => Boolean(lane.active) && lane.active.feature === FEATURE_ID && ['run', 'confirm', 'adjust'].includes(lane.active.kind);
-  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后依据的批次、分工、账期或配置变过，或沿用过的批次已删除，之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
+  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
   const stepOf = ({ batch, path: filePath }) => ({ path: filePath, batchNo: batch.batchNo });
   const stepsOf = (snap) => ({ orderBatch: stepOf(snap.basis.order), flowBatch: stepOf(snap.basis.flow) });
   const assignmentRefs = () => shared.originalRefs().filter((ref) => ref.kind === INPUT_KINDS.ASSIGNMENT);
@@ -133,7 +141,7 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
     const rewriting = rewritingRun();
     const run = rewriting ? catalog.getRun() : currentRun(snap);
     const latest = catalog.latestBatchFor(snap.fingerprint) || catalog.latestBatch();
-    return { status: 'success', busy: lane.active ? lane.active.kind : null, stage: stageOf(snap, run, latest),
+    return { status: 'success', busy: lane.active ? lane.active.kind : null, stage: stageOf(snap, run),
       inputs: [assignmentView(snap.inputs.get(INPUT_KINDS.ASSIGNMENT))],
       basis: snap.basis ? { order: { label: WRITEOFF_NAME, ...basisView(snap.basis.order) }, flow: { label: FUND_NAME, ...basisView(snap.basis.flow, leftIn) } } : null, blocked: snap.blocked,
       selection: snap.selection, channels: snap.channels.map(({ channel }) => channel), period: snap.period, configError: snap.configError,
@@ -276,11 +284,13 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
     }
     const current = currentRun(snap);
     if (current) return { status: 'success', mode: 'pending', defaultFileName: `${PENDING_NAME}_${current.period}_${stampText(now())}.xlsx` };
-    const latest = catalog.latestBatchFor(snap.fingerprint);
-    if (latest && stageOf(snap, null, latest) === STAGES.CONFIRMED) return { status: 'choose', batchId: latest.id, batchNo: latest.batchNo, choices: Object.entries(FILE_NAMES).map(([section, label]) => ({ section, label })) };
+    if (stageOf(snap, null) === STAGES.CONFIRMED) {
+      const { id, batchNo } = confirmedBatch(snap);
+      return { status: 'choose', batchId: id, batchNo, choices: Object.entries(FILE_NAMES).map(([section, label]) => ({ section, label })) };
+    }
     if (catalog.getRun()) return noRun();
     const last = catalog.latestBatch();
-    return { status: 'error', message: last ? `批次 ${last.batchNo} 确认之后依据的批次、分工、账期或配置变过。要导出这个批次，请到【配置/数据管理】的「匹配明细」；要按现在的重新匹配，请重新点击【开始运行】`
+    return { status: 'error', message: last ? `批次 ${last.batchNo} 确认之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除。要导出这个批次，请到【配置/数据管理】的「匹配明细」；要按现在的重新匹配，请重新点击【开始运行】`
       : '还没有可导出的结果，请先点击【开始运行】' };
   }
   function exportFile({ targetPath, mode, source, batchId }) {

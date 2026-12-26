@@ -118,9 +118,10 @@ const LISTED_ORDERS = `SELECT o.seq, c.name AS channel, o.biz_id AS biz, o.order
   FROM orders o CROSS JOIN channels c ON c.id = o.ch WHERE o.kind = '${KIND.SAME_CURRENCY}' ORDER BY o.seq`;
 const listedOrder = (row) => [KIND_LABELS[KIND.SAME_CURRENCY], text(row.channel), DATA_TYPES.ORDER, text(row.biz), text(row.no), text(dayText(row.settle ?? row.bill)), SIDE_LABELS.sell, text(row.sellCur), money(row.sellAmt),
   `买入 ${row.buyCur} ${row.buyAmt ?? '（金额认不出）'}，买卖两边按同一币种算，没有换汇流水可配`];
-const listedFlowsSql = (flowCells) => `SELECT f.kind, c.name AS channel, f.biz_id AS biz, f.recon_id AS no, f.bill, f.value, f.side, f.raw AS cur, f.amt, f.bad_note AS reason, CASE WHEN c.name IS NULL THEN ${flowCells} END AS cells
+const listedFlowsSql = (flowCells) => `SELECT f.kind, c.name AS channel, f.biz_id AS biz, f.recon_id AS no, f.bill, f.value, f.side, f.raw AS cur, f.amt, f.bad_note AS reason, CASE f.kind WHEN '${KIND.PENDING}' THEN ${flowCells} END AS cells
   FROM flows f LEFT JOIN channels c ON c.id = f.ch WHERE f.kind = ? ORDER BY f.id`;
-const listedFlow = (row) => [KIND_LABELS[row.kind], text(row.channel ?? textOf(JSON.parse(row.cells)[F.fxChannel])), DATA_TYPES.FLOW, text(row.biz), text(row.no), text(dayText(row.bill ?? row.value)), text(SIDE_LABELS[row.side]),
+// 待确认的写原表里的换汇渠道，不写第②步建议的。
+const listedFlow = (row) => [KIND_LABELS[row.kind], text(row.kind === KIND.PENDING ? textOf(JSON.parse(row.cells)[F.fxChannel]) : row.channel), DATA_TYPES.FLOW, text(row.biz), text(row.no), text(dayText(row.bill ?? row.value)), text(SIDE_LABELS[row.side]),
   text(row.cur), money(row.amt), row.kind === KIND.RECEIPT ? '这个渠道只核对付款，收款不参与' : `第②步还没有确认资金性质：${PENDING_LABELS[row.reason] || '待确认'}`];
 
 const orderGapsSql = (cells) => `SELECT g.oseq, g.side, g.reason, g.note, o.final_id AS finalId, ${cells} AS cells FROM (SELECT oseq, side, auto FROM order_gaps WHERE active = 1 ORDER BY oseq, side DESC LIMIT ? OFFSET ?) x

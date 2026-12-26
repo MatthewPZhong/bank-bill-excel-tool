@@ -9,7 +9,7 @@
   const LABEL = '平盘对账数据匹配';
   // 调整填在待确认表的哪张 sheet、没有调整时的结果叫什么。
   const ADJUST = Object.freeze({ sheet: '调整匹配结果', autoResult: '自动匹配的结果' });
-  const STALE_TEXT = '运行之后依据的批次、分工、账期或配置变过，或沿用过的批次已删除，之前的结果不能再用，请重新点击【开始运行】。';
+  const STALE_TEXT = '运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，之前的结果不能再用，请重新点击【开始运行】。';
   const IMPORT_HINT = `「${LABEL}」不用导入数据：平盘单取自「平盘订单销账处理」已确认的批次，银行流水取自「平盘资金性质校验」已确认的批次。运行后要调整匹配结果的，把填好的待确认表从这里导入。`;
   // 确认后的四个文件各是什么。
   const EXPORT_NOTES = Object.freeze({
@@ -42,10 +42,10 @@
 
     // 依据哪两个批次，和第②步的批次里还没处理完的。
     function basisText({ order, flow }) {
-      const left = [flow.pending ? `${flow.pending} 行待确认` : '', flow.missed ? `${flow.missed} 行未命中` : ''].filter(Boolean).join('、');
+      const left = [flow.pending ? `${flow.pending} 行待确认，不参与匹配，对应的平盘单会显示缺一边` : '', flow.missed ? `${flow.missed} 行未命中，没有改成换汇的不会带进来，原来就是换汇的只比得了流水自己这一边` : ''].filter(Boolean).join('；');
       const notes = [order, flow].filter((item) => item.note).map((item) => `${item.note}（「${item.label}」）。`);
       return `依据「${order.label}」批次 ${order.batchNo}、「${flow.label}」批次 ${flow.batchNo}。${notes.join('')}${left
-        ? `银行流水里有 ${left}，不参与匹配，对应的平盘单会显示缺一边，建议先到「${flow.label}」处理。` : ''}`;
+        ? `银行流水里有 ${left}。建议先到「${flow.label}」处理。` : ''}`;
     }
     function readyHint(view) {
       if (view.blocked) return `。${view.blocked}。`;
@@ -285,7 +285,7 @@
         emptyRows: Object.freeze({ pairs: '没有命中的', 'order-gaps': '平盘单全部对上了', 'flow-gaps': '银行流水全部对上了', flows: '没有命中的银行流水', matching: '没有平盘单', repair: '没有写了主对账ID 的平盘单' }),
         rowsText: (stats) => `平盘单 ${stats.orderCount} 张（${matchedText(stats)}）`,
         contents: '匹配结果',
-        batchNote: '以后运行不再沿用这个批次的配对与人工调整，也认不出重复的流水是不是已经在它里面配过；现有的待确认结果沿用过它的，要重新运行。'
+        batchNote: '以后运行不再沿用这个批次的配对与人工调整，也认不出重复的流水是不是已经在它里面配过。用到它的待确认结果要重新运行；用到它的已确认批次，主面板不再显示已确认，仍可在数据管理里导出。'
       })
     });
   }
