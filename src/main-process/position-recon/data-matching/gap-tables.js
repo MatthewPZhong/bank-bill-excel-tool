@@ -10,6 +10,7 @@ const { subtractCanonicalDecimals } = require('../../financial-decimal');
 const { IDLE, IS_DONE, MIXED, SCRATCH_DDL: IDLE_DDL, fillIdle } = require('./idle-money');
 
 const LIMIT = 8;
+const WIDE = 200; // 去重、滤掉以后不够 LIMIT 笔的，最多再看这么多条
 const CACHED = 1000;
 const DONE_KINDS = [KIND.WRITTEN_OFF, KIND.PROCESSED, KIND.SAME_CURRENCY];
 
@@ -228,11 +229,16 @@ function createLookups(db) {
     // 还空着的优先，没有空着的才看已经配上的。
     nearOrders(ch, side, own, other) { const open = nearOrders(ch, side, own, other, 1); return (open.length ? open : nearOrders(ch, side, own, other, 0)).map(({ n }) => n); },
     // isFour：另一边也要知道而且相同。items：[{ id, isBill, via }]，via 为空是自己的金额就相同，否则是金额相同的那张网关单；isCut：太多，没有取全。
-    idle(kind, ch, side, own, other, isFour = false) {
+    // accept：只要哪几行（先滤再取）。按流水去重以后再看有没有取全：同一行可以有自己的金额、经网关单的好几条。
+    idle(kind, ch, side, own, other, { isFour = false, accept = null } = {}) {
+      const distinct = (rows) => { const kept = new Map(); for (const row of rows) { const key = `${row.id} ${row.isBill}`; if (!kept.has(key) && (!accept || accept(row))) kept.set(key, row); } return [...kept.values()]; };
       const found = new Map();
       let isCut = false;
       for (const [cur, amount] of isFour ? [[other.cur, amt(other)]] : kindsOf(other)) {
-        const rows = idle.all(ch, side, own.cur, amt(own), cur, amount, kind, LIMIT + 1);
+        const read = (count) => idle.all(ch, side, own.cur, amt(own), cur, amount, kind, count);
+        let all = read(LIMIT + 1);
+        let rows = distinct(all);
+        if (all.length > LIMIT && rows.length <= LIMIT) { all = read(WIDE + 1); rows = distinct(all); if (all.length > WIDE) isCut = true; }
         if (rows.length > LIMIT) isCut = true;
         for (const row of rows.slice(0, LIMIT)) { const key = `${row.id} ${row.isBill}`; if (!found.has(key) || row.via === '') found.set(key, row); }
       }

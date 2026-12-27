@@ -9,8 +9,10 @@ const NOTE_KINDS = [
   '币种金额相同：网关单的', '币种金额相同：流水自己的', '待确认的：网关单的', '待确认的：流水自己的', '最接近的流水或网关单', '这一边相同、另一边不同', '共用流水：有一张没有平盘单', '共用流水：合计也没有平盘单', '没有这样的流水',
   '几张网关单合起来才相同的流水', '另一边币种不同', '另一边是几张的合计', '只有这一边相同的流水', '共用流水：几张的合计', '共用流水：其中一张', '共用流水：另一边币种不同', '流水配给了别的', '币种金额相同的流水', '没有这样的平盘单',
   '与网关单对不上：手续费认不出', '网关单没有另一边、这一边又不等', '网关单没有金额', '与网关单差在手续费上', '其中一笔只差手续费', '与网关单差多少：有手续费', '与网关单差多少', '平盘单配给了别的', '网关单已有金额相等的流水', '币种金额相同的平盘单',
-  '最接近的平盘单', '平盘单这一边相同、另一边不同', '候选的几张平盘单'
+  '最接近的平盘单', '平盘单这一边相同、另一边不同', '候选的几张平盘单', '币种金额相同：还有别的', '待确认的：还有别的', '另一边由调拨单配着'
 ];
+const REST = '还有别的没有列出';
+const TRANSFER = 'transfer:';
 const LABELS = { sell: '卖出', buy: '买入' };
 const otherSide = (side) => (side === 'sell' ? 'buy' : 'sell');
 const round = (value) => Math.round(value * 100) / 100;
@@ -171,14 +173,21 @@ function checkNotes({ query }, seen = new Set()) {
     };
     return check(listOf(flowText).names.every(isRight), `${text} ⇒ 说得不对：${part}`);
   }
-  // 上面几句以后写了「还有别的没有列出」：真的另有不能自动配的、或第①步处理过的一行，与平盘单这一边相同而没有点名；或点了名的一行，另有一张这样的网关单没有写。
-  function checkRest(text, row, side, parts) {
-    const namesIn = (pattern, part) => { const [, names] = pattern.exec(part) || []; return names ? listOf(names).names.map(({ biz }) => biz) : []; };
-    const named = new Map(parts.flatMap((part) => { const nos = namesIn(/网关单 ([^；，]+?)，它的/, part); return namesIn(/流水 ([^；，]+)，/, part).map((biz) => [biz, nos]); }));
+  // 上面几句以后写了「还有别的没有列出」：真的另有不能自动配的、或第①步处理过的一行（待确认的那一句后面，另有待确认的一行），与平盘单这一边相同而没有点名。
+  function checkRest(text, row, side, parts, isPending) {
+    mark(isPending ? '待确认的：还有别的' : '币种金额相同：还有别的');
+    const named = new Set(parts.flatMap((part) => [...part.matchAll(isPending ? /流水 ([^；，]+?)(?:，对着的| ?与它相同)/g : /流水 ([^；，]+)，/g)]).flatMap(([, names]) => listOf(names.replace(/（[^）]*）/g, '')).names).map(({ biz }) => biz));
     const own = moneyOf(row, side);
-    const isAlso = (item) => item.ch === row.ch && item.side === side && !paired.has(item.biz) && (Object.values(KINDS).includes(item.kind) || reasonAt.has(item.biz))
-      && groups.some((unit) => unit.rows.includes(item) && ((!named.has(item.biz) && isSame([unit.cur, unit.own], own)) || unit.gates.some((gate) => isSame(moneyOf(gate, side), own) && !named.get(item.biz)?.includes(gate.order_no))));
+    const isAlso = (item) => item.ch === row.ch && item.side === side && !paired.has(item.biz) && !named.has(item.biz) && (isPending ? item.kind === 'pending' : Object.values(KINDS).includes(item.kind) || reasonAt.has(item.biz))
+      && groups.some((unit) => unit.rows.includes(item) && !unit.rows.some(({ biz }) => named.has(biz)) && (isSame([unit.cur, unit.own], own) || unit.gates.some((gate) => isSame(moneyOf(gate, side), own))));
     return check(flows.some(isAlso), `${text} ⇒ 其实都列出来了`);
+  }
+  // 平盘单的另一边由调拨单配着的（holders 是那几张的键），这一边点名的币种金额相同的流水只能是没有网关单的，或这几张调拨单自己的。
+  function checkHeld(text, holders, line) {
+    const [, names] = /(?:^|：)币种金额相同的流水 (.+?) ?配给了/.exec(line) || /^流水 (\S+?)(?: 等 \d+ 行)? ?的币种金额相同，/.exec(line) || /^(?:币种金额相同的有)?(?:网关单 [^；，]+?，它的)?流水 ([^；，]+?)，(?:不能自动配：|第①步)/.exec(line) || /^第②步还没确认资金性质的流水 (.+?)(?:，对着的| ?与它相同)/.exec(line) || [];
+    if (!names) return;
+    mark('另一边由调拨单配着');
+    check(listOf(names.replace(/（[^）]*）/g, '')).names.every(({ biz }) => { const gates = gatesOf(byBiz.get(biz)); return !gates.length || gates.some(({ key }) => holders.has(key)); }), `${text} ⇒ 是别的网关单的：${names}`);
   }
   // 「第②步还没确认资金性质的流水 F1 与它相同」「…流水 F1（USD 50），对着的网关单 A 与它相同」。
   function checkWaiting(text, row, side, part) {
@@ -299,11 +308,15 @@ function checkNotes({ query }, seen = new Set()) {
     const given = note.match(/^币种金额相同的流水 (.+?) ?配给了平盘单 (\S+)$/);
     if (given) { mark('流水配给了别的'); check(isPaired(given[2], namesOf(given[1])), `${text} ⇒ 没有配给它`); }
     // 一句句看：「；」隔开的几句各说各的；共用流水的那一句里还有「；」，留给 checkGroup 整句看。
+    const held = pairs.filter((pair) => pair.order === biz && pair.side === otherSide(side)).flatMap((pair) => gatesOf(byBiz.get(pair.flow))).map(({ key }) => key).filter((key) => key.startsWith(TRANSFER));
     const lines = (/共用流水，/.test(note) ? note.slice(0, note.search(/(?:；|^)[^；]*共用流水，/)) : note).split('；');
     const at = lines.findIndex((line) => line.startsWith('币种金额相同的有') && !line.startsWith('币种金额相同的有平盘单'));
     lines.forEach((line, index) => {
+      if (held.length && !/^字段规则第/.test(note)) checkHeld(text, new Set(held), line);
+      const isAfterPending = line === REST && (lines[index - 1] || '').startsWith('第②步还没确认');
       if (line.startsWith('第②步还没确认')) checkWaiting(text, row, side, line);
-      else if (at >= 0 && index >= at && line === '还有别的没有列出') checkRest(text, row, side, lines.slice(at, index));
+      else if (isAfterPending) checkRest(text, row, side, lines.filter((item) => item.startsWith('第②步还没确认')), true);
+      else if (at >= 0 && index >= at && line === REST) checkRest(text, row, side, lines.slice(at, index), false);
       else if (at >= 0 && index >= at) checkSame(text, row, side, line.replace(/^币种金额相同的有/, ''));
       else checkNear(text, row, side, line.replace(/^字段规则第 \S+ 组有流水 .+?指到它：/, ''));
       // 「流水 F1 的币种金额相同，晚 20 天…」：没配成另有原因，四个值是相同的。
@@ -330,7 +343,8 @@ function checkNotes({ query }, seen = new Set()) {
       const isMixed = several[2].startsWith('的另一边');
       const names = namesOf(several[1]);
       const others = names.flatMap((no) => orders.filter((row) => row.ch === item.ch && row.no === no).map((row) => moneyOf(row, otherSide(side)).join(' ')));
-      check(others.length >= names.length && (/ 等 \d+ 个$/.test(several[1]) ? isMixed || new Set(others).size === 1 : isMixed === new Set(others).size > 1), `${text} ⇒ 说得不对`);
+      const all = orders.filter((row) => row.ch === item.ch && names.some((no) => orders.some((mine) => mine.ch === item.ch && mine.no === no && isSame(moneyOf(mine, side), moneyOf(row, side))))).map((row) => moneyOf(row, otherSide(side)).join(' '));
+      check(others.length >= names.length && (/ 等 \d+ 个$/.test(several[1]) ? new Set(isMixed ? all : others).size > 1 === isMixed : isMixed === new Set(others).size > 1), `${text} ⇒ 说得不对`);
     }
     const none = note.match(/^没有(卖出|买入) (\S+) (\S+?)(?:、(?:卖出|买入) (.+?))? 的平盘单$/);
     if (none) {

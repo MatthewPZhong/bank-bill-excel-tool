@@ -105,11 +105,25 @@ function shortIfAdded(base, groups, { rowsOf, isExact, bundlesOf }) {
   return groups.filter(isShort);
 }
 
+// 互相牵连（linksOf 有相同的一项）的几笔放在一起。返回 [各笔]，每一份里的先后不变。
+function linked(needs, linksOf) {
+  const headOf = new Map(needs.map((need) => [need, need]));
+  const find = (need) => { let head = need; while (headOf.get(head) !== head) { headOf.set(head, headOf.get(headOf.get(head))); head = headOf.get(head); } return head; };
+  const ownerOf = new Map();
+  for (const need of needs) for (const row of linksOf(need)) { if (ownerOf.has(row)) headOf.set(find(need), find(ownerOf.get(row))); else ownerOf.set(row, need); }
+  return [...Map.groupBy(needs, find).values()];
+}
+
 // 说不准是谁的几行，一笔算一行：isFirst 的各笔配完，再配其余的；每一批先给拿得到 isAlike 的行的，再放开到 rowsOf 的每一行。先配上的不会落空，只可能换成自己的另一行，让出来给还没有的。返回 Map(need → 流水)。
 function allotLoose(needs, { rowsOf, isAlike, isFirst }) {
   let found = new Map();
-  for (const list of [needs.filter(isFirst), needs.filter((need) => !isFirst(need))]) for (const fits of [isAlike, undefined]) found = pairUp(list, rowsOf, { given: found, fits });
+  // 先给 isAlike 的那一遍，被换的只能换成自己的另一行 isAlike 的、原来那一行，或离它最近的那一行（rowsOf 的第一行），不然为了多配一笔，会把它挤到别人的那一行上。
+  for (const list of [needs.filter(isFirst), needs.filter((need) => !isFirst(need))]) {
+    const held = found;
+    found = pairUp(list, (need) => rowsOf(need).filter((row, at) => at === 0 || row === held.get(need) || isAlike(row, need)), { given: found, fits: isAlike });
+    found = pairUp(list, rowsOf, { given: found });
+  }
   return found;
 }
 
-module.exports = { allotExact, allotRows, allotLoose, shortIfAdded };
+module.exports = { pairUp, allotExact, allotRows, allotLoose, shortIfAdded, linked };

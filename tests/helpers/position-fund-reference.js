@@ -48,16 +48,17 @@ function natureOf(fundType) {
 //   中间把剩下的几笔再看一次有没有正好合成一行的；第三遍单号就是这一笔的 Reference 的，可以几笔合用一行；第四遍渠道、币种相同的，一行一笔；第五遍其余的（isOther），一行一笔。
 //   一行一笔的几遍里，满足了哪几笔按先后记成 1、0 的串，取最大的：前面的先满足，也就满足得最多。后一遍不用前面用过的行。各个条件的最后一个参数是这一遍开始时的分法。
 //   further：前两遍以后照样再来一次的（另一组 isExact、isTotal、isClose、isCloseTotal）；pooled(分法, 各笔)：第三遍以前另外算上的；last(分法, 各笔)：另写第四、五遍，返回最后的分法。
+//   perOrder(way, 笔)：给了的，这一遍开始时还没有着落的单先各拿一行（哪一笔都行，或合成一行的几笔），都拿过了再配其余各笔；返回真的是已经有着落的单。
 //   gapOf(行, 笔)：差多少。给了的，第四遍先给与这一遍能用的哪一行差得最少的，差得一样的照原来的先后。
 function allotments(needs, { rowsOf, isShared, isAlike, isOther = () => true, isFirst = null, further = [], pooled = (way) => [way], last = null, gapOf = null, ...nearest }) {
   const open = (way) => needs.filter((need) => !way.has(need));
   // items：一项是一笔，或合成一行的几笔。
-  const oneEach = (way, items, fits) => {
+  const oneEach = (way, items, fits, seated = (item) => item) => {
     let best = '';
     let ways = [];
     const walk = (index, mark, taken) => {
       if (mark < best.slice(0, mark.length)) return;
-      if (index === items.length) { if (mark > best) { best = mark; ways = []; } ways.push(new Map([...way, ...taken.flatMap(([item, row]) => item.map((need) => [need, row]))])); return; }
+      if (index === items.length) { if (mark > best) { best = mark; ways = []; } ways.push(new Map([...way, ...taken.flatMap(([item, row]) => seated(item, row).map((need) => [need, row]))])); return; }
       for (const row of rowsOf(items[index][0])) {
         if (fits(row, items[index], way) && ![...way.values()].includes(row) && !taken.some(([, other]) => other === row)) walk(index + 1, `${mark}1`, [...taken, [items[index], row]]);
       }
@@ -75,7 +76,11 @@ function allotments(needs, { rowsOf, isShared, isAlike, isOther = () => true, is
   const never = () => false;
   // 同样相等的，先给 isFirst 的，再给其余的。
   const inTwo = (fits) => (isFirst ? [single((row, need, way) => isFirst(row, need) && fits(row, need, way)), single(fits)] : [single(fits)]);
-  const equal = ({ isExact, isTotal = never, isClose = never, isCloseTotal = never }) => [...inTwo(isExact), inOne(isTotal), ...inTwo(isClose), inOne(isTotal), inOne(isCloseTotal)];
+  const firstRow = (hasRow, fits, isWhole) => (way) => oneEach(way, unique(needs.map((need) => need.order)).map((order) => needs.filter((need) => need.order === order && !hasRow(way, need))).filter((list) => list.length > (isWhole ? 1 : 0)),
+    isWhole ? fits : (row, list) => list.some((need) => fits(row, need, way)), isWhole ? undefined : (list, row) => [list.find((need) => fits(row, need, way))]);
+  const equal = ({ isExact, isTotal = never, isClose = never, isCloseTotal = never, perOrder = null }) => [
+    ...(perOrder ? [firstRow(perOrder, isExact, false), firstRow(perOrder, isTotal, true), firstRow(perOrder, isClose, false), firstRow(perOrder, isCloseTotal, true)] : []),
+    ...inTwo(isExact), inOne(isTotal), ...inTwo(isClose), inOne(isTotal), inOne(isCloseTotal)];
   const closestFirst = (list, way) => {
     if (!gapOf) return list;
     const least = new Map(list.map((need) => [need, Math.min(...rowsOf(need).filter((row) => ![...way.values()].includes(row) && isAlike(row, need, way)).map((row) => gapOf(row, need)))]));
@@ -310,7 +315,7 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
   // 按单号的先后取：同样合适的几行，先用单号是自己 Reference 的（I31）。
   const loose = (pool, leg, numbers) => unique(numbers).flatMap((no) => pool.filter((flow) => usable(flow) && flow.recon === no && !claimed.has(flow) && belongs(flow, leg)));
   const named = (flow, leg) => leg.refs.includes(flow.recon);
-  const payRows = new Map([...senders, ...guests.filter((order) => !order.broken)].map(({ out }) => [out, [...picked(out), ...loose(main, out, out.numbers)]]));
+  const payRows = new Map([...senders, ...guests.filter((order) => !order.broken || (order.out.versions.length === 1 && !order.out.cur && order.out.amount > 0))].map(({ out }) => [out, [...picked(out), ...loose(main, out, out.numbers)]]));
   // 几张单合成一行付款的（多对1、轧差合并），和修复记录用不上、说不准的：本次对账单里有这个 Reference 的流水、币种也说得过去，就都算付了款。别的单已经用这个
   // Reference 对上、但说不准是不是净额的，也算。合成的那一行，币种不同的单不能再拿它当付款。
   const sameMoney = (flow, leg) => !flow.cur || !leg.cur || flow.cur === leg.cur;
@@ -319,38 +324,64 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
   const allJoint = [...payRows.keys()].filter(joint).flatMap(jointRows);
   for (const [leg, rows] of payRows) payRows.set(leg, rows.filter((flow) => !allJoint.includes(flow) || sameMoney(flow, leg)));
   // 付款的各笔：一张单一笔；1对多 没有哪一行是整笔的，一笔拆分一笔，已经用 Reference 对上一部分的是余下的几笔。
-  const singles = inOrder([...payRows.keys()].filter((leg) => !joint(leg) && (!leg.gotRefs.length || rest(leg).length)), (leg) => !leg.gotRefs.length, (leg) => leg.order.payer, (leg) => !payRows.get(leg).some((flow) => named(flow, leg)),
+  const singles = inOrder([...payRows.keys()].filter((leg) => !joint(leg) && (!leg.gotRefs.length || rest(leg).length)), (leg) => !leg.gotRefs.length, (leg) => leg.order.payer,
+    (leg) => !payRows.get(leg).some((flow) => named(flow, leg) && !leg.order.mainIds.includes(flow.recon)), (leg) => !payRows.get(leg).some((flow) => named(flow, leg)), // Reference 就是主对账Id 的，那一行大家都在争，不算它自己的
     (leg) => leg.order.in.rows.length + leg.order.in.murky.length > 0);
-  const isWholePayment = (leg) => !leg.gotRefs.length && (picked(leg).length > 0 || payRows.get(leg).some((flow) => alike(flow, leg) && either(flow, leg.amount)));
+  // 付款币种为空的，流水是什么币种都当作相同。
+  const paysHere = (flow, leg) => flow.side === leg.side && leg.versions.every((version) => flow.place === version.place && (!version.cur || !flow.cur || flow.cur === version.cur));
+  const isWholePayment = (leg) => !leg.gotRefs.length && (picked(leg).length > 0 || payRows.get(leg).some((flow) => paysHere(flow, leg) && either(flow, leg.amount)));
   const payNeeds = singles.flatMap((leg) => (!leg.order.broken && leg.parts.length > 1 && !isWholePayment(leg) ? rest(leg).map((part) => part.amount) : [leg.amount]).map((amount, index, list) => ({ order: leg.order, leg, amount, index, parted: list.length > 1 || leg.gotRefs.length > 0 })));
   // 渠道与订单相同的先配完，再照样配方向、币种相同而渠道不同的（I31、I32）。
-  const elsewhere = (flow, leg) => flow.side === leg.side && flow.cur === leg.cur && !alike(flow, leg);
+  const elsewhere = (flow, leg) => flow.side === leg.side && sameMoney(flow, leg) && !paysHere(flow, leg);
   const payingBy = (near) => {
     const isPayment = (equal) => (flow, need) => (equal === worth && picked(need.leg).includes(flow)) || (near(flow, need.leg) && equal(flow, need.amount));
     const isPaymentTotal = (equal) => (flow, list) => list.every((need) => need.parted) && near(flow, list[0].leg) && equal(flow, total(list.map((need) => need.amount)));
-    return { isExact: isPayment(worth), isTotal: isPaymentTotal(worth), isClose: isPayment(justGross), isCloseTotal: isPaymentTotal(justGross) };
+    return { isExact: isPayment(worth), isTotal: isPaymentTotal(worth), isClose: isPayment(justGross), isCloseTotal: isPaymentTotal(justGross),
+      perOrder: (way, need) => need.leg.gotRefs.length > 0 || hasPayment(need.leg, way) };
   };
   const hasPayment = (leg, way) => payNeeds.some((need) => need.leg === leg && way.has(need));
   // 哪几张凑得出这个数（至少两张）：凑得出的每一种都算，合在一起返回。
   const makingUp = (list, wanted, taken = []) => (list.length ? unique([...makingUp(list.slice(1), wanted, [...taken, list[0]]), ...makingUp(list.slice(1), wanted, taken)])
     : taken.length > 1 && total(taken.map(({ leg }) => leg.amount)) === wanted ? taken : []);
-  // 剩下的行里，单号、币种相同，每一张的付款都对得上（belongs）的那几行，合起来正好是这个单号下还没有付款的几张单的合计：几张单合着付的，都算付了款。
-  // 不是的，一行一行看是不是其中几张的合计，这几张的付款也都要对得上，先看加手续费之后的，再看发生额；12 张以内才这样看。
-  const paidTogether = (way, some) => {
-    const unpaid = some.filter(({ leg, index }) => index === 0 && !leg.gotRefs.length && !hasPayment(leg, way));
-    const found = new Map(way);
-    for (const [no, cur] of unique(unpaid.flatMap(({ leg }) => leg.numbers.map((item) => JSON.stringify([item, leg.cur])))).map((key) => JSON.parse(key))) {
-      const own = unpaid.filter(({ leg }) => leg.numbers.includes(no) && leg.cur === cur);
-      const rows = main.filter((flow) => usable(flow) && flow.recon === no && flow.cur === cur && flow.side === 'D' && !claimed.has(flow) && ![...way.values()].includes(flow));
-      const whole = rows.filter((flow) => own.every(({ leg }) => belongs(flow, leg)));
-      const use = (list, flows) => { for (const need of list) found.set(need, flows[0]); for (const flow of flows) found.set(flow, flow); }; // 一张单可能有几行：每一行都记成用过了
-      if (own.length > 1 && whole.length && own.every(({ leg }) => leg.amount > 0) && either(summed(whole), total(own.map(({ leg }) => leg.amount)))) { use(own, whole); continue; }
-      for (const flow of rows) {
-        const known = own.filter(({ leg }) => leg.amount > 0 && belongs(flow, leg));
-        if (known.length > 12) continue;
+  // 几张单合着付的。单号、币种相同（付款币种为空的当作相同），每一张的付款都对得上（isIts）的那几行，合起来正好是这几张单的合计：都算付了款。
+  // 不是的，一行一行看是不是其中几张的合计，这几张的付款也都要对得上，先看加手续费之后的，再看发生额；12 张以内才这样看。返回 [[几张, 几行]]。
+  const sharing = (list, free, isIts = belongs) => unique(list.flatMap((leg) => leg.numbers)).flatMap((no) => {
+    const own = list.filter((leg) => leg.numbers.includes(no));
+    const curs = unique(own.flatMap((leg) => (leg.cur ? [leg.cur] : main.filter((flow) => flow.recon === no).map((flow) => flow.cur))));
+    return curs.flatMap((cur) => {
+      const some = own.filter((leg) => !leg.cur || leg.cur === cur);
+      const rows = main.filter((flow) => usable(flow) && flow.recon === no && flow.cur === cur && flow.side === 'D' && free(flow));
+      const whole = rows.filter((flow) => some.every((leg) => isIts(flow, leg)));
+      if (some.length > 1 && whole.length && some.every((leg) => leg.amount > 0) && either(summed(whole), total(some.map((leg) => leg.amount)))) return [[some, whole]];
+      return rows.flatMap((flow) => {
+        const known = some.filter((leg) => leg.amount > 0 && isIts(flow, leg)).map((leg) => ({ leg }));
+        if (known.length > 12) return [];
         const exact = flow.withFee === null ? [] : makingUp(known, flow.withFee);
         const made = exact.length ? exact : makingUp(known, flow.amount);
-        if (made.length) use(made, [flow]);
+        return made.length ? [[made.map(({ leg }) => leg), [flow]]] : [];
+      });
+    });
+  });
+  // 依次：还没有付款的几张；凑不上的，带上因为合成一行已经算付了款的；已经认给了别的单、渠道却与那张不同的一行，渠道与几张单都相同的，也算这几张付了款。
+  // 后两次凑出来的几张里，都要有还没有付款的。认给了别的单、渠道不同的那一行，正好等于渠道、币种相同的一张单的（加不加手续费都看，1对多 等于其中一笔的也算），那一张也算付了款；
+  // 用主对账Id 认给了别的单、那张单自己 Reference 的付款却也在待确认里的那一行也一样，渠道不同的也算。
+  const paidTogether = (way, some) => {
+    const found = new Map(way);
+    const unpaid = () => some.filter(({ leg, index }) => index === 0 && !leg.gotRefs.length && !hasPayment(leg, found));
+    const isLeft = (flow) => !claimed.has(flow) && ![...found.values()].includes(flow);
+    const isStray = (flow) => claimed.has(flow) && claimed.get(flow).every((leg) => !here(flow, leg));
+    const waits = (leg) => main.some((own) => usable(own) && !claimed.has(own) && named(own, leg) && belongs(own, leg) && sameMoney(own, leg));
+    const isDoubtful = (flow) => claimed.has(flow) && claimed.get(flow).every((leg) => !named(flow, leg) && waits(leg));
+    const joined = legs.filter((leg) => payRows.has(leg) && joint(leg) && some.some((need) => need.leg.numbers.some((no) => leg.numbers.includes(no))));
+    for (const [more, free, isIts] of [[[], isLeft], [joined, isLeft], [[], isStray, (flow, leg) => here(flow, leg) && belongs(flow, leg)]]) {
+      const open = unpaid();
+      for (const [list, flows] of sharing([...open.map(({ leg }) => leg), ...more], free, isIts)) {
+        const paid = open.filter(({ leg }) => list.includes(leg));
+        if (paid.length) { for (const need of paid) found.set(need, flows[0]); for (const flow of flows) found.set(flow, flow); } // 一张单可能有几行：每一行都记成用过了
+      }
+      if (free === isStray) for (const need of open) {
+        const flow = main.find((item) => usable(item) && ((isStray(item) && here(item, need.leg)) || isDoubtful(item)) && need.leg.numbers.includes(item.recon) && belongs(item, need.leg) && sameMoney(item, need.leg) && dues(need.leg).some((amount) => either(item, amount)));
+        if (flow && !found.has(need)) found.set(need, flow);
       }
     }
     return [found];
@@ -413,19 +444,25 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
     const used = [...way.values()];
     const paid = (order) => paidBy(some.some((need) => need.order === order) ? way : sent)(order);
     const list = some.filter(({ leg, index }) => leg.order.payer && !leg.gotRefs.length && index === 0 && !hasPayment(leg, way)).map((need) => ({ need, rows: payRows.get(need.leg).filter((flow) => !used.includes(flow)) })).filter(({ rows }) => rows.length)
-      .map((item) => ({ ...item, gap: Math.min(...item.rows.filter((flow) => flow.cur === item.need.leg.cur).flatMap((flow) => [flow.withFee, flow.amount]).filter((value) => value !== null && Number.isFinite(item.need.leg.amount)).map((value) => Math.abs(value - item.need.leg.amount))) }))
+      .map((item) => ({ ...item, gap: Math.min(...item.rows.filter((flow) => sameMoney(flow, item.need.leg)).flatMap((flow) => [flow.withFee, flow.amount]).filter((value) => value !== null && Number.isFinite(item.need.leg.amount)).map((value) => Math.abs(value - item.need.leg.amount))) }))
       .sort((left, right) => (left.gap === right.gap ? 0 : left.gap - right.gap));
     const owed = list.filter(({ need: { order } }) => !order.in.netted && lackCount((other) => other === order || paid(other)) > lackCount(paid));
     const seated = [];
     let rows = [];
-    for (const some of [owed, list.filter((item) => !owed.includes(item))]) for (const fits of [(flow, leg) => here(flow, leg) && flow.cur === leg.cur, () => true]) for (const item of some) {
-      const full = seated.includes(item) ? null : seat([[item, item.rows.filter((flow) => fits(flow, item.need.leg))], ...seated.map((other) => [other, other.rows])]);
-      if (full) { seated.unshift(item); rows = full; }
+    // 先给渠道、币种都相同的那一遍，前面已经有的只能换成自己另一行这样的、金额离它最近的那一行，或不动。
+    const closest = ({ need: { leg }, rows: own, gap }) => own.find((flow) => sameMoney(flow, leg) && [flow.withFee, flow.amount].some((value) => value !== null && Math.abs(value - leg.amount) === gap));
+    for (const some of [owed, list.filter((item) => !owed.includes(item))]) for (const fits of [(flow, leg) => here(flow, leg) && sameMoney(flow, leg), () => true]) {
+      const held = new Map(seated.map((item, index) => [item, rows[index]]));
+      for (const item of some) {
+        const allowed = (other) => other.rows.filter((flow) => fits(flow, other.need.leg) || flow === closest(other) || flow === held.get(other));
+        const full = seated.includes(item) ? null : seat([[item, item.rows.filter((flow) => fits(flow, item.need.leg))], ...seated.map((other) => [other, allowed(other)])]);
+        if (full) { seated.unshift(item); rows = full; }
+      }
     }
     return new Map([...way, ...seated.map((item, index) => [item.need, rows[index]])]);
   };
-  const linksOf = ({ leg }) => [...payRows.get(leg), ...leg.numbers.map((no) => JSON.stringify([no, leg.cur]))]; // 单号、币种相同的可能是合着付的，要一起看
-  const payWith = (last) => allot(payNeeds, { rowsOf: (need) => payRows.get(need.leg), linksOf, ...payingBy(alike), further: [payingBy(elsewhere)], pooled: paidTogether, isShared: () => false, last }, (need, _flow, way) => hasPayment(need.leg, way), onTie);
+  const linksOf = ({ leg }) => [...payRows.get(leg), ...leg.numbers]; // 单号相同的可能是合着付的，要一起看
+  const payWith = (last) => allot(payNeeds, { rowsOf: (need) => payRows.get(need.leg), linksOf, ...payingBy(paysHere), further: [payingBy(elsewhere)], pooled: paidTogether, isShared: () => false, last }, (need, _flow, way) => hasPayment(need.leg, way), onTie);
   const sent = payWith((way) => way);
   const payments = payWith(looseOnes);
   const isPaid = paidBy(payments);
@@ -726,7 +763,7 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
     // 币种不同的：这个单号另有同币种的收款（不管是谁发起的）时，不能是这一笔；没有的听人工的。
     const sameElsewhere = (flow) => orders.some(({ legs }) => { const into = legs.find((leg) => leg.side === 'C'); return (into.numbers.includes(flow.recon) || legs.some((leg) => leg.nets.includes(flow.recon))) && into.versions.some((version) => version.cur === flow.cur); });
     // 渠道：收款渠道，或找到过的那一行所在的渠道（用主对账Id 找到的，和 spotted）。
-    const canBe = (flow, need) => [...need.refs, ...need.mainIds].includes(flow.recon) && (maybeHere(flow, need.leg) || [...picked(need.leg), ...spottedOf(need.leg)].some((row) => row.place === flow.place)) && (!flow.cur || flow.cur === need.cur || !sameElsewhere(flow));
+    const canBe = (flow, need, rows = []) => [...need.refs, ...need.mainIds].includes(flow.recon) && (maybeHere(flow, need.leg) || [...picked(need.leg), ...spottedOf(need.leg), ...rows].some((row) => row.place === flow.place)) && (!flow.cur || flow.cur === need.cur || !sameElsewhere(flow));
     // 哪些流水对着哪几笔已经到了的收款：用 Reference 对上的是一组对一组，其余一行对着算到它上面的那几笔。
     // 1对多 的一笔拆分一条，同一个 Reference 的几笔也分开；付款不在的、别人发起的（asked 为假）也占着它那一行，只是不问缺不缺。
     const byReference = groups.filter((group) => group.done && group.side === 'C').map((group) => ({ isGroup: true, flows: [...claimed.keys()].filter((flow) => flow.recon === group.ref && claimed.get(flow).some((leg) => group.legs.includes(leg) && leg.gotRefs.includes(group.ref))),
@@ -774,8 +811,9 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
       const isPooled = ([need, row]) => canShare(row, need) && !isExact(row, need) && !isClose(row, need);
       const received = [...came, ...[...way].filter((pair) => !isPooled(pair)).map(([need, row]) => ({ need, rows: [row] }))];
       const own = values(flow);
-      const isOne = ({ need, rows }) => canBe(flow, need) && isHis(flow, need) && [need.amount, ...rows.flatMap(values)].some((value) => own.includes(value)) && (!flow.cur || flow.cur === need.cur);
-      const isSum = (list) => list.length > 1 && canBe(flow, list[0].need) && isHis(flow, list[0].need) && flow.cur === list[0].need.cur && list.every(({ need }) => [...need.refs, ...need.mainIds].includes(flow.recon)) && own.includes(total(list.map(({ need }) => need.amount)));
+      // 与已经到了的那一行同一个渠道的，也认得出。
+      const isOne = ({ need, rows }) => canBe(flow, need, rows) && isHis(flow, need) && [need.amount, ...rows.flatMap(values)].some((value) => own.includes(value)) && (!flow.cur || flow.cur === need.cur);
+      const isSum = (list) => list.length > 1 && list.some(({ need, rows }) => canBe(flow, need, rows) && isHis(flow, need)) && (!flow.cur || flow.cur === list[0].need.cur) && list.every(({ need }) => [...need.refs, ...need.mainIds].includes(flow.recon)) && own.includes(total(list.map(({ need }) => need.amount)));
       return received.some(isOne) || unique(received.map(({ need }) => need.order)).some((order) => isSum(received.filter(({ need }) => need.order === order)));
     };
     const cameExactly = isRepeat((flow) => [flow.withFee].filter((value) => value !== null), isIts);

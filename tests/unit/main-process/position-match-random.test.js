@@ -32,7 +32,7 @@ test('随机数据：配对、主对账ID、不平与期望逐条相同，行序
     pairs += expected.pairs.length;
   }
   assert.ok(pairs > 100, `配上 ${pairs} 条`);
-  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['待确认的：网关单的', '另一边币种不同', '另一边是几张的合计', '共用流水：另一边币种不同', '网关单没有金额', '与网关单差多少：有手续费'], '其余的说法都要核对到；这几种由下一条核');
+  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['待确认的：网关单的', '另一边币种不同', '另一边是几张的合计', '共用流水：另一边币种不同', '网关单没有金额', '与网关单差多少：有手续费', '币种金额相同：还有别的', '待确认的：还有别的'], '其余的说法都要核对到；这几种由下一条和 position-match-notes 核');
 });
 
 test('几张网关单、几行流水、几张平盘单挤在一起的随机数据：多数配不上，不平说明里点到的事都是真的', () => {
@@ -45,7 +45,7 @@ test('几张网关单、几行流水、几张平盘单挤在一起的随机数�
     fs.rmSync(result.dir, { recursive: true, force: true });
   }
   assert.ok(notes > 2500, `说明 ${notes} 条`);
-  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['平盘单配给了别的', '候选的几张平盘单'], '其余的说法都要核对到；这两种由上一条核');
+  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['平盘单配给了别的', '候选的几张平盘单', '币种金额相同：还有别的', '待确认的：还有别的'], '其余的说法都要核对到；前两种由上一条核，后两种由 position-match-notes 核');
 });
 
 test('随机调整：每行的去向、缺的一边、合计差额与独立算的相同；确认后带着批次重跑，配上的不变', async () => {

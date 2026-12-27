@@ -39,6 +39,7 @@ function compareBizIds({ bizIds: left }, { bizIds: right }) {
   for (let index = 0; index < Math.min(left.length, right.length); index += 1) { const order = compareText(left[index], right[index]); if (order) return order; }
   return left.length - right.length;
 }
+const moneyKeyOf = ({ cur, amt }) => `${cur} ${amt ?? ''}`;
 const valueOf = (money) => (money && money.amt !== null ? `${money.cur} ${money.amt}` : null);
 const fourOf = ({ sell, buy }) => { const [left, right] = [valueOf(sell), valueOf(buy)]; return left === null || right === null ? null : `${left}|${right}`; };
 const addTo = (map, key, item) => { const list = map.get(key); if (list) list.push(item); else map.set(key, [item]); };
@@ -329,7 +330,8 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
         for (const r of rights) {
           const found = part.filter((edge) => edge.r === r).flatMap(({ l }) => orderClasses[l].members.slice(0, MAX_CHOICES).map(({ id }) => id)).sort((left, right) => left - right).slice(0, MAX_CHOICES);
           const total = part.filter((edge) => edge.r === r).reduce((sum, { l }) => sum + orderClasses[l].members.length, 0);
-          for (const { id } of ticketClasses[r].members) blockedBy.set(id, { orders: found, total });
+          const isMixed = new Set(part.filter((edge) => edge.r === r).map(({ l }) => moneyKeyOf(orderClasses[l].first.order[otherSide(entry.pass)]))).size > 1;
+          for (const { id } of ticketClasses[r].members) blockedBy.set(id, { orders: found, total, isMixed });
         }
         continue;
       }
@@ -342,7 +344,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
   }
   // 候选平盘单的另一边各不相同、流水又不够每张都配上：分不出是哪张。
   function isAmbiguous(side, classes, edges, sizes) {
-    if (new Set(classes.map(({ first }) => { const { cur, amt } = first.order[otherSide(side)]; return `${cur} ${amt ?? ''}`; })).size < 2) return false;
+    if (new Set(classes.map(({ first }) => moneyKeyOf(first.order[otherSide(side)]))).size < 2) return false;
     const wanted = sizes.left.reduce((sum, count) => sum + count, 0);
     if (sizes.right.reduce((sum, count) => sum + count, 0) < wanted) return true;
     return solve({ ...sizes, edges: edges.map(({ l, r }) => ({ l, r, exact: 0, count: 1, days: 0, raw: 0 })) }).reduce((sum, [, count]) => sum + count, 0) < wanted;

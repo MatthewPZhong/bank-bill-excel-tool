@@ -295,7 +295,7 @@ function createOrderReader(db, channels) {
 }
 const ORDER_COLUMNS = 'o.seq, o.ch, o.order_no AS no, o.sell_cur, o.sell_raw, o.sell_amt, o.buy_cur, o.buy_raw, o.buy_amt, o.settle, o.bill, o.trade, o.created, o.sell_value, o.buy_value, o.main_id, o.bad';
 
-const CLEAR = Object.freeze({ unclear: Object.freeze([]), unclearTotal: 0 });
+const CLEAR = Object.freeze({ unclear: Object.freeze([]), unclearTotal: 0, isMixed: false });
 const bizIdOf = (piece) => piece.rows.map((row) => row.bizId).sort()[0];
 // 只认一行的几行，写原因以前排好，最前面的当代表：有字段规则指到平盘单的在前；再看离金额相同、这一边还空着的平盘单（orders）最近差几天，在范围内的在前；都一样的按 BizId。
 function sortRepeats({ tickets, blocks }, { profile, orders }) {
@@ -419,7 +419,7 @@ function matchBatches(db, { channels, readers, checkCancel }) {
     }
     const used = new Set(pairs.map(({ order, side }) => `${order} ${side}`));
     sortRepeats({ tickets, blocks }, { profile: profileOf.get(ch), orders: list.flatMap((order) => SIDES.filter((side) => order.need[side] && !used.has(`${order.id} ${side}`)).map((side) => ({ side, order }))) });
-    writer.write(ch, { tickets, blocks }, matched, new Map(ambiguous.map((item) => [item.ticket, { unclear: item.orders, unclearTotal: item.total }])), done);
+    writer.write(ch, { tickets, blocks }, matched, new Map(ambiguous.map((item) => [item.ticket, { unclear: item.orders, unclearTotal: item.total, isMixed: item.isMixed }])), done);
   }
   // 渠道里没有任何平盘单可以配的那些组。
   db.exec('INSERT INTO scratch.grouped (grp) SELECT grp FROM scratch.batch_groups ORDER BY grp');

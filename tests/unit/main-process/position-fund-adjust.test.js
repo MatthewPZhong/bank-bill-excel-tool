@@ -906,3 +906,39 @@ test('多对1 几张单合用一行：来的一行正好等于其中一张的，
   const near = await setup(t, tables([['X', 9790]], [['T3', 'DB-US', 900]]));
   for (const [fx, left] of [['FX-DB', all], ['FX-HSBC', []]]) assert.deepEqual(stillOf(await near.adjust(both({ X: fx }))), left, fx);
 });
+
+test('重复到账：原来那一行用 Reference 在别的渠道对上，又在那个渠道来一行的，也认得出，不抵别的单真缺的；几笔合计的也一样', async (t) => {
+  // OA 从 UBS 收 9100，用 Reference 在 JPM 对上；OB 的 6400 真的没到。R2 与到了的那一行样样相同，单号写主对账Id。
+  const JPM = { channel: 'JPM', region: 'GB' };
+  const received = (biz, recon, credit, at = JPM) => bankRow({ biz, type: 'FundTransfer-in', credit, currency: 'HKD', recon, ...at });
+  const splits = (no, parts) => parts.map(([ref, amount]) => repairRow({ no, side: 'in', ref, type: '1对多', amount }));
+  const tables = ({ recv = 'JPM-GB', repair, rows, more = [] }) => ({ skipMissingBuyers: true, inbound: null, mapping: [...CHANNELS.mapping, { bank: 'JPM', region: 'GB', fxChannel: 'FX-JPM' }], repair,
+    transfer: [transferRow({ no: 'OA', main: 'K9', out: ['USD', 1100], into: ['HKD', 9100] }), transferRow({ no: 'OB', main: 'K9', out: ['USD', 2200], into: ['HKD', 6400], recv }), ...more],
+    bank: [bankRow({ biz: 'PA', debit: 1100, recon: 'K9' }), bankRow({ biz: 'PB', debit: 2200, recon: 'K9' }), ...rows, bankRow({ biz: 'Z1', type: 'Reversal', credit: 1, recon: 'Z1', ...UBS }), bankRow({ biz: 'Z2', type: 'Reversal', credit: 1, recon: 'Z2', ...JPM })] });
+  const single = repairRow({ no: 'OA', side: 'in', ref: 'RA', amount: 9100 });
+  const stillOf = ({ query }) => query('SELECT order_no AS no, amount FROM missing_buyers WHERE filled = 0 ORDER BY id').map(({ no, amount }) => `${no}|${amount}`);
+  // [情形, 各表, 填好的几种, 还缺的]
+  for (const [name, input, fills, left] of [
+    ['OB 整笔没到', { repair: [single], rows: [received('R1', 'RA', 9100), received('R2', 'K9', 9100)] }, [['R2'], ['R1', 'R2']], ['OB|6400']],
+    ['OB 是 1对多，只到了一笔', { recv: 'UBS-LU', repair: [single, ...splits('OB', [['RB1', 3900], ['RB2', 2500]])], rows: [received('R1', 'RA', 9100), received('R2', 'K9', 9100), received('R3', 'K9', 3900)] }, [['R3'], ['R1', 'R2', 'R3']], ['OB|2500']],
+    ['OA 的两笔都到了，又来合计', { repair: splits('OA', [['RA1', 4000], ['RA2', 5100]]), rows: [received('R1', 'RA1', 4000, UBS), received('R4', 'RA2', 5100), received('R2', 'K9', 9100)] }, [['R2']], ['OB|6400']],
+    // OC 与 OA 样样相同，只是在 DB 对上：两张到账的渠道都要看，不能只留后一张的。
+    ['同样的两张各在不同的渠道对上', { more: [transferRow({ no: 'OC', main: 'K9', out: ['USD', 3300], into: ['HKD', 9100] })], repair: [single, repairRow({ no: 'OC', side: 'in', ref: 'RC', amount: 9100 })],
+      rows: [bankRow({ biz: 'PC', debit: 3300, recon: 'K9' }), received('R1', 'RA', 9100), received('R5', 'RC', 9100, { channel: 'DB', region: 'US' }), received('R2', 'K9', 9100)] }, [['R2']], ['OB|6400']]
+  ]) {
+    const { adjust } = await setup(t, tables(input));
+    for (const list of fills) assert.deepEqual(stillOf(await adjust(both(Object.fromEntries(list.map((biz) => [biz, 'FX-HSBC']))))), left, `${name}，填 ${list}`);
+  }
+  // 不是重复、只是差几块的，照样抵掉 OB 的。
+  const near = await setup(t, tables({ repair: [single], rows: [received('R1', 'RA', 9100), received('R2', 'K9', 6395)] }));
+  assert.deepEqual(stillOf(await near.adjust(both({ R2: 'FX-HSBC' }))), []);
+});
+
+test('几张单一起付的，合计要币种都相同才算：流水的币种不同、或几张单的币种不同，归属只登记填的那一张', async (t) => {
+  const run = (second, currency) => setup(t, { skipMissingBuyers: true, inbound: null, transfer: [transferRow({ no: 'Z1', main: 'MM', out: ['USD', 900], into: ['HKD', 150] }), transferRow({ no: 'Z2', main: 'MM', pay: 'SCB-GB', out: ['USD', 800], into: [second, 250] })],
+    bank: [bankRow({ biz: 'R', type: 'FundTransfer-in', credit: 400, currency, recon: 'MM', ...UBS })] });
+  for (const [second, currency, expected] of [['HKD', 'HKD', ['Z1|1', 'Z2|1']], ['HKD', 'EUR', ['Z1|1']], ['JPY', 'HKD', ['Z1|1']]]) {
+    const { adjust } = await run(second, currency);
+    assert.deepEqual(await claimsOf(await adjust(both({ R: 'FX-HSBC' })), 'R'), expected, `第二张收 ${second}，流水 ${currency}`);
+  }
+});

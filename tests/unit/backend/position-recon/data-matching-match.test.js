@@ -391,7 +391,7 @@ test('几行里只认一行、手续费又不同的：分不出的、同金额�
   const either = (first = 100) => eitherOf(11, [[31, first, '701'], [32, 100, '702']]);
   // 两张平盘单的另一边不同：分不出是哪张。
   const apart = [orders[0], { ...orders[1], buy: { cur: 'USD', raw: 'USD', amt: '101' } }];
-  assert.deepEqual(run(apart, [either()]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2 }]);
+  assert.deepEqual(run(apart, [either()]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2, isMixed: true }]);
   assert.deepEqual(match([apart[0]], [either()]), ['1 卖 11 精准 0']);
   // 1 只配得了一笔。11 的含费 701 那一行在日期范围内才算 1 的另一个候选；32 在范围内，可它是 702。
   const manyOf = (first) => run([orders[0]], [looseOut(10, 100, { sell: '701' }), either(first)]).pairs.map(({ ticket, many }) => [ticket, many]);
@@ -463,9 +463,9 @@ test('只比一边：网关单另一边只知道币种的，币种也要相同',
   const orders = [{ ...order(1, 100), buy: { cur: 'HKD', raw: 'HKD', amt: '100' } }, order(2, 100)];
   assert.deepEqual(match(orders, [pay(11, 101, { buy: null, otherCur: 'USD' })]), ['2 卖 11 模糊 1']);
   assert.deepEqual(match(orders, [pay(11, 101, { buy: null, otherCur: 'EUR' })]), []);
-  assert.deepEqual(run(orders, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2 }]);
+  assert.deepEqual(run(orders, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2, isMixed: true }]);
   const eight = Array.from({ length: 8 }, (_value, index) => ({ ...order(index + 1, 100), buy: { cur: 'HKD', raw: 'HKD', amt: String(100 + index) } }));
-  assert.deepEqual(run(eight, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2, 3, 4, 5], total: 8 }], '只点名前几张，另记一共几张');
+  assert.deepEqual(run(eight, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2, 3, 4, 5], total: 8, isMixed: true }], '只点名前几张，另记一共几张');
   // 调拨单也一样，占用者照看。
   const held = [order(1, 100, { need: { sell: true, buy: false }, holders: { sell: [], buy: ['inbound:G9'] } }), order(2, 100)];
   assert.deepEqual(match(held, [transferOut(11, 101, { buy: null })]), ['2 卖 11 模糊 1']);

@@ -346,6 +346,10 @@ test('调拨单的收款在两个批次里各配过一张平盘单：后到的�
   const result = run({ orders: [P1, P2], flows: [into('G1'), into('G2'), flow({ biz: 'F1', sell: SELL, link: T1 })], batches: [second, first] });
   const text = `调拨单 T1 的买入在批次 ${first.batchNo} 里已经配给平盘单 N1，在批次 ${second.batchNo} 里已经配给平盘单 N2，不止一张，分不出该配给哪张`;
   assert.deepEqual([noteOf(flowGaps(result), 'F1'), ...['P1', 'P2'].map((biz) => noteOf(orderGaps(result), biz, 'sell'))], [text, ...Array(2).fill(`流水 F1 的币种金额相同，但${text}`)]);
+  // 同一张调拨单另有一行手续费认不出的，接在后面；别的调拨单的不写。
+  const bad = (biz, no) => flow({ biz, sell: SELL, link: gateway(no, SELL, BUY), fee: 'bad' });
+  const more = run({ orders: [P1, P2], flows: [into('G1'), into('G2'), flow({ biz: 'F1', sell: SELL, link: T1 }), bad('F2', 'T1'), bad('F3', 'T9')], batches: [second, first] });
+  assert.equal(noteOf(orderGaps(more), 'P1', 'sell'), `流水 F1 的币种金额相同，但${text}；币种金额相同的有流水 F2，不能自动配：手续费认不出`);
 });
 
 test('字段规则用「包含于」：以前批次已经配好的流水，它写的单号仍算数，更短的单号不会跟着指到那张单', () => {
