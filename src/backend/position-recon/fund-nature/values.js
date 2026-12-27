@@ -52,7 +52,7 @@ function directionOf(credit, debit) {
   if (has(debitAmount) && none(credit, creditAmount)) return { direction: DIRECTION.DEBIT, amount: absolute(debitAmount) };
   return { direction: has(debitAmount) ? DIRECTION.DEBIT_ONLY_KNOWN : DIRECTION.UNKNOWN, amount: null };
 }
-// 流水的检索列。amountWithFee：发生额 + Extra Fee。没有手续费（空或 0）时为 null；有手续费却不能用（认不出，或加上后为负）时为空文本，这一行只能按原金额比。
+// 流水的检索列。amountWithFee：发生额 + Extra Fee。没有手续费（空或 0）时为 null；有手续费却不能用（认不出，或加上后为负）时为空文本，这一行的金额不能比（spec D5）。
 function bankColumns(cells) {
   const { direction, amount } = directionOf(cells[B.credit], cells[B.debit]);
   const fee = comparableAmount(cells[B.extraFee]);

@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账数据匹配·接着以前的批次再跑：随机造一串运行，照 changes/v3.2.36/feat/position-data-matching/techdoc.md §5.6 的文字另写一份对照（只给测试用）。
+// 平盘对账数据匹配·接着以前的批次再跑：随机造一串运行，照 changes/v3.2.36/feat/position-data-matching/techdoc.md §5.6（认重复的两处以 v3.2.37 同名目录的 techdoc §3.3 为准）的文字另写一份对照（只给测试用）。
 // 不看正式实现怎么预筛：以前的批次整份读进来；能放开的组照文字连成一群一群，每群先全放开，整个渠道重配，没有用着的收回来，再来一遍，直到不用再收。
 // 归笔、换着归照对照实现（position-match-reference.js）；配对用正式的纯函数、由对照核对没有配错（一样好的配法有几种时，对照不规定取哪一种）。渠道、单号、金额均为虚构；同一个种子结果相同。
 const { randomizer, randomProfile, numberTickets } = require('./position-match-random');
@@ -690,18 +690,18 @@ function paidBills(olds) {
   return [...olds.filter(({ merged }) => !merged).map((item) => [item]), ...Map.groupBy(subs, ({ batch }) => batch).values(), ...Map.groupBy(subs, ({ batch, id }) => JSON.stringify([batch, id])).values()]
     .map((list) => ({ list, isBill: list[0].merged, amt: addUp(list.map(({ amt }) => amt)), linked: list.some(({ linked }) => linked) }));
 }
-// 一笔付的是它对着的哪几张网关单：只对着一张的就是它；几张合计正好等于它的，全部；其次恰好一张等于它的；有几张等于它的说不准，一张都不算；都不等的分不出，全部。每一步先看含手续费的合计，再看发生额合计。
+// 一笔付的是它对着的哪几张网关单：只对着一张的就是它；几张合计正好等于它的，全部；其次恰好一张等于它的；有几张等于它的说不准，一张都不算；都不等的分不出，全部。金额只看含手续费的合计，有一行手续费认不出的也分不出。
 function gatesPaidBy(list) {
   const [{ side, cur }] = list;
   const gates = [...new Map(list.flatMap((row) => row.gates).map((gate) => [gate.key, gate])).values()];
   if (gates.length < 2) return gates;
   const amountAt = (gate) => (gate[side] && curOf(gate[side][0]) === cur ? textOf(gate[side][1]) : null);
-  const [plain, withFee] = amountsOf(list);
-  const mine = withFee === undefined ? [plain] : [withFee, plain];
+  if (list.some(({ fee }) => fee === '')) return gates;
+  const mine = addUp(list.map(({ fee }) => fee));
   const theirs = gates.map(amountAt);
-  if (theirs.every((amt) => amt !== null) && mine.includes(addUp(theirs))) return gates;
-  for (const amt of mine) if (theirs.includes(amt)) return theirs.indexOf(amt) === theirs.lastIndexOf(amt) ? [gates[theirs.indexOf(amt)]] : [];
-  return gates;
+  if (theirs.every((amt) => amt !== null) && mine === addUp(theirs)) return gates;
+  const equal = gates.filter((_gate, at) => theirs[at] === mine);
+  return equal.length === 0 ? gates : equal.length === 1 ? equal : [];
 }
 // 靠同一笔认出来的 [{ key: 网关单, side, list: 以前那一笔的各行, same: 与它单号、金额都相同的各行 }]：以前的一笔没有网关单，这次没有着落的一笔（不全是以前配过的）与它相同、各行都能自动配、对着网关单，它付的那几张也算以前那一笔用掉。
 // 只拿来认又来一行的；same 里的各行自己照单号判。
@@ -750,7 +750,11 @@ function findRepeats(now, allPaid, free) {
     if (!used.length) continue;
     const [rest, piece] = [row.gates.filter((gate) => !used.includes(gate)), pieceOf(row)];
     const amounts = amountsOf(piece);
-    const isSame = (gate) => gate[row.side] && curOf(gate[row.side][0]) === row.cur && amounts.includes(textOf(gate[row.side][1]));
+    // 与网关单比：先看含手续费的合计，对着的几张（用掉的也算）里一张都不等于它，才看发生额合计。
+    const worth = (gate) => (gate[row.side] && curOf(gate[row.side][0]) === row.cur ? textOf(gate[row.side][1]) : null);
+    const [plain, withFee] = amounts;
+    const told = row.gates.some((gate) => worth(gate) === withFee) ? withFee : plain;
+    const isSame = (gate) => worth(gate) === told;
     const isPaidAs = ({ key }) => [...directUsers(paid, key, row).flatMap(billsWith), ...impliedUsers(uses, key, row)].some((list) => list[0].cur === row.cur && amountsOf(list).some((amt) => amounts.includes(amt)));
     // 一张都不剩的，自己以前配过的也算重复，不退成只比一边。还有剩的：这一笔的各行都是以前配过的照常配剩下的，不然要看金额。
     if (!rest.length || (!piece.every(isOwn) && !rest.some(isSame) && used.some((gate) => isSame(gate) || isPaidAs(gate)))) mark(row, 'repeat', used.flatMap(({ key }) => usersOf(key)));
@@ -1014,6 +1018,25 @@ function expectedNext(input, batches) {
     closedOrders: now.orders.flatMap((item) => item.sides.filter((side) => isClosed(item.prior[side])).map((side) => `${nameOf(item)} ${side} ${item.bad || 'prior-batch'}`)) };
 }
 
+// 把一次的数据改成“专挤手续费”的：一部分流水改成只有发生额、或只有含手续费的金额与网关单相等，再添上金额正好等于它发生额的另一张网关单。同一行流水在各个批次里改法相同（按 BizId 定），不多抽随机数。
+function squeezeFees(world, seed) {
+  const hash = (text) => { let value = seed + 7; for (const char of String(text)) value = (Math.imul(value, 31) + char.charCodeAt(0)) >>> 0; return value ^ (value >>> 13); };
+  const cents = (value) => Math.round(value * 100) / 100;
+  for (const item of world.flows) {
+    if (item.fee === 'bad') continue;
+    const [value, total] = [hash(item.biz), cents(item.amount + (item.fee || 0))];
+    const [fee, at] = [[1, 5, -1][value % 3], (value >>> 3) % 100];
+    if (at < 30) Object.assign(item, { amount: total, fee });
+    else if (at < 50 && total - fee > 0) Object.assign(item, { amount: cents(total - fee), fee });
+    if (!item.link.length || item.link.length > 2 || (value >>> 9) % 100 >= 40) continue;
+    const mine = [item.amount, cents(item.amount + (item.fee || 0)), 7][(value >>> 16) % 3];
+    const no = `E-${item.side}-${item.cur}-${mine}`;
+    const [own, other] = [[item.cur, mine], [item.side === 'sell' ? 'HKD' : 'USD', 10 + hash(no) % 3]];
+    item.link = [...item.link, gateway(no, ...(item.side === 'sell' ? [own, other] : [other, own]), ['transfer', item.side === 'sell' ? 'outbound' : 'inbound'][(hash(no) >>> 4) % 2])];
+  }
+  return world;
+}
+
 const PAIR_KEYS = ['name', 'side', 'flow', 'hit', 'source', 'four', 'gap', 'many', 'identity', 'id'];
 const NAME = "c.name || '/' || o.biz_id || '/' || o.order_no || '/' || o.sell_amt || '/' || o.buy_amt || '/' || o.settle || '/' || o.main_id"; // 与 nameOf 同一个写法
 function differences(name, wanted, found) {
@@ -1036,4 +1059,4 @@ function compareNext(expected, { query }) {
     || (expected.wasted.length ? `白白放开的组：${expected.wasted.map(({ id, side }) => `${id} ${side}`)}` : '');
 }
 
-module.exports = { createChain, chainInput, expectedNext, compareNext };
+module.exports = { createChain, squeezeFees, chainInput, expectedNext, compareNext };

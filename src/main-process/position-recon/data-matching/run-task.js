@@ -6,7 +6,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { attachScratch, createFile, writeMeta, fsyncFile } = require('../../../backend/position-recon/files');
-const { FORMAT, DDL, attachSteps } = require('../../../backend/position-recon/data-matching/files');
+const { FORMAT, RULESET, DDL, attachSteps } = require('../../../backend/position-recon/data-matching/files');
 const { normalizeConfig } = require('../../../backend/position-recon/data-matching/config');
 const load = require('./load');
 const prior = require('./prior');
@@ -62,7 +62,7 @@ function runDataMatching(payload, { checkCancel }) {
     db.exec(DDL.FINAL_INDEXES);
     // 结果靠了哪些批次：沿用过的，据以判定“已配过”“取消过”的。其中有被删掉的，这份结果就不能再用了。
     const priorBatches = prior.usedBatches(db).map((batch) => batches[batch].batchNo);
-    const base = { unlisted, missingBills, unreadable, unchecked: channels.filter(({ checked }) => !checked).map(({ name }) => name), priorBatches };
+    const base = { ruleset: RULESET, unlisted, missingBills, unreadable, unchecked: channels.filter(({ checked }) => !checked).map(({ name }) => name), priorBatches };
     stats = { ...base, ...summarize(db, { checkCancel, expected: { orders, flows, pending } }) };
     // runId：这一次运行的标识，回导调整、结果确认复制文件时原样带着。
     writeMeta(db, { format: FORMAT, kind: 'run', runId: randomUUID(), orderBatch: orderBatch.batchNo, flowBatch: flowBatch.batchNo, base: JSON.stringify(base) });

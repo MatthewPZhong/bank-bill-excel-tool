@@ -92,7 +92,10 @@ function addCluster(r, { channel, second, space, name }) {
       const more = make(second, second.buy);
       const side = sides[0] || 'sell';
       const money = [target[side][0], round((gate[side]?.[1] ?? 100) + (more[side]?.[1] ?? 100))];
-      add(side, money, target, { link: [gate, more] });
+      add(side, money, target, { link: [gate, more], ...(chance(0.25) ? { amount: money[1], fee: pick([1, -0.5]) } : {}) }); // 有的只有发生额等于两张的合计
+      // 有的另有一张平盘单是两张合起来的。
+      const sum = SIDES.map((key) => (gate[key]?.[1] && more[key]?.[1] ? [target[key][0], round(gate[key][1] + more[key][1])] : null));
+      if (sum.every(Boolean) && chance(0.5)) orders.push({ ...target, biz: `${name}Pt${orders.length}`, no: `${name}T${orders.length}`, sell: sum[0], buy: sum[1] });
       if (kind === 'transfer' && chance(0.5)) for (const [one, aim] of [[gate, target], [more, second]]) if (chance(0.7)) spread(otherSide(side), aim[otherSide(side)], aim, [one]);
       continue;
     }
@@ -104,21 +107,21 @@ function addCluster(r, { channel, second, space, name }) {
   if (full.length && chance(0.45)) {
     const [target, kind, isVaried] = [pick(full), pick(['transfer', 'transfer', 'transfer', 'inbound', 'outbound']), chance(0.4)];
     const own = kind === 'transfer' ? pick(SIDES) : kind === 'inbound' ? 'buy' : 'sell';
-    const [other, cut] = [otherSide(own), isVaried && chance(0.5) ? 1 : 0]; // 有的每一行扣掉同样的手续费，平盘单这一边是扣完以后的
+    const [other, cut] = [otherSide(own), isVaried && chance(0.5) ? 1 : 0]; // 有的每一行扣掉同样的手续费，网关单与平盘单都是扣完以后的
     const normal = ([cur, amount], more = 0) => [curOf(cur), amount + more];
     const parts = Array.from({ length: cut ? 2 : 2 + int(2) }, (_item, at) => {
       const money = { [own]: normal(target[own]), [other]: normal(target[other], isVaried ? 10 * at : 0) };
       const gate = gateway(`${name}G${gateways.length}`, money.sell, money.buy, kind);
       gateways.push(gate);
       const index = orders.length;
-      const aim = { ...target, biz: `${name}Pg${index}`, no: `${name}N${9 - index}${int(9)}`, ...money, [own]: [money[own][0], money[own][1] - cut], day: target.day + int(9), main: chance(0.8) ? `${name}M${index}` : null };
+      const aim = { ...target, biz: `${name}Pg${index}`, no: `${name}N${9 - index}${int(9)}`, ...money, day: target.day + int(9), main: chance(0.8) ? `${name}M${index}` : null };
       if (at || isVaried) orders.push(aim);
       return { gate, aim: at || isVaried ? aim : target };
     });
     const alike = parts.map(({ gate }) => gate);
     // 一笔付给 aim 那张平盘单的：多半写着它的原主对账ID，偶尔是合并的两行。
     const settle = (side, money, aim, link) => {
-      const more = { link, ...(chance(0.95) ? { ch: aim.ch } : {}), main: chance(0.6) ? aim.main : null, ...(side === own && cut ? { amount: money[1], fee: -cut } : {}) };
+      const more = { link, ...(chance(0.95) ? { ch: aim.ch } : {}), main: chance(0.6) ? aim.main : null, ...(side === own && cut ? { amount: money[1] + cut, fee: -cut } : {}) };
       if (cut || !chance(0.15)) { add(side, money, aim, more); return; }
       const [recon, first] = [`${name}S${serial}`, round(money[1] * 0.4)];
       for (const amount of [first, round(money[1] - first)]) add(side, [money[0], amount], aim, { ...more, amount, fee: null, recon, merged: true, pending: false, ch: aim.ch });
@@ -128,7 +131,7 @@ function addCluster(r, { channel, second, space, name }) {
       if (isVaried) for (const { gate, aim } of parts) { if (isOwn || chance(0.4)) settle(side, gate[side], aim, isOwn ? alike : [gate]); } else for (let left = pick([0, 1, 1, 2, 2, 3, 4]); left; left -= 1) settle(side, alike[0][side], pick(parts).aim, chance(0.8) ? alike : [pick(alike)]);
     }
     // 有一行还没确认，另来一行没有网关单、金额也对得上的：它归到哪张单都要留着。
-    if (cut && chance(0.8)) { const [cur, amount] = alike[0][own]; pick(flows.filter(({ link }) => link === alike)).pending = true; add(own, [cur, amount - cut], pick(parts).aim, { link: [], amount: amount - cut, fee: null, ch: target.ch }); }
+    if (cut && chance(0.8)) { const [cur, amount] = alike[0][own]; pick(flows.filter(({ link }) => link === alike)).pending = true; add(own, [cur, amount], pick(parts).aim, { link: [], amount, fee: null, ch: target.ch }); }
   }
   for (let at = int(3); at; at -= 1) { const target = pick(orders); const side = pick(SIDES); spread(side, target[side], target, []); }
   // 同一笔又来一行，多半没有带网关单（原来那一行也许同样没有）：发生额等于原来那一行，或已合并的几行的合计；有时自己是合并的两行。多半同一个渠道，有时在另一个渠道。
@@ -392,68 +395,6 @@ function compareAdjusted(expected, run) {
   return '';
 }
 
-// —— 不平说明 ——
-
-// 说明里点到的事都要是真的：不经过被测的查找，直接看结果里的各行自己算。返回不实的说明。
-// seen 记下核对过哪几种说法：说明的文字改了、这里没有跟着改的，用例靠它发现。
-function checkNotes({ query }, seen = new Set()) {
-  const flows = query('SELECT biz_id AS biz, ch, kind, side, cur, amt, fee, link FROM flows');
-  const orders = query("SELECT biz_id AS biz, order_no AS no, ch, sell_cur, sell_amt, buy_cur, buy_amt FROM orders WHERE kind = 'matching'");
-  const pairs = query('SELECT o.biz_id AS "order", o.order_no AS no, p.side, f.biz_id AS flow FROM pairs p JOIN orders o ON o.seq = p.oseq JOIN flows f ON f.id = p.flow WHERE p.active = 1');
-  const links = Map.groupBy(query('SELECT * FROM links'), ({ link }) => link);
-  const paired = new Set(pairs.map(({ flow: biz }) => biz));
-  const moneyOf = (row, side) => [row[`${side}_cur`], row[`${side}_amt`]];
-  const isSame = ([cur, amt], [otherCur, otherAmt]) => cur === otherCur && amt === otherAmt;
-  const ownOf = (item) => [item.cur, item.fee || item.amt];
-  const gatesOf = (item) => links.get(item.link) || [];
-  // 流水的网关单里金额等于它的那几张，没有的是全部；另一边有流水的按那几行实际的金额，没有的按网关单上的。
-  const mineOf = (item) => { const same = gatesOf(item).filter((gate) => [item.fee, item.amt].some((amt) => isSame(moneyOf(gate, item.side), [item.cur, amt]))); return same.length ? same : gatesOf(item); };
-  const fits = (gate, row, side) => {
-    const wanted = moneyOf(row, otherSide(side));
-    const [cur, amt] = moneyOf(gate, otherSide(side));
-    const paid = flows.filter((item) => item.kind === 'matching' && item.side === otherSide(side) && gatesOf(item).some(({ key }) => key === gate.key)).map(ownOf);
-    if (cur !== '' && cur !== wanted[0]) return false;
-    return paid.length ? paid.some((money) => isSame(money, wanted)) : cur === '' || amt === null || amt === wanted[1];
-  };
-  const isMatch = (item, row, side) => item.ch === row.ch && item.kind === 'matching' && item.side === side && item.cur !== '' && item.amt !== null && isSame(ownOf(item), moneyOf(row, side)) && (item.link === '' || mineOf(item).some((gate) => fits(gate, row, side)));
-  const namesOf = (text) => text.replace(/ 等 \d+ 个$/, '').split('、').map((name) => name.replace(/^(流水|平盘单) /, ''));
-  const isPaired = (no, names) => names.every((name) => pairs.some((pair) => (pair.no || pair.order) === no && pair.flow === name)); // 两边都配了的，点名时写在一起
-
-  const wrong = [];
-  const check = (isTrue, text) => { if (!isTrue) wrong.push(text); };
-  const isClean = (note) => !/undefined|null|NaN|\[object|[\u4e00-\u9fff] +[\u4e00-\u9fff]/.test(note);
-  for (const { biz, side, reason, note } of query('SELECT o.biz_id AS biz, g.side, g.reason, g.note FROM order_gaps g JOIN orders o ON o.seq = g.oseq WHERE g.active = 1')) {
-    const text = `平盘单 ${biz} ${side} ${reason}：${note}`;
-    const row = orders.find((item) => item.biz === biz);
-    check((note !== '' || reason === 'invalid') && isClean(note), text);
-    if (/^没有(卖出|买入) \S+ \S+（/.test(note)) { seen.add('没有这样的流水'); check(!flows.some((item) => isMatch(item, row, side) && !paired.has(item.biz)), `${text} ⇒ 有没配上的`); }
-    const half = note.match(/^(卖出|买入)相同的有(?:网关单 (\S+)，它的)?流水 (\S+?)，.+，网关单上的(?:卖出|买入)是 (\S+) ([^；]+)/);
-    if (half) {
-      seen.add('只有这一边相同的流水');
-      const item = flows.find((entry) => entry.biz === half[3]);
-      const others = gatesOf(item).map((gate) => moneyOf(gate, otherSide(side)));
-      const money = half[2] ? moneyOf(gatesOf(item).find((gate) => gate.order_no === half[2]), side) : ownOf(item);
-      check(item.side === side && item.ch === row.ch && !paired.has(item.biz) && isSame(money, moneyOf(row, side)) && others.some(([cur, amt]) => cur === half[4] && String(amt) === half[5]), `${text} ⇒ 说得不对`);
-    }
-    const given = note.match(/^币种金额相同的流水 (.+?) ?配给了平盘单 (\S+)$/);
-    if (given) { seen.add('流水配给了别的'); check(isPaired(given[2], namesOf(given[1])), `${text} ⇒ 没有配给它`); }
-  }
-  for (const { biz, side, reason, note } of query('SELECT f.biz_id AS biz, f.side, g.reason, g.note FROM flow_gaps g JOIN flows f ON f.id = g.flow WHERE g.active = 1')) {
-    const text = `流水 ${biz} ${reason}：${note}`;
-    const item = flows.find((row) => row.biz === biz);
-    check((note !== '' || reason === 'invalid') && isClean(note), text);
-    const none = note.match(/^没有(卖出|买入) (\S+) (\S+?)(?:、(?:卖出|买入) (.+?))? 的平盘单$/);
-    if (none) {
-      seen.add('没有这样的平盘单');
-      const others = none[4] ? none[4].split(' 或 ').map((money) => money.split(' ')) : [];
-      check(!orders.some((row) => row.ch === item.ch && isSame(moneyOf(row, side), [none[2], none[3]]) && (!others.length || others.some(([cur, amt]) => row[`${otherSide(side)}_cur`] === cur && (!amt || row[`${otherSide(side)}_amt`] === amt)))), `${text} ⇒ 其实有`);
-    }
-    const taken = note.match(/平盘单 (\S+) 的币种金额相同，已经配给流水 ([^。；]+?)$/);
-    if (taken) { seen.add('平盘单配给了别的'); check(isPaired(taken[1], namesOf(taken[2])), `${text} ⇒ 没有配给它`); }
-  }
-  return wrong;
-}
-
 // —— 连续几个批次 ——
 
 // 几次运行的输入：第一次多数都在；以后有的行这次不在、有的临时不能自动配（借贷方向与 FundType 相反、第①步只处理了一部分、同一笔的子账单有一行待确认），收款可以晚到，数据本身不变。
@@ -497,4 +438,4 @@ function randomSequence(seed, rounds = 3) {
   });
 }
 
-module.exports = { randomRun, inputOf, expectedOf, compareRun, randomAdjustments, expectedAfter, compareAdjusted, checkNotes, randomSequence };
+module.exports = { randomRun, inputOf, expectedOf, compareRun, randomAdjustments, expectedAfter, compareAdjusted, randomSequence };

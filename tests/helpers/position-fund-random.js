@@ -32,7 +32,7 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
   // 一笔调拨对应的一行流水：多数正确，随机弄错渠道、币种、金额、方向、FundType、已有的换汇渠道。pay：付款渠道，有的行已经填好它的换汇渠道。
   const flowFor = (side, at, currency, amount, recon, pay = '') => {
     const plain = side === 'out' ? 'FundTransfer-out' : 'FundTransfer-in';
-    // 手续费偶尔是负数、认不出，或加上后为负。
+    // 手续费多数加上才与调拨单相等，三成只有发生额相等；偶尔是负数、认不出，或加上后为负。
     const fee = chance(0.25) ? pick([5, 5, 5, -5]) : null;
     let value = fee && chance(0.7) ? Math.round((amount - fee) * 100) / 100 : amount;
     if (chance(0.06)) value += 1;
@@ -173,9 +173,10 @@ function denseTables(seed, { clusters = 12 } = {}) {
   const flow = (side, at, currency, amount, recon, more = {}) => {
     const [channel, region] = at.split('-');
     const plain = side === 'out' ? 'FundTransfer-out' : 'FundTransfer-in';
-    const fee = chance(0.1) ? 5 : null;
+    // 手续费一半加上才与调拨单相等，一半只有发生额相等；1200、1800 正好是两笔拆分的差额：发生额等于一笔，加上以后又等于另一笔。偶尔认不出。
+    const fee = chance(0.2) ? pick([5, 5, 5, -5, 1200, 1800]) : null;
     const row = { biz: `F${seed}-${flows.length}`, channel, region, type: chance(0.1) ? 'Inbound' : chance(0.2) ? OPPOSITE[plain] : plain, currency, recon, fee, fx: chance(0.08) ? pick(['FX-A', 'FX-B']) : null,
-      [side === 'out' ? 'debit' : 'credit']: fee ? amount - fee : amount, ...more };
+      [side === 'out' ? 'debit' : 'credit']: fee && amount > fee && chance(0.5) ? amount - fee : amount, ...(chance(0.03) ? { 'Extra Fee': 'N/A' } : {}), ...more };
     flows.push({ row, buyer: side === 'in' && chance(0.25) });
     if (chance(0.03)) pick(prior).push({ bizId: row.biz, orderNo: `T${int(clusters)}-0` });
   };
@@ -218,6 +219,76 @@ function denseTables(seed, { clusters = 12 } = {}) {
   return { bank, buyer, transfer, repair, inbound: [], outbound: [], payout: [], accounts: [], prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
 }
 
+// 几张单合用一个单号的一组：多数的收款是多对1、合成一行（Reference 相同），有的单主对账Id 正好也是它；付款渠道各不相同，付款多半到了。这个单号上来的几行，金额是全部的、合用的几张的、
+// 其中一张的，或差一点，手续费有的加上才相等、有的不加才相等。
+function pooledTables(seed, { clusters = 10 } = {}) {
+  const { chance, pick, int } = randomizer(seed ^ 0x3c6ef372);
+  const transfer = [];
+  const repair = [];
+  const flows = [];
+  const prior = [[], []];
+  const flow = (side, at, currency, amount, recon, fee = null) => {
+    const [channel, region] = at.split('-');
+    const plain = side === 'out' ? 'FundTransfer-out' : 'FundTransfer-in';
+    flows.push({ row: { biz: `F${seed}-${flows.length}`, channel, region, type: chance(0.2) ? OPPOSITE[plain] : plain, currency, recon, fee, [side === 'out' ? 'debit' : 'credit']: amount, ...(chance(0.03) ? { 'Extra Fee': 'N/A' } : {}) }, buyer: side === 'in' && chance(0.2) });
+    if (chance(0.03)) pick(prior).push({ bizId: flows.at(-1).row.biz, orderNo: `T${int(clusters)}-0` });
+  };
+  for (let cluster = 0; cluster < clusters; cluster += 1) {
+    const no = `G${cluster}`;
+    const recv = pick(['UBS-LU', 'DB-US', 'SCB-GB']);
+    const orders = Array.from({ length: 2 + int(3) }, (_value, index) => ({ no: `T${cluster}-${index}`, pay: pick(['HSBC-SG', 'HSBC-SG', 'SCB-GB', 'SCB-GB', 'UBS-LU', 'JPM-US', 'BNP-AU']), recv: chance(0.93) ? recv : pick(['UBS-LU', 'SCB-GB']), out: ['USD', 1000 + index],
+      into: [chance(0.95) ? 'HKD' : 'USD', pick([2000, 3000, 3000, 5000])], isPooled: chance(0.7) }));
+    for (const { isPooled, ...order } of orders) {
+      transfer.push(transferRow({ ...order, main: !isPooled || chance(0.1) ? no : chance(0.3) ? `M${order.no}` : '' }));
+      repair.push(repairRow({ no: order.no, side: 'out', ref: `P${order.no}`, currency: 'USD', amount: order.out[1] }));
+      if (isPooled) repair.push(repairRow({ no: order.no, side: 'in', ref: no, type: '多对1', currency: order.into[0], amount: order.into[1] }));
+      if (chance(0.88)) flow('out', order.pay, 'USD', order.out[1], `P${order.no}`);
+    }
+    const sum = (list) => list.reduce((total, { into: [, amount] }) => total + amount, 0);
+    const totals = [sum(orders), sum(orders.filter(({ isPooled }) => isPooled)), sum(orders.slice(0, 2)), ...orders.map(({ into: [, amount] }) => amount), ...orders.map(({ into: [, amount] }) => amount), 4990].filter(Boolean);
+    for (let left = pick([1, 1, 2, 2, 3]); left > 0; left -= 1) {
+      const fee = chance(0.35) ? pick([5, 1000, -1000]) : null;
+      const total = pick(totals);
+      flow('in', chance(0.95) ? recv : pick(['UBS-LU', 'SCB-GB']), chance(0.95) ? 'HKD' : 'USD', fee && chance(0.7) && total > fee ? total - fee : total, no, fee);
+    }
+  }
+  const [bank, buyer] = [false, true].map((isBuyer) => flows.filter((item) => item.buyer === isBuyer).map((item) => bankRow(item.row)));
+  return { bank, buyer, transfer, repair, inbound: [], outbound: [], payout: [], accounts: [], prior, config: { skipCheck: { enabled: false, types: [] }, customRules: [] }, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
+}
+
+// 几张单共用主对账Id、付款多数没有 Reference 的一组：来的付款有的是一张的，有的是其中几张或全部的合计，有的差一点、差手续费；FundType、渠道、币种各有不对的。收款有的到了、有的没到、有的轧差合并。
+function paidTables(seed, { clusters = 10 } = {}) {
+  const { chance, pick, int } = randomizer(seed ^ 0x1b873593);
+  const transfer = [];
+  const repair = [];
+  const bank = [];
+  const flow = (at, values) => { const [channel, region] = at.split('-'); bank.push(bankRow({ biz: `F${seed}-${bank.length}`, channel, region, ...values })); };
+  for (let cluster = 0; cluster < clusters; cluster += 1) {
+    const main = `M${cluster}`;
+    const orders = Array.from({ length: 2 + int(4) }, (_value, index) => ({ no: `T${cluster}-${index}`, pay: pick(['HSBC-SG', 'HSBC-SG', 'SCB-GB', 'UBS-LU']), recv: pick(['UBS-LU', 'UBS-LU', 'SCB-GB']), out: [chance(0.95) ? 'USD' : 'EUR', pick([100, 200, 300, 500, 700])], into: ['HKD', 1000 + index * 10] }));
+    for (const { no, pay, recv, out: [currency, paid], into: [, received] } of orders) {
+      transfer.push(transferRow({ no, main, pay, recv, out: [currency, paid], into: ['HKD', received] }));
+      const receive = (recon) => flow(recv, { type: 'FundTransfer-in', credit: received, currency: 'HKD', recon });
+      if (chance(0.15)) repair.push(repairRow({ no, side: 'in', ref: `N${no}`, type: '多对1（轧差合并）', amount: received }));
+      else if (chance(0.3)) { repair.push(repairRow({ no, side: 'in', ref: `R${no}`, amount: received })); if (chance(0.7)) receive(`R${no}`); } else if (chance(0.4)) receive(main);
+      // 少数付款有自己的 Reference，或拆成两笔，到了一笔或都到了。
+      const parts = chance(0.12) ? [paid] : chance(0.12) ? [paid / 2 - 10, paid / 2 + 10] : [];
+      parts.forEach((amount, index) => {
+        repair.push(repairRow({ no, side: 'out', ref: `P${no}-${index}`, type: parts.length > 1 ? '1对多' : '1对1', currency, amount }));
+        if (chance(0.6)) flow(pay, { type: 'FundTransfer-out', debit: amount, currency, recon: `P${no}-${index}` });
+      });
+    }
+    for (let left = 1 + int(3); left > 0; left -= 1) {
+      const some = orders.filter(() => chance(0.5));
+      const total = (some.length ? some : orders).reduce((sum, { out: [, amount] }) => sum + amount, 0) + (chance(0.25) ? pick([-5, 5]) : 0);
+      const fee = chance(0.3) ? pick([5, -5, 100]) : null;
+      flow(chance(0.6) ? pick(orders).pay : pick(['HSBC-SG', 'SCB-GB', 'DB-US']), { type: pick(['FundTransfer-out', 'FundTransfer-out', 'FundTransfer-out', 'FundTransfer-in', 'Outbound', 'Outbound', 'Wire Return']), debit: fee && chance(0.7) && total > fee ? total - fee : total,
+        currency: chance(0.95) ? 'USD' : 'EUR', recon: main, fee, ...(chance(0.05) ? { 'Extra Fee': 'N/A' } : {}) });
+    }
+  }
+  return { bank, buyer: [], transfer, repair, inbound: [], outbound: [], payout: [], accounts: [], prior: [[], []], config: { skipCheck: { enabled: false, types: [] }, customRules: [] }, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
+}
+
 // 把一部分流水各拆成两三行已合并的子账单：发生额拆开，手续费（含认不出的）只留在第一行。单号、渠道、方向、币种相同的几行只拆其中一行，
 // 不然会合到一起。返回 { tables, partsOf: Map(原来的 BizId → 拆出来的各 BizId) }；以前的批次里归过的单，拆出来的每行都照样归过。
 function splitIntoBills(tables, seed, share = 0.4) {
@@ -245,4 +316,4 @@ function splitIntoBills(tables, seed, share = 0.4) {
     prior: tables.prior.map((claims) => claims.flatMap((claim) => (partsOf.get(claim.bizId) || [claim.bizId]).map((id) => ({ ...claim, bizId: id })))) } };
 }
 
-module.exports = { randomizer, randomTables, denseTables, splitIntoBills };
+module.exports = { randomizer, randomTables, denseTables, pooledTables, paidTables, splitIntoBills };

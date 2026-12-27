@@ -153,7 +153,10 @@
       if (view.stage === 'pending-confirm' && view.run) {
         return `${feature.pendingHint(view.run.stats)}可点击【导出文件】导出待确认表核对，确认无误后点击【结果确认】。`;
       }
-      if (view.stage === 'confirmed' && view.latestBatch) return feature.confirmedHint(view.latestBatch);
+      if (view.stage === 'confirmed' && view.latestBatch) {
+        // 已确认的照常能导出；另有一份没有确认的用不了了，要写出来，不然会以为它还在。
+        return `${feature.confirmedHint(view.latestBatch)}${view.staleRun ? '另有一份还没确认的运行结果，因为运行后输入或设置变过、用到的以前批次已删除，或软件升级改了口径，已经不能再用，需要时请重新点击【开始运行】。' : ''}`;
+      }
       return '';
     }
     // note：刚完成的动作要说明的话（{ text, tone }）；出错时只显示错误，其余在后面接上下一步提示。

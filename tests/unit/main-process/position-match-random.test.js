@@ -8,8 +8,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { P, F, order, flow, runMatching, adjustMatching, confirmMatching, matchedRows, orderGaps, flowGaps } = require('../../helpers/position-match-files');
-const { randomRun, inputOf, expectedOf, compareRun, randomAdjustments, expectedAfter, compareAdjusted, checkNotes, randomSequence } = require('../../helpers/position-match-runs');
+const { randomRun, inputOf, expectedOf, compareRun, randomAdjustments, expectedAfter, compareAdjusted, randomSequence } = require('../../helpers/position-match-runs');
 const { randomizer } = require('../../helpers/position-match-random');
+const { crowdedRun } = require('../../helpers/position-match-crowd');
+const { NOTE_KINDS, checkNotes } = require('../../helpers/position-match-notes');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-match-random-'));
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -30,7 +32,20 @@ test('随机数据：配对、主对账ID、不平与期望逐条相同，行序
     pairs += expected.pairs.length;
   }
   assert.ok(pairs > 100, `配上 ${pairs} 条`);
-  assert.deepEqual([...kinds].sort(), ['只有这一边相同的流水', '平盘单配给了别的', '没有这样的平盘单', '没有这样的流水', '流水配给了别的'].sort(), '每种说法都要核对到');
+  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['待确认的：网关单的', '另一边币种不同', '另一边是几张的合计', '共用流水：另一边币种不同', '网关单没有金额', '与网关单差多少：有手续费'], '其余的说法都要核对到；这几种由下一条核');
+});
+
+test('几张网关单、几行流水、几张平盘单挤在一起的随机数据：多数配不上，不平说明里点到的事都是真的', () => {
+  const kinds = new Set();
+  let notes = 0;
+  for (let seed = 1; seed <= 40; seed += 1) {
+    const result = runMatching(dir, crowdedRun(seed));
+    assert.deepEqual(checkNotes(result, kinds), [], `种子 ${seed}`);
+    notes += orderGaps(result).length + flowGaps(result).length;
+    fs.rmSync(result.dir, { recursive: true, force: true });
+  }
+  assert.ok(notes > 2500, `说明 ${notes} 条`);
+  assert.deepEqual(NOTE_KINDS.filter((kind) => !kinds.has(kind)), ['平盘单配给了别的', '候选的几张平盘单'], '其余的说法都要核对到；这两种由上一条核');
 });
 
 test('随机调整：每行的去向、缺的一边、合计差额与独立算的相同；确认后带着批次重跑，配上的不变', async () => {

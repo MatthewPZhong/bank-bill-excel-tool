@@ -18,7 +18,7 @@ const { buildAccountIndex, judgeAccounts } = require('../../../backend/position-
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { isFx, decideFlow } = require('../../../backend/position-recon/fund-nature/decide');
 const { currencyKey } = require('../../../backend/position-recon/fund-nature/values');
-const { FORMAT, LOST_BUYER, assertInput, DDL } = require('../../../backend/position-recon/fund-nature/files');
+const { FORMAT, RULESET, LOST_BUYER, assertInput, DDL } = require('../../../backend/position-recon/fund-nature/files');
 const { summarizeMissing, prepareMissing, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { textOf } = require('../../../backend/position-recon/cells');
 const { sumBills } = require('../../../backend/position-recon/merged-bills');
@@ -153,12 +153,13 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
   const insertOpen = db.prepare('INSERT INTO open_flows (src, seq, no, channel, dir, cur, amt, amt_fee, unit, by_me, grp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const insertBill = db.prepare('INSERT INTO open_bills (grp, size, amt, amt_fee) VALUES (?, ?, ?, ?)');
   const insertBillClaim = db.prepare('INSERT OR IGNORE INTO bill_claims (grp, order_no, dir) VALUES (?, ?, ?)');
-  const insertSides = db.prepare('INSERT INTO order_sides (order_no, out_cur, out_amt, in_cur, in_amt) VALUES (?, ?, ?, ?, ?)');
+  const insertSides = db.prepare('INSERT INTO order_sides (order_no, fx, out_cur, out_amt, in_cur, in_amt) VALUES (?, ?, ?, ?, ?, ?)');
   const insertReceipt = db.prepare('INSERT INTO receipts (unit, n, order_no, channel, pay_channel, currency, amount, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-  const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur) VALUES (?, ?, ?, ?)');
+  const insertUnitFlow = db.prepare('INSERT INTO unit_flows (unit, n, amt, amt_fee) VALUES (?, ?, ?, ?)');
+  const insertNumber = db.prepare('INSERT OR IGNORE INTO open_numbers (no, dir, order_no, cur, shared) VALUES (?, ?, ?, ?, ?)');
   const addMissing = prepareMissing(db);
   const addReceipt = (unit, n, item) => insertReceipt.run(unit, n, item.orderNo, item.channelLabel, item.payLabel, item.currency, item.amount, JSON.stringify(item.rule));
-  let units = 0; // 到了的收款从 1 编起；0 是付款不在、找到过的流水分给了别的单的那几笔
+  let units = 0; // 到了的收款从 1 编起；0 是不问缺不缺、还没有收款的那几笔
   let billCount = 0; // 已合并的子账单合成的一笔，从 1 编起
   let idleCount = 0;
   const present = new Set(dictionaries.flatMap(({ channels }) => [...channels.values()].map((channel) => channel.key)));
@@ -174,9 +175,9 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
         own, type, fxChannel: row.fx, channel, merged: Boolean(row.merged) };
     });
     const orders = membersOf.all(batch).map((row) => JSON.parse(row.data));
-    for (const { orderNo, problem, out, in: into } of orders) if (!problem) insertSides.run(orderNo, out.currency, out.amount, into.currency, into.amount);
-    const { bills, verdicts, claims, missing, arrived, idle, linksOf } = matchTransfers({ orders, flows, resolveOwner: index.resolve,
+    const { bills, verdicts, claims, missing, arrived, idle, linksOf, fills } = matchTransfers({ orders, flows, resolveOwner: index.resolve,
       channelPresent: (key) => present.has(key), absentOf: (reference, direction) => absentRows.all(reference, direction).map((row) => row.orderNo) });
+    for (const { orderNo, problem, out, in: into } of orders) insertSides.run(orderNo, fills.get(orderNo), ...(problem ? [null, null, null, null] : [out.currency, out.amount, into.currency, into.amount]));
     // 只处理、只登记由我处理的流水：我的渠道里的，与由我作为发起方回填的（不在我的渠道里也列出来，好在待确认表里直接处理，spec I21）。别人的流水这次
     // 没有列出来，登记了会盖掉以前批次里的归属，或让那边以后无故待确认（spec I16）。
     const handled = new Set();
@@ -189,8 +190,18 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       units += 1;
       for (const flow of found) unitOf.set(flow, units);
       receipts.forEach((item, n) => addReceipt(units, n, item));
+      if (!receipts.length) continue;
+      const amounts = new Map(); // 算作它们的流水有哪几种金额
+      for (const flow of found) {
+        const bill = billOf.get(flow);
+        if (bill && bill.rows[0] !== flow) continue;
+        const { amount, amountWithFee } = bill ? sumBills(bill.rows) : flow;
+        amounts.set(JSON.stringify([amount, amountWithFee]), [amount, amountWithFee]);
+      }
+      const isPlain = receipts.length === 1 && [...amounts.values()].every(([amount, amountWithFee]) => amount === receipts[0].amount && (amountWithFee === null || amountWithFee === amount));
+      if (!isPlain) [...amounts.values()].forEach((pair, n) => insertUnitFlow.run(units, n, ...pair));
     }
-    // 对上了、却不是由我回填的收款（别人发起的单）：同样不能再抵别的缺口，自成一组。已合并的按整笔给，其中设为不校验的行没有结论，不论排在前面还是后面都要有，所以先给完再写 open_flows。
+    // 对上了、却没有算到哪一笔收款上的（别人发起的单，单号与我的单都不同）：同样不能再抵别的缺口，自成一组。已合并的按整笔给，其中设为不校验的行没有结论，不论排在前面还是后面都要有，所以先给完再写 open_flows。
     for (const flow of flows) {
       if (unitOf.has(flow) || flow.direction !== DIRECTION.CREDIT || !verdicts.get(flow)?.matched) continue;
       units += 1;
@@ -217,7 +228,7 @@ function matchFlows(db, { index, dictionaries, insertResult, checkCancel }) {
       const bill = billOf.get(flow);
       if (bill && bill.rows[0] === flow) insertBillClaim.run(bill.grp, orderNo, direction); // 归属各行都一样，一笔只存一份
     }
-    for (const no of openNumbers) for (const { orderNo, direction, currency } of linksOf(no)) insertNumber.run(no, direction, orderNo, currency);
+    for (const no of openNumbers) for (const { orderNo, direction, currency, shared } of linksOf(no)) insertNumber.run(no, direction, orderNo, currency, shared ? 1 : 0);
     missing.forEach(addMissing);
   }
 }
@@ -390,8 +401,8 @@ function runFundNature(payload, { checkCancel }) {
     const channelNotes = writeChannels(db, { index, bankChannels: channels, rowsOf });
     // runId：这一次运行的标识，回导调整、结果确认复制文件时原样带着。bankFiles / buyerFiles：换了输入以后仍能由行号查到出自哪个文件。
     writeMeta(db, { format: FORMAT, kind: 'run', runId: randomUUID(), bankFiles: bankMeta.files || '[]', buyerFiles: JSON.stringify(buyerFiles),
-      // priorBatches：归属核对用到了哪些以前的批次。其中有批次被删掉的，这份结果就不能再用了（service.js currentRun）。
-      base: JSON.stringify({ total, verified, none, transfers, channels: channelNotes, ruleConflicts, skipped: skippedTypes(db, types),
+      // ruleset：按哪一版口径跑的；priorBatches：归属核对用到了哪些以前的批次。口径换了、其中有批次被删掉的，这份结果就不能再用了（service.js currentRun）。
+      base: JSON.stringify({ ruleset: RULESET, total, verified, none, transfers, channels: channelNotes, ruleConflicts, skipped: skippedTypes(db, types),
         priorBatches: db.prepare('SELECT DISTINCT batch_no AS batchNo FROM scratch.prior_claims ORDER BY batch_no').all().map((row) => row.batchNo) }) });
     stats = summarizeResults(db);
     db.exec('COMMIT; CREATE INDEX results_outcome ON results (outcome, src, seq)');

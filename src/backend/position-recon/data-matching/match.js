@@ -114,10 +114,10 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }).sort(byId);
     state.isPointed = state.tickets.some((ticket) => ticket.isPointed);
     state.origins = [...new Set(state.tickets.flatMap(({ units }) => SIDES.flatMap((side) => (units[side] ? units[side].pieces.map(({ origin }) => origin) : []))))].filter((origin) => origin !== '' && origin !== MIXED).sort(compareText);
-    // 能拆开配：每一笔共用的流水都等于它那几张单之和，每张单的四个值都有平盘单、张数也够（以前的批次定了是哪张的，只看那一张）。
+    // 能拆开配：每张单的四个值都有平盘单、张数也够（以前的批次定了是哪张的，只看那一张）。
     const wanted = new Map();
     for (const { keys: [key], bound } of state.tickets) if (key && bound === null) wanted.set(key.at, (wanted.get(key.at) || 0) + 1);
-    state.canSplit = block.split && state.tickets.every(({ keys }) => keys.length > 0) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
+    state.canSplit = state.tickets.every(({ keys }) => keys.length > 0) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
     if (block.total && !block.isCrowded) state.total = Object.assign(ticketState({ ...block.total, id: block.id, bound: null }, stateOfUnits(block.total), state), { owner: ownerOf(block.total, true) });
     state.bounds = [...new Set(state.tickets.map(({ bound }) => bound).filter((bound) => bound !== null))];
     return state;

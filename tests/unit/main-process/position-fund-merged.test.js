@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { CHANNELS, UBS, bankRow, transferRow, repairRow } = require('../../helpers/position-fund-nature');
 const { runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
-const { randomTables, denseTables, randomizer, splitIntoBills } = require('../../helpers/position-fund-random');
+const { randomTables, denseTables, pooledTables, paidTables, randomizer, splitIntoBills } = require('../../helpers/position-fund-random');
 const { createFile, writeMeta } = require('../../../src/backend/position-recon/files');
 const { FORMAT, DDL } = require('../../../src/backend/position-recon/fund-nature/files');
 
@@ -53,12 +53,13 @@ test('子账单碰巧等于另一张单的金额：不会单独算给那张单',
   assert.deepEqual([missingOf(result), claimsOf(result).filter((item) => item.startsWith('R'))], [[['T1', 'row-absent', '500', 0]], ['R1>T2', 'R2>T2']]);
 });
 
-test('手续费按整笔加；有一行的手续费不能用，整笔只比发生额；渠道、方向、币种不同的不是同一笔', async (t) => {
+test('手续费按整笔加；有一行的手续费不能用，整笔就不能比；渠道、方向、币种不同的不是同一笔', async (t) => {
   const { run } = setup(t);
   const transfer = [transferRow({ no: 'T1', main: 'M1' })];
   const outs = async (...bank) => { const { P1, P2 } = outcomesOf(await run({ transfer, bank })); assert.deepEqual(P1, P2); return P1.slice(0, 2); };
   assert.deepEqual(await outs(payment('P1', 395, { ...MERGED, fee: 5 }), payment('P2', 600, MERGED)), ['changed', '']);
-  assert.deepEqual(await outs(payment('P1', 400, { ...MERGED, 'Extra Fee': 'N/A' }), payment('P2', 600, { ...MERGED, fee: 5 })), ['changed', '']);
+  assert.deepEqual(await outs(payment('P1', 400, MERGED), payment('P2', 600, { ...MERGED, fee: 5 })), ['pending', 'transfer-fee'], '只有发生额相等的不算对上');
+  assert.deepEqual(await outs(payment('P1', 400, { ...MERGED, 'Extra Fee': 'N/A' }), payment('P2', 600, { ...MERGED, fee: 5 })), ['pending', 'transfer-fee']);
   assert.deepEqual(await outs(payment('P1', 395, { ...MERGED, 'Extra Fee': 'N/A' }), payment('P2', 600, { ...MERGED, fee: 5 })), ['pending', 'transfer-mismatch']);
   const { P1, P2 } = outcomesOf(await run({ transfer, bank: [payment('P1', 400, MERGED), payment('P2', 600, { ...MERGED, channel: 'SCB', region: 'GB' })] }));
   assert.deepEqual([P1.slice(0, 2), P2.slice(0, 2)], [['pending', 'transfer-mismatch'], ['pending', 'transfer-mismatch']]);
@@ -121,6 +122,16 @@ test('人工填写按整笔抵缺口：填齐了抵一笔，只填一部分不�
   // 照原样再填一遍，与没动过一样；只重填其中一行也一样。
   for (const rows of [['R1', 'R2'], ['R1']]) assert.deepEqual(missingOf(await adjust(matched, rows.map(fill))), []);
   assert.deepEqual(claimsOf(await confirmRun(denied)), ['P1>T9', 'R1>T9']);
+});
+
+test('重复到账按已合并的整笔比：与加手续费前的合计相同的一行，填好了也不抵金额不同的缺口', async (t) => {
+  const { run, adjust } = setup(t);
+  // T1 收 100：到账 58 + 40，手续费合计 2，自动对上；Y 98 与它的发生额合计相同。T2 收 250，还没到。
+  const first = await run({ transfer: [['T1', 100], ['T2', 250]].map(([no, amount]) => transferRow({ no, main: 'M1', into: ['HKD', amount] })), repair: ['T1', 'T2'].map((no) => repairRow({ no, side: 'out', ref: `RO-${no}` })),
+    bank: [...['T1', 'T2'].map((no) => bankRow({ biz: `P-${no}`, debit: 1000, recon: `RO-${no}` })), receipt('R1', 58, MERGED), receipt('R2', 40, { ...MERGED, fee: 2 }), receipt('Y', 98), receipt('Z', 97)] });
+  const still = (filled) => [['T2', 'mismatch', '250', filled]];
+  assert.deepEqual([outcomesOf(first).Y.slice(0, 2), missingOf(first)], [['pending', 'already-matched'], still(0)]);
+  for (const [biz, filled] of [['Y', 0], ['Z', 1]]) assert.deepEqual(missingOf(await adjust(first, [fillIn('FX-HSBC')(biz)])), still(filled), biz);
 });
 
 test('一笔里有的行不由我处理，或设为不校验、不在待确认表里：重新算缺、填没填齐、带给第③步时连哪张单，都按整笔的合计比', async (t) => {
@@ -286,7 +297,7 @@ test(`随机数据 ${SEEDS} 组：一行拆成几行已合并的，去向、归�
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let compared = 0;
   let matchedBills = 0;
-  for (const [make, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => [[randomTables, value], [denseTables, value]])) {
+  for (const [make, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => [randomTables, denseTables, pooledTables, paidTables].map((kind) => [kind, value]))) {
     const whole = make(seed);
     const { tables: parts, partsOf } = splitIntoBills(whole, seed);
     const label = `${make.name} 种子 ${seed}`;

@@ -169,10 +169,15 @@ test('同一单号有两张内容不同的出账单：第二行流水后到，�
   const next = (batch, flows) => run({ channels: SELL_ONLY, orders, flows, batches: [batch] });
   const later = next(batchOf([out('F1', 100)]), [out('F1', 100), out('F2', 50)]);
   assert.deepEqual([sourcesOf(later), flowGaps(later)], [['P1 sell F1 prior', 'P2 sell F2 date'], []]);
-  // 带手续费的也一样：单号上的金额与发生额比。
+  // 带手续费的也一样：单号上的金额与含手续费的金额比。只有发生额相等的，头一行就对不上。
   const [Q1, Q2] = [order({ biz: 'Q1', no: 'M1', sell: ['USD', 101] }), order({ biz: 'Q2', no: 'M2', sell: ['USD', 51], buy: HALF[1] })];
-  const withFee = run({ channels: SELL_ONLY, orders: [Q1, Q2], flows: [out('F1', 100, { fee: 1 }), out('F2', 50, { fee: 1 })], batches: [confirm(run({ channels: SELL_ONLY, orders: [Q1, Q2], flows: [out('F1', 100, { fee: 1 })] }))] });
-  assert.deepEqual(sourcesOf(withFee), ['Q1 sell F1 prior', 'Q2 sell F2 date']);
+  const withFee = (link) => {
+    const [F1, F2] = [out('F1', 100, { fee: 1, link }), out('F2', 50, { fee: 1, link })];
+    const result = run({ channels: SELL_ONLY, orders: [Q1, Q2], flows: [F1, F2], batches: [confirm(run({ channels: SELL_ONLY, orders: [Q1, Q2], flows: [F1] }))] });
+    return [sourcesOf(result), gapsOf(result).filter((text) => text.startsWith('F'))];
+  };
+  assert.deepEqual(withFee([gateway('OUT-1', ['USD', 101], BUY, 'outbound'), gateway('OUT-1', ['USD', 51], HALF[1], 'outbound')]), [['Q1 sell F1 prior', 'Q2 sell F2 date'], []]);
+  assert.deepEqual(withFee(both), [[], ['F1 gateway-mismatch', 'F2 gateway-mismatch']]);
 
   // 真的重复：又来一行 100；以前一行 150 付了两张，又来一行 50；两张都配过了，又来一行 50。另有同金额的 P3、P4 也不配。
   for (const [name, before, extra, known] of [['同金额再来一行', [out('F1', 100)], out('F1b', 100), 'F1'], ['一行付过两张', [out('F0', 150)], out('F2', 50), 'F0'], ['两张都配过', [out('F1', 100), out('F2', 50)], out('F3', 50), 'F1']]) {
@@ -185,6 +190,24 @@ test('同一单号有两张内容不同的出账单：第二行流水后到，�
   const P5 = order({ biz: 'P5', no: 'N5', sell: ['USD', 101] });
   const again = run({ channels: SELL_ONLY, orders: [P5, order({ biz: 'P6', no: 'N6', sell: ['USD', 101], buy: HALF[1] })], flows: [odd('F1', both.slice(0, 1)), odd('F1b', both)], batches: [confirm(run({ channels: SELL_ONLY, orders: [P5], flows: [odd('F1', both.slice(0, 1))] }))] });
   assert.deepEqual([sourcesOf(again), gapsOf(again).filter((text) => text.startsWith('F'))], [['P5 sell F1 prior'], ['F1b repeat']]);
+});
+
+test('又来的一行对着几张出账单、有的以前用掉了：先看含手续费的等于哪张，用掉的就是重复，没用掉的照常配；一张都不等才看发生额；与用掉它的那一笔流水，两种金额都看', () => {
+  const [G300, G101, G100, G90] = [300, 101, 100, 90].map((amount) => gateway(`T${amount}`, ['USD', amount], BUY, 'outbound'));
+  const out = (biz, amount, fee, link) => flow({ biz, sell: ['USD', amount], fee, link, recon: `R-${biz}`, type: 'Outbound&FX' });
+  const [Q1, Q2, Q3] = ['Q1', 'Q2', 'Q3'].map((biz) => (amount) => order({ biz, no: `N-${biz}`, sell: ['USD', amount] }));
+  const cases = {
+    '含手续费的等于用掉的那张，发生额等于没用掉的那张': [Q1(101), out('F1', 101, null, G101), out('F2', 100, 1, [G101, G100]), [Q2(101), Q3(100)], ['F2 repeat']],
+    '含手续费的等于没用掉的那张，发生额等于用掉的那张': [Q1(100), out('F1', 100, null, G100), out('F2', 100, 1, [G101, G100]), [Q2(101), Q3(100)], []],
+    '含手续费的都不等，发生额等于用掉的那张': [Q1(97), out('F1', 97, null, G100), out('F2', 100, 5, [G100, G90]), [Q2(105), Q3(100)], ['F2 repeat']],
+    '与哪张网关单都不等，发生额与用掉它的那一笔相同': [Q1(100), out('F1', 99, 1, G100), out('F2', 99, 2, [G100, G300]), [Q2(101)], ['F2 repeat']],
+    '与哪张网关单都不等，加上手续费与用掉它的那一笔相同': [Q1(95), out('F1', 95, null, G100), out('F2', 93, 2, [G100, G300]), [Q2(95)], ['F2 repeat']]
+  };
+  for (const [name, [mine, first, extra, others, gaps]] of Object.entries(cases)) {
+    const batch = confirm(run({ channels: SELL_ONLY, orders: [mine], flows: [first] }));
+    const result = run({ channels: SELL_ONLY, orders: [mine, ...others], flows: [first, extra], batches: [batch] });
+    assert.deepEqual([sourcesOf(result), flowsOf(result)], [['Q1 sell F1 prior', ...(gaps.length ? [] : ['Q2 sell F2 date'])], gaps], name);
+  }
 });
 
 test('一行付款对着两张调拨单、收款后到：配给以前那两张；其中一张不在，整组都不配', () => {
@@ -501,11 +524,11 @@ test('同一笔钱来了三次，隔着一笔才连得起来的：分几次到�
     const result = next(first, rest);
     assert.deepEqual([sourcesOf(result), gapsOf(result)], [['P1 sell F1 prior', 'P2 sell F3 date'], gaps], name);
   }
-  // 带手续费的，几张合计、恰好一张都先看含手续费的金额，没有相等的再看发生额；取不到金额、币种不同的那张当作不等。
+  // 带手续费的，几张合计、恰好一张都只看含手续费的金额；都不等的（发生额等于其中一张也一样）说不准是哪张，几张都算。取不到金额、币种不同的那张当作不等。
   const G95 = gateway('T95', ['USD', 95], BUY, 'outbound');
   const unlike = [gateway('T0', ['USD', null], BUY, 'outbound'), gateway('T9', ['EUR', 100], BUY, 'outbound')];
   const withFee = (fee) => (biz, recon, link) => flow({ biz, sell: ['USD', 100 - fee], fee, recon, link });
-  for (const [make, facing, last, used] of [[withFee(5), [G1, G95], G1, true], [withFee(5), [G1, G95], G95, false], [withFee(5), [G90, G95], G95, true], [withFee(5), [G90, G95], G90, false], [withFee(40), [G40, G60], G40, true],
+  for (const [make, facing, last, used] of [[withFee(5), [G1, G95], G1, true], [withFee(5), [G1, G95], G95, false], [withFee(5), [G90, G95], G95, true], [withFee(5), [G90, G95], G90, true], [withFee(40), [G40, G60], G40, true],
     ...unlike.flatMap((gate) => [[pay, [G1, gate], G1, true], [pay, [G90, gate], gate, true]])]) {
     const result = next(make('F1', 'R1'), [make('F2', 'R1', facing), make('F3', 'R3', last)]);
     assert.deepEqual([sourcesOf(result), flowsOf(result)], used ? [['P1 sell F1 prior'], ['F2 repeat', 'F3 repeat']] : [['P1 sell F1 prior', 'P2 sell F3 date'], ['F2 repeat']], `${facing.map(({ no }) => no)}，F3 是 ${last.no} 的`);
@@ -806,6 +829,11 @@ test('同一张网关单由以前好几笔隔着认出来的用掉：又来的�
     assert.deepEqual([sourcesOf(result), noteOf(flowGaps(result), 'C')], [[], noteBy(at)], String(amount));
     // B0 只对着 T5，点名最近的一笔，自己所在的 A0 不算；B3 还有 U5，看金额，自己所在的 A3 不算，认 A4。
     assert.deepEqual([noteOf(flowGaps(result), 'B0'), noteOf(flowGaps(result), 'B3')], [noteBy(1), noteBy(4)], String(amount));
+  }
+  // C 带手续费的：加不加手续费，有一种与第三笔相同就认得出。
+  for (const [amount, fee] of [[70, 7], [63, 7]]) {
+    const result = run({ channels: SELL_ONLY, orders, flows: [...again, flow({ biz: 'C', sell: ['USD', amount], fee, link: [T5, V5] })], batches: [first] });
+    assert.deepEqual([sourcesOf(result), noteOf(flowGaps(result), 'C')], [[], noteBy(2)], `发生额 ${amount}`);
   }
   // 与哪一笔的金额都不同的，去掉 T5，照常配剩下的 V5。
   const other = run({ channels: SELL_ONLY, orders: [...orders, order({ biz: 'P9', no: 'N9', sell: ['USD', 80] })], flows: [...again, flow({ biz: 'C', sell: ['USD', 80], link: [T5, V5] })], batches: [first] });
