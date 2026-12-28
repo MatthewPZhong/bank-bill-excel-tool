@@ -2030,6 +2030,10 @@ class AppDatabase {
     return amazonInboundsRepository.deleteRawFile(this.db, payload);
   }
 
+  amazonInboundsDeleteRawFiles(payload) {
+    return amazonInboundsRepository.deleteRawFiles(this.db, payload);
+  }
+
   amazonInboundsReplaceLinkRows(payload) {
     return amazonInboundsRepository.replaceLinkRows(this.db, payload);
   }

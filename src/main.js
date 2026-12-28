@@ -319,6 +319,7 @@ const {
 const linkedTableReaders = require('./backend/file-service/readers');
 const { formatSharedOutputName, normalizeLocations: normalizeSharedLocations } = require('./backend/database/statement-shared-location-repository');
 const { createBundleSharedLocationPlan } = require('./main-process/template-bundle-shared-locations');
+const { TEMPLATE_CONFIG_MODULES, templateConfigFileName } = require('./main-process/template-config-file-name');
 const { createStatementAccountCheck, describeAccountLocationProblem } = require('./main-process/statement-account-check');
 const { restoreSplitEntries, splitEntriesByLocation } = require('./main-process/statement-location-split');
 const {
@@ -1767,11 +1768,6 @@ function sanitizeFileName(value) {
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-// v2.1.9 N7 (Phase 7 T29)：场景模板 bundle 默认文件名时间戳（D13=a：scenarios-bundle-{YYYYMMDD}.json）
-function formatDateYYYYMMDD(date = new Date()) {
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
 }
 
 // v2.1.9 N7 (Phase 7 T30)：场景模板 bundle 应用导入（事务包裹 + 缺失渠道创建 + 同名场景跳过）
@@ -4641,7 +4637,7 @@ function expandBigAccountConfigurations(bigAccounts = []) {
   return normalizeMaintainedBigAccounts(bigAccounts);
 }
 
-// v3.2.28：模板管理【导出模板文件】按所选渠道与模板导出（spec changes/v3.2.28/feat/statement-negative-amount-template-export/
+// v3.2.28：模板管理【导出模板配置】（v3.2.37 前叫【导出模板文件】）按所选渠道与模板导出（spec changes/v3.2.28/feat/statement-negative-amount-template-export/
 //   spec.md §4.3、D6）。不传（undefined / null）时导出全部：同步模板库文件等调用方不变。
 //   templateIds：勾选的模板（渠道子模板、普通模板）；channelIds：整组勾选的渠道（含没有子模板的空渠道）。
 //   只认正整数 id，其他写法整体拒绝（不静默丢掉一部分后导出更少的模板）。
@@ -4963,7 +4959,7 @@ function upgradeLegacyBundleFeatureFilterRefs(item) {
 
 function readTemplateBundleFile(filePath) {
   if (!fs.existsSync(filePath)) {
-    throw new FileValidationError('FILE_READ', '模板文件不存在或不可读');
+    throw new FileValidationError('FILE_READ', '模板配置不存在或不可读');
   }
 
   let parsed = null;
@@ -4971,7 +4967,7 @@ function readTemplateBundleFile(filePath) {
   try {
     parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch (_error) {
-    throw new FileValidationError('FILE_READ', '模板文件格式错误，请重新确认');
+    throw new FileValidationError('FILE_READ', '模板配置格式错误，请重新确认');
   }
 
   const bundleVersion = Number(parsed?.bundleVersion || 1);
@@ -4979,7 +4975,7 @@ function readTemplateBundleFile(filePath) {
   if (bundleVersion > SUPPORTED_BUNDLE_VERSION) {
     throw new FileValidationError(
       'FILE_READ',
-      `模板文件版本（${bundleVersion}）高于当前应用支持的版本（${SUPPORTED_BUNDLE_VERSION}），请升级应用后再导入`
+      `模板配置版本（${bundleVersion}）高于当前应用支持的版本（${SUPPORTED_BUNDLE_VERSION}），请升级应用后再导入`
     );
   }
 
@@ -7124,6 +7120,9 @@ function registerAmazonInboundsHandlers() {
   supportIpcHandle('amazonInbounds:data:delete-raw-file', '删除 Amazon Inbounds单原始表', (_event, payload) => (
     getAmazonInboundsService().deleteRawFile(payload || {})
   ));
+  supportIpcHandle('amazonInbounds:data:delete', '删除 Amazon Inbounds单数据', (_event, payload) => (
+    getAmazonInboundsService().deleteData(payload || {})
+  ));
   supportIpcHandle('amazonInbounds:data:export', '导出 Amazon Inbounds单数据', async (_event, payload) => {
     const service = getAmazonInboundsService();
     // 导出数据管理当前栏所选日期的数据（YYYY-MM-DD，空串为全部）。
@@ -7279,6 +7278,7 @@ function registerOfflineAllocationHandlers() {
     });
   });
   supportIpcHandle('offlineAllocation:data:delete-file', '删除线下调拨单原始账单', (_event, payload) => service().deleteSourceFile(payload || {}));
+  supportIpcHandle('offlineAllocation:data:delete', '删除线下调拨单数据', (_event, payload) => service().deleteData(payload || {}));
   supportIpcHandle('offlineAllocation:data:export', '导出线下调拨单数据', (_event, payload) => {
     // 导出数据管理「调拨单」所选日期的数据（YYYY-MM-DD，空串为全部）。
     const request = { section: payload && payload.section, date: payload && payload.date };
@@ -8137,7 +8137,7 @@ function registerAppHandlers() {
   //
   //   scenarios:export-bundle  payload = { channelIds: number[] }
   //     → 拉所选渠道 + 各自全部 scenarios（含 disabled）→ serializeScenarioBundle
-  //     → showSaveDialog 默认文件名 scenarios-bundle-{YYYYMMDD}.json
+  //     → showSaveDialog 默认文件名 {YYYY-MM-DD}_资金对账数据处理-template.json（v3.2.37）
   //     → 写文件 → return { status: 'ok', filePath, exportedChannels, exportedScenarios }
   //
   //   scenarios:import-bundle  无 payload
@@ -8172,10 +8172,9 @@ function registerAppHandlers() {
         }
 
         // 选择目标文件属于预备阶段；任何数据库读取、序列化和写盘都必须等任务开始后执行。
-        const dateStr = formatDateYYYYMMDD(new Date());
         const saveResult = await dialog.showSaveDialog(mainWindow, {
-          title: '导出场景模板文件',
-          defaultPath: `scenarios-bundle-${dateStr}.json`,
+          title: '导出场景模板配置',
+          defaultPath: templateConfigFileName(TEMPLATE_CONFIG_MODULES.FUND_RECON),
           filters: [{ name: 'JSON', extensions: ['json'] }]
         });
         if (saveResult.canceled || !saveResult.filePath) {
@@ -8255,7 +8254,7 @@ function registerAppHandlers() {
 
         appendActivityLogEntry({
           level: 'info',
-          message: '导出场景模板文件成功',
+          message: '导出场景模板配置成功',
           details: [
             `导出路径：${outputPath}`,
             `渠道数：${selectedChannels.length}`,
@@ -8277,7 +8276,7 @@ function registerAppHandlers() {
   ipcMain.handle('scenarios:import-bundle', async () => {
     try {
       const choice = await showImportOpenDialog('bank-statement-process-bundle', {
-        title: '导入场景模板文件',
+        title: '导入场景模板配置',
         properties: ['openFile'],
         filters: [{ name: 'JSON', extensions: ['json'] }]
       });
@@ -8304,7 +8303,7 @@ function registerAppHandlers() {
       try {
         parsedRaw = JSON.parse(jsonText);
       } catch (e) {
-        return { status: 'failed', message: `场景模板文件格式错误：${e && e.message ? e.message : '不是合法 JSON'}` };
+        return { status: 'failed', message: `场景模板配置格式错误：${e && e.message ? e.message : '不是合法 JSON'}` };
       }
       let bundleType;
       try {
@@ -8402,7 +8401,7 @@ function registerAppHandlers() {
       reconIdFixResult = null;
       appendActivityLogEntry({
         level: 'info',
-        message: '应用场景模板导入成功',
+        message: '导入场景模板配置成功',
         details: [
           ...(filePath ? [`导入路径：${filePath}`] : []),
           `新增场景数：${applyResult.importedCount}`,
@@ -12572,7 +12571,7 @@ function registerTemplateHandlers() {
         };
       }
       const saveResult = await dialog.showSaveDialog(mainWindow, {
-        defaultPath: 'template-library.json',
+        defaultPath: templateConfigFileName(TEMPLATE_CONFIG_MODULES.STATEMENT),
         filters: [
           {
             name: 'JSON',
@@ -12623,33 +12622,33 @@ function registerTemplateHandlers() {
       // v3.2.28：只记范围、个数与包版本（模板名、渠道名可能就是账号，不写）
       appendActivityLogEntry({
         level: 'info',
-        message: '导出模板文件成功',
+        message: '导出模板配置成功',
         details: [
           `导出范围：${wholeLibrary ? '全部' : '所选渠道与模板'}`,
           `模板数：${payload.templates.length}`,
           `渠道数：${payload.channels.length}`,
-          `模板文件版本：${payload.bundleVersion}`,
+          `模板配置版本：${payload.bundleVersion}`,
           `导出路径：${outputPath}`
         ]
       });
       return {
         status: 'success',
-        message: '模板文件导出成功',
+        message: '模板配置导出成功',
         filePath: outputPath
       };
     } catch (error) {
       // v3.2.28：所选渠道或模板在选择之后被删除等，包还没写出
       if (error instanceof FileValidationError) {
         return createErrorResult({
-          step: '导出模板文件',
+          step: '导出模板配置',
           message: error.message,
           errorCode: error.code,
           originalError: error
         });
       }
       return createErrorResult({
-        step: '导出模板文件',
-        message: '模板文件导出失败，请导出报错文件查看详情',
+        step: '导出模板配置',
+        message: '模板配置导出失败，请导出报错文件查看详情',
         errorCode: 'TEMPLATE_BUNDLE_EXPORT_RUNTIME',
         errorType: '系统错误',
         originalError: error
@@ -12683,7 +12682,7 @@ function registerTemplateHandlers() {
       try {
         const assertSourceFresh = createPreviewSourceFreshnessGuard(
           [selectedPath],
-          '模板包'
+          '模板配置'
         );
         const enumValues = loadEnumValues(enumConfig.filePath);
         const importedBundle = readTemplateBundleFile(selectedPath);
@@ -12707,7 +12706,7 @@ function registerTemplateHandlers() {
         if (existingTemplateNames.length > 0) {
           const confirmResult = await dialog.showMessageBox(mainWindow, {
             type: 'warning',
-            title: '导入模板包',
+            title: '导入模板配置',
             message: '以下模板已存在，导入将覆盖现有配置：',
             detail: existingTemplateNames.map((name) => `• ${name}`).join('\n') + '\n\n是否确认覆盖？',
             buttons: ['取消', '确认覆盖'],
@@ -12749,7 +12748,7 @@ function registerTemplateHandlers() {
               errorCode: error.code
             })
           : createPreflightErrorResult({
-              message: '模板文件导入失败，请导出报错文件查看详情',
+              message: '模板配置导入失败，请导出报错文件查看详情',
               errorCode: 'TEMPLATE_BUNDLE_IMPORT_RUNTIME'
             });
         return { proceed: false, result: errorResult };
@@ -12776,13 +12775,13 @@ function registerTemplateHandlers() {
       if (hasBillCurrencyMapping && database.getSetting('account_mapping_migration_pending') === 'true') {
         throw new FileValidationError(
           'ACCOUNT_MAPPING_MIGRATION_PENDING',
-          '模板文件里有按币种维护的账户映射，本机的账户映射数据迁移尚未完成，没有导入任何模板。请先打开「账户映射」页面完成数据分配后再导入'
+          '模板配置里有按币种维护的账户映射，本机的账户映射数据迁移尚未完成，没有导入任何模板。请先打开「账户映射」页面完成数据分配后再导入'
         );
       }
       if (!database.supportsAccountMappingBillCurrency() && hasBillCurrencyMapping) {
         throw new FileValidationError(
           'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE',
-          '模板文件里有按币种维护的账户映射，本机的账户映射表尚未完成升级，没有导入任何模板。请重启应用后再导入'
+          '模板配置里有按币种维护的账户映射，本机的账户映射表尚未完成升级，没有导入任何模板。请重启应用后再导入'
         );
       }
       let createdCount = 0;
@@ -12982,7 +12981,7 @@ function registerTemplateHandlers() {
             const entryAccountValues = collectTemplateAccountValuesForLog(entry);
             appendActivityLogEntry({
               level: 'warning',
-              message: '模板包导入时跳过模板',
+              message: '导入模板配置时跳过模板',
               details: [
                 `模板名：${maskAccountLikeTextForLog(entry.name, entryAccountValues)}`,
                 `原因：${maskAccountLikeTextForLog(error.message, entryAccountValues)}`
@@ -13019,10 +13018,10 @@ function registerTemplateHandlers() {
       clearLastErrorReport();
       appendActivityLogEntry({
         level: 'info',
-        message: '导入模板包成功',
+        message: '导入模板配置成功',
         details: [
           `源文件：${selectedPath}`,
-          `模板包版本：${importedBundleVersion}`,
+          `模板配置版本：${importedBundleVersion}`,
           `新增：${createdCount}`,
           `更新：${updatedCount}`,
           `跳过：${skippedCount}`,
@@ -13042,12 +13041,12 @@ function registerTemplateHandlers() {
       if (restoreResult.conflictCount > 0) followUps.push(`有 ${restoreResult.conflictCount} 个渠道账户号的映射设置不一致，请在「账户映射」中处理`);
       return {
         status: 'success',
-        message: `模板文件导入成功：新增${createdCount}，更新${updatedCount}，跳过${skippedCount}${followUps.length ? `。${followUps.join('；')}` : ''}`
+        message: `模板配置导入成功：新增${createdCount}，更新${updatedCount}，跳过${skippedCount}${followUps.length ? `。${followUps.join('；')}` : ''}`
       };
     } catch (error) {
       if (error instanceof FileValidationError) {
         return createErrorResult({
-          step: '导入模板文件',
+          step: '导入模板配置',
           message: error.message,
           errorCode: error.code,
           originalError: error,
@@ -13056,8 +13055,8 @@ function registerTemplateHandlers() {
       }
 
       return createErrorResult({
-        step: '导入模板文件',
-        message: '模板文件导入失败，请导出报错文件查看详情',
+        step: '导入模板配置',
+        message: '模板配置导入失败，请导出报错文件查看详情',
         errorCode: 'TEMPLATE_BUNDLE_IMPORT_RUNTIME',
         errorType: '系统错误',
         originalError: error,

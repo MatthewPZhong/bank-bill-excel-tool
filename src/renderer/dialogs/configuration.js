@@ -4576,7 +4576,7 @@
       return overlay;
     }
 
-    // v3.2.24：模板类型标签；v3.2.27：新增「明细+余额账单」（模板管理与导出模板文件共用）
+    // v3.2.24：模板类型标签；v3.2.27：新增「明细+余额账单」（模板管理与导出模板配置共用）
     const TEMPLATE_TYPE_LABELS = Object.freeze({ detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' });
     function resolveTemplateTypeValue(template) {
       return Object.prototype.hasOwnProperty.call(TEMPLATE_TYPE_LABELS, template && template.templateType)
@@ -4585,7 +4585,7 @@
     }
 
     // v3.2.15（§4.3）：渠道（含空渠道；渠道列表里没有、但有模板指向的渠道补在后面）与各自的子模板（按 id 排序），以及普通模板。
-    //   模板管理与导出模板文件（v3.2.28）共用。
+    //   模板管理与导出模板配置（v3.2.28）共用。
     function groupTemplatesByChannel() {
       const allTemplates = services.getTemplates();
       const childrenByChannel = new Map();
@@ -4861,7 +4861,7 @@
     }
 
     // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.3、D6）：
-    //   模板管理【导出模板文件】先选导出范围。渠道行勾选整个渠道（部分子模板勾选时为半选），子模板、普通模板可单独勾选，
+    //   模板管理【导出模板配置】先选导出范围。渠道行勾选整个渠道（部分子模板勾选时为半选），子模板、普通模板可单独勾选，
     //   表头勾选框全选；默认全选、渠道收起，没有勾选时【导出】不可用。取消保存窗口时保留本窗口，导出成功后关闭。
     //   提交 { templateIds：勾选的模板, channelIds：整组勾选的渠道（含空渠道） }，主进程导出所选模板及其所属渠道。
     function createTemplateBundleExportDialog() {
@@ -4871,7 +4871,7 @@
       dialog.className = 'modal-card template-bundle-export-card';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">导出模板文件</div>
+          <div class="dialog-title">导出模板配置</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="table-wrapper">
@@ -5033,7 +5033,7 @@
         try {
           result = await api.templates.exportBundle(selection);
         } catch (error) {
-          result = { status: 'error', message: error.message || '模板文件导出失败' };
+          result = { status: 'error', message: error.message || '模板配置导出失败' };
         } finally { writeScope.finish(handle); }
         // 取消保存窗口：保留本窗口与勾选，可以重新选择
         if (!result || result.status === 'cancelled') return;
@@ -5074,8 +5074,8 @@
         <div class="dialog-actions split template-manager-bundle-actions">
           <button class="secondary-btn small" type="button" data-action="balance-seed-management">余额管理</button>
           <div class="template-manager-bundle-right">
-            <button class="secondary-btn small" type="button" data-action="import-bundle">导入模板文件</button>
-            <button class="secondary-btn small" type="button" data-action="export-bundle">导出模板文件</button>
+            <button class="secondary-btn small" type="button" data-action="import-bundle">导入模板配置</button>
+            <button class="secondary-btn small" type="button" data-action="export-bundle">导出模板配置</button>
             <button class="secondary-btn small" type="button" data-action="back">返回</button>
           </div>
         </div>
@@ -5100,7 +5100,7 @@
           });
           if (result.status === 'success') await refreshTemplates();
         } catch (error) {
-          result = { status: 'error', message: error.message || '模板文件操作失败' };
+          result = { status: 'error', message: error.message || '模板配置操作失败' };
           setStatus(result.message, 'error');
         } finally { writeScope.finish(handle); }
         if (!writeScope.isCurrent(handle)) return;
@@ -5108,7 +5108,7 @@
         else pushAlert(overlay, () => createAlertDialog(result.message));
       }
       dialog.querySelector('[data-action="import-bundle"]').addEventListener('click', runBundleImport);
-      // v3.2.28：【导出模板文件】先在叠加的窗口里选择渠道与模板
+      // v3.2.28：【导出模板配置】先在叠加的窗口里选择渠道与模板
       dialog.querySelector('[data-action="export-bundle"]').addEventListener('click', () => {
         pushModal(overlay, () => createTemplateBundleExportDialog());
       });
@@ -6327,7 +6327,7 @@
         }
         // v3.2.21：没有恢复令牌（现有配置结构异常，主进程无法签发）就无法履行【返回】撤销，不打开可即时写入的窗口
         if (typeof latest.restoreToken !== 'string' || !latest.restoreToken) {
-          pushModal(handle, () => createAlertDialog('现有拆分/合并账单配置结构异常（如账单序号不连续），无法建立【返回】的撤销点，暂不能编辑。请核对模板后重新导入模板包', { onConfirm: null }));
+          pushModal(handle, () => createAlertDialog('现有拆分/合并账单配置结构异常（如账单序号不连续），无法建立【返回】的撤销点，暂不能编辑。请核对模板后重新导入模板配置', { onConfirm: null }));
           return;
         }
         currentBillSplitRows = latest.billSplitRows || [];

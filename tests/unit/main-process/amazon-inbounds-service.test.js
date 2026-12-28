@@ -54,6 +54,7 @@ function setup(t) {
     amazonInboundsSummarizeRawFilesByImportedDate: (payload) => repo.summarizeRawFilesByImportedDate(db, payload),
     amazonInboundsListRawFilesByImportedDate: (payload) => repo.listRawFilesByImportedDate(db, payload),
     amazonInboundsDeleteRawFile: (payload) => repo.deleteRawFile(db, payload),
+    amazonInboundsDeleteRawFiles: (payload) => repo.deleteRawFiles(db, payload),
     amazonInboundsReplaceLinkRows: (payload) => repo.replaceLinkRows(db, payload)
   };
   const logs = [];
@@ -1633,6 +1634,103 @@ test('删除原始表：连同由它制单生成的关联表行一起删除并�
   // 删除之后同一份文件按新数据导入。
   const again = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   assert.equal(again.kind, 'new');
+});
+
+// v3.2.37 数据管理【删除】：删的是列表里列出的全部行（含没滚动加载出来的），确认框里的行数与修订号一起带回来核对。
+const paymentIds = (env) => repo.listAllLinkRows(env.db).map((row) => `${row.batchDate}-${row.batchNo}`);
+function deleteListed(env, section, { date = '', query = '', ...patch } = {}) {
+  const listed = { results: env.service.listResults, links: env.service.listLinks, raw: env.service.listRawFiles }[section]({ date, query, limit: 1 });
+  assert.equal(listed.status, 'success', listed.message);
+  return env.service.deleteData({
+    section, date, query, expectedCount: section === 'raw' ? listed.rows.length : listed.total, expectedRevision: listed.revision, ...patch
+  });
+}
+
+test('数据管理【删除】结果表、关联表：按日期、查询条件或两者同时，删的就是列出的行；原始表保留、仍为已制单，被删的行留痕', async (t) => {
+  const deletedBy = async (section, filter) => {
+    const env = setup(t);
+    await twoDays(env);
+    const rawFiles = env.service.listRawFiles().rows.map((row) => [row.fileName, row.statusText]);
+    const before = paymentIds(env);
+    const removed = deleteListed(env, section, filter);
+    assert.equal(removed.status, 'success', removed.message);
+    const after = paymentIds(env);
+    const gone = before.filter((id) => !after.includes(id));
+    assert.deepEqual([removed.deletedLinkRows, removed.deletedRawRows, removed.deletedFiles, removed.state.linkRowCount], [gone.length, 0, 0, after.length]);
+    assert.deepEqual(env.service.listRawFiles().rows.map((row) => [row.fileName, row.statusText]), rawFiles);
+    assert.deepEqual(repo.listLinkHistory(env.db).map((item) => [item.operation, `${item.snapshot.batchDate}-${item.batchNo}`]), gone.map((id) => ['link-delete', id]));
+    return gone;
+  };
+  assert.deepEqual(await deletedBy('results', { date: '2026-09-10' }), ['20260910-0001', '20260910-0002', '20260910-0003']);
+  assert.deepEqual(await deletedBy('links', { query: '100001' }), ['20260910-0001', '20260910-0002']);
+  assert.deepEqual(await deletedBy('links', { date: '2026-09-10', query: 'st-B1' }), ['20260910-0003']);
+  assert.deepEqual(await deletedBy('results', { query: ' 1.00 ' }), ['20260910-0002']);
+  assert.deepEqual(await deletedBy('links', {}), ['20260910-0001', '20260910-0002', '20260910-0003', '20260911-0001']);
+});
+
+test('数据管理【删除】原始表：按导入日期、文件名，连同由它们制单生成的关联表行一起删除并留痕', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  // 9/10 导入的 PS-100003.csv 是 9/11 制单的：按导入日期删，它的关联表行一起删。
+  const removed = deleteListed(env, 'raw', { date: '2026-09-10', query: 'PS-10000' });
+  assert.deepEqual([removed.status, removed.deletedFiles, removed.deletedRawRows, removed.deletedLinkRows], ['success', 3, 4, 4]);
+  assert.deepEqual([paymentIds(env), env.service.listRawFiles().rows.map((row) => row.fileName)], [[], ['PS-100004.csv']]);
+  assert.deepEqual(repo.listLinkHistory(env.db).map((item) => item.operation), Array(4).fill('raw-file-delete'));
+  assert.equal(removed.state.canExport, false);
+  assert.equal(deleteListed(env, 'raw', { query: '100004' }).deletedFiles, 1);
+  assert.equal(env.service.getState().rawFileCount, 0);
+});
+
+test('数据管理【删除】：列表过期、行数对不上、请求缺内容时都不删；中途出错整体回滚；日志不写查询内容', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  const snapshot = () => JSON.stringify([paymentIds(env), env.service.listRawFiles(), repo.listLinkHistory(env.db)]);
+  const before = snapshot();
+  const { revision } = env.service.listResults();
+  assert.equal(deleteListed(env, 'links', { expectedRevision: revision - 1 }).code, 'state-changed');
+  assert.equal(deleteListed(env, 'links', { expectedCount: 3 }).code, 'state-changed');
+  assert.equal(deleteListed(env, 'raw', { expectedCount: 3 }).code, 'state-changed');
+  // 缺日期、缺查询词不能当成“全部”。
+  const request = { section: 'links', date: '', query: '', expectedCount: 4, expectedRevision: revision };
+  for (const key of Object.keys(request)) {
+    const { [key]: _omitted, ...rest } = request;
+    assert.equal(env.service.deleteData(rest).status, 'failed', key);
+  }
+  assert.equal(env.service.deleteData({ ...request, date: '2026-02-31' }).code, 'invalid-date');
+  assert.equal(env.service.deleteData({ ...request, date: '   ' }).code, 'invalid-date');
+  assert.equal(env.service.deleteData().status, 'failed');
+  // 删到第二个文件时出错：第一个文件也不删。
+  env.db.exec("CREATE TRIGGER stop_delete BEFORE DELETE ON amazon_inbounds_raw_files WHEN OLD.file_name = 'PS-100003.csv' BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+  const blocked = deleteListed(env, 'raw', { date: '2026-09-10' });
+  assert.match(blocked.message, /删除失败，数据未改变：blocked/);
+  env.db.exec('DROP TRIGGER stop_delete');
+  assert.equal(snapshot(), before);
+
+  env.logs.length = 0;
+  assert.equal(deleteListed(env, 'links', { query: 'SELLER-a1' }).status, 'success');
+  assert.deepEqual(env.logs.map((entry) => entry.details), [['范围：全部日期，按查询条件', '关联表行数：1']]);
+});
+
+test('数据管理【删除】关联表之后：重新导入原始表可以重新制单，缺的行另编新号；导回删除前的关联表能恢复原来的号', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const exported = await env.service.exportData({ section: 'links', targetPath: env.target('before-delete.xlsx') });
+  const removed = deleteListed(env, 'results', { date: '2026-09-10', query: '12.51' });
+  // 删的是 0001：剩余最大的号仍是 0003，接着编 0004。
+  assert.deepEqual([removed.deletedLinkRows, removed.state.nextBatchNo, paymentIds(env)], [1, '0004', ['20260910-0002', '20260910-0003']]);
+
+  const restored = await env.service.prepareLinkImport({ filePath: exported.filePath, date: '2026-09-10' });
+  assert.equal(env.service.commitLinkImport({ importToken: restored.importToken }).status, 'success');
+  assert.ok(repo.listAllLinkRows(env.db).every((row) => row.rawRowId !== null));
+  deleteListed(env, 'links', { query: '20260910-0001' });
+
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  assert.equal(remake.kind, 'remake');
+  const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([preflight.keptRows, preflight.newRows], [1, 1]);
+  assert.equal(env.service.run({ fxRate: '80', remakeToken: remake.remakeToken }).status, 'success');
+  assert.deepEqual(paymentIds(env), ['20260910-0002', '20260910-0003', '20260910-0004']);
 });
 
 test('查询按界面上显示的文本匹配：补零的金额、币种、带千分位的金额与显示格式的时间都查得到', async (t) => {

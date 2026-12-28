@@ -450,21 +450,33 @@ function listRawFilesByImportedDate(db, { importedDate } = {}) {
   return files.map((file) => ({ file, rows: rowsOf.all(file.id) }));
 }
 
-// 删除一个原始表文件：连同它的原始行、由它制单生成的关联表行一起删除，关联表行先留痕。
-function deleteRawFile(db, { fileId, expectedRevision, recordedAt, historyOperation }) {
-  return writeTransaction(db, expectedRevision, () => {
-    const file = db.prepare('SELECT id, file_name AS fileName FROM amazon_inbounds_raw_files WHERE id = ?').get(fileId);
-    if (!file) throw new AmazonInboundsStateChangedError(expectedRevision, getRevision(db));
-    const linkRows = db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE raw_file_id = ? ORDER BY ${LINK_ORDER}`).all(fileId);
-    recordHistory(db, historyOperation, recordedAt, linkRows);
-    db.prepare('DELETE FROM amazon_inbounds_link_rows WHERE raw_file_id = ?').run(fileId);
-    const deletedRawRows = Number(db.prepare('DELETE FROM amazon_inbounds_raw_rows WHERE file_id = ?').run(fileId).changes);
-    db.prepare('DELETE FROM amazon_inbounds_raw_files WHERE id = ?').run(fileId);
-    return { fileName: file.fileName, deletedRawRows, deletedLinkRows: linkRows.length };
+// 删除一个原始表文件：连同它的原始行、由它制单生成的关联表行一起删除，关联表行先留痕。在调用方的写事务里执行。
+function removeRawFile(db, fileId, { expectedRevision, recordedAt, historyOperation }) {
+  const file = db.prepare('SELECT id, file_name AS fileName FROM amazon_inbounds_raw_files WHERE id = ?').get(fileId);
+  if (!file) throw new AmazonInboundsStateChangedError(expectedRevision, getRevision(db));
+  const linkRows = db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE raw_file_id = ? ORDER BY ${LINK_ORDER}`).all(fileId);
+  recordHistory(db, historyOperation, recordedAt, linkRows);
+  db.prepare('DELETE FROM amazon_inbounds_link_rows WHERE raw_file_id = ?').run(fileId);
+  const deletedRawRows = Number(db.prepare('DELETE FROM amazon_inbounds_raw_rows WHERE file_id = ?').run(fileId).changes);
+  db.prepare('DELETE FROM amazon_inbounds_raw_files WHERE id = ?').run(fileId);
+  return { fileName: file.fileName, deletedRawRows, deletedLinkRows: linkRows.length };
+}
+
+function deleteRawFile(db, { fileId, ...options }) {
+  return writeTransaction(db, options.expectedRevision, () => removeRawFile(db, fileId, options));
+}
+
+// 整批删除原始表文件（v3.2.37 数据管理【删除】）：一个事务，有一个文件删不了就都不删。
+function deleteRawFiles(db, { fileIds, ...options }) {
+  return writeTransaction(db, options.expectedRevision, () => {
+    const removed = fileIds.map((fileId) => removeRawFile(db, fileId, options));
+    const sum = (key) => removed.reduce((total, item) => total + item[key], 0);
+    return { deletedFiles: removed.length, deletedRawRows: sum('deletedRawRows'), deletedLinkRows: sum('deletedLinkRows') };
   });
 }
 
 // 回导关联表（整表替换，或只替换某一个制单日期，由调用方给出的 removedIds / modified 决定）：删除、修改的行先留痕。
+//   数据管理整批删除结果表 / 关联表（v3.2.37）也走这里，只传 removedIds。
 //   修改的行与库里那一行的键（制单日期、当天序号）相同，键不改。来源（原始行、原始文件、运行 id）由调用方按业务列算好带在行上：
 //   修改的行没带来源时保留原来的；新增的行没带时没有来源。来源可能在行之间互换，所以先清空再写，避免中途撞上唯一索引。
 function replaceLinkRows(db, { expectedRevision, removedIds = [], modified = [], added = [], recordedAt, updateOperation, deleteOperation }) {
@@ -524,6 +536,7 @@ module.exports = {
   countLinkRowsByRun,
   linkRowRangeByRun,
   deleteRawFile,
+  deleteRawFiles,
   findRawRowsByFingerprints,
   getMaxBatchNumber,
   getOverview,

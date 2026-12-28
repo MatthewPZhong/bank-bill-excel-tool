@@ -323,6 +323,8 @@ function listSourceFiles(db, payload = {}) {
   return {
     revision: getRevision(db),
     total: db.prepare(`SELECT COUNT(*) AS total FROM offline_allocation_source_files ${where}`).get(...params).total,
+    // 全部符合条件的账单（不只这一页）生成的调拨单行数，整批删除前告知。
+    rowTotal: db.prepare(`SELECT COALESCE(SUM(row_count), 0) AS total FROM offline_allocation_source_files ${where}`).get(...params).total,
     files: db.prepare(`SELECT ${FILE_SELECT} FROM offline_allocation_source_files ${where} ORDER BY imported_at DESC, id LIMIT ? OFFSET ?`)
       .all(...params, limit, offset).map((file) => ({ ...file }))
   };
@@ -346,11 +348,39 @@ function deleteSourceFile(db, { fileId, expectedRevision }) {
   });
 }
 
+// 数据管理【删除】（v3.2.37）：按列表同样的条件整批删除，条数与确认时看到的（expectedCount）不一致就整体回滚。
+//   调拨单行删掉后原始账单保留，账单上记的行数改成剩下的行数。
+function deleteRows(db, { date, query, expectedCount, expectedRevision }) {
+  return writeTransaction(db, expectedRevision, () => {
+    const { where, params } = rowFilter({ date, query });
+    const fileIds = db.prepare(`SELECT DISTINCT r.file_id AS fileId ${ROW_FROM} ${where}`).all(...params).map((row) => row.fileId);
+    const rowCount = Number(db.prepare(`DELETE FROM offline_allocation_rows WHERE id IN (SELECT r.id ${ROW_FROM} ${where})`).run(...params).changes);
+    if (rowCount !== expectedCount) throw new OfflineAllocationStateChangedError(expectedRevision, getRevision(db));
+    const recount = db.prepare(`
+      UPDATE offline_allocation_source_files SET row_count = (SELECT COUNT(*) FROM offline_allocation_rows WHERE file_id = ?) WHERE id = ?
+    `);
+    fileIds.forEach((fileId) => recount.run(fileId, fileId));
+    return { rowCount };
+  });
+}
+
+// 原始账单连同由它生成的调拨单行一起删除；返回删掉的文件，存档由服务层清理。
+function deleteSourceFiles(db, { date, query, expectedCount, expectedRevision }) {
+  return writeTransaction(db, expectedRevision, () => {
+    const { where, params } = fileFilter({ date, query });
+    const files = db.prepare(`SELECT ${FILE_SELECT} FROM offline_allocation_source_files ${where}`).all(...params).map((file) => ({ ...file }));
+    if (files.length !== expectedCount) throw new OfflineAllocationStateChangedError(expectedRevision, getRevision(db));
+    return { files, rowCount: files.reduce((total, file) => total + removeSourceFile(db, file.id).rowCount, 0) };
+  });
+}
+
 const OPERATIONS = Object.freeze({
   commitImport,
   countBatchRows,
   countRows,
+  deleteRows,
   deleteSourceFile,
+  deleteSourceFiles,
   deleteTemplate,
   findContentKeyOwners,
   findSourceFilesBySha256,

@@ -163,7 +163,7 @@ function normalizeScenarioForExport(scenario, nameLookup) {
 //   channels 必为数组（即使源缺失也返 []）
 //
 // 抛错场景：
-// - JSON 解析失败 → '场景模板文件格式错误...'
+// - JSON 解析失败 → '场景模板配置格式错误...'
 // - 顶层不是 object → throw
 // - 顶层缺少 scenarioBundleVersion → throw（detectBundleType 上游已分流，但本函数仍兜底）
 // - 版本号 > SUPPORTED 或 < 1 → throw
@@ -175,20 +175,20 @@ function parseScenarioBundle(jsonText) {
   try {
     parsed = JSON.parse(jsonText);
   } catch (e) {
-    throw new Error(`场景模板文件格式错误：${e && e.message ? e.message : '不是合法 JSON'}`);
+    throw new Error(`场景模板配置格式错误：${e && e.message ? e.message : '不是合法 JSON'}`);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('场景模板文件格式错误：根节点必须是对象');
+    throw new Error('场景模板配置格式错误：根节点必须是对象');
   }
   if (!('scenarioBundleVersion' in parsed)) {
-    throw new Error('场景模板文件缺少 scenarioBundleVersion 字段（可能不是场景模板 bundle）');
+    throw new Error('场景模板配置缺少 scenarioBundleVersion 字段（可能不是场景模板 bundle）');
   }
   const version = Number(parsed.scenarioBundleVersion);
   if (!Number.isFinite(version) || version < MIN_SCENARIO_BUNDLE_VERSION) {
-    throw new Error(`场景模板文件版本号非法（scenarioBundleVersion=${parsed.scenarioBundleVersion}），必须是 >= ${MIN_SCENARIO_BUNDLE_VERSION} 的整数`);
+    throw new Error(`场景模板配置版本号非法（scenarioBundleVersion=${parsed.scenarioBundleVersion}），必须是 >= ${MIN_SCENARIO_BUNDLE_VERSION} 的整数`);
   }
   if (version > SUPPORTED_SCENARIO_BUNDLE_VERSION) {
-    throw new Error(`场景模板文件版本（${version}）高于当前应用支持的版本（${SUPPORTED_SCENARIO_BUNDLE_VERSION}），请升级应用后再导入`);
+    throw new Error(`场景模板配置版本（${version}）高于当前应用支持的版本（${SUPPORTED_SCENARIO_BUNDLE_VERSION}），请升级应用后再导入`);
   }
 
   return {
@@ -201,12 +201,12 @@ function parseScenarioBundle(jsonText) {
 
 function normalizeChannelForImport(rawChannel) {
   if (!rawChannel || typeof rawChannel !== 'object') {
-    throw new Error('场景模板文件格式错误：channels 元素必须是对象');
+    throw new Error('场景模板配置格式错误：channels 元素必须是对象');
   }
   const name = String(rawChannel.name || '').trim();
   const ownerLocation = String(rawChannel.ownerLocation || '').trim();
   if (!name || !ownerLocation) {
-    throw new Error(`场景模板文件格式错误：渠道 name / ownerLocation 不能为空（当前 name="${rawChannel.name}", ownerLocation="${rawChannel.ownerLocation}"）`);
+    throw new Error(`场景模板配置格式错误：渠道 name / ownerLocation 不能为空（当前 name="${rawChannel.name}", ownerLocation="${rawChannel.ownerLocation}"）`);
   }
   return {
     name,
@@ -218,12 +218,12 @@ function normalizeChannelForImport(rawChannel) {
 
 function normalizeScenarioForImport(rawScenario) {
   if (!rawScenario || typeof rawScenario !== 'object') {
-    throw new Error('场景模板文件格式错误：scenarios 元素必须是对象');
+    throw new Error('场景模板配置格式错误：scenarios 元素必须是对象');
   }
   const category = String(rawScenario.category || '').trim();
   const name = String(rawScenario.name || '').trim();
   if (!category || !name) {
-    throw new Error(`场景模板文件格式错误：scenario category / name 不能为空（当前 category="${rawScenario.category}", name="${rawScenario.name}"）`);
+    throw new Error(`场景模板配置格式错误：scenario category / name 不能为空（当前 category="${rawScenario.category}", name="${rawScenario.name}"）`);
   }
   return {
     category,

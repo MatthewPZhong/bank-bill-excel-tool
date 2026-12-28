@@ -33,6 +33,14 @@ function isForeignHeader(cells, { names, dateColumns, amountColumns, isData }) {
     : new Set(texts.filter((text) => names.has(text))).size >= 2;
 }
 
+// 整行只有文字的行（v3.2.37）：账单末尾的打印说明、页码、落款这类，没有一格是日期、数字或金额。cells 为工作表的整行，含模板列范围以外的。
+//   blankColumns：金额取自的列（含特征值的来源列），以及按特征值取日期的来源列，都要空着才算——写着文字的可能是另一段表头，
+//   也可能是要从说明里取出来的金额。含两个以上模板列名的也不算，可能是只填了几格的表头。
+function isTextOnlyRow(cells, { names, blankColumns, isData }) {
+  if (cells.some(isData) || blankColumns.some((column) => textOf(cells[column]) !== '')) return false;
+  return new Set(cells.map(normalizeCell).filter((text) => names.has(text))).size < 2;
+}
+
 // rows：工作表从 firstRowNumber 起的逐行读取值；headerRowNumbers：与模板一致的表头行号（升序）；readRowNumbers：读取了的数据行；
 // markedRowNumbers：有公式或错误值的行（读取值可能是空白）；endRowNumber：读取停在哪一行（汇总行），没有则不传；firstColumn：模板第一列；isData、isDate：一格是不是日期或数字、是不是日期。
 // 返回 { foreignHeaderRows：另一段不同的表头, unreadRows：有内容但没有读取的行 }。
@@ -122,4 +130,4 @@ function isCommaSeparatedText(filePath) {
   return text.includes(',') && ['\t', ';', '|'].every((separator) => count(',') >= count(separator));
 }
 
-module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText };
+module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, isTextOnlyRow };

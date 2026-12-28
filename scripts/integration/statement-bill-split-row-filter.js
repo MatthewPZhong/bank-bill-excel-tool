@@ -470,7 +470,7 @@ function verifyBundle(dir, database, main) {
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
   assertEq(readEntry.billSplitMeta.rowFilterRules, RULES, '④ 读包保留过滤规则');
   const legacyReader = createMain(database, { SUPPORTED_BUNDLE_VERSION: 7 });
-  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板文件版本（8）高于当前应用支持的版本（7）/,
+  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板配置版本（8）高于当前应用支持的版本（7）/,
     '④ 旧版（支持到 v7）读 v8 包整包拒绝');
 
   const target = openDatabase(path.join(dir, 'import.sqlite'));

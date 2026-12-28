@@ -547,7 +547,7 @@ function verifyBundleRoundTrip(dir, { database, main, template }) {
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
   assertEq(readEntry.featureFilters, entry.featureFilters, '⑤ 读包保留特征值');
   const legacyReader = createMain(database, { SUPPORTED_BUNDLE_VERSION: 6, FEATURE_FILTER_BUNDLE_VERSION: 6 });
-  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板文件版本（7）高于当前应用支持的版本（6）/, '⑤ 旧版（支持到 v6）读 v7 包整包拒绝');
+  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板配置版本（7）高于当前应用支持的版本（6）/, '⑤ 旧版（支持到 v6）读 v7 包整包拒绝');
 
   const target = openDatabase(path.join(dir, 'import.sqlite'));
   const targetMain = createMain(target);
@@ -858,14 +858,14 @@ async function verifyPartialValue(dir, { database, main }) {
   const readKept = () => ({ template: target.getTemplate(kept.id), mappings: target.getTemplateMappings(kept.id) });
   const keptBefore = readKept();
   const importer = loadBundleImporter(target, targetMain, bundlePath);
-  assertEq(await importer.run(), { status: 'success', message: '模板文件导入成功：新增2，更新0，跳过1' }, '⑨ 正式导入：只跳过起始位缺失的模板');
+  assertEq(await importer.run(), { status: 'success', message: '模板配置导入成功：新增2，更新0，跳过1' }, '⑨ 正式导入：只跳过起始位缺失的模板');
   const imported = target.getTemplateByKey(entry.templateKey);
   assertEq(imported && target.getTemplate(imported.id).featureFilters, saved, '⑨ 导入后特征值一致（起始位仍为数值）');
   assertEq(imported && pickColumns(generate(targetMain, target, imported.id, sourcePath), ['Remark', 'Reference']), [...expected, ['', 'ACC1']], '⑨ 导入新库后生成结果一致');
   const after = target.getTemplateByKey('partial-after');
   assertEq(after && target.getTemplate(after.id).featureFilters, saved, '⑨ 排在后面的正常模板照常导入');
   assertEq(readKept(), keptBefore, '⑨ 跳过的模板：目标库同名模板的表头、特征值与映射不变');
-  assertEq(importer.activity.filter((item) => item.message === '模板包导入时跳过模板').map((item) => item.details),
+  assertEq(importer.activity.filter((item) => item.message === '导入模板配置时跳过模板').map((item) => item.details),
     [['模板名：BANKG-起始位缺失', '原因：特征值「尾号」：请填写选取的起始位']], '⑨ 跳过原因写进活动日志');
 
   // 拆分/合并「不复用」：拆分映射选用部分值

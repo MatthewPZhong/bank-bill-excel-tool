@@ -188,7 +188,7 @@ test.describe('parseScenarioBundle', () => {
   });
 
   test('损坏 JSON — 抛错（含友好前缀）', () => {
-    assert.throws(() => parseScenarioBundle('not-json{'), /场景模板文件格式错误/);
+    assert.throws(() => parseScenarioBundle('not-json{'), /场景模板配置格式错误/);
   });
 
   test('数组顶层 — 抛错', () => {
