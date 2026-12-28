@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 
+const { rewriteDeclaredRange } = require('../../../helpers/xlsx-declared-range');
 const { readRowsWithMetadata } = require('../../../../src/backend/file-service/readers');
 const {
   alignVariableHeadersToTemplate, assertVariableHeaderLayout, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
@@ -137,6 +138,19 @@ test('读取：多一列、少一列，或后面某一段的列数不同，整�
   assert.throws(read([['日期', '流水号', '币种', 'A'], row], 'a.csv'), mismatch(/第 1 行.*「支出」的位置没有表头文字/));
   assert.throws(read([HEADERS, row.slice(0, 5), ['日期', '流水号', '币种', '手续费', 'A', 'B'], row]), mismatch(/第 3 行有 6 列表头/));
   assert.throws(read([['Date', 'Ref', 'Ccy', 'A', 'B'], row]), (error) => error.code === 'FILE_READ');
+});
+
+test('读取：工作表声明的范围比表头还窄、数据区外另有备注时，变动列照样匹配并读全；声明范围外多一列表头照样拒绝', (t) => {
+  const changed = ['日期', '流水号', '币种', 'Dec In', 'Dec Out'];
+  const rows = Array.from({ length: 12 }, (_unused, index) => ['2026-12-03', `r${index}`, 'USD', index % 2 ? '' : 2, index % 2 ? 1 : '']);
+  const read = (name, content, declared) => text(readRowsWithMetadata(rewriteDeclaredRange(writeFile(t, name, content), () => declared), EXPECTED).rows)
+    .filter((row) => /^r\d+$/.test(row[1]));
+  const counts = (list) => [list.length, list.filter((row) => row[3]).length, list.filter((row) => row[4]).length];
+  assert.deepEqual(counts(read('narrow.xlsx', [changed, ...rows], 'A1:C3')), [12, 6, 6]);
+  assert.deepEqual(counts(read('note.xlsx', [changed, ...rows.map((row, index) => (index === 6 ? [...row, '', '', '备注'] : row))], 'A1:E3')), [12, 6, 6]);
+  assert.throws(() => read('extra.xlsx', [[...changed, '余额'], ...rows], 'A1:E3'), (error) => (
+    error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && /第 1 行有 6 列表头，模板是 5 列/.test(error.message)
+  ));
 });
 
 test('精确度：先比列数，列数相同时固定列多的优先', () => {
