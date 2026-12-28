@@ -143,28 +143,42 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
           x: Math.ceil(left), y: Math.floor(rect.top + edge), width: Math.floor(right - left), height: Math.ceil(rect.height - edge * 2) };
       })()`.replace('index_', String(index)));
       await settle();
-      const zoom = win.webContents.getZoomFactor();
-      const image = await win.webContents.capturePage({ x: Math.round(box.x * zoom), y: Math.round(box.y * zoom), width: Math.round(box.width * zoom), height: Math.round(box.height * zoom) });
-      const { width, height } = image.getSize();
-      const scale = image.toBitmap().length / 4 / width / height;
-      const factor = Math.sqrt(scale);
-      const bitmap = image.toBitmap();
-      const columns = Math.round(width * factor), rows = Math.round(height * factor);
-      // 每行“有墨”的程度：与该行最左一个像素（底色）差得最多的点。
-      const ink = Array.from({ length: rows }, (_, y) => {
-        let most = 0;
-        for (let x = 0; x < columns; x += 1) {
-          let difference = 0;
-          for (let channel = 0; channel < 3; channel += 1) difference += Math.abs(bitmap[(y * columns + x) * 4 + channel] - bitmap[channel]);
-          if (difference > most) most = difference;
-        }
-        return most;
-      });
-      const peak = Math.max(...ink);
-      const inked = ink.map((value, y) => [value, y]).filter(([value]) => value > peak * 0.35).map(([, y]) => y);
-      if (peak < 60 || !inked.length) throw new Error(`没有量到文字：${box.name}`);
-      const perPixel = rows / (box.height * zoom);
-      results.push({ name: box.name, fontSize: box.fontSize, offset: Math.round(((inked[0] + inked.at(-1) + 1) / 2 / perPixel / zoom + box.y - box.center) * 100) / 100 });
+      // 慢机器上滚动后的画面可能晚几帧才合成，截到的是滚动前的旧画面：量不到文字，或量成别处的内容（v3.2.36 main 的 Windows CI）。
+      //   隔一小段时间再截，连续两次量得一样才算数；真的偏了每次都一样，照样报出来。
+      const measure = async () => {
+        const zoom = win.webContents.getZoomFactor();
+        const image = await win.webContents.capturePage({ x: Math.round(box.x * zoom), y: Math.round(box.y * zoom), width: Math.round(box.width * zoom), height: Math.round(box.height * zoom) });
+        const { width, height } = image.getSize();
+        const scale = image.toBitmap().length / 4 / width / height;
+        const factor = Math.sqrt(scale);
+        const bitmap = image.toBitmap();
+        const columns = Math.round(width * factor), rows = Math.round(height * factor);
+        // 每行“有墨”的程度：与该行最左一个像素（底色）差得最多的点。
+        const ink = Array.from({ length: rows }, (_, y) => {
+          let most = 0;
+          for (let x = 0; x < columns; x += 1) {
+            let difference = 0;
+            for (let channel = 0; channel < 3; channel += 1) difference += Math.abs(bitmap[(y * columns + x) * 4 + channel] - bitmap[channel]);
+            if (difference > most) most = difference;
+          }
+          return most;
+        });
+        const peak = Math.max(...ink);
+        const inked = ink.map((value, y) => [value, y]).filter(([value]) => value > peak * 0.35).map(([, y]) => y);
+        if (peak < 60 || !inked.length) return null;
+        const perPixel = rows / (box.height * zoom);
+        return Math.round(((inked[0] + inked.at(-1) + 1) / 2 / perPixel / zoom + box.y - box.center) * 100) / 100;
+      };
+      let offset = await measure();
+      for (let attempt = 0, steady = false; !steady && attempt < 20; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        await settle();
+        const again = await measure();
+        steady = again !== null && again === offset;
+        offset = again;
+      }
+      if (offset === null) throw new Error(`没有量到文字：${box.name}`);
+      results.push({ name: box.name, fontSize: box.fontSize, offset });
     }
     return results;
   };
