@@ -87,8 +87,8 @@ function settleReceipts(db) {
   }
   const free = rows.filter((row) => row.isFilled && !row.unit);
   // 没有否掉、可能正好还是其中哪一笔的：没动过的，有同一组的其余各行，和还在待确认里、没有算到收款上的（样样相同的一行在待确认里就不算缺，spec §4.4）；
-  // 还有人工改成普通调拨入的。填好的另算（free）。
-  const numbers = new Set([...units.values()].flatMap((item) => item.receipts.flatMap(({ rule }) => numbersOfRule(rule))));
+  // 还有人工改成普通调拨入的。填好的另算（free）；单号与它们相同的也取出来：同一个 Reference 的几行，合起来才看得出是不是重复到账（spec I33）。
+  const numbers = new Set([...[...units.values()].flatMap((item) => item.receipts.flatMap(({ rule }) => numbersOfRule(rule))), ...free.map((row) => row.reconId)]);
   const kept = rows.filter((row) => row.isPlainIn && row.dir === DIRECTION.CREDIT && numbers.has(row.reconId));
   if (numbers.size) {
     const others = [];
@@ -142,7 +142,7 @@ function settleReceipts(db) {
       arrived.push({ ...receipt, flows: flowsOf.get(row.unit) });
     }
   }
-  const filled = allotFilled(lacking, spare, arrived);
+  const filled = allotFilled(lacking, spare, arrived, kept.filter((row) => !row.unit && !staying.has(row)).map((row) => ({ ...row, named: [] })));
   const update = db.prepare('UPDATE missing_buyers SET filled = ? WHERE id = ?');
   for (const need of needs) update.run(filled.has(need) ? 1 : 0, need.id);
   // 又有别的流水填好的，等于没有缺过；付款不在、轧差合并、别人发起的不问缺不缺。

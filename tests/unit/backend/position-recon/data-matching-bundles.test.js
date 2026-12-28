@@ -130,6 +130,10 @@ test('与网关单对不上时写明几行流水的合计与差额：合计是�
   const other = gateway('outbound:O1', null, HKD('780'));
   assert.equal(noteOf([pay('a', '60', [other]), pay('b', '30', [other])], [other]), '网关单 O1 没有卖出金额，2 行流水合计 USD 90，核对不了');
   assert.equal(noteOf([pay('a', '60', [other, O4]), pay('b', '30', [other, O4])], [other, O4]), '网关单 O1、O4 有的没有卖出金额，或币种不同，2 行流水合计 USD 90，核对不了');
+  // 合计比不了，其中一笔与它对着的那一张只差手续费的，照样点名；手续费为 0 的、币种不同的不是。
+  const lacks = '网关单 O1、O4 有的没有卖出金额，或币种不同，2 行流水合计 USD';
+  assert.equal(noteOf([pay('a', '200', [other, O4], { fee: '201' }), pay('b', '50', [other, O4])], [other, O4]), `${lacks} 251（已加手续费，发生额 250），核对不了；流水 a 的发生额等于网关单 O4，差的是手续费`);
+  assert.equal(noteOf([pay('a', '199', [other, O4], { fee: '201' }), pay('b', '50', [other, O4])], [other, O4]), `${lacks} 251（已加手续费，发生额 249），核对不了`);
 });
 
 test('一行流水对几张单：合计相等的是多对1；恰好一张相等的认那张；几张都相等的看另一边', () => {

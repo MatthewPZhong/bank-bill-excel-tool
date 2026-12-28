@@ -65,7 +65,7 @@ function mismatchNote(gateways, pieces, side) {
   const total = totalOf(gateways, side);
   const merged = pieces.every((piece) => piece.cur === pieces[0].cur) ? joinPieces(pieces) : null;
   const flows = `${pieces.flatMap((piece) => piece.rows).length} 行流水${merged ? pieceText(merged) : ''}`;
-  if (!total) return `网关单 ${named(nameOf(gateways))}${gateways.length > 1 ? `有的没有${SIDE_LABELS[side]}金额，或币种不同` : `没有${SIDE_LABELS[side]}金额`}，${flows}，核对不了`;
+  if (!total) return `网关单 ${named(nameOf(gateways))}${gateways.length > 1 ? `有的没有${SIDE_LABELS[side]}金额，或币种不同` : `没有${SIDE_LABELS[side]}金额`}，${flows}，核对不了${feeOnlyText(gateways, pieces, side)}`;
   const fee = merged ? feeText(total, merged) : '';
   const gap = merged && merged.cur === total.cur ? `${merged.fee === '' ? '' : `，差 ${subtractCanonicalDecimals(total.amt, merged.fee)}`}${fee}` : '';
   return `网关单 ${nameOf(gateways)}${gateways.length > 3 ? '，合计' : gateways.length > 1 ? ` 共 ${gateways.length} 张，合计` : ''} ${moneyText(total)}，${flows}${gap}${fee ? '' : feeOnlyText(gateways, pieces, side)}`;
@@ -73,8 +73,9 @@ function mismatchNote(gateways, pieces, side) {
 const pieceName = ({ bizId, rows }) => `${bizId}${rows.length > 1 ? ` 等 ${rows.length} 行` : ''}`;
 // 合计差的不是手续费，其中一笔与它对着的一张单却只差手续费的：点名其中一笔。合并账单凑不齐的，剩下几行的合计不是那一笔的，不拿来比。
 function feeOnlyText(gateways, pieces, side) {
-  for (const piece of pieces.filter(({ rows }) => !rows.some(({ bad }) => bad === REASON.MERGED))) {
-    const gateway = gateways.find((item) => piece.keys.includes(item.key) && !isEqual(item[side], piece) && feeText(item[side], piece));
+  for (const piece of pieces.filter(({ rows, amt, fee }) => fee !== amt && !rows.some(({ bad }) => bad === REASON.MERGED))) { // 没有手续费的不用看：几百张单、几百行流水连在一起时，一对一对比很慢
+    const keys = new Set(piece.keys);
+    const gateway = gateways.find((item) => keys.has(item.key) && feeText(item[side], piece));
     if (gateway) return `；流水 ${named(pieceName(piece))}的发生额等于网关单 ${nameOf([gateway])}，差的是手续费`;
   }
   return '';

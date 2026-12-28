@@ -951,6 +951,65 @@ test('重复到账：原来那一行用 Reference 在别的渠道对上，又在
   assert.deepEqual(stillOf(await near.adjust(both({ R2: 'FX-HSBC' }))), []);
 });
 
+// 单号各写各的几张单，都由 HSBC-SG 付、UBS-LU 收，付款都到了：orders 是 [订单号, 主对账Id, 付款 USD, 收款 HKD]，parts 是收款的修复记录 [订单号, Type, Reference, 金额]，rows 是到账的流水 [BizId, 单号, 金额, { 手续费等 }]。
+const numbered = (orders, parts, rows) => ({ skipMissingBuyers: true, inbound: null, transfer: orders.map(([no, main, paid, received]) => transferRow({ no, main, out: ['USD', paid], into: ['HKD', received] })),
+  repair: [...orders.map(([no, , paid]) => repairRow({ no, side: 'out', ref: `RO-${no}`, amount: paid })), ...parts.map(([no, type, ref, amount]) => repairRow({ no, side: 'in', type, ref, amount }))],
+  bank: orders.map(([no, , paid]) => bankRow({ biz: `OUT-${no}`, type: 'FundTransfer-out', debit: paid, recon: `RO-${no}` })),
+  buyer: rows.map(([biz, recon, credit, extra]) => bankRow({ biz, type: 'FundTransfer-in', credit, currency: 'HKD', recon, ...UBS, ...extra })) });
+
+test('重复到账：加上手续费正好等于已经到了的那一行的发生额，也不抵只有发生额相等的缺口', async (t) => {
+  // A 收 7805（拆成 G 7795、H 10），整笔由 R 对上（7800 加手续费 5）；B 的主对账Id 就是 G，收 7795，没有到。S 发生额 7795、加手续费 7800，与 R 的发生额相同。
+  const { run, adjust } = await setup(t, numbered([['A', 'K', 1000, 7805], ['B', 'G', 999, 7795]], [['A', '1对多', 'G', 7795], ['A', '1对多', 'H', 10]], [['R', 'K', 7800, { fee: 5 }], ['S', 'G', 7795, { fee: 5 }]]));
+  assert.deepEqual([finalOf(run).R[0], shapeOf(run, 'S')[0], lackingOf(run)], ['changed', 'already-matched', ['B|mismatch|7795']]);
+  assert.deepEqual(lackingOf(await adjust(both({ S: 'FX-HSBC' }))), ['B|mismatch|7795']);
+  // 手续费不同、与 R 的两种金额都不等的，是 B 的。
+  const other = await setup(t, numbered([['A', 'K', 1000, 7805], ['B', 'G', 999, 7795]], [['A', '1对多', 'G', 7795], ['A', '1对多', 'H', 10]], [['R', 'K', 7800, { fee: 5 }], ['S', 'G', 7795, { fee: 6 }]]));
+  assert.deepEqual(lackingOf(await other.adjust(both({ S: 'FX-HSBC' }))), ['B|mismatch|7795|已抵']);
+});
+
+test('重复到账：同一个 Reference 的几行合起来等于已经到了的，每一行都不抵别的缺口；其中有的没有填好也一起算，否掉了的不算', async (t) => {
+  // A 用 Reference G 收 7800，由 R 对上；B 的主对账Id 就是 G，收 15600，没有到。U、V 发生额合计 7800。
+  const orders = [['A', 'K', 1000, 7800], ['B', 'G', 2000, 15600]];
+  const make = (extra) => setup(t, numbered(orders, [['A', '1对1', 'G', 7800]], [['R', 'K', 7800], ['U', 'G', 3000, { fee: 1 }], ['V', 'G', 4800, extra]]));
+  const made = await make({});
+  const lack = ['B|mismatch|15600'];
+  assert.deepEqual([finalOf(made.run).R[0], shapeOf(made.run, 'U')[0], shapeOf(made.run, 'V')[0], lackingOf(made.run)], ['changed', 'already-matched', 'already-matched', lack]);
+  const by = async (...rows) => lackingOf(await made.adjust(rows.flat()));
+  assert.deepEqual([await by(both({ U: 'FX-HSBC', V: 'FX-HSBC' })), await by(both({ U: 'FX-HSBC' })), await by(both({ V: 'FX-HSBC' }))], [lack, lack, lack]);
+  for (const denied of [{ biz: 'V', type: 'HX-in', fx: '' }, keep('V')]) assert.deepEqual(await by(both({ U: 'FX-HSBC' }), denied), [`${lack}|已抵`], '另一行人工认定不是的');
+  const typed = await make({ type: 'Fundtransfer-in&FX' });
+  assert.deepEqual(lackingOf(await typed.adjust([...both({ U: 'FX-HSBC' }), { biz: 'V', type: 'FundTransfer-in', fx: '' }])), lack, '改成普通调拨入的也一起算');
+  // 合起来与到了的不等（多出 5），或那个单号只是主对账Id、不是到了的那一笔的 Reference：是 B 的，照样抵。
+  const near = await setup(t, numbered(orders, [['A', '1对1', 'G', 7800]], [['R', 'K', 7800], ['U', 'G', 3000, { fee: 1 }], ['V', 'G', 4805]]));
+  assert.deepEqual(lackingOf(await near.adjust(both({ U: 'FX-HSBC', V: 'FX-HSBC' }))), [`${lack}|已抵`]);
+  const main = await setup(t, numbered([['A', 'G', 1000, 7800], ['B', 'G', 2000, 15600]], [['A', '1对1', 'K', 7800]], [['R', 'K', 7800], ['U', 'G', 3000], ['V', 'G', 4800]]));
+  assert.deepEqual(lackingOf(await main.adjust(both({ U: 'FX-HSBC', V: 'FX-HSBC' }))).map((line) => line.replace(/\|[a-z-]+\|/, '|')), ['B|15600|已抵']);
+  // V 记在别的渠道：用 Reference 的不看渠道，运行时也说可能重复。币种不同的不合起来看。
+  for (const [extra, left] of [[{ channel: 'DB', region: 'US' }, lack], [{ currency: 'EUR' }, [`${lack}|已抵`]]]) {
+    const apart = await make(extra);
+    assert.deepEqual([lackingOf(apart.run), lackingOf(await apart.adjust(both({ U: 'FX-HSBC' })))], [lack, left], JSON.stringify(extra));
+  }
+});
+
+test('重复到账：来的一行正好等于已经到了的同一个 Reference 的几笔——一张单拆出来的几笔，或几张单合用的，都不抵别的缺口', async (t) => {
+  const stillOf = (result) => lackingOf(result).map((line) => line.replace(/\|[a-z-]+\|/, '|'));
+  // A 拆成 G 3000、G 2000、H 2800，都到了；B 与 A 共用主对账Id，没有到。又来一行 5000。
+  const parts = [['G', 3000], ['G', 2000], ['H', 2800]];
+  const one = await setup(t, numbered([['A', 'K', 1000, 7800], ['B', 'K', 2000, 15600]], parts.map(([ref, amount]) => ['A', '1对多', ref, amount]), [...parts.map(([ref, amount], index) => [`P${index}`, ref, amount]), ['X', 'K', 5000]]));
+  assert.deepEqual([shapeOf(one.run, 'X')[0], stillOf(one.run)], ['already-matched', ['B|15600']]);
+  assert.deepEqual(stillOf(await one.adjust(both({ X: 'FX-HSBC' }))), ['B|15600']);
+  // 5800 与哪几笔都不等（3000 + 2800 不是同一个 Reference 的）：是 B 的。
+  const other = await setup(t, numbered([['A', 'K', 1000, 7800], ['B', 'K', 2000, 15600]], parts.map(([ref, amount]) => ['A', '1对多', ref, amount]), [...parts.map(([ref, amount], index) => [`P${index}`, ref, amount]), ['X', 'K', 5800]]));
+  assert.deepEqual(stillOf(await other.adjust(both({ X: 'FX-HSBC' }))), ['B|15600|已抵']);
+  // A1、A2 是多对1，合用 Reference G，各自用主对账Id 到了；B 的主对账Id 就是 G。又来一行 G，发生额正好是 A1、A2 的合计。
+  const shared = [['A1', '多对1', 'G', 3000], ['A2', '多对1', 'G', 4800]];
+  const make = (repair, credit, extra) => setup(t, numbered([['A1', 'K1', 400, 3000], ['A2', 'K2', 600, 4800], ['B', 'G', 2000, 15600]], repair, [['P1', 'K1', 3000], ['P2', 'K2', 4800], ['X', 'G', credit, extra]]));
+  const again = await make(shared, 7800, { fee: 1 });
+  assert.deepEqual([shapeOf(again.run, 'X')[0], stillOf(again.run), stillOf(await again.adjust(both({ X: 'FX-HSBC' })))], ['already-matched', ['B|15600'], ['B|15600']]);
+  assert.deepEqual(stillOf(await (await make(shared, 7801)).adjust(both({ X: 'FX-HSBC' }))), ['B|15600|已抵'], '差 1 块的不是');
+  assert.deepEqual(stillOf(await (await make([], 7800)).adjust(both({ X: 'FX-HSBC' }))), ['B|15600|已抵'], '没有合用 Reference 的不是');
+});
+
 test('几张单一起付的，合计要币种都相同才算：流水的币种不同、或几张单的币种不同，归属只登记填的那一张', async (t) => {
   const run = (second, currency) => setup(t, { skipMissingBuyers: true, inbound: null, transfer: [transferRow({ no: 'Z1', main: 'MM', out: ['USD', 900], into: ['HKD', 150] }), transferRow({ no: 'Z2', main: 'MM', pay: 'SCB-GB', out: ['USD', 800], into: [second, 250] })],
     bank: [bankRow({ biz: 'R', type: 'FundTransfer-in', credit: 400, currency, recon: 'MM', ...UBS })] });

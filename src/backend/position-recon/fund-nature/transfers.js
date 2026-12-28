@@ -134,6 +134,8 @@ function buildOrder({ id, variants, repairs }) {
 }
 // 一张单的全部单号（Reference 与主对账Id）：流水的 ReconciliationId 落在里面的才与它有关。
 const numbersOf = (order) => [...new Set([...order.out.references, ...order.in.references, ...order.mainIds])];
+// 其中一个单号要拿去找几笔：1对多 的每一笔都拿主对账Id 找一遍，同一个 Reference 的几笔各找一遍；收付两边取多的那边，至少一笔。
+const sizeOfNumber = (order, no) => Math.max(1, ...[order.out, order.in].map(({ parts }) => (parts ? parts.filter(({ reference }) => reference === no || order.mainIds.includes(no)).length : 1)));
 
 // 调拨平盘对账单「说明」。owner：发起方（清结算付款银行的归属）。
 function orderNote(order, owner) {
@@ -919,7 +921,7 @@ function matchTransfers({ flows, ...input }) {
 }
 
 // 几张单合着付的（spec I31）。outs：同一单号、币种，还没有付款的几张单；rows：这个单号剩下的付款流水；fits(流水, 单)：能不能是这一张的付款（spec I14），合着付的每一张都要能。
-// 先加手续费，再只看发生额。返回 [[几张单, 几行]]：rows 合起来正好是 outs 全部的合计的，一条；不是的，一行一行看是不是其中几张的合计，凑法不止一种的，凑得上的都算。
+// 加不加手续费都看。返回 [[几张单, 几行]]：rows 合起来正好是 outs 全部的合计的，一条；不是的，一行一行看是不是其中几张的合计，凑法不止一种的（两种金额各凑得出几张的也是），凑得上的都算。
 // 单子太多的只看全部的合计：凑法太多，碰巧相等的也多。
 const TOGETHER_LIMIT = 12;
 // “收款还缺着”照真正的先后重新分时，互相牵连的超过这么多笔就不分了，只按一行一笔看：一张单重分一次，太多了很慢。
@@ -952,7 +954,7 @@ function poolableRows(parts, isLike) {
   });
   return new Map(found.filter(([, rows]) => rows.size));
 }
-// rows 里的每一行，正好是 priced 里哪几张（两张以上）的合计。
+// rows 里的每一行，正好是 priced 里哪几张（两张以上）的合计：加上手续费的、发生额各自凑得出来的都算。
 function madeUpOf(priced, rows) {
   if (priced.length < 2 || priced.length > TOGETHER_LIMIT) return [];
   const units = toUnits([...priced.map(({ leg }) => leg.amount), ...rows.flatMap(amountsToCompare)]);
@@ -963,7 +965,7 @@ function madeUpOf(priced, rows) {
     sums.push(sums[some - 2 ** last] + units.get(priced[last].leg.amount));
     if (some !== 2 ** last && choices.has(sums[some])) choices.set(sums[some], choices.get(sums[some]) | some);
   }
-  return rows.map((flow) => [amountsToCompare(flow).map((text) => choices.get(units.get(text))).find(Boolean) || 0, flow]).filter(([some]) => some).map(([some, flow]) => [priced.filter((_out, index) => some & 2 ** index), [flow]]);
+  return rows.map((flow) => [amountsToCompare(flow).reduce((some, text) => some | choices.get(units.get(text)), 0), flow]).filter(([some]) => some).map(([some, flow]) => [priced.filter((_out, index) => some & 2 ** index), [flow]]);
 }
 // 一笔与一行流水的金额差多少（加不加手续费，看近的），给 allot.js 排先后用：gapsOf([{ need, rows }]) 返回 gapOf(流水, need)，币种不同、没有金额的不比，为 null。moneyOf(need)：这一笔的 { amount, currency }。
 const gapsWith = (moneyOf) => (list) => {
@@ -1024,8 +1026,8 @@ function allotKept(receipts, rows) {
 // channelKey, currency, currencyFits, amount, amountWithFee, fxChannel, named, isPooled }]，currencyFits：这个单号的收款里有没有同币种的（linksOf）；named：填的说的是单号对得上的哪几张单
 // （namedOrders 的订单号，不论缺不缺、收款渠道对不对）；isPooled：其中有没有多对1 合用一行的。
 // arrived：已经到了的收款，写法同 needs，另有 flows：算作它的流水（只用两种金额）；这次刚抵上的也算到了。填好的一行是它们的重复到账的（repeatsOf），填的是谁的换汇渠道都一样：金额正好相等的缺口可以抵，
-// 金额不同的不行；加上手续费就相同的，连只有发生额相等的缺口也不能抵，填的说的不是到了的那一张的除外。返回 Map(need → 流水)。
-function allotFilled(needs, rows, arrived = []) {
+// 金额不同的不行；加上手续费就相同的，连只有发生额相等的缺口也不能抵，填的说的不是到了的那一张的除外。waiting：没有填好、还没有着落的收款，写法同 rows，认重复到账的几行时一起算（named 为空）。返回 Map(need → 流水)。
+function allotFilled(needs, rows, arrived = [], waiting = []) {
   const rowsBy = byNumber(rows);
   const isMine = (row, rule) => !row.named.length || isMeant(row, rule);
   const exact = exactly(isAmount, isMine);
@@ -1034,9 +1036,11 @@ function allotFilled(needs, rows, arrived = []) {
   const received = (found) => [...arrived, ...[...found].map(([need, row]) => ({ ...need, flows: [row] }))];
   return allotRows(inTurn(needs, ({ rule }) => rule.asked, ({ rule }) => !rule.own), { ...exact, isClose: close.isExact, closeBundlesOf: close.bundlesOf, isFirst,
     rowsOf: ({ rule }) => numbersOfRule(rule).flatMap(rowsBy).filter((row) => canFill(row, rule) && isMine(row, rule)),
-    bannedAfter: (found, pass) => (pass === 2 ? repeatsOf(rows, received(found), (flow) => [amountWithFee(flow)], isMine) : repeatsOf(rows, received(found), amountsOf)), isShared: (row, { rule }) => sharesRow(rule, row), isAlike: (row, { rule }) => row.currency === rule.currency, gapsOf: receiptGaps });
+    bannedAfter: (found, pass) => (pass === 2 ? repeatsOf([...rows, ...waiting], received(found), (flow) => [amountWithFee(flow)], isMine) : repeatsOf([...rows, ...waiting], received(found), amountsOf)),
+    isShared: (row, { rule }) => sharesRow(rule, row), isAlike: (row, { rule }) => row.currency === rule.currency, gapsOf: receiptGaps });
 }
-// rows 里哪些是重复到账：单号、渠道、币种对得上，金额等于到了的哪一笔、同一张单到了的几笔的合计，或算作它的哪一行流水。amountsIn(流水)：流水拿哪几种金额来比；isHis(流水, rule)：另外的条件。返回 Set(流水)。
+// rows 里哪些是重复到账：单号、渠道、币种对得上，金额等于到了的哪一笔、算作它的哪一行流水（加不加手续费都看），或到了的几笔的合计——同一张单的、其中同一个 Reference 的、几张单共用一个 Reference 的。
+// 单号是 Reference 的几行，合起来等于的也是（spec I33）。amountsIn(流水)：rows 里的拿哪几种金额来比；isHis(流水, rule)：另外的条件。返回 Set(流水)。
 function repeatsOf(rows, received, amountsIn, isHis = () => true) {
   const known = new Map(); // 单号、金额 → 到了的是哪几种规则（币种、渠道与换汇渠道都相同，又同样是或不是多对1 合用这个单号的，只留一条）
   const keyOf = (no, amount) => JSON.stringify([no, amount]);
@@ -1044,13 +1048,30 @@ function repeatsOf(rows, received, amountsIn, isHis = () => true) {
     const kind = [rule.currency, rule.channels, rule.seen, rule.fxChannel];
     for (const no of numbers) for (const amount of amounts) { const key = keyOf(no, amount); if (!known.has(key)) known.set(key, new Map()); known.get(key).set(JSON.stringify([...kind, rule.merged && rule.references.includes(no)]), rule); }
   };
-  for (const { rule, amount, flows = [] } of received) add(numbersOfRule(rule), rule, [amount, ...flows.flatMap(amountsIn)]);
-  for (const list of Map.groupBy(received, ({ orderNo }) => orderNo).values()) {
-    if (list.length > 1) for (const { rule: own } of list) add(numbersOfRule(own).filter((no) => list.every(({ rule }) => numbersOfRule(rule).includes(no))), own, [sumAmounts(list.map(({ amount }) => amount))]);
+  const addTotal = (list, isCommon) => { // 几笔的合计，记在它们都有的单号上
+    if (list.length < 2) return;
+    const total = sumAmounts(list.map(({ amount }) => amount));
+    for (const { rule } of list) add(numbersOfRule(rule).filter(isCommon), rule, [total]);
+  };
+  for (const { rule, amount, flows = [] } of received) add(numbersOfRule(rule), rule, [amount, ...flows.flatMap(amountsOf)]);
+  for (const own of Map.groupBy(received, ({ orderNo }) => orderNo).values()) {
+    const lists = [own, ...Map.groupBy(own, ({ rule }) => JSON.stringify(rule.references)).values()];
+    for (const list of lists) addTotal(list, (no) => list.every(({ rule }) => numbersOfRule(rule).includes(no)));
   }
-  return new Set(rows.filter((row) => amountsIn(row).some((amount) => [...(known.get(keyOf(row.reconId, amount))?.values() || [])].some((rule) => maybeSame(row.currency, rule.currency) && canFill(row, { ...rule, channels: rule.channels && [...rule.channels, ...(rule.seen || [])] }) && isHis(row, rule)))));
+  const sharing = new Map(); // Reference、币种 → 到了的各笔
+  for (const item of received) for (const no of item.rule.references) pushTo(sharing, keyOf(no, item.rule.currency), item);
+  for (const [key, list] of sharing) { const [shared] = JSON.parse(key); addTotal(list, (no) => no === shared); }
+  // some：合起来看的几行，每一行都要对得上同一笔；sums：它们的合计。
+  const isCame = (some, sums, isLinked = () => true) => amountsIn(sums).some((amount) => [...(known.get(keyOf(some[0].reconId, amount))?.values() || [])]
+    .some((rule) => isLinked(rule) && some.every((row) => maybeSame(row.currency, rule.currency) && canFill(row, { ...rule, channels: rule.channels && [...rule.channels, ...(rule.seen || [])] }) && isHis(row, rule))));
+  const found = new Set(rows.filter((row) => isCame([row], row)));
+  for (const [key, some] of Map.groupBy(rows.filter(({ amount }) => amount !== null), (row) => keyOf(row.reconId, row.currency))) {
+    const [no] = JSON.parse(key);
+    if (some.length > 1 && isCame(some, sumBills(some), ({ references }) => references.includes(no))) for (const row of some) found.add(row);
+  }
+  return found;
 }
 
 module.exports = {
-  REPAIR_TYPE, REASON, MISSING, MISSING_LABELS, regionOfAccountName, transferColumns, repairTypeOf, repairColumns, referencePlan, buildOrder, numbersOf, orderNote, matchTransfers, numbersOfRule, isPayer, namedOrders, allotKept, allotFilled
+  REPAIR_TYPE, REASON, MISSING, MISSING_LABELS, regionOfAccountName, transferColumns, repairTypeOf, repairColumns, referencePlan, buildOrder, numbersOf, sizeOfNumber, orderNote, matchTransfers, numbersOfRule, isPayer, namedOrders, allotKept, allotFilled
 };

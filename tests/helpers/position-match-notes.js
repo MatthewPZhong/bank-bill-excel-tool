@@ -8,7 +8,7 @@ const { REASON_LABELS } = require('../../src/backend/position-recon/data-matchin
 const NOTE_KINDS = [
   '币种金额相同：网关单的', '币种金额相同：流水自己的', '待确认的：网关单的', '待确认的：流水自己的', '最接近的流水或网关单', '这一边相同、另一边不同', '共用流水：有一张没有平盘单', '共用流水：合计也没有平盘单', '没有这样的流水',
   '几张网关单合起来才相同的流水', '另一边币种不同', '另一边是几张的合计', '只有这一边相同的流水', '共用流水：几张的合计', '共用流水：其中一张', '共用流水：另一边币种不同', '流水配给了别的', '币种金额相同的流水', '没有这样的平盘单',
-  '与网关单对不上：手续费认不出', '网关单没有另一边、这一边又不等', '网关单没有金额', '与网关单差在手续费上', '其中一笔只差手续费', '与网关单差多少：有手续费', '与网关单差多少', '平盘单配给了别的', '网关单已有金额相等的流水', '币种金额相同的平盘单',
+  '与网关单对不上：手续费认不出', '网关单没有另一边、这一边又不等', '网关单没有金额', '网关单没有金额：其中一笔只差手续费', '与网关单差在手续费上', '其中一笔只差手续费', '与网关单差多少：有手续费', '与网关单差多少', '平盘单配给了别的', '网关单已有金额相等的流水', '币种金额相同的平盘单',
   '最接近的平盘单', '平盘单这一边相同、另一边不同', '候选的几张平盘单', '币种金额相同：还有别的', '待确认的：还有别的', '另一边由调拨单配着'
 ];
 const REST = '还有别的没有列出';
@@ -124,7 +124,7 @@ function checkNotes({ query }, seen = new Set()) {
   // 说明里写的「USD 100」；空着的写成（币种为空）（金额为空），只知道币种的只写币种。
   const moneyIn = (text) => { const [cur, amt] = text.split(' '); return [cur === '（币种为空）' ? '' : cur, amt === undefined || amt === '（金额为空）' ? null : amt]; };
   // 「F1 等 2 行、F3 等 4 个」拆成一个个名字；写不全的 isCut。
-  const listOf = (text) => ({ isCut: / 等( \d+ 个)?$|，还有别的$/.test(text.replace(/ 等 \d+ 行$/, '')), names: text.trim().replace(/，还有别的$/, '').replace(/ 等( \d+ 个)?$/, '').split('、').map((name) => { const [, biz, count] = name.match(/^(\S+?)(?: 等 (\d+) 行)?$/) || [null, name]; return { biz, count: Number(count || 1) }; }) });
+  const listOf = (text) => ({ isCut: / 等( \d+ 个)?$|，还有别的$/.test(text.replace(/ 等 \d+ 行$/, '')), names: text.trim().replace(/，还有别的$/, '').replace(/ 等( \d+ 个)?$/, '').split('、').map((name) => { const [, biz, count] = name.match(/^(?:流水 )?(\S+?)(?: 等 (\d+) 行)?$/) || [null, name]; return { biz, count: Number(count || 1) }; }) });
   // 点名的一笔（F1、F1 等 2 行）可以是哪几笔：这一行自己，合并账单的整笔、可以单独说的几行，与网关单对不上的几行，合成一笔、正好付清几张网关单的几行。
   const allGates = [...new Map([...links.values()].flat().map((gate) => [gate.key, gate])).values()];
   const joinedOf = (side) => {
@@ -365,6 +365,8 @@ function checkNotes({ query }, seen = new Set()) {
       const unit = feeOnly && wholeOf(byBiz.get(feeOnly));
       if (feeOnly) check(!isFee && unit.rows.length === Number(feeRows || 1) && unit.gates.some((gate) => gate.order_no === feeGate && isSame(moneyOf(gate, side), [unit.cur, unit.amt]) && unit.fee !== unit.amt), `${text} ⇒ 点名的那一笔不对`);
     }
+    // 一笔（单独一行、合并账单的整笔）与一张网关单发生额相等，只差手续费。
+    const isFeeOnly = (unit, gate) => isSame(moneyOf(gate, side), [unit.cur, unit.amt]) && unit.fee !== '' && unit.fee !== unit.amt;
     const unknown = reason === 'gateway-mismatch' && !apart && !vague;
     if (unknown) {
       const [, count, cur, paid, plain] = note.match(/，(\d+) 行流水合计 (\S+) ([\d.-]+)(?:（已加手续费，发生额 (\S+?)）)?/) || [];
@@ -373,8 +375,15 @@ function checkNotes({ query }, seen = new Set()) {
       const [, wantedCur, wanted, flowCur, sum, gross, isFee] = note.match(/没有(?:卖出|买入)金额，(?:卖出|买入)金额 (\S+) (\S+) 又与流水合计 (\S+) ([\d.-]+)(?:（已加手续费，发生额 (\S+?)）)? ?不等(，差的是手续费)?$/) || [];
       if (sum) { mark('网关单没有另一边、这一边又不等'); check(flowCur === item.cur && !isSame([wantedCur, wanted], [flowCur, sum]) && gross !== sum && Boolean(isFee) === (wantedCur === flowCur && gross === wanted) && total(same.map((row) => row.fee)) === sum && total(same.map((row) => row.amt)) === (gross ?? sum), `${text} ⇒ 说得不对`); }
       if (count) { mark('网关单没有金额'); check(cur === item.cur && plain !== paid && (same.length !== Number(count) || (total(same.map((row) => row.fee)) === paid && total(same.map((row) => row.amt)) === (plain ?? paid))), `${text} ⇒ 几行加起来不对`); }
+      // 有网关单没有金额、或币种不同而比不了合计的：其中一笔只差手续费的照样要点名；没有点名的，确实一笔都没有。
+      const [, isBare, named, rows, no] = note.match(/(核对不了)(?:；流水 (\S+?)(?: 等 (\d+) 行)? ?的发生额等于网关单 (\S+)，差的是手续费)?$/) || [];
+      const unit = named && wholeOf(byBiz.get(named));
+      if (named) { mark('网关单没有金额：其中一笔只差手续费'); check(unit.rows.length === Number(rows || 1) && unit.gates.some((gate) => gate.order_no === no && isSame(moneyOf(gate, side), [unit.cur, unit.amt]) && unit.fee !== unit.amt), `${text} ⇒ 点名的那一笔不对`); }
+      // 只看说明里点到的那几张：同一组里别的单已经归了别的流水。
+      const [, listed, isMany] = note.match(/^网关单 (.+?)( 等 \d+ 张)? ?(?:有的)?没有/) || [];
+      if (isBare && !named && listed && !isMany && same.length === Number(note.match(/，(\d+) 行流水/)?.[1])) check(!same.some((mine) => gatesOf(mine).some((gate) => listed.split('、').includes(gate.order_no) && isFeeOnly(wholeOf(byBiz.get(mine.biz)), gate))), `${text} ⇒ 有一笔只差手续费，没有写`);
     }
-    if (unknown) check(/^网关单 .+?(没有(卖出|买入)金额|有的没有(卖出|买入)金额，或币种不同)，.*核对不了$|^网关单 \S+ 没有(卖出|买入)金额，(卖出|买入)金额 .+ 又与流水|^对着的网关单 .+都已有金额相等的流水$|^网关单 .+? (\S+) \S+，\d+ 行流水合计 (?!\5 )\S+ \S+(（已加手续费，发生额 \S+）)?$/.test(note), `${text} ⇒ 不认得的写法`);
+    if (unknown) check(/^网关单 .+?(没有(卖出|买入)金额|有的没有(卖出|买入)金额，或币种不同)，.*核对不了(；流水 .+的发生额等于网关单 \S+，差的是手续费)?$|^网关单 \S+ 没有(卖出|买入)金额，(卖出|买入)金额 .+ 又与流水|^对着的网关单 .+都已有金额相等的流水$|^网关单 .+? (\S+) \S+，\d+ 行流水合计 (?!\5 )\S+ \S+(（已加手续费，发生额 \S+）)?$/.test(note), `${text} ⇒ 不认得的写法`);
     if (apart) {
       const [, nos, few, many, cur, wanted, count, flowCur, paid, plain, gap, isFee, feeOnly, feeRows, feeGate] = apart;
       mark(isFee ? '与网关单差在手续费上' : feeOnly ? '其中一笔只差手续费' : plain ? '与网关单差多少：有手续费' : '与网关单差多少');
@@ -387,7 +396,6 @@ function checkNotes({ query }, seen = new Set()) {
       // 有的行写的是它自己不能自动配的原因，凑不齐的就不逐行加。
       if (same.length === Number(count)) check(total(same.map((row) => row.fee)) === paid && total(same.map((row) => row.amt)) === (plain ?? paid), `${text} ⇒ 几行加起来不对`);
       // 其中一笔（单独一行、合并账单的整笔）只差手续费的要点名；没有点名的，确实一笔都没有。
-      const isFeeOnly = (unit, gate) => isSame(moneyOf(gate, side), [unit.cur, unit.amt]) && unit.fee !== '' && unit.fee !== unit.amt;
       const pieceAt = (name) => wholeOf(byBiz.get(name));
       if (feeOnly) check(!isFee && pieceAt(feeOnly).rows.length === Number(feeRows || 1) && pieceAt(feeOnly).gates.some((gate) => gate.order_no === feeGate && isFeeOnly(pieceAt(feeOnly), gate)), `${text} ⇒ 点名的那一笔不对`);
       else if (!isFee && !many) check(!same.some((mine) => gatesOf(mine).some((gate) => names.includes(gate.order_no) && isFeeOnly(pieceAt(mine.biz), gate))), `${text} ⇒ 有一笔只差手续费，没有写`);

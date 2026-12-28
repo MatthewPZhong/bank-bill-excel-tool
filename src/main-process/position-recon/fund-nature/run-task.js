@@ -12,7 +12,7 @@ const { randomUUID } = require('node:crypto');
 const { B, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
 const { SOURCE, DIRECTION, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { OWNER, OWNER_LABELS, buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
-const { repairColumns, buildOrder, numbersOf, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
+const { repairColumns, buildOrder, numbersOf, sizeOfNumber, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
 const { judgeOrder, combineOrders } = require('../../../backend/position-recon/fund-nature/orders');
 const { buildAccountIndex, judgeAccounts } = require('../../../backend/position-recon/fund-nature/accounts');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
@@ -27,6 +27,7 @@ const { groupRows, follow, readDictionaries } = require('./scan');
 
 const ORDER_KINDS = Object.freeze([INPUT_KINDS.INBOUND, INPUT_KINDS.OUTBOUND, INPUT_KINDS.PAYOUT]);
 // 一个单号被（订单数 × 流水数）这么多对共用，或者单是一边就有这么多行时，多半是“-”之类的占位值：逐对核对没有意义，也跑不完、放不进内存。
+// 调拨单的 1对多 按拆成几笔算：每一笔都要拿这些流水比一遍，各留一份候选。
 const MAX_SHARED_PAIRS = 5000000;
 const MAX_SHARED_ROWS = 20000;
 const SAMPLE_LIMIT = 20;
@@ -34,10 +35,10 @@ const SAMPLE_LIMIT = 20;
 const SCRATCH_DDL = `CREATE TABLE scratch.repairs (order_no TEXT NOT NULL, seq INTEGER NOT NULL, dir INTEGER NOT NULL, reference TEXT NOT NULL, done INTEGER NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY (order_no, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.orders (id INTEGER PRIMARY KEY, order_no TEXT NOT NULL, data TEXT NOT NULL);
-  CREATE TABLE scratch.order_numbers (no TEXT NOT NULL, id INTEGER NOT NULL);
+  CREATE TABLE scratch.order_numbers (no TEXT NOT NULL, id INTEGER NOT NULL, size INTEGER NOT NULL);
   CREATE TABLE scratch.absent (reference TEXT NOT NULL, dir INTEGER NOT NULL, order_no TEXT NOT NULL, PRIMARY KEY (reference, dir, order_no)) WITHOUT ROWID;
   CREATE TABLE scratch.members (batch INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (batch, id)) WITHOUT ROWID;
-  CREATE TABLE scratch.numbers (no TEXT PRIMARY KEY, orders INTEGER NOT NULL, batch INTEGER) WITHOUT ROWID;
+  CREATE TABLE scratch.numbers (no TEXT PRIMARY KEY, orders INTEGER NOT NULL, size INTEGER NOT NULL, batch INTEGER) WITHOUT ROWID;
   CREATE TABLE scratch.flows (src INTEGER NOT NULL, seq INTEGER NOT NULL, ch INTEGER NOT NULL, ft INTEGER NOT NULL, dir INTEGER NOT NULL,
     cur TEXT NOT NULL, amt TEXT, amt_fee TEXT, recon_id TEXT NOT NULL, biz_id TEXT NOT NULL, fx TEXT NOT NULL, merged INTEGER NOT NULL);
   CREATE TABLE scratch.prior_claims (biz_id TEXT NOT NULL, order_no TEXT NOT NULL, batch_no TEXT NOT NULL, PRIMARY KEY (biz_id, order_no)) WITHOUT ROWID;
@@ -48,7 +49,7 @@ const SCRATCH_DDL = `CREATE TABLE scratch.repairs (order_no TEXT NOT NULL, seq I
   CREATE TABLE scratch.shared (kind TEXT NOT NULL, no TEXT NOT NULL, oseq INTEGER NOT NULL, flows INTEGER NOT NULL, mixed INTEGER NOT NULL,
     PRIMARY KEY (kind, no, oseq)) WITHOUT ROWID`;
 
-const sharedNumberError = (label, no, orders, flows) => Object.assign(new Error(`单号「${no}」被「${label}」里的 ${orders} 张单与 ${flows} 行流水共用，多半是占位的值，没法逐一核对。请在这张表里清空它后重新导入`),
+const sharedNumberError = (label, no, orders, flows, size = orders) => Object.assign(new Error(`单号「${no}」被「${label}」里的 ${orders} 张单${size > orders ? `（1对多 拆开算共 ${size} 笔）` : ''}与 ${flows} 行流水共用，多半是占位的值，没法逐一核对。请在这张表里清空它后重新导入`),
   { code: 'POSITION_RECON_SHARED_NUMBER' });
 
 // 1 归并调拨单，写出调拨平盘对账单。返回 { orders, fx }。
@@ -61,7 +62,7 @@ function prepareOrders(db, index) {
   const repairsOf = db.prepare('SELECT data FROM scratch.repairs WHERE order_no = ? ORDER BY seq');
   const cellsOf = db.prepare('SELECT cells FROM transfer.transfers WHERE seq = ?');
   const insertOrder = db.prepare('INSERT INTO scratch.orders (id, order_no, data) VALUES (?, ?, ?)');
-  const insertNumber = db.prepare('INSERT INTO scratch.order_numbers (no, id) VALUES (?, ?)');
+  const insertNumber = db.prepare('INSERT INTO scratch.order_numbers (no, id, size) VALUES (?, ?, ?)');
   const insertRow = db.prepare('INSERT INTO transfer_rows (seq, out_ref, in_ref, pay_bank, recv_bank, note, cells) VALUES (?, ?, ?, ?, ?, ?, ?)');
   let count = 0;
   let fx = 0;
@@ -70,7 +71,7 @@ function prepareOrders(db, index) {
     for (const row of rows) if (!variants.has(row.content)) variants.set(row.content, { ...JSON.parse(row.data), seq: row.seq });
     const order = buildOrder({ id: count, variants: [...variants.values()], repairs: repairsOf.all(orderNo).map((row) => JSON.parse(row.data)) });
     insertOrder.run(count, orderNo, JSON.stringify(order));
-    for (const no of numbersOf(order)) insertNumber.run(no, count);
+    for (const no of numbersOf(order)) insertNumber.run(no, count, sizeOfNumber(order, no));
     if (order.fx) {
       const owner = order.out.region === null ? null : index.resolve(order.out.bank, order.out.region);
       insertRow.run(order.seq, order.out.shown.join('/'), order.in.shown.join('/'), order.out.label, order.in.label, orderNote(order, owner), cellsOf.get(order.seq).cells);
@@ -84,7 +85,7 @@ function prepareOrders(db, index) {
       WHERE reference <> '' AND NOT EXISTS (SELECT 1 FROM scratch.orders o WHERE o.order_no = r.order_no)
       AND (r.done = 1 OR NOT EXISTS (SELECT 1 FROM scratch.repairs s WHERE s.order_no = r.order_no AND s.dir = r.dir AND s.done = 1));
     CREATE INDEX scratch.order_numbers_no ON order_numbers (no, id);
-    INSERT INTO scratch.numbers (no, orders) SELECT no, COUNT(*) FROM scratch.order_numbers GROUP BY no`);
+    INSERT INTO scratch.numbers (no, orders, size) SELECT no, COUNT(*), SUM(size) FROM scratch.order_numbers GROUP BY no`);
   return { orders: count, fx };
 }
 
@@ -96,12 +97,12 @@ function collectFlows(db, { hasBuyer, maxSharedPairs, maxSharedRows }) {
     db.prepare(`INSERT INTO scratch.flows SELECT ${columns} FROM buyer.bank b CROSS JOIN scratch.numbers n WHERE n.no = b.recon_id
       AND NOT EXISTS (SELECT 1 FROM bank.bank m WHERE m.biz_id = b.biz_id)`).run(1);
   }
-  const crowded = db.prepare(`SELECT f.recon_id AS no, n.orders, COUNT(*) AS flows FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id
-    GROUP BY f.recon_id HAVING COUNT(*) * n.orders > ? OR COUNT(*) > ? OR n.orders > ? LIMIT 1`).get(maxSharedPairs, maxSharedRows, maxSharedRows);
+  const crowded = db.prepare(`SELECT f.recon_id AS no, n.orders, n.size, COUNT(*) AS flows FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id
+    GROUP BY f.recon_id HAVING COUNT(*) * n.size > ? OR COUNT(*) > ? OR n.orders > ? LIMIT 1`).get(maxSharedPairs, maxSharedRows, maxSharedRows);
   if (!crowded) return;
   const { repaired } = db.prepare('SELECT COUNT(DISTINCT order_no) AS repaired FROM scratch.repairs WHERE reference = ?').get(crowded.no);
   const kinds = [...(repaired < crowded.orders ? [INPUT_KINDS.TRANSFER] : []), ...(repaired ? [INPUT_KINDS.REPAIR] : [])];
-  throw sharedNumberError(kinds.map((kind) => INPUT_LABELS[kind]).join('」「'), crowded.no, crowded.orders, crowded.flows);
+  throw sharedNumberError(kinds.map((kind) => INPUT_LABELS[kind]).join('」「'), crowded.no, crowded.orders, crowded.flows, crowded.size);
 }
 // 有共同的单号、这个单号又有流水的几张单放在同一批里核对，各批互不影响。没有流水的单号不用看：占位的主对账Id 可能把上万张单连在一起。
 function groupOrders(db, count) {

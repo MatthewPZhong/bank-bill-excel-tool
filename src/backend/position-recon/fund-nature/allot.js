@@ -51,9 +51,10 @@ function byGap(rows, need, gapOf) {
   return [...near.sort((left, right) => (gaps.get(left) === gaps.get(right) ? 0 : gaps.get(left) < gaps.get(right) ? -1 : 1)), ...others];
 }
 // 排先后：每次从还没有挑到的各笔、还没有挑走的行里挑差得最少的一对，挑到的依次在前。差得一样的先给 list 里排在前面的笔，同一笔取 rows 里排在前面的行。没有挑到的在后面，照自己最近的那一行差多少排：
-// 能比的行都给别人挑走了，只能等别人让出来；没有能比的排在最后。list：[{ need, rows }]，rows 照 byGap 排好的；返回写法相同，挑到的那一行挪到最前面。
+// 能比的行都给别人挑走了，只能等别人让出来；没有能比的排在最后。list：[{ need, rows, nearest }]，rows 照 byGap 排好的；nearest：自己最近的那一行，不给就是 rows 的第一行，前一遍已经给了别人的不在 rows 里，
+// 要另外给。返回 [{ need, rows }]，挑到的那一行挪到最前面。
 function nearestFirst(list, gapOf) {
-  const items = list.map(({ need, rows }, turn) => { const gap = rows.length ? gapOf(rows[0], need) : null; return { need, rows, turn, at: 0, gap, first: gap, isPicked: false }; });
+  const items = list.map(({ need, rows, nearest = rows[0] }, turn) => ({ need, rows, turn, at: 0, gap: rows.length ? gapOf(rows[0], need) : null, first: nearest === undefined ? null : gapOf(nearest, need), isPicked: false }));
   const isBefore = (left, right) => (left.gap === right.gap ? left.turn < right.turn : left.gap < right.gap);
   const heap = items.filter(({ gap }) => gap !== null); // 最小堆：差得最少的一笔在最上面
   const sink = (at) => {
@@ -167,7 +168,7 @@ function allotLoose(needs, { rowsOf, isAlike, isFirst, gapsOf = noGaps }) {
     const isKept = (row, need) => row === rowsBy.get(need)[0] || row === held.get(need) || isAlike(row, need);
     for (const [fits, canMove] of [[isAlike, isKept], [() => true, () => true]]) {
       const used = new Set(found.values());
-      const inTurn = nearestFirst(list.filter((need) => !found.has(need)).map((need) => ({ need, rows: rowsBy.get(need).filter((row) => !used.has(row) && fits(row, need)) })), gapOf);
+      const inTurn = nearestFirst(list.filter((need) => !found.has(need)).map((need) => { const rows = rowsBy.get(need).filter((row) => fits(row, need)); return { need, rows: rows.filter((row) => !used.has(row)), nearest: rows[0] }; }), gapOf);
       const firstOf = new Map(inTurn.map(({ need, rows }) => [need, rows[0]]));
       found = pairUp([...firstOf.keys()], (need) => { const rows = rowsBy.get(need).filter((row) => canMove(row, need)); const first = firstOf.get(need); return first === undefined ? rows : [first, ...rows.filter((row) => row !== first)]; }, { given: found, fits });
     }

@@ -1426,9 +1426,10 @@ test('几张单的付款合着付、单号写主对账Id：正好是其中几张
     ['已合并', [400, 600, 500, 700].map((debit, index) => out(`P${index}`, 'M1', debit, { 合并状态: '已合并' }))], ['分成两行', [out('P1', 'M1', 1500), out('P2', 'M1', 700)]],
     ['加手续费', [out('P', 'M1', 2195, { fee: 5 })]], ['只有发生额相等', [out('P', 'M1', 2200, { fee: 5 })]], ['手续费认不出', [out('P', 'M1', 2200, { 'Extra Fee': 'N/A' })]], ['别的渠道', [out('P', 'M1', 2200, AT_SCB)]]
   ]) assert.deepEqual(nosOf(two, bank), ['T1', 'T2'], name);
-  // 三张里只付了两张的：没有付款的 T3 不问；三张一起付的都问。一行里也先看加手续费之后的，再看发生额，手续费认不出的只有发生额可看。
+  // 三张里只付了两张的：没有付款的 T3 不问；三张一起付的都问。加手续费之后的、发生额各凑得出哪几张的都算，说不准是哪几张付的；手续费认不出的只有发生额可看。
   for (const extra of [{ fee: 5 }, { 'Extra Fee': 'N/A' }]) assert.deepEqual(nosOf(three, [out('P', 'M1', 2200, extra)]), ['T1', 'T2'], JSON.stringify(extra));
-  assert.deepEqual(nosOf([['T1', 30, 234], ['T2', 70, 546], ['T3', 45, 351], ['T4', 45, 352]], [out('P', 'M1', 90, { fee: 10 })]), ['T1', 'T2'], '含手续费 100 是 T1、T2，发生额 90 是 T3、T4');
+  assert.deepEqual(nosOf([['T1', 30, 234], ['T2', 70, 546], ['T3', 45, 351], ['T4', 45, 352]], [out('P', 'M1', 90, { fee: 10 })]), ['T1', 'T2', 'T3', 'T4'], '含手续费 100 是 T1、T2，发生额 90 是 T3、T4');
+  assert.deepEqual(nosOf([['T1', 1200, 9360], ['T2', 1000, 7800], ['T3', 1201, 9367.8]], [out('P', 'M1', 2200, { fee: 1 })]), ['T1', 'T2', 'T3'], '发生额 2200 是 T1、T2，含手续费 2201 是 T2、T3');
   assert.deepEqual([nosOf(three, [out('P', 'M1', 2200), received]), nosOf(three, [out('P', 'M1', 3700)])], [['T2'], ['T1', 'T2', 'T3']]);
   assert.deepEqual(nosOf(three, [out('P1', 'M1', 3000, { fee: 5 }), out('P2', 'M1', 700)]), ['T1', 'T2', 'T3'], '分成两行，只有发生额的合计等于三张合计的');
   // 一行 1200 是 T2 自己的，另一行 2500 是 T1、T3 合着付的；反过来 T2 已经付过，2200 就不是 T1、T2 的，只给差得最少的 T3。
@@ -2010,6 +2011,15 @@ test('剩下的付款给渠道、币种都相同的单时，先拿到的不会�
   assert.deepEqual(unpaidOf({ orders: orders(), flows: [['X1', SCB, 'K', 1497], ['X2', SCB, 'K', 4990]] }), ['A X1', 'C X2']);
   // X1 离 T3 最近、却记在别的渠道；X2 与 T1、T3 的渠道相同：T3 拿离自己最近的 X1，X2 给 T1。
   assert.deepEqual(unpaidOf({ orders: [['T1', HSBC, DB, 1200, 3000], ['T2', SCB, UBS, 1400, 1000], ['T3', HSBC, DB, 1800, 2000]], flows: [['X1', UBS, 'K', 1792], ['X2', HSBC, 'K', 2592]] }), ['T1 X2', 'T3 X1']);
+});
+
+test('剩下的付款换行时，腾出来的那一行给原来差得最少的单：它们能比的行都给别人占着，也照离得多近排先后', () => {
+  // X 先给渠道相同、差得最少的 C；C 另有一行记在别的渠道的 Y，换过去以后 X 空出来：给币种相同、只差 2 的 B，不给付欧元的 A。订单号怎么排都一样。
+  for (const [far, near, moving] of [['A', 'B', 'C'], ['B', 'A', 'C'], ['C', 'B', 'A']]) {
+    const { missing } = match({ transfers: sharing([far, 500, 3900, { out: ['EUR', 500] }], [near, 103, 803.4], [moving, 100, 780]), repairs: [repairRow({ no: moving, side: 'out', ref: 'R', amount: 100 })],
+      bank: [out('X', 'M1', 101), out('Y', 'R', 98, AT_SCB)] });
+    assert.deepEqual(missing.map(({ orderNo, amount }) => [orderNo, amount]).sort(), [[near, '803.4'], [moving, '780']].sort(), `${far}${near}${moving}`);
+  }
 });
 
 test('缺的那一笔写明付款流水：已经自动对上的不写成别的单的；1对多 只对上一部分、对上不止一行的写还没有对上的那几行', () => {

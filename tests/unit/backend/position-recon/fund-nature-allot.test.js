@@ -84,6 +84,16 @@ test('说不准是谁的几行一笔算一行：先给 isFirst 的，再给其�
   assert.deepEqual(loose(['A', { x: 'alike' }], ['B', { x: 'alike', y: 'alike' }], ['C', { y: 'near', z: 'near' }], ['D', { y: 'alike' }]), { A: 'x', B: 'y', C: 'z' }, '占满了的不再给');
 });
 
+test('说不准是谁的几行：换行腾出来的那一行，给原来离它最近的一笔，不因为这一行已经给了别人就忘了差多少', () => {
+  // C 先拿走 x；x 只有 A、B 用得上，C 换到 y 就腾出来。A 与 x 比不了（币种不同），B 差 2。
+  const gaps = { A: { x: null }, B: { x: 2 }, C: { x: 1, y: 2 } };
+  const rows = { A: ['x'], B: ['x'], C: ['x', 'y'] };
+  for (const needs of [['A', 'B', 'C'], ['B', 'A', 'C'], ['C', 'A', 'B']]) {
+    const found = allotLoose(needs, { rowsOf: (need) => rows[need], isFirst: () => false, isAlike: (row, need) => row === 'x' && need !== 'A', gapsOf: () => (row, need) => gaps[need][row] });
+    assert.deepEqual(Object.fromEntries([...found].sort()), { B: 'x', C: 'y' }, needs.join());
+  }
+});
+
 test('再加进来一组会不会不够分：一组的几笔一起加，各组各看各的；占着的几笔换一换能腾出来的，不算不够', () => {
   // 名字的第一个字母以后相同的是一组：B、B' 一组。
   const groupsOf = (extras) => [...Map.groupBy(extras.map(([name]) => name), (name) => name.replaceAll("'", '')).values()];

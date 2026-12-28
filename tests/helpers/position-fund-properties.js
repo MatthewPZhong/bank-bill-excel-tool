@@ -109,7 +109,7 @@ function checkProperties(tables, { rows, claims, missing }, fail, note) {
     if (!isWholeSkipped(row, order.in) && !order.in.pieces.some((piece) => piece.ref === row.refs && piece.amount === cents(row.amount))) fail(`调拨单 ${order.no} 是 1对多，缺的 ${row.amount}（${row.refs}）不是其中哪一笔`);
   }
   // 6 几张单用主对账Id 对上同一行收款：这一行只够一张单，付款都已经用 Reference 对上的，其余每一张的每一笔都要列为缺少，或在待确认里有一行正好是它
-  // （1对多 的几笔合成一行也算：单号是主对账Id，或各笔共用的 Reference）。
+  // （1对多 的几笔合成一行也算，不必是全部的几笔：单号是主对账Id，或各笔共用的 Reference）。
   for (const flow of flows.filter((item) => item.side === 'C')) {
     const sharing = orders.filter((order) => order.sound && order.byMe && !isNetted(order.in) && !order.in.refs.includes(flow.no) && claimList.some(([bizId, no, side]) => bizId === flow.id && no === order.no && side === 'C')
       && claimList.some(([bizId, no, side]) => no === order.no && side === 'D' && isByReference(order.out, flowOf.get(bizId).no)));
@@ -118,8 +118,11 @@ function checkProperties(tables, { rows, claims, missing }, fail, note) {
     const settled = sharing.filter(({ no, in: leg }) => {
       const mains = leg.numbers.filter((number) => !leg.refs.includes(number));
       const isOpenRow = (numbers, amount) => flows.some((other) => isOpen(other) && (leg.place === null ? maybeAlike(other, leg) : alike(other, leg)) && equals(other, amount) && numbers.includes(other.no));
-      return isOpenRow(wholeNumbers(leg), leg.amount) || rowsOf(no).some((row) => isWholeSkipped(row, leg)) || (isSplit(leg) ? leg.pieces : [{ ref: '', amount: leg.amount }]).every((piece) => (
-        rowsOf(no).some((row) => (!piece.ref || row.refs === piece.ref) && cents(row.amount) === piece.amount) || isOpenRow(piece.ref ? [piece.ref, ...mains] : leg.numbers, piece.amount)));
+      const pieces = isSplit(leg) ? leg.pieces : [{ ref: '', amount: leg.amount }];
+      const isMerged = (piece) => pieces.length > 1 && Array.from({ length: 2 ** pieces.length }, (_value, some) => pieces.filter((_item, index) => some & 2 ** index))
+        .some((some) => some.length > 1 && some.includes(piece) && isOpenRow(wholeNumbers(leg), some.reduce((sum, { amount }) => sum + amount, 0)));
+      return isOpenRow(wholeNumbers(leg), leg.amount) || rowsOf(no).some((row) => isWholeSkipped(row, leg)) || pieces.every((piece) => (
+        rowsOf(no).some((row) => (!piece.ref || row.refs === piece.ref) && cents(row.amount) === piece.amount) || isOpenRow(piece.ref ? [piece.ref, ...mains] : leg.numbers, piece.amount) || isMerged(piece)));
     });
     if (settled.length < sharing.length - 1) fail(`调拨单 ${sharing.map((order) => order.no).join('、')} 共用一行收款 ${flow.id}，只有 ${settled.length} 张另有下落`);
   }
