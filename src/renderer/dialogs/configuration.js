@@ -24,6 +24,13 @@
     const NEGATIVE_AMOUNT_CONVERSION_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
     // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「个性化映射设置 → 采用双向子串识别账户号」的 Tips
     const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
+    // v3.2.37：个性化映射设置「只识读文件名」（与 main.js FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD 一致）
+    const FILE_NAME_ONLY_RECOGNITION_TIPS = '账户和币种只按文件名确定，不看 Sheet 名，也不与账单内容核对：账单里写的账户、币种与文件名不同时，仍以文件名为准。文件名写错会直接记到错误的账户和币种，Billflow 自动制作时没有人工确认，勾选前请确认文件名准确。只在 MerchantId 为「取清结算系统银行账户信息表」时生效。文件名识别不出、或一份文件里有多段账单时，界面弹出确认页，Billflow 报失败。与「优先识读文件名/sheet名」只能勾选一个。';
+    // v3.2.37：个性化映射设置「模板表头字段不固定」（与 file-service/variable-headers.js 一致），设置存模板，不是映射行
+    const VARIABLE_HEADER_LABEL = '模板表头字段不固定';
+    const VARIABLE_HEADER_SLOT_COUNT = 9;
+    const VARIABLE_HEADER_MIN_FIXED_COUNT = 2;
+    const VARIABLE_HEADER_TIPS = '银行每次给的账单，个别列的表头文字会变、列数和列的位置不变时勾选，再点【字段配置】把这些列设为「变动」。变动列按列的位置取数，不核对表头文字：银行如果把两个变动列的位置互换（如收入与支出），软件看不出来，收支会记反，收到换了表头的账单后请先核对结果。列数或固定列的位置变了的账单不会导入。';
     // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
     const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
@@ -1840,10 +1847,22 @@
       return `${LOGIC_VALUE_FEATURE_CANDIDATE_PREFIX}${String(id ?? '').trim()}`;
     }
 
+    // v3.2.37「模板表头字段不固定」：设为变动的列，在映射关系管理和它的子弹窗里显示为「变动N（原列名）」，选项的值与保存的映射仍是
+    //   原列名。按 template.headers 这个数组登记（子弹窗收到的是同一个数组），不影响其他弹窗里同名的列
+    const variableHeaderLabels = new WeakMap();
+    function setVariableHeaderLabels(headers, fields) {
+      variableHeaderLabels.set(headers, new Map(fields.map((field) => [field.header, `变动${field.slot}（${field.header}）`])));
+    }
+
+    function templateFieldLabel(headers, field) {
+      const name = String(field ?? '');
+      return variableHeaderLabels.get(headers)?.get(name.trim()) || name;
+    }
+
     // v3.2.21：候补的显示文字——源字段显示列名，特征值显示「名称（特征值）」，找不到的特征值标明已删除。
-    function describeLogicValueCandidate(field, featureFilters) {
+    function describeLogicValueCandidate(field, featureFilters, headers = null) {
       const id = parseLogicValueFeatureCandidate(field);
-      if (id === null) return String(field ?? '');
+      if (id === null) return templateFieldLabel(headers, field);
       const item = findFeatureFilterById(featureFilters, id);
       return item ? `${item.name}（特征值）` : '特征值（已删除）';
     }
@@ -1903,7 +1922,7 @@
       const sourceOptions = ['<option value=""></option>']
         .concat((headers || [])
           .filter((header) => String(header ?? '').trim() !== '')
-          .map((header) => `<option value="${escapeHtml(String(header).trim())}">${escapeHtml(String(header).trim())}</option>`))
+          .map((header) => `<option value="${escapeHtml(String(header).trim())}">${escapeHtml(templateFieldLabel(headers, header).trim())}</option>`))
         .join('');
       const separatorOptions = FEATURE_FILTER_SEPARATOR_OPTIONS
         .map((option) => `<option value="${option.value}">${escapeHtml(option.label)}</option>`)
@@ -4463,6 +4482,7 @@
             <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
+          ${preview.variableHeaderNote ? `<div class="template-header-update-note notice-box" data-tone="warning" data-role="variable-header-note">${escapeHtml(preview.variableHeaderNote)}</div>` : ''}
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
@@ -4525,6 +4545,7 @@
             ${succeeded && result.refreshFailed ? '<div class="template-header-update-result-label" data-role="refresh-failed">模板列表刷新失败，返回时会重新读取。</div>' : ''}
             ${staleMappings.length ? `<div class="template-header-update-result-label">引用已删除字段的映射（${staleMappings.length}）：</div>
               <ul class="template-header-update-mappings">${staleMappings.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>` : ''}
+            ${succeeded && result.variableHeaderNote ? `<div class="template-header-update-result-label" data-role="variable-header-note">${escapeHtml(result.variableHeaderNote)}</div>` : ''}
           </div>
         </div>
         <div class="dialog-actions right">
@@ -5304,6 +5325,8 @@
       const CROSS_SHEET_BACKFILL_FIELD = '跨 Sheet 回填';
       // v3.2.25：「个性化映射设置 → 优先识读文件名/sheet名」只有勾选框（与 main.js 同名常量一致）
       const FILE_NAME_ACCOUNT_RECOGNITION_FIELD = '优先识读文件名/sheet名';
+      // v3.2.37：「个性化映射设置 → 只识读文件名」只有勾选框，带 Tips；与上一项互斥
+      const FILE_NAME_ONLY_RECOGNITION_FIELD = '只识读文件名';
       // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」只有勾选框，带 Tips（与 main.js NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD 一致）
       const NEGATIVE_AMOUNT_CONVERSION_FIELD = '发生额存在负数';
       // v3.2.30：「个性化映射设置 → 采用双向子串识别账户号」只有勾选框，带 Tips（与 main.js BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD 一致）
@@ -5377,6 +5400,10 @@
         : 'auto';
       // 载荷没有「个性化映射设置」分组（旧载荷）时不渲染该行，保存时也不提交日期格式（保持原值）
       let dateFormatRow = null;
+      // v3.2.37：「模板表头字段不固定」的变动字段草稿，随映射【保存】提交；取消勾选时保留。没有渲染该行时同样不提交
+      let currentVariableHeaderFields = ((payload.template.variableHeaderConfig && payload.template.variableHeaderConfig.fields) || [])
+        .map((field) => ({ header: String(field.header || ''), slot: Number(field.slot) }));
+      let variableHeaderRow = null;
       dialog.className = 'modal-card mapping-card';
       // v3.2.15（§4.2）：【渠道存在多个子模板】新建同名渠道；【子模板】（v3.2.26 及更早叫【设为子模板】）选择渠道；两者互斥。
       //   打开属于渠道的模板时，【子模板】为勾选状态并选中所属渠道。
@@ -5563,6 +5590,8 @@
           const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '') || row.dataset.role === 'date-format';
           row.classList.toggle('mapping-row-balance-hidden', balanceOnly && !keep);
         });
+        // v3.2.37：余额账单模板不提供「模板表头字段不固定」，字段按原列名显示
+        refreshVariableHeaderLabels();
         // 「拆分/合并明细账单」开启时 Currency 行被互斥清空并禁用；余额账单模板不用拆分（该行已隐藏），Currency 要能选。
         //   切回明细账单时按仍在的拆分设置重新互斥。
         if (balanceOnly) applyBillSplitMergeMutualExclusion(false, { onlyFields: ['Currency'] });
@@ -5610,11 +5639,13 @@
       const editorSyncByRow = new Map();
       // v3.2.21：各行逻辑取值候补的同步函数（特征值增删改后去掉已不存在的特征值候补并刷新预览）
       const logicValuePreviewUpdaters = [];
+      const concatPreviewUpdaters = [];
       const savedMap = new Map(payload.mappings.map((item) => [item.templateField, item]));
-      const headerOptions = payload.template.headers.map((header) => {
+      // data-header-index：变动字段改了以后按下标重写显示名（见 refreshVariableHeaderLabels）
+      const headerOptions = payload.template.headers.map((header, index) => {
         const escapedHeader = escapeHtml(header || '(空白字段)');
         const value = escapeHtml(header);
-        return `<option value="${value}">${escapedHeader}</option>`;
+        return `<option value="${value}" data-header-index="${index}">${escapedHeader}</option>`;
       });
 
       // v3.2.28（spec §4.4）：「个性化映射设置」各行按名称字数从少到多自上而下排列（每个字符算 1 个字，英文字母、符号也算；
@@ -5622,14 +5653,19 @@
       //   载荷里没有高级字段（旧载荷）时原样返回：不渲染这一组、日期行和「特征值设置」（同此前）。
       //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在勾选行的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
       //   v3.2.35：三个下拉框行（按正负号拆分的发生额、根据发生额做映射的户名 / 账户号）固定在它下方，相对顺序不变。
+      //   v3.2.37：「只识读文件名」不按字数排，固定在「优先识读文件名/sheet名」正上方；「模板表头字段不固定」不是映射字段，同样用占位。
       const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
+      const PERSONALIZED_VARIABLE_HEADER_ITEM = Symbol(VARIABLE_HEADER_LABEL);
       const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
       const PERSONALIZED_SELECT_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
       function orderPersonalizedMappingFields(targetFields) {
         const isAdvanced = (field) => advancedMappingFields.includes(field);
         const firstIndex = targetFields.findIndex(isAdvanced);
         if (firstIndex < 0) return { fields: targetFields.slice(), head: null };
-        const items = [{ key: PERSONALIZED_DATE_FORMAT_ITEM, label: TEMPLATE_DATE_FORMAT_ROW_LABEL }];
+        const items = [
+          { key: PERSONALIZED_DATE_FORMAT_ITEM, label: TEMPLATE_DATE_FORMAT_ROW_LABEL },
+          { key: PERSONALIZED_VARIABLE_HEADER_ITEM, label: VARIABLE_HEADER_LABEL }
+        ];
         targetFields.filter(isAdvanced).forEach((field) => {
           items.push({ key: field, label: field });
           // 「特征值设置」只在载荷有「按字段区分发生额」时渲染（v3.2.22 起同此条件）
@@ -5637,7 +5673,9 @@
             items.push({ key: PERSONALIZED_FEATURE_SETTING_ITEM, label: FEATURE_FILTER_SETTING_LABEL });
           }
         });
-        const pinnedFields = [BIDIRECTIONAL_ACCOUNT_MATCH_FIELD, ...PERSONALIZED_SELECT_FIELDS];
+        const pinnedFields = [
+          FILE_NAME_ONLY_RECOGNITION_FIELD, FILE_NAME_ACCOUNT_RECOGNITION_FIELD, BIDIRECTIONAL_ACCOUNT_MATCH_FIELD, ...PERSONALIZED_SELECT_FIELDS
+        ];
         const pinnedLast = pinnedFields.filter((field) => items.some((item) => item.key === field));
         const ordered = items
           .filter((item) => !pinnedFields.includes(item.key))
@@ -5677,6 +5715,11 @@
           return;
         }
 
+        if (fieldName === PERSONALIZED_VARIABLE_HEADER_ITEM) {
+          renderVariableHeaderRow();
+          return;
+        }
+
         if (fieldName === PERSONALIZED_FEATURE_SETTING_ITEM) {
           renderFeatureFilterSettingRow();
           return;
@@ -5699,12 +5742,19 @@
           return;
         }
 
-        if (fieldName === FILE_NAME_ACCOUNT_RECOGNITION_FIELD) {
+        if (fieldName === FILE_NAME_ACCOUNT_RECOGNITION_FIELD || fieldName === FILE_NAME_ONLY_RECOGNITION_FIELD) {
+          const fileNameOnly = fieldName === FILE_NAME_ONLY_RECOGNITION_FIELD;
           renderMappingToggleRow(fieldName, {
             label: fieldName,
+            tips: fileNameOnly ? FILE_NAME_ONLY_RECOGNITION_TIPS : '',
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
-            uncheckedValue: ''
+            uncheckedValue: '',
+            // v3.2.37：两项互斥，勾选一项时取消另一项（主进程保存时以「只识读文件名」为准）
+            onToggle: (checked) => {
+              const other = getRowToggle(rowByField.get(fileNameOnly ? FILE_NAME_ACCOUNT_RECOGNITION_FIELD : FILE_NAME_ONLY_RECOGNITION_FIELD));
+              if (checked && other) other.checked = false;
+            }
           });
           return;
         }
@@ -5844,7 +5894,7 @@
             return featureFilterRef !== null && !findFeatureFilterById(currentFeatureFilters, featureFilterRef);
           });
           const candidatesText = logicValueFields
-            .map((field, index) => `${index + 1}. ${describeLogicValueCandidate(field, currentFeatureFilters)}`).join(' → ');
+            .map((field, index) => `${index + 1}. ${describeLogicValueCandidate(field, currentFeatureFilters, payload.template.headers)}`).join(' → ');
           const text = logicValueFields.length
             ? `${hasMissingFeature ? '（含已删除的特征值，请重新设置）' : ''}${candidatesText}`
             : '未设置候补字段';
@@ -5898,11 +5948,15 @@
 
         function updateConcatPreview() {
           if (!concatPreview) return;
-          const previewText = concatSelectedFields.join(' ');
+          const previewText = concatSelectedFields.map((field) => templateFieldLabel(payload.template.headers, field)).join(' ');
           concatPreview.textContent = previewText.length > 120 ? previewText.slice(0, 120) + '......' : previewText;
-          concatPreview.title = concatSelectedFields.join(' ');
+          concatPreview.title = previewText;
           row.dataset.concatFields = JSON.stringify(concatSelectedFields);
         }
+        concatPreviewUpdaters.push(() => {
+          if (row.dataset.concatFields) updateConcatPreview();
+          if (concatPickerPanel && !concatPickerPanel.hidden) renderConcatPanel();
+        });
 
         function renderConcatPanel() {
           if (!concatPickerPanel) return;
@@ -5918,7 +5972,7 @@
             const selectedIdx = concatSelectedFields.indexOf(header);
             indexSpan.textContent = selectedIdx >= 0 ? `${selectedIdx + 1}.` : '';
             const nameSpan = document.createElement('span');
-            nameSpan.textContent = stale ? `${header}（已删除）` : header;
+            nameSpan.textContent = stale ? `${header}（已删除）` : templateFieldLabel(payload.template.headers, header);
             option.append(checkbox, indexSpan, nameSpan);
             option.addEventListener('click', (event) => {
               if (event.target === checkbox) return;
@@ -6171,6 +6225,46 @@
             returnToModal(overlay);
           }
         }));
+      }
+
+      // v3.2.37「模板表头字段不固定」：勾选后显示【字段配置】。设置存模板 variableHeaderConfig，不是映射行
+      function renderVariableHeaderRow() {
+        if (variableHeaderRow) return;
+        const saved = payload.template.variableHeaderConfig;
+        variableHeaderRow = renderMappingToggleRow(VARIABLE_HEADER_LABEL, {
+          label: VARIABLE_HEADER_LABEL,
+          tips: VARIABLE_HEADER_TIPS,
+          checked: Boolean(saved && saved.enabled === true),
+          checkedValue: '',
+          uncheckedValue: '',
+          buttonClass: 'mapping-variable-header-btn',
+          buttonLabel: '字段配置',
+          showButtonWhenChecked: true,
+          mappingRow: false,
+          onToggle: () => refreshVariableHeaderLabels(),
+          onButtonClick: () => pushModal(overlay, () => createVariableHeaderDialog({
+            headers: payload.template.headers,
+            initialFields: currentVariableHeaderFields,
+            onDone: (nextFields) => {
+              currentVariableHeaderFields = nextFields;
+              refreshVariableHeaderLabels();
+              returnToModal(overlay);
+            },
+            onCancel: () => returnToModal(overlay)
+          }))
+        });
+        variableHeaderRow.dataset.role = 'variable-header';
+      }
+
+      // 勾选状态、变动字段或模板类型变化后，按当前草稿重写本页各处的字段显示名；子弹窗打开时按同一份登记显示
+      function refreshVariableHeaderLabels() {
+        const headers = payload.template.headers;
+        const active = Boolean(getRowToggle(variableHeaderRow)?.checked) && !isBalanceTemplateSelected();
+        setVariableHeaderLabels(headers, active ? currentVariableHeaderFields : []);
+        tbody.querySelectorAll('option[data-header-index]').forEach((option) => {
+          option.textContent = templateFieldLabel(headers, headers[Number(option.dataset.headerIndex)]) || '(空白字段)';
+        });
+        logicValuePreviewUpdaters.concat(concatPreviewUpdaters).forEach((update) => update());
       }
 
       // 按字段区分发生额：勾选 = 是，勾选后显示【维护发生额映射关系】
@@ -6807,6 +6901,10 @@
             ...(rowByField.has(PENDING_BILL_FIELD) ? { pendingBillConfig: currentPendingBillConfig || {} } : {}),
             // v3.2.21：模板日期格式（没有渲染「日期格式」行时不提交，保持原值）
             ...(dateFormatRow ? { dateFormat: currentDateFormat } : {}),
+            // v3.2.37：「模板表头字段不固定」，未勾选时保留变动字段草稿；余额账单模板不提供，不提交、保持原值
+            ...(variableHeaderRow && !balanceTemplateSelected ? {
+              variableHeaderConfig: { enabled: getRowToggle(variableHeaderRow).checked, fields: currentVariableHeaderFields.map((field) => ({ ...field })) }
+            } : {}),
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
             crossSheetBackfillRule: cloneCrossSheetBackfillRule(currentCrossSheetBackfillRule) || {},
             preserveOwn: true,
@@ -6880,7 +6978,7 @@
 
       const headers = Array.isArray(template.headers) ? template.headers : [];
       const headerOptions = ['<option value=""></option>']
-        .concat(headers.map((header) => `<option value="${escapeHtml(header)}">${escapeHtml(header || '(空白字段)')}</option>`))
+        .concat(headers.map((header) => `<option value="${escapeHtml(header)}">${escapeHtml(templateFieldLabel(headers, header) || '(空白字段)')}</option>`))
         .join('');
 
       dialog.innerHTML = `
@@ -7058,7 +7156,7 @@
       });
 
       const headerOptions = (headers || []).map((header) => {
-        const escapedHeader = escapeHtml(header || '(空白字段)');
+        const escapedHeader = escapeHtml(templateFieldLabel(headers, header) || '(空白字段)');
         const value = escapeHtml(header);
         return `<option value="${value}">${escapedHeader}</option>`;
       });
@@ -7157,9 +7255,9 @@
 
           function updateConcatPreviewText() {
             if (!concatPreview) return;
-            const previewText = concatSelectedFields.join(' ');
+            const previewText = concatSelectedFields.map((field) => templateFieldLabel(headers, field)).join(' ');
             concatPreview.textContent = previewText.length > 120 ? previewText.slice(0, 120) + '......' : previewText;
-            concatPreview.title = concatSelectedFields.join(' ');
+            concatPreview.title = previewText;
           }
 
           function renderConcatOptions() {
@@ -7176,7 +7274,7 @@
               const selectedIdx = concatSelectedFields.indexOf(header);
               indexSpan.textContent = selectedIdx >= 0 ? `${selectedIdx + 1}.` : '';
               const nameSpan = document.createElement('span');
-              nameSpan.textContent = stale ? `${header}（已删除）` : (header || '(空白字段)');
+              nameSpan.textContent = stale ? `${header}（已删除）` : (templateFieldLabel(headers, header) || '(空白字段)');
               option.append(checkbox, indexSpan, nameSpan);
               option.addEventListener('click', (event) => {
                 if (event.target === checkbox) return;
@@ -7406,7 +7504,7 @@
       const headers = Array.isArray(template.headers) ? template.headers : [];
       const headerSet = new Set(headers);
       const fieldOptionsHtml = ['<option value=""></option>']
-        .concat(headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h || '(空白字段)')}</option>`))
+        .concat(headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(templateFieldLabel(headers, h) || '(空白字段)')}</option>`))
         .join('');
       const operatorOptionsHtml = ['<option value=""></option>']
         .concat(BILL_SPLIT_FEE_FORMULA_OPERATORS.map(([value, label]) => `<option value="${value}">${label}</option>`))
@@ -7580,7 +7678,7 @@
         appendOption(select, 'blank', '');
         appendOption(select, 'input', '自己输入');
         headers.forEach((header) => appendOption(select, `${FEE_FIELD_MAPPING_FIELD_VALUE_PREFIX}${header}`,
-          header === '自己输入' ? '自己输入（模板文件字段）' : header));
+          header === '自己输入' ? '自己输入（模板文件字段）' : templateFieldLabel(template.headers, header)));
       }
 
       dialog.innerHTML = `
@@ -7821,7 +7919,7 @@
           }
           return `<option ${valueAttribute}${value === selected ? ' selected' : ''}>${escapeHtml(text)}</option>`;
         };
-        const headerOptions = headerList.filter((header) => header !== '').map((header) => option(header, header));
+        const headerOptions = headerList.filter((header) => header !== '').map((header) => option(header, templateFieldLabel(headers, header)));
         const options = [`<option value="">${escapeHtml(placeholder)}</option>`].concat(featureRefs.length ? [
           `<optgroup label="源字段">${headerOptions.join('')}</optgroup>`,
           `<optgroup label="特征值">${featureRefs.map((ref) => option(ref, describeLogicValueCandidate(ref, featureFilters))).join('')}</optgroup>`
@@ -8003,6 +8101,7 @@
       createRowFilterRuleEditor,
       buildFeatureRef: buildLogicValueFeatureCandidate,
       describeRef: describeLogicValueCandidate,
+      fieldLabel: templateFieldLabel,
       isFeatureRef: (ref) => parseLogicValueFeatureCandidate(ref) !== null,
       isFieldCompareOp: (op) => ROW_FILTER_FIELD_COMPARE_OP_SET.has(op),
       // 引用最终读取的源字段：特征值取它的筛选字段
@@ -8048,6 +8147,103 @@
       dialog.querySelector('[data-action="save"]').addEventListener('click', () => onDone(select.value));
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => onCancel());
       dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
+    // ==================== v3.2.37「模板表头字段不固定」：字段配置 ====================
+    // 逐列选「固定」「变动」；选「变动」后右侧选编号 1~9，默认取最小的未占用编号，已占用的不可选。
+    // 【保存】只校验并暂存，随映射关系管理【保存】提交；与主进程 variable-headers.js validateVariableHeaderConfig 同口径。
+    function createVariableHeaderDialog({ headers = [], initialFields = [], onDone, onCancel }) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card variable-header-card';
+      const names = headers.map((header) => String(header ?? '').trim());
+      // 空白列、重名列按列名取值时分不清是哪一列，只能是「固定」
+      const blockedReason = (name) => {
+        if (!name) return '空白字段不能设为「变动」';
+        return names.filter((item) => item === name).length > 1 ? '有多列同名，不能设为「变动」' : '';
+      };
+      const slotByIndex = new Map();
+      initialFields.forEach((field) => {
+        const index = names.indexOf(field.header);
+        if (index >= 0 && !blockedReason(names[index])) slotByIndex.set(index, field.slot);
+      });
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">字段配置</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="table-wrapper variable-header-wrapper">
+          <table class="data-table">
+            <thead><tr><th>模板字段</th><th>字段属性</th></tr></thead>
+            <tbody>${names.map((name, index) => `
+              <tr data-index="${index}">
+                <td>${escapeHtml(name || '(空白字段)')}</td>
+                <td>
+                  <div class="variable-header-editor">
+                    <select class="mapping-select" data-role="kind" aria-label="字段属性"${blockedReason(name) ? ` disabled title="${escapeHtml(blockedReason(name))}"` : ''}>
+                      <option value="fixed">固定</option><option value="variable">变动</option>
+                    </select>
+                    <select class="mapping-select" data-role="slot" aria-label="变动编号" hidden>
+                      ${Array.from({ length: VARIABLE_HEADER_SLOT_COUNT }, (_item, slot) => `<option value="${slot + 1}">${slot + 1}</option>`).join('')}
+                    </select>
+                  </div>
+                </td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="save">保存</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>
+      `;
+      const rows = Array.from(dialog.querySelectorAll('tr[data-index]'));
+      const freeSlot = () => {
+        const used = new Set(slotByIndex.values());
+        return Array.from({ length: VARIABLE_HEADER_SLOT_COUNT }, (_item, index) => index + 1).find((slot) => !used.has(slot));
+      };
+      function sync() {
+        const full = freeSlot() === undefined;
+        rows.forEach((row, index) => {
+          const slot = slotByIndex.get(index);
+          const kindSelect = row.querySelector('[data-role="kind"]');
+          const slotSelect = row.querySelector('[data-role="slot"]');
+          kindSelect.value = slot ? 'variable' : 'fixed';
+          // 9 个编号用完后，其余字段不能再设为「变动」
+          kindSelect.options[1].disabled = !slot && full;
+          slotSelect.hidden = !slot;
+          const usedByOthers = new Set(Array.from(slotByIndex).filter(([other]) => other !== index).map(([, value]) => value));
+          Array.from(slotSelect.options).forEach((option) => { option.disabled = usedByOthers.has(Number(option.value)); });
+          if (slot) slotSelect.value = String(slot);
+        });
+      }
+      rows.forEach((row, index) => {
+        row.querySelector('[data-role="kind"]').addEventListener('change', (event) => {
+          if (event.target.value === 'variable') slotByIndex.set(index, freeSlot());
+          else slotByIndex.delete(index);
+          sync();
+        });
+        row.querySelector('[data-role="slot"]').addEventListener('change', (event) => {
+          slotByIndex.set(index, Number(event.target.value));
+          sync();
+        });
+      });
+      dialog.querySelector('[data-action="save"]').addEventListener('click', () => {
+        const fixedCount = new Set(names.filter((name, index) => name && !slotByIndex.has(index))).size;
+        const error = !slotByIndex.size
+          ? '请至少把一个字段设为「变动」'
+          : (fixedCount < VARIABLE_HEADER_MIN_FIXED_COUNT ? `至少要保留 ${VARIABLE_HEADER_MIN_FIXED_COUNT} 个「固定」字段，才能确认导入的是这个模板的账单` : '');
+        if (error) {
+          pushAlert(overlay, () => createAlertDialog(error, { onConfirm: null }));
+          return;
+        }
+        onDone(Array.from(slotByIndex, ([index, slot]) => ({ header: names[index], slot })).sort((left, right) => left.slot - right.slot));
+      });
+      dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => onCancel());
+      dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());
+      sync();
       overlay.appendChild(dialog);
       return overlay;
     }
@@ -8099,11 +8295,11 @@
     }
 
     // 待回填行条件摘要：「ValueDate 空值」；多条件「且」，多规则「；或 」
-    function formatRowFilterRulesSummary(rules) {
+    function formatRowFilterRulesSummary(rules, headers = null) {
       return cloneRowFilterRules(rules).map((group) => group.conditions.map((condition) => (
         ROW_FILTER_VALUELESS_OPS.has(condition.op)
-          ? `${condition.field} ${condition.op}`
-          : `${condition.field} ${condition.op} ${condition.value}`
+          ? `${templateFieldLabel(headers, condition.field)} ${condition.op}`
+          : `${templateFieldLabel(headers, condition.field)} ${condition.op} ${condition.value}`
       )).join(' 且 ')).join('；或 ');
     }
 
@@ -8215,7 +8411,7 @@
       function renderFieldOptions(selected) {
         const options = ['<option value="">（请选择）</option>']
           .concat(headerList.map((header) => (
-            `<option value="${escapeHtml(header)}"${header === selected ? ' selected' : ''}>${escapeHtml(header)}</option>`
+            `<option value="${escapeHtml(header)}"${header === selected ? ' selected' : ''}>${escapeHtml(templateFieldLabel(headers, header))}</option>`
           )));
         // 模板【更新】后字段已不在表头：保留一个「（已删除）」选项，保存模板时由主进程拒绝。
         if (selected && !headerSet.has(selected)) {
@@ -8229,7 +8425,7 @@
       }
 
       function renderSummary() {
-        const text = formatRowFilterRulesSummary(draft.rowRules);
+        const text = formatRowFilterRulesSummary(draft.rowRules, headers);
         summary.textContent = text || '未设置';
         summary.title = text;
         summary.classList.toggle('is-empty', !text);
@@ -8294,7 +8490,7 @@
 
       dialog.querySelector('[data-action="edit-conditions"]').addEventListener('click', () => {
         pushModal(overlay, () => createRowFilterRulesDialog({
-          headers: headerList,
+          headers,
           initialRules: draft.rowRules,
           tooltip: CROSS_SHEET_BACKFILL_CONDITION_TOOLTIP,
           title: '待回填行条件',
@@ -8383,7 +8579,7 @@
           return `<option ${valueAttribute}${value === selected ? ' selected' : ''}>${escapeHtml(text)}</option>`;
         };
         const options = ['<option value="">（请选择）</option>'];
-        const headerOptions = headerList.map((header) => option(header, header));
+        const headerOptions = headerList.map((header) => option(header, templateFieldLabel(headers, header)));
         const featureOptions = featureList.map((item) => option(item.value, item.name));
         if (featureOptions.length) {
           options.push(`<optgroup label="源字段">${headerOptions.join('')}</optgroup>`);
@@ -8432,7 +8628,7 @@
         const duplicated = selected.filter((field, index) => selected.indexOf(field) !== index);
         const errors = [];
         if (duplicated.length) {
-          errors.push(`候补字段不能重复：${Array.from(new Set(duplicated)).map((field) => describeLogicValueCandidate(field, featureFilters)).join('、')}`);
+          errors.push(`候补字段不能重复：${Array.from(new Set(duplicated)).map((field) => describeLogicValueCandidate(field, featureFilters, headers)).join('、')}`);
         }
         if (selected.length < LOGIC_VALUE_MIN_FIELDS) errors.push(`请至少选择 ${LOGIC_VALUE_MIN_FIELDS} 个候补字段`);
         if (errors.length) {
@@ -8645,7 +8841,7 @@
       const headers = Array.isArray(template.headers) ? template.headers : [];
       // 排除特殊枚举，仅剩 template.headers 本身（AC1-31）
       const headerOptionsHtml = ['<option value=""></option>']
-        .concat(headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h || '(空白字段)')}</option>`))
+        .concat(headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(templateFieldLabel(headers, h) || '(空白字段)')}</option>`))
         .join('');
 
       dialog.innerHTML = `

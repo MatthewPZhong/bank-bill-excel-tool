@@ -89,6 +89,7 @@ const {
   ensureTemplateCrossSheetBackfillSupport,
   ensureTemplateSingleDateFilterSupport,
   ensureTemplatePendingBillSupport,
+  ensureTemplateVariableHeaderSupport,
   ensureStatementPendingBillSupport,
   ensureTemplateTypeSupport,
   ensureTemplateBalanceCheckFieldSupport,
@@ -279,6 +280,7 @@ class AppDatabase {
     this.ensureTemplateCrossSheetBackfillSupport();
     this.ensureTemplateSingleDateFilterSupport();
     this.ensureTemplatePendingBillSupport();
+    this.ensureTemplateVariableHeaderSupport();
     this.ensureTemplateTypeSupport();
     this.ensureTemplateBalanceCheckFieldSupport();
     this.ensureAccountMappingTemplateSupport();
@@ -695,6 +697,10 @@ class AppDatabase {
 
   ensureTemplatePendingBillSupport() {
     return ensureTemplatePendingBillSupport(this.db);
+  }
+
+  ensureTemplateVariableHeaderSupport() {
+    return ensureTemplateVariableHeaderSupport(this.db);
   }
 
   ensureStatementPendingBillSupport() {

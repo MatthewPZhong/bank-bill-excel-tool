@@ -1,0 +1,167 @@
+'use strict';
+
+// v3.2.37「模板表头字段不固定」：设置校验、表头匹配、列数核对、精确度、模板更新后的设置，以及真实 xlsx / csv 读取
+//   （spec：changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md §3）
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const XLSX = require('xlsx');
+
+const { readRowsWithMetadata } = require('../../../../src/backend/file-service/readers');
+const {
+  alignVariableHeadersToTemplate, assertVariableHeaderLayout, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig
+} = require('../../../../src/backend/file-service/variable-headers');
+
+const HEADERS = ['日期', '流水号', '币种', '收入', '支出'];
+const config = (...headers) => ({ enabled: true, fields: headers.map((header, index) => ({ header, slot: index + 1 })) });
+const template = (overrides = {}) => ({ headers: HEADERS, variableHeaderConfig: config('收入', '支出'), ...overrides });
+const EXPECTED = buildExpectedSourceHeaders(template());
+
+function writeFile(t, name, rows) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'variable-header-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filePath = path.join(directory, name);
+  if (name.endsWith('.csv')) {
+    fs.writeFileSync(filePath, rows.map((row) => row.join(',')).join('\n'));
+  } else {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), 'Sheet1');
+    XLSX.writeFile(workbook, filePath);
+  }
+  return filePath;
+}
+const text = (rows) => rows.map((row) => Array.from(row, (cell) => String(cell ?? '')));
+
+test('设置规范化：接受对象与 JSON 字符串，按编号排序；没有勾选也没有变动字段时为 null', () => {
+  const raw = { enabled: true, fields: [{ header: ' 支出 ', slot: 2 }, { header: '收入', slot: '1' }, { header: '', slot: 3 }, null] };
+  const expected = { enabled: true, fields: [{ header: '收入', slot: 1 }, { header: '支出', slot: 2 }] };
+  assert.deepEqual([normalizeVariableHeaderConfig(raw), normalizeVariableHeaderConfig(JSON.stringify(raw))], [expected, expected]);
+  assert.deepEqual(normalizeVariableHeaderConfig({ enabled: false, fields: expected.fields }), { enabled: false, fields: expected.fields });
+  ['', '{', null, [], {}, { enabled: false, fields: [] }].forEach((value) => assert.equal(normalizeVariableHeaderConfig(value), null));
+});
+
+test('设置校验：至少一个变动字段、两个固定字段；编号 1~9 不重复；空白列与重名列不能设为变动', () => {
+  const invalid = (raw, headers, pattern) => assert.throws(() => validateVariableHeaderConfig(raw, headers), (error) => (
+    error.code === 'VARIABLE_HEADER_CONFIG_INVALID' && pattern.test(error.message)
+  ));
+  assert.deepEqual(validateVariableHeaderConfig(config('收入', '支出'), HEADERS), config('收入', '支出'));
+  invalid(config(), HEADERS, /至少把一个模板字段设为「变动」/);
+  invalid(config('日期', '流水号', '币种', '收入'), HEADERS, /至少要保留 2 个「固定」字段/);
+  invalid({ enabled: true, fields: [{ header: '收入', slot: 1 }, { header: '支出', slot: 1 }] }, HEADERS, /变动编号 1 .*重复/);
+  invalid({ enabled: true, fields: [{ header: '收入', slot: 1 }, { header: '收入', slot: 2 }] }, HEADERS, /字段「收入」重复/);
+  [0, 10, 1.5, 'x'].forEach((slot) => invalid({ enabled: true, fields: [{ header: '收入', slot }] }, HEADERS, /变动编号须为 1~9/));
+  invalid(config('不存在'), HEADERS, /没有「不存在」/);
+  invalid(config('备注'), ['日期', '流水号', '备注', '备注'], /有多列同名/);
+  // 空白列、重名列都不算独立的固定字段
+  invalid(config('收入'), ['日期', '日期', '', '收入'], /至少要保留 2 个「固定」字段/);
+});
+
+test('期望表头：没有勾选、没有设置、余额账单模板都原样返回模板表头', () => {
+  [null, { enabled: false, fields: config('收入').fields }].forEach((variableHeaderConfig) => {
+    assert.equal(buildExpectedSourceHeaders(template({ variableHeaderConfig })), HEADERS);
+  });
+  assert.equal(buildExpectedSourceHeaders(template({ templateType: 'balance' })), HEADERS);
+  assert.deepEqual(EXPECTED.slice(0, 3), HEADERS.slice(0, 3));
+  assert.notDeepEqual(EXPECTED.slice(3), HEADERS.slice(3));
+});
+
+test('表头匹配：固定列逐字相同，变动列只要求有文字，模板列以外不能再有内容', () => {
+  const matches = (cells, start = 0) => matchesExpectedHeadersAt(cells, start, EXPECTED);
+  assert.equal(matches(HEADERS), true);
+  assert.equal(matches(['日期', '流水号', '币种', '12月收入', 'Dec Out']), true);
+  assert.equal(matches(['', '日期', '流水号', '币种', 'A', 'B'], 1), true);
+  assert.equal(matches(['日期', '流水号', '币 种', 'A', 'B']), false);
+  assert.equal(matches(['日期', '流水号', '币种', '', 'B']), false);
+  assert.equal(matches(['日期', '流水号', '币种', 'A', 'B', '备注']), false);
+  assert.equal(matches(['序号', '日期', '流水号', '币种', 'A', 'B'], 1), false);
+  // 没有变动列时不核对范围外的内容（原口径）
+  assert.equal(matchesExpectedHeadersAt([...HEADERS, '备注'], 0, HEADERS), true);
+});
+
+test('列数或位置不符：指出是哪一行、差在哪里；数据行不受影响', () => {
+  const messageOf = (cells) => {
+    try {
+      assertVariableHeaderLayout([{ rowNumber: 3, cells }], EXPECTED);
+      return '';
+    } catch (error) {
+      assert.equal(error.code, 'VARIABLE_HEADER_LAYOUT_MISMATCH');
+      return error.detailLines.join();
+    }
+  };
+  assert.equal(messageOf(['日期', '流水号', '币种', '手续费', 'A', 'B']), '第 3 行有 6 列表头，模板是 5 列');
+  assert.equal(messageOf(['日期', '流水号', '币种', 'A']), '第 3 行变动列「支出」的位置没有表头文字');
+  assert.equal(messageOf(['日期', 'A', '流水号', '币种', 'B']), '第 3 行列的顺序或位置与模板不同');
+  assert.equal(messageOf(['日期', '流水号', '币种', 'A', 'B']), '');
+  assert.equal(messageOf(['2026-12-28', 'S1', 'USD', '5', '']), '');
+  assert.equal(messageOf(['日期', '流水号']), '');
+});
+
+for (const extension of ['xlsx', 'csv']) {
+  test(`读取 ${extension}：表头换了文字照常读出，变动列换回模板列名，数据原样`, (t) => {
+    const data = [['2026-12-28', 'S1', 'USD', '100', ''], ['2026-12-28', 'S2', 'USD', '', '30']];
+    const read = (headerRow) => readRowsWithMetadata(writeFile(t, `a.${extension}`, [['XX 银行'], headerRow, ...data]), EXPECTED, { includeFullRows: true });
+    const original = read(HEADERS);
+    const changed = read(['日期', '流水号', '币种', '收入(12月)', 'Out Dec']);
+    assert.deepEqual(text(changed.rows), text(original.rows));
+    assert.deepEqual(text(changed.rows), [HEADERS, ...data]);
+    assert.deepEqual(changed.variableHeaderSegments, [
+      { rowNumber: 2, columns: [{ header: '收入', actual: '收入(12月)' }, { header: '支出', actual: 'Out Dec' }] }
+    ]);
+    // 查重用的整行表头（逐数据行给出所属表头）保留原文
+    assert.deepEqual(changed.fullHeaders.at(-1).slice(3, 5), ['收入(12月)', 'Out Dec']);
+  });
+}
+
+test('读取：一份文件里各段表头的变动列文字不同时，各段都认作表头，不当成数据行', (t) => {
+  const filePath = writeFile(t, 'a.xlsx', [
+    ['日期', '流水号', '币种', 'A1', 'B1'], ['2026-12-28', 'S1', 'USD', 1, ''],
+    ['日期', '流水号', '币种', 'A2', 'B2'], ['2026-12-28', 'S2', 'EUR', '', 2]
+  ]);
+  const result = readRowsWithMetadata(filePath, EXPECTED);
+  assert.deepEqual(result.variableHeaderSegments.map((segment) => [segment.rowNumber, segment.columns.map((column) => column.actual)]), [[1, ['A1', 'B1']], [3, ['A2', 'B2']]]);
+  // 与表头完全一致的文件逐项相同
+  const same = readRowsWithMetadata(writeFile(t, 'b.xlsx', [
+    HEADERS, ['2026-12-28', 'S1', 'USD', 1, ''], HEADERS, ['2026-12-28', 'S2', 'EUR', '', 2]
+  ]), HEADERS);
+  assert.deepEqual([text(result.rows), result.rowNumbers, result.headerRepeatRowNumbers], [text(same.rows), same.rowNumbers, same.headerRepeatRowNumbers]);
+});
+
+test('读取：多一列、少一列，或后面某一段的列数不同，整份拒绝并说明；固定列都对不上时仍报未匹配到表头', (t) => {
+  const read = (rows, name = 'a.xlsx') => () => readRowsWithMetadata(writeFile(t, name, rows), EXPECTED);
+  const mismatch = (pattern) => (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && pattern.test(error.message);
+  const row = ['2026-12-28', 'S1', 'USD', 1, 2, 3];
+  assert.throws(read([['日期', '流水号', '币种', '手续费', 'A', 'B'], row]), mismatch(/第 1 行有 6 列表头，模板是 5 列/));
+  assert.throws(read([['日期', '流水号', '币种', 'A'], row], 'a.csv'), mismatch(/第 1 行.*「支出」的位置没有表头文字/));
+  assert.throws(read([HEADERS, row.slice(0, 5), ['日期', '流水号', '币种', '手续费', 'A', 'B'], row]), mismatch(/第 3 行有 6 列表头/));
+  assert.throws(read([['Date', 'Ref', 'Ccy', 'A', 'B'], row]), (error) => error.code === 'FILE_READ');
+});
+
+test('精确度：先比列数，列数相同时固定列多的优先', () => {
+  const narrow = ['日期', '流水号'];
+  assert.ok(compareExpectedHeaderPrecision(EXPECTED, narrow) > 0);
+  assert.ok(compareExpectedHeaderPrecision(HEADERS, EXPECTED) > 0);
+  assert.equal(compareExpectedHeaderPrecision(EXPECTED, buildExpectedSourceHeaders(template({ variableHeaderConfig: config('流水号', '收入') }))), 0);
+  assert.equal(compareExpectedHeaderPrecision(['日期', ''], ['日期']), 0);
+});
+
+test('模板更新：只有变动列文字不同按表头没有变化；结构变了时保留仍在的变动字段，不再合规时取消勾选', () => {
+  const align = (headers, overrides) => alignVariableHeadersToTemplate(template(overrides), headers);
+  assert.equal(align(['日期', '流水号', '币种', 'A', 'B']), HEADERS);
+  const added = ['日期', '流水号', '币种', '收入', '支出', '备注'];
+  assert.equal(align(added), added);
+  const renamed = ['日期', '流水号', '币种', 'A', 'B'];
+  assert.equal(align(renamed, { variableHeaderConfig: null }), renamed);
+
+  assert.deepEqual(reconcileVariableHeaderConfig(null, added), { config: null, removed: [], disabled: false });
+  assert.deepEqual(reconcileVariableHeaderConfig(config('收入', '支出'), added), { config: config('收入', '支出'), removed: [], disabled: false });
+  assert.deepEqual(reconcileVariableHeaderConfig(config('收入', '支出'), ['日期', '流水号', '支出']), {
+    config: { enabled: true, fields: [{ header: '支出', slot: 2 }] }, removed: ['收入'], disabled: false
+  });
+  assert.deepEqual(reconcileVariableHeaderConfig(config('收入', '支出'), ['日期', '流水号', '金额']), { config: null, removed: ['收入', '支出'], disabled: true });
+  assert.deepEqual(reconcileVariableHeaderConfig(config('收入'), ['日期', '收入']), {
+    config: { enabled: false, fields: config('收入').fields }, removed: [], disabled: true
+  });
+});

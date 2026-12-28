@@ -204,7 +204,7 @@ test('明细+余额账单模板核对：重读银行文件时币种的认法与�
   const { readDualTemplateBankRows } = loadMain(['readDualTemplateBankRows'], {
     normalizeCell: (value) => String(value ?? '').trim(), DUAL_TEMPLATE_BANK_BALANCE_FIELD: 'BankBalance', FIXED_FIELD_VALUE_PREFIX: '__FIXED__:', path: require('node:path'), fs: { existsSync: () => true },
     buildStatementGenerationConfig: () => ({ exportTargetFields: [], mappingByTargetField: {} }), normalizeCrossSheetBackfillRule: () => null,
-    createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
+    buildExpectedSourceHeaders: (template) => template.headers, createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
   });
   [['EU'], undefined].forEach((sharedLocations) => readDualTemplateBankRows({
     template: { name: 'ZXC-US', headers: ['Closing'], balanceCheckField: 'Closing', sharedLocations }, exportMappings: [], exportTargetFields: []

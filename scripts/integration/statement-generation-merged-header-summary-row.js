@@ -44,6 +44,7 @@ const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: '
 const MAIN_DEPS = {
   buildExpectedHeaderCandidates: fileService.buildExpectedHeaderCandidates,
   normalizeCell: fileService.normalizeCell,
+  matchesExpectedHeadersAt: fileService.matchesExpectedHeadersAt,
   matchMerchantIds
 };
 

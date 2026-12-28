@@ -71,6 +71,16 @@ const {
 } = require('./file-service/pending-bill');
 const { hasPendingBill } = require('./file-service/pending-bill-plan');
 const {
+  VARIABLE_HEADER_LABEL,
+  alignVariableHeadersToTemplate,
+  buildExpectedSourceHeaders,
+  compareExpectedHeaderPrecision,
+  matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig,
+  reconcileVariableHeaderConfig,
+  validateVariableHeaderConfig
+} = require('./file-service/variable-headers');
+const {
   CROSS_SHEET_BACKFILL_LABEL,
   applyCrossSheetBackfill,
   collectCrossSheetBackfillMainFields,
@@ -373,6 +383,8 @@ function buildMappedRows({
     headerLayoutRowNumbers: sourceHeaderLayoutRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
+    // v3.2.37「模板表头字段不固定」：各段表头里变动列的实际文字（未按变动列匹配时没有），供调用方写日志
+    variableHeaderSegments: sourceVariableHeaderSegments = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
     longIntegerReadValues: sourceLongIntegerReadValues = null,
     columnOffset: sourceColumnOffset = 0,
@@ -3693,6 +3705,10 @@ function buildMappedRows({
       .map(({ rowNumber }) => rowNumber);
   }
 
+  if (sourceVariableHeaderSegments) {
+    Object.defineProperty(mappedRows, 'variableHeaderSegments', { value: sourceVariableHeaderSegments, enumerable: false });
+  }
+
   if (crossSheetBackfill.enabled) {
     // v3.2.21：跨 Sheet 回填统计（导入提示）与补丁（导出明细时写出回填后的原始账单，见 cross-sheet-backfill-writer.js）
     // skippedTransactionRowNumbers：因未能回填而跳过、但带发生额（即本会作为交易行）的源行号。多账户分段文件识别下一段
@@ -3983,6 +3999,14 @@ module.exports = {
   collectPendingBillSourceFields,
   normalizePendingBillConfig,
   validatePendingBillConfig,
+  VARIABLE_HEADER_LABEL,
+  alignVariableHeadersToTemplate,
+  buildExpectedSourceHeaders,
+  compareExpectedHeaderPrecision,
+  matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig,
+  reconcileVariableHeaderConfig,
+  validateVariableHeaderConfig,
   hasSingleDateFilter,
   scanSingleDateRows,
   buildFeatureFilterToken,

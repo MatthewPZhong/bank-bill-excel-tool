@@ -34,10 +34,10 @@
     function createPendingBillSettingsDialog({ headers = [], featureFilters = [], initialConfig = null, kit, onDone, onCancel }) {
       const config = initialConfig && typeof initialConfig === 'object' ? initialConfig : {};
       const headerList = headers.map((header) => String(header ?? '')).filter(Boolean);
-      const candidates = headerList.map((field) => ({ ref: field, name: field }))
+      const candidates = headerList.map((field) => ({ ref: field, name: kit.fieldLabel(headers, field) }))
         .concat(featureFilters.map((item) => ({ ref: kit.buildFeatureRef(item.id), name: kit.describeRef(kit.buildFeatureRef(item.id), featureFilters) })));
       const isKnown = (ref) => candidates.some((item) => item.ref === ref);
-      const nameOf = (ref) => (isKnown(ref) || kit.isFeatureRef(ref) ? kit.describeRef(ref, featureFilters) : `${ref}（已删除）`);
+      const nameOf = (ref) => (isKnown(ref) || kit.isFeatureRef(ref) ? kit.describeRef(ref, featureFilters, headers) : `${ref}（已删除）`);
       const saved = Array.isArray(config.identityFields) ? config.identityFields.map((ref) => String(ref ?? '')).filter(Boolean) : [];
       let singleField = saved.length === 1 ? saved[0] : '';
       let concatFields = saved.length > 1 ? saved.slice() : [];
@@ -158,7 +158,7 @@
       const editors = new Map(RULE_GROUPS.map(({ key }) => {
         const section = dialog.querySelector(`[data-rule-group="${key}"]`);
         const editor = kit.createRowFilterRuleEditor({
-          container: section.querySelector('[data-multi="rules"]'), headers: headerList, featureFilters, initialRules: config.rules && config.rules[key]
+          container: section.querySelector('[data-multi="rules"]'), headers, featureFilters, initialRules: config.rules && config.rules[key]
         });
         section.querySelector('[data-action="add-rule"]').addEventListener('click', editor.addRule);
         return [key, editor];

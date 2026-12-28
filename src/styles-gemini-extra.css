@@ -2811,6 +2811,15 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .date-format-card .scenario-config-label.date-format-label { width: auto; min-width: 120px; white-space: nowrap; }
 .date-format-card .date-format-select { flex: 0 0 240px; width: 240px; min-width: 0; }
 
+/* v3.2.37 映射关系管理「模板表头字段不固定」的【字段配置】：字段多时表格内滚动 */
+.variable-header-card { width: min(96vw, 640px); }
+.variable-header-card .data-table { table-layout: fixed; }
+.variable-header-card .data-table :is(th, td):first-child { width: 46%; overflow-wrap: anywhere; }
+.variable-header-editor { display: flex; align-items: center; gap: 10px; }
+.variable-header-editor .mapping-select { flex: 0 0 120px; width: 120px; min-width: 0; }
+.variable-header-editor .mapping-select[data-role="slot"] { flex-basis: 84px; width: 84px; }
+.variable-header-editor .mapping-select[hidden] { display: none; }
+
 /* v3.2.19 重复账单提醒：说明 + 可滚动表格，【确认】在右下、【取消】在其右。
    文字左右留 28px 与标题对齐；表格自带 12px 内边距与 16px 单元格边距，列名本就与标题对齐，不再加。
    窗口矮时先压缩表格，仍放不下时正文滚动，底部按钮始终完整 */

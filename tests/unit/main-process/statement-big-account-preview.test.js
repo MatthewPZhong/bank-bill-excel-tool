@@ -1957,6 +1957,7 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     statementAccountCheck: () => ({ describeUnavailableAccounts: () => null }),
     // 只探测原表是否有数据行时（probeSourceFilesHeaderOnly）用真实读取；文件变更检查由各用例按需替换
     readRowsWithMetadata: require('../../../src/backend/file-service').readRowsWithMetadata,
+    buildExpectedSourceHeaders: require('../../../src/backend/file-service').buildExpectedSourceHeaders,
     normalizeInputFilePaths: require('../../../src/main-process/statement-session').normalizeInputFilePaths,
     createStatementWorkbookReadGuard: () => undefined
   }).forEach(([name, value]) => scope.set(name, value));

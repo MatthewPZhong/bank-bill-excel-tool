@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createAccountMappingLookup } = require('../../../src/backend/file-service/account-mapping-lookup');
 const {
+  CONTENT_CONFLICT_LABELS,
   findAccountIdHits,
   buildBigAccountNameSources: buildNameSources,
   recognizeBigAccountFromText,
@@ -523,4 +524,59 @@ test('映射换出的清结算账号与另一个按币种维护的账户号同�
   });
   assert.deepEqual(recognize('Statement-OLD9'), { status: 'ambiguous', reason: 'account-id-collision' });
   assert.equal(recognize('Statement-B777').status, 'ok');
+});
+
+// v3.2.37「只识读文件名」（spec changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md §4，⚠️ 资金口径）
+test('只识读文件名：只取文件名、不看 Sheet 名；内容不一致不拦截，只注明原因', () => {
+  const args = { maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES };
+  const sourcesOf = (fileName, extra = {}) => buildBigAccountNameSources({ filePath: `/tmp/in/${fileName}`, sheetNames: ['7654321_EUR'], fileNameOnly: true, ...extra });
+  const nameSources = sourcesOf('1234567_USD.xlsx', { workbookRows: [['7654321'], ['日期', '收入']], headerRowNumbers: [2] });
+  assert.deepEqual([nameSources.fileNameOnly, nameSources.sources.map((source) => source.kind)], [true, ['file-name']]);
+  // 没有勾选时不带标记，Sheet 名照常作为第二来源
+  const regular = sourcesOf('1234567_USD.xlsx', { fileNameOnly: false });
+  assert.deepEqual([Object.hasOwn(regular, 'fileNameOnly'), regular.sources.map((source) => source.kind)], [false, ['file-name', 'sheet-name']]);
+
+  const recognize = (content, sources = nameSources) => recognizeBigAccountFromNameSources({ ...args, nameSources: sources, content });
+  const agreed = { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' };
+  const clean = sourcesOf('1234567_USD.xlsx');
+  assert.deepEqual(recognize({ currencies: ['USD'] }, clean), agreed);
+  [
+    [{ currencies: ['EUR'] }, 'content-currency'],
+    [{ unverifiable: true }, 'content-unverifiable'],
+    [{ rowMerchantIds: ['7654321'] }, 'content-row-account'],
+    [{ extractedMerchantIds: ['7654321'] }, 'content-account']
+  ].forEach(([content, contentConflict]) => {
+    assert.deepEqual(recognize(content, clean), { ...agreed, contentConflict });
+    assert.ok(CONTENT_CONFLICT_LABELS[contentConflict], contentConflict);
+    // 「优先识读文件名/sheet名」仍按冲突处理
+    assert.deepEqual(recognize(content, regular), { status: 'conflict', reason: contentConflict, source: 'file-name' });
+  });
+  // 表头上方出现另一个已维护账号
+  assert.deepEqual(recognize({ currencies: [], knownMerchantIds: ['1234567', '7654321'] }), { ...agreed, contentConflict: 'content-other-account' });
+  assert.ok(CONTENT_CONFLICT_LABELS['content-other-account']);
+});
+
+test('只识读文件名：文件名识别不出、或文件不止一个表头时不采用', () => {
+  const recognize = (fileName, content = null) => recognizeBigAccountFromNameSources({
+    nameSources: buildBigAccountNameSources({ filePath: `/tmp/in/${fileName}`, sheetNames: ['1234567'], fileNameOnly: true }),
+    maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content
+  });
+  assert.equal(recognize('statement.xlsx').status, 'none');
+  assert.deepEqual(recognize('7654321.xlsx'), { status: 'ambiguous', reason: 'currency-missing', source: 'file-name' });
+  assert.deepEqual(recognize('1234567_7654321_USD.xlsx'), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' });
+  assert.deepEqual(recognize('1234567.xlsx', { unverifiable: true, multipleHeaders: true }), { status: 'conflict', reason: 'content-unverifiable', source: 'file-name' });
+});
+
+test('只识读文件名 + 币种取自账单内容：文件名只定账号，各行币种仍须在该账号维护的范围内，并与文件名写的币种一致', () => {
+  const recognize = (fileName, content) => recognizeBigAccountFromNameSources({
+    nameSources: buildBigAccountNameSources({ filePath: `/tmp/in/${fileName}`, fileNameOnly: true }),
+    maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content, accountOnly: true
+  });
+  const blocked = { status: 'conflict', reason: 'content-currency', source: 'file-name' };
+  assert.deepEqual(recognize('7654321.xlsx', { currencies: ['USD', 'JPY'] }), blocked);
+  assert.deepEqual(recognize('7654321_USD.xlsx', { currencies: ['USD', 'EUR'] }), blocked);
+  const accepted = recognize('7654321.xlsx', { currencies: ['USD', 'EUR'], extractedMerchantIds: ['1234567'] });
+  assert.deepEqual([accepted.status, accepted.merchantId, accepted.currency, accepted.contentConflict], ['ok', '7654321', '', 'content-account']);
+  // 账号不一致与币种不符同时出现：账号不拦截，币种仍拦
+  assert.deepEqual(recognize('7654321.xlsx', { currencies: ['JPY'], extractedMerchantIds: ['1234567'] }), blocked);
 });

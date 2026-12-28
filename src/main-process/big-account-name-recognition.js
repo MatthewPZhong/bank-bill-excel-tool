@@ -8,6 +8,14 @@ const { normalizeMaintainedBigAccounts, stripSpecialCharsForMatch } = require('.
 
 const NAME_SOURCE_KINDS = Object.freeze({ fileName: 'file-name', sheetName: 'sheet-name' });
 const NAME_SOURCE_LABELS = Object.freeze({ 'file-name': '文件名', 'sheet-name': 'Sheet 名' });
+// v3.2.37「只识读文件名」：账单内容与文件名对不上时照样按文件名，识别日志里用这些说法注明（原因见 findNameRecognitionContentConflict）
+const CONTENT_CONFLICT_LABELS = Object.freeze({
+  'content-unverifiable': '账单内容里有无法核对原值的长数字',
+  'content-row-account': '账单行里另有账户号',
+  'content-account': '账单内容里的账户号与文件名不同',
+  'content-other-account': '账单内容里有其他账户号',
+  'content-currency': '账单行的币种与文件名不同'
+});
 
 function normalizeText(value) {
   return value === null || value === undefined ? '' : String(value).trim();
@@ -229,9 +237,11 @@ function collectPreHeaderContent(workbookRows, headerRowNumbers) {
 
 // sheetNames：读取结果上的工作簿全部 Sheet 名（纯文本 csv 为 [null]），是否采用见 resolveRecognizableSheetName
 // ooxmlWorkbook：读取层按文件内容确认是 OOXML 工作簿（.xlsx 的真实格式）
+// fileNameOnly（v3.2.37「只识读文件名」）：不取 Sheet 名，并标在结果上，见 recognizeBigAccountFromNameSources
 // workbookRows / headerRowNumbers：给了 workbookRows 时另记下首个表头之前的内容与账户映射，供核对内容与名称是否一致
 function buildBigAccountNameSources({
-  filePath, sheetNames = null, accountMappingByBankId = {}, workbookRows = null, headerRowNumbers = [], ooxmlWorkbook = false
+  filePath, sheetNames = null, accountMappingByBankId = {}, workbookRows = null, headerRowNumbers = [], ooxmlWorkbook = false,
+  fileNameOnly = false
 } = {}) {
   const sources = [];
   const fileBaseName = path.basename(String(filePath || ''));
@@ -243,7 +253,7 @@ function buildBigAccountNameSources({
       bridgeHits: Object.freeze(findBridgeHits(fileNameText, accountMappingByBankId))
     }));
   }
-  const sheetNameText = resolveRecognizableSheetName(filePath, sheetNames, ooxmlWorkbook);
+  const sheetNameText = fileNameOnly ? '' : resolveRecognizableSheetName(filePath, sheetNames, ooxmlWorkbook);
   if (sheetNameText) {
     sources.push(Object.freeze({
       kind: NAME_SOURCE_KINDS.sheetName,
@@ -255,6 +265,7 @@ function buildBigAccountNameSources({
   return Object.freeze({
     version: 1,
     sources: Object.freeze(sources),
+    ...(fileNameOnly ? { fileNameOnly: true } : {}),
     ...(content ? {
       content: Object.freeze({
         cells: Object.freeze(content.cells),
@@ -443,6 +454,9 @@ function findNameRecognitionContentConflict({
 // accountOnly：见 recognizeBigAccountFromText。前面没有账号的来源（如文件名 statement_USD）里写的币种同样算名称里的币种：
 //   账号由后面的来源（Sheet 名）确定时一并核对（与后一来源的币种不同、有多个、或不是该账号维护的币种即识别不出；
 //   内容各行须都是这个币种，见 findNameRecognitionContentConflict），不因换了来源丢掉（Codex 审查第 2 轮 P1 ⚠️ 资金口径）
+// v3.2.37「只识读文件名」（nameSources.fileNameOnly）：账户和币种只看文件名，内容不一致不拦截，原因记在 contentConflict 供日志注明
+//   （⚠️ 资金口径，用户 2026-12-28 确认）。仍算识别不出的只有两种：文件里不止一个表头（content.multipleHeaders）；同时勾选
+//   「币种取自账单内容」时，各行币种不在该账号维护的范围内、或与文件名里写的币种不同
 function recognizeBigAccountFromNameSources({
   nameSources, maintainedBigAccounts = [], currencyCodes = [], content = null, accountOnly = false
 } = {}) {
@@ -483,6 +497,13 @@ function recognizeBigAccountFromNameSources({
         .concat(recorded && Array.isArray(recorded.numericCells) ? recorded.numericCells : []),
       accountMappings: Array.isArray(nameSources.accountMappings) ? nameSources.accountMappings : []
     } : null);
+    if (conflict && nameSources.fileNameOnly === true) {
+      const blocking = content.multipleHeaders
+        ? conflict
+        : accountOnly && findNameRecognitionContentConflict(recognized, { currencies: content.currencies });
+      if (!blocking) return { ...recognized, source: source.kind, contentConflict: conflict };
+      return { status: 'conflict', reason: blocking, source: source.kind };
+    }
     return conflict
       ? { status: 'conflict', reason: conflict, source: source.kind }
       : { ...recognized, source: source.kind };
@@ -502,6 +523,7 @@ function findNameCurrencyTokens(text, maintainedBigAccounts = [], currencyCodes 
 module.exports = {
   NAME_SOURCE_KINDS,
   NAME_SOURCE_LABELS,
+  CONTENT_CONFLICT_LABELS,
   findAccountIdHits,
   buildBigAccountNameSources,
   recognizeBigAccountFromText,
