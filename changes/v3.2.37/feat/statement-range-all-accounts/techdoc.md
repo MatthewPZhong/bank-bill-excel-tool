@@ -29,7 +29,7 @@
 
 ## 3. 大账号确定
 
-- `src/main-process/opened-big-account-recognition.js` 的 `confirmsOpenedBigAccount`：纯函数，核对一个条目能否只归到识别出的账号，复用 `findNameRecognitionContentConflict`。识别只看每个表头上方 9 行；核对看 `main.js` `buildBigAccountRecognitionBasis` 收集的 `rowsAboveHeader`：每个表头以上、上一段表头以下有内容的全部行，由近及远，超过 5,000 个单元格停下并标 `unverifiable`，按无法确认处理。每行自带读成数字的整数（`numericCells`）与有没有无法核对原值的长数字（`unverifiable`），第二个及以后的表头由 `finalizeBigAccountRecognitionBasis` 截到上一段最后一笔交易之后时，这两样随行一起去掉。窗口没有这个列表的一律不采用。
+- `src/main-process/opened-big-account-recognition.js` 的 `confirmsOpenedBigAccount`：纯函数，核对一个条目能否只归到识别出的账号，复用 `findNameRecognitionContentConflict`。识别只看每个表头上方 9 行；核对看 `main.js` `buildBigAccountRecognitionBasis` 收集的 `rowsAboveHeader`：每个表头以上、上一段表头以下有内容的全部行，由近及远，超过 5,000 个单元格停下并标 `unverifiable`，按无法确认处理。每行自带读成数字的整数（`numericCells`，取回了原文的长数字也在内）与有没有无法核对原值的长数字（`unverifiable`），第二个及以后的表头由 `finalizeBigAccountRecognitionBasis` 截到上一段最后一笔交易之后时，这两样随行一起去掉。窗口没有这个列表的一律不采用。
 - `rowsAboveHeader` 对所有模板都收集，不看有没有勾选：30 万行的账单只有一段表头时多花不到 1 毫秒，分成 3000 段时多花约 0.1 秒，内存没有增加；按勾选决定要不要收集的话，哪条导入路径漏传配置就会悄悄少核对一段。只有放开账户的判断用它，其他模板的识别结果不变。
 - `main.js` 的 `recognizeOpenedBigAccount` 先调 `resolveDirectBigAccountRecognition`，再逐条目核对；返回账号或 `null`。
 - 按文件名映射：`aggregatedBigAccounts` 供确认页，命中的模板放开、没有命中的兄弟子模板只给原口径候选；`bigAccountsByTemplateId` 是各模板自己的范围。只有放开后候选多于一个、原口径候选不多于一个时才走新规则。

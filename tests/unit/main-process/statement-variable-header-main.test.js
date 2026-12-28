@@ -47,6 +47,22 @@ test('按表头识别模板：列数多的优先；列数相同时，表头完�
   assert.deepEqual(names(['日期', '流水号', '币种', 'A', 'B'], [{ ...VARIABLE, variableHeaderConfig: { ...CONFIG, enabled: false } }]), []);
 });
 
+// 专用模板只对得上其中一段时，选它会漏掉其余各段（⚠️ 资金口径）
+test('按表头识别模板：专用模板只对上后一段表头时不自动选它，与能读全的变动列模板都返回，由调用方按命中多个模板处理', (t) => {
+  const november = { ...VARIABLE, headers: ['日期', '流水号', '币种', '11月收入', '11月支出'], variableHeaderConfig: { enabled: true, fields: [{ header: '11月收入', slot: 1 }, { header: '11月支出', slot: 2 }] } };
+  const december = { id: 5, name: 'DEC', headers: ['日期', '流水号', '币种', '12月收入', '12月支出'] };
+  const segment = (month) => [['日期', '流水号', '币种', `${month}月收入`, `${month}月支出`], [`2026-${month}-28`, `T${month}`, 'USD', '100', '']];
+  const names = (rows) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'variable-header-main-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const filePath = path.join(directory, 'statement.csv');
+    fs.writeFileSync(filePath, rows.map((row) => row.join(',')).join('\n'));
+    return load('matchFileToTemplate')(filePath, [november, december]).map((item) => item.name);
+  };
+  assert.deepEqual(names([...segment(11), ...segment(12)]), ['VAR', 'DEC']);
+  assert.deepEqual(names([...segment(12), ...segment(12)]), ['DEC'], '专用模板各段都对得上时照旧选它');
+});
+
 test('按表头识别模板：没有模板能用、但只差列数时说明差在哪个模板；有其他模板能用时照常采用', (t) => {
   const match = load('matchFileToTemplate');
   const filePath = statement(t, ['日期', '流水号', '币种', '手续费', 'A', 'B']);

@@ -644,9 +644,9 @@ const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
   buildExpectedSourceHeaders,
-  compareExpectedHeaderPrecision,
   matchesExpectedHeadersAt,
   normalizeVariableHeaderConfig,
+  pickMostPreciseTemplates,
   reconcileVariableHeaderConfig,
   validateVariableHeaderConfig,
   hasSingleDateFilter,
@@ -3492,13 +3492,18 @@ function buildBigAccountRecognitionBasis({
     // v3.2.25：没有原文的 16 位及以上整数（仍在 JS 安全整数范围内，但 Excel 按 15 位有效数字存数，可能已不是原账号）。
     //   只供按文件名 / Sheet 名识别大账号时保守处理，不改变按内容识别的口径
     let longNumberWithoutSourceText = false;
-    // v3.2.37：读成数字的整数，可能丢了前导零（与 big-account-name-recognition.js collectPreHeaderContent 同一口径）
+    // v3.2.37：读成数字的整数，可能丢了前导零（与 big-account-name-recognition.js collectPreHeaderContent 同一口径）。长整数取回的
+    //   原文同样算：xlsx 存的数值不带前导零，按 000… 格式显示出来的零看不到
     const numericCells = [];
     // v3.2.22（B133 审查）：没有原文、无法核对原值的长整数不参与识别，有这样的数字时整段不自动识别、不按账户映射
     //   桥接（与 applyBigAccountRecognitionSourceText 同一口径）
     const cells = (Array.isArray(rows[rowIndex]) ? rows[rowIndex] : [])
       .map((cell, columnIndex) => {
-        if (rowText && rowText.has(columnIndex)) return normalizeCell(rowText.get(columnIndex));
+        if (rowText && rowText.has(columnIndex)) {
+          const text = normalizeCell(rowText.get(columnIndex));
+          numericCells.push(text);
+          return text;
+        }
         if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) longNumberWithoutSourceText = true;
         else if (typeof cell === 'number' && Number.isInteger(cell) && cell >= 0) numericCells.push(String(cell));
         if (!(typeof cell === 'number' && Number.isInteger(cell) && !Number.isSafeInteger(cell))) return normalizeCell(cell);
@@ -17566,7 +17571,6 @@ function matchFileToTemplatesByType(filePath, templates, wantedType) {
 
 function matchFileToTemplate(filePath, candidateTemplates) {
   const matches = [];
-  const expectedHeadersByTemplate = new Map();
   // v3.2.37：固定字段都对得上、只是列数或变动列对不上的模板（见 variable-headers.js assertVariableHeaderLayout）
   const layoutMismatches = [];
 
@@ -17574,16 +17578,15 @@ function matchFileToTemplate(filePath, candidateTemplates) {
     if ((template.headers || []).length === 0) continue;
 
     try {
-      const headers = buildExpectedSourceHeaders(template);
-      expectedHeadersByTemplate.set(template, headers);
+      const expectedHeaders = buildExpectedSourceHeaders(template);
       // 只解析第一个 sheet（与缺省读取的表一致），不为表头预检解析整本工作簿（v3.2.21：跨 Sheet 回填的来源表可能很大）
       // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）
-      readRowsWithMetadata(filePath, headers, {
+      const { rowNumbers, headerBreaks } = readRowsWithMetadata(filePath, expectedHeaders, {
         readGuard: createStatementWorkbookReadGuard(filePath),
         onlyTargetSheet: true,
         exactIsoDates: true
       });
-      matches.push(template);
+      matches.push({ template, expectedHeaders, headerRows: [rowNumbers[0], ...headerBreaks] });
     } catch (error) {
       // 区分文件读取错误和表头不匹配：文件本身不可读时向上抛出
       if (error instanceof FileValidationError && error.message.includes('表头')) {
@@ -17601,14 +17604,10 @@ function matchFileToTemplate(filePath, candidateTemplates) {
   // 过滤子集匹配：多个模板匹配时，只保留有效表头最多的（最精确匹配）。
   // v3.2.15（release 审查）：按非空表头计数。模板表头保留合并单元格占位的中间空列（K1）后，空占位不能算作精确度，
   //   否则空列多、有效字段少的模板（借去空口径匹配上）会挤掉有效字段更多的正确模板，漏读其余列。
-  // v3.2.37：列数相同时，固定列更多的优先（表头完全一致的专用模板胜过按变动列匹配的模板）。
-  if (matches.length > 1) {
-    const precision = (left, right) => compareExpectedHeaderPrecision(expectedHeadersByTemplate.get(left), expectedHeadersByTemplate.get(right));
-    const best = matches.reduce((current, template) => (precision(template, current) > 0 ? template : current));
-    return matches.filter((template) => precision(template, best) === 0);
-  }
+  // v3.2.37：列数相同时，固定列更多的优先；它只对上其中几段表头的，两个都留下（见 pickMostPreciseTemplates）。
+  if (matches.length) return pickMostPreciseTemplates(matches);
   // 没有模板能用、但有一个只差列数或变动列：说明差在哪里，不只报「没有匹配的模板」
-  if (!matches.length && layoutMismatches.length) {
+  if (layoutMismatches.length) {
     const [{ template, error }] = layoutMismatches;
     throw new FileValidationError(
       error.code,
@@ -17617,7 +17616,7 @@ function matchFileToTemplate(filePath, candidateTemplates) {
     );
   }
 
-  return matches;
+  return [];
 }
 
 function computeFileHash(filePath) {
@@ -20611,6 +20610,10 @@ function buildBigAccountOrderEvidence(pendingContext) {
           nameSource: nameRecognition.source,
           ...(nameRecognition.contentConflict ? { contentConflict: nameRecognition.contentConflict } : {})
         });
+      }
+      // v3.2.37「只识读文件名」：文件名认不出的留给用户选择，不改看账单内容——内容里写着的可能是另一个账号（⚠️ 资金口径）
+      if (recognitionBasis?.nameSources?.fileNameOnly === true) {
+        return Object.freeze({ blockOrdinal, sourceRow, merchantId: '', currency: '', matchKind: '', accountKey: '', ambiguityCode: null });
       }
       // v3.2.30 取值顺序（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4.1）：与大账号完全相同的单元格 →
       //   账户映射的精确结果 → 大账号的模糊结果 → 账户映射的模糊结果。后两档只在模板勾选「采用双向子串识别账户号」时

@@ -2,10 +2,11 @@
 //   spec：changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md）
 //   在真实应用（Main + Preload + Renderer）里验证：
 //   变动列：原表头、换了表头的 xlsx / csv 各导入一份，明细行数、金额、币种与余额一致；按表头自动识别模板；多一列、变动列没有
-//     表头文字时拒绝；取消勾选后换了表头的文件仍对不上；模板【更新】只有变动列不同时视为没有变化；日志写出实际列名。
+//     表头文字、有一段少了固定列时拒绝；专用模板只对上其中一段时不自动选它；取消勾选后换了表头的文件仍对不上；模板【更新】只有变动列不同时视为没有变化；日志写出实际列名。
 //   只识读文件名：账单里是别的账号、别的币种时仍按文件名入账；文件名识别不出、一份文件多段时进确认页；只有一个大账号的渠道
 //     同样按文件名识别；「优先识读文件名/sheet名」遇到同样的内容仍进确认页；两项同时提交时以「只识读」为准。
-//   Billflow：换了表头、按文件名识别的任务成功，账单行里映射不了的币种不影响结果；识别不出、多段的任务失败且没有产物。
+//   Billflow：换了表头、按文件名识别的任务成功，账单行里映射不了的币种不影响结果；识别不出、多段、专用模板只对上一段的任务失败
+//     且没有产物。
 //   模板包：v19 往返一致，高于支持版本的整包拒绝。
 //
 // 用法：node scripts/integration/statement-variable-header.js
@@ -22,6 +23,8 @@ const PREFIX = 'STATEMENT_VARIABLE_HEADER_RESULT=';
 const STORAGE_DIR_NAME = '网银账单生成小助手';
 const VAR_HEADERS = ['交易日期', '账号', '币种', '收入', '支出'];
 const CHANGED = ['交易日期', '账号', '币种', '12月入账(Dec)', 'Withdrawal 2026/12'];
+// 同一银行另有一个表头写死的专用模板
+const DEDICATED = ['交易日期', '账号', '币种', '11月入账(Nov)', 'Withdrawal 2026/11'];
 const NAME_HEADERS = {
   FNO: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
   ONE: ['Value Date', 'Ccy', 'In', 'Out'],
@@ -93,6 +96,7 @@ function parent() {
     const map = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: [mappedField] });
     const create = (name, headers) => database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers }).id;
     const varId = create('VAR-US', VAR_HEADERS);
+    create('VAR-US-NOV', DEDICATED);
     const nameIds = Object.fromEntries(Object.entries(NAME_HEADERS).map(([key, headers]) => [key, create(`${key}-US`, headers)]));
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'VAR', ownerKind: 'template', ownerId: varId },
@@ -143,6 +147,9 @@ function parent() {
       csv: writeSource('VAR-changed.csv', [CHANGED, ...varRows('2026-12-05')]),
       extraColumn: writeSource('VAR-extra.xlsx', [['交易日期', '账号', '币种', '手续费', 'A', 'B'], ['2026-12-06', ACCOUNTS.VAR, 'USD', 1, 2, '']]),
       blankHeader: writeSource('VAR-blank.xlsx', [['交易日期', '账号', '币种', 'A', ''], ...varRows('2026-12-06')]),
+      // 后一段少了「币种」：按前一段的列位置取数，支出 30 会读成收入
+      missingColumn: writeSource('VAR-missing.csv', [CHANGED, ...varRows('2026-12-06'), CHANGED.filter((name) => name !== '币种'), ['2026-12-06', ACCOUNTS.VAR, '', 30]]),
+      split: writeSource('VAR-split.xlsx', [DEDICATED, ...varRows('2026-11-28'), CHANGED, ...varRows('2026-12-06')]),
       disabled: writeSource('VAR-disabled.xlsx', [CHANGED, ...varRows('2026-12-06')])
     };
     // 表头上方写着另一个大账号、行里也是另一个币种
@@ -179,6 +186,7 @@ function parent() {
       // 行里的币种写法在币种映射表里查不到：按文件名覆盖后不影响交付
       named: stageTask('FNO', 'named', `Daily_${ACCOUNTS.FNO_B}_EUR.xlsx`, other('FNO', ACCOUNTS.FNO_A, '2026-12-02', '查不到的币种')),
       extraColumn: stageTask('VAR', 'extra', 'Var-extra.xlsx', [['交易日期', '账号', '币种', '手续费', 'A', 'B'], ['2026-12-02', ACCOUNTS.VAR, 'USD', 1, 2, '']]),
+      split: stageTask('VAR', 'split', 'Var-split.xlsx', [DEDICATED, ...varRows('2026-12-02'), CHANGED, ...varRows('2026-12-02')]),
       variable: stageTask('VAR', 'variable', 'Var-daily.xlsx', [CHANGED, ...varRows('2026-12-02')])
     };
     const deliver = (folder) => ({ op: 'deliver', folder });
@@ -210,6 +218,8 @@ function parent() {
       { op: 'import', id: 'extraColumn', file: varFiles.extraColumn, templateId: varId },
       { op: 'import', id: 'extraColumnAuto', file: varFiles.extraColumn, templateId: '__FILENAME_MAPPING__' },
       { op: 'import', id: 'blankHeader', file: varFiles.blankHeader, templateId: varId },
+      { op: 'import', id: 'missingColumn', file: varFiles.missingColumn, templateId: varId },
+      { op: 'import', id: 'split', file: varFiles.split, templateId: '__FILENAME_MAPPING__' },
       { op: 'files', files: [varFiles.changed] },
       { op: 'call', id: 'headerUpdate', api: 'templates.previewHeaderUpdate', args: [varId] },
       // 只识读文件名
@@ -276,6 +286,9 @@ function parent() {
     check(/第 1 行有 6 列表头，模板是 5 列/.test(state.extraColumn.message), '说明差在哪里', state.extraColumn);
     equal([state.extraColumnAuto.status, /「VAR-US」/.test(state.extraColumnAuto.message)], ['error', true], `按表头识别模板时说明差在哪个模板 ${state.extraColumnAuto.message}`);
     check(state.blankHeader.status === 'error' && /「支出」的位置没有表头文字/.test(state.blankHeader.message), '变动列没有表头文字：拒绝', state.blankHeader);
+    check(state.missingColumn.status === 'error' && /第 5 行像另一段表头.*「币种」/.test(state.missingColumn.message), '后一段少了固定列：拒绝，指出行号与列名', state.missingColumn);
+    check(state.split.status === 'error' && /同时匹配到多个模板：.*「?VAR-US、VAR-US-NOV|同时匹配到多个模板：VAR-US-NOV、VAR-US/.test(state.split.message), '专用模板只对上其中一段：不自动选它，请手动选择', state.split);
+    equal(state.exports.filter((file) => /-2026-12-06\.xlsx$/.test(file)), [], '拒绝的账单没有生成');
     equal([state.headerUpdate.status, state.headerUpdate.diff && state.headerUpdate.diff.identical], ['success', true], '模板【更新】：只有变动列不同时没有变化');
     equal(state.disabledMappings.template.variableHeaderConfig, { ...VARIABLE_CONFIG, enabled: false }, '取消勾选保留变动字段');
     check(state.disabled.status === 'error' && /未匹配到所选模板的表头/.test(state.disabled.message), '取消勾选：换了表头的账单仍对不上模板', state.disabled);
@@ -300,6 +313,7 @@ function parent() {
     failure(tasks.unknown, /大账号/, 'Billflow 文件名识别不出');
     failure(tasks.segments, /大账号/, 'Billflow 一份文件两段');
     failure(tasks.extraColumn, /6 列表头，模板是 5 列/, 'Billflow 多一列');
+    failure(tasks.split, /同时匹配到多个模板/, 'Billflow 专用模板只对上其中一段');
     const named = readResult(tasks.named);
     equal([named.status, named.files.map((file) => [file.billType, file.rows])], ['ok', [['TRANSACTION', 2], ['BALANCE', 2]]], `Billflow 按文件名 ${named.message || ''}`);
     equal(detailRows(outbox(tasks.named, named.files[0].name)), [[ACCOUNTS.FNO_B, 'EUR', 10, 0], [ACCOUNTS.FNO_B, 'EUR', 0, 4]], 'Billflow：账号与币种都取文件名');

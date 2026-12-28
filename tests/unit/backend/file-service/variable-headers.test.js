@@ -12,8 +12,8 @@ const XLSX = require('xlsx');
 const { rewriteDeclaredRange } = require('../../../helpers/xlsx-declared-range');
 const { readRowsWithMetadata } = require('../../../../src/backend/file-service/readers');
 const {
-  alignVariableHeadersToTemplate, assertVariableHeaderLayout, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
-  normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig
+  alignVariableHeadersToTemplate, assertVariableHeaderLayout, buildExpectedSourceHeaders, matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig, pickMostPreciseTemplates, reconcileVariableHeaderConfig, validateVariableHeaderConfig
 } = require('../../../../src/backend/file-service/variable-headers');
 
 const HEADERS = ['日期', '流水号', '币种', '收入', '支出'];
@@ -249,12 +249,77 @@ test('读取：汇总行下面还有一段表头时整份拒绝，写明汇总�
   }
 });
 
-test('精确度：先比列数，列数相同时固定列多的优先', () => {
-  const narrow = ['日期', '流水号'];
-  assert.ok(compareExpectedHeaderPrecision(EXPECTED, narrow) > 0);
-  assert.ok(compareExpectedHeaderPrecision(HEADERS, EXPECTED) > 0);
-  assert.equal(compareExpectedHeaderPrecision(EXPECTED, buildExpectedSourceHeaders(template({ variableHeaderConfig: config('流水号', '收入') }))), 0);
-  assert.equal(compareExpectedHeaderPrecision(['日期', ''], ['日期']), 0);
+// 少了固定列的一段在前面时整段漏读，在后面时按上一段的列位置取数，支出会读成收入（⚠️ 资金口径）
+for (const extension of ['xlsx', 'csv']) {
+  test(`读取 ${extension}：另有一段表头少了固定列、或固定列改了名时整份拒绝，指出行号与列名，不论在哪一段`, (t) => {
+    // xlsx 里日期写成日期单元格，读出来是序列号
+    const date = extension === 'xlsx' ? new Date(2026, 11, 28) : '2026-12-28';
+    const rejects = (segments, pattern, expected = EXPECTED) => {
+      const rows = segments.flatMap((header, index) => [header, header.map((name) => (/日期/.test(name) ? date : /In/.test(name) ? 100 + index : /Out/.test(name) ? '' : `T${index}`))]);
+      assert.throws(() => readRowsWithMetadata(writeFile(t, `a.${extension}`, rows), expected), (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && pattern.test(error.message), JSON.stringify(segments));
+    };
+    const whole = ['日期', '流水号', '币种', 'In', 'Out'];
+    const without = (name) => whole.filter((header) => header !== name);
+    const renamed = (name, other) => whole.map((header) => (header === name ? other : header));
+    rejects([without('流水号'), whole], /第 1 行像另一段表头、下面还有交易，但没有固定列「流水号」/);
+    rejects([whole, without('流水号')], /第 3 行像另一段表头、下面还有交易，但没有固定列「流水号」/);
+    rejects([whole, without('币种'), whole], /第 3 行.*「币种」/);
+    rejects([renamed('日期', '交易日期'), whole], /第 1 行.*「日期」/);
+    rejects([whole, renamed('流水号', '参考号')], /第 3 行.*「流水号」/);
+    rejects([['序号', '日期', '摘要', '币种', 'In', 'Out', '余额'], whole], /第 1 行.*「流水号」/);
+    // 模板只有两个固定列：少一个以后只剩一个能对，其余各列都在原位才算
+    const two = buildExpectedSourceHeaders({ headers: ['日期', '币种', '收入', '支出'], variableHeaderConfig: config('收入', '支出') });
+    rejects([['日期', 'In', 'Out'], ['日期', '币种', 'In', 'Out']], /第 1 行.*「币种」/, two);
+    rejects([['日期', '币种', 'In', 'Out'], ['交易日期', '币种', 'In', 'Out']], /第 3 行.*「日期」/, two);
+  });
+}
+
+test('读取：表头上方的账户信息、小汇总表，表尾的合计虽然带着两个固定列名，下面没有交易，照常读取', (t) => {
+  const headers = ['账号', '币种', '日期', '收入', '支出'];
+  const expected = buildExpectedSourceHeaders(template({ headers }));
+  const segment = (id) => [['账号', id, '币种', 'USD'], ['账号', '币种', '日期', 'In', 'Out'], [id, 'USD', '2026-12-28', 100, ''], [id, 'USD', '2026-12-29', '', 30]];
+  const rows = [
+    ['账号', '币种', '期初余额', '期末余额'], ['7001000002', 'USD', 1000, 1070], ['查询日期', '2026-12-01', '2026-12-28'],
+    ...segment('7001000002'), ['币种', 'USD', '账号', '合计', 70], ...segment('7001000003'), ['账号', '币种', '合计', 70]
+  ];
+  for (const extension of ['xlsx', 'csv']) {
+    const result = readRowsWithMetadata(writeFile(t, `a.${extension}`, rows), expected);
+    assert.deepEqual([result.rowNumbers[0], result.headerBreaks], [5, [10]]);
+    assert.deepEqual(text(result.rows).filter((cells) => /^2026/.test(cells[2])).map((cells) => cells.slice(3)), [['100', ''], ['', '30'], ['100', ''], ['', '30']]);
+  }
+  // 带日期和金额的汇总表与少了固定列的明细分不清，同样拦下，提示写明可以删去
+  const daily = [['日期', '币种', '收入合计', '支出合计'], ['2026-12-28', 'USD', 100, 30], ...segment('7001000002')];
+  assert.throws(() => readRowsWithMetadata(writeFile(t, 'daily.xlsx', daily), expected), /第 1 行像另一段表头.*「账号」（这里如果是汇总表，请删去后再导入）/);
+  // 只对上一个固定列名的不算；没有变动列的模板照旧不看
+  const one = [['日期', '期末余额'], ['2026-12-28', 1070], ...segment('7001000002')];
+  assert.equal(readRowsWithMetadata(writeFile(t, 'one.xlsx', one), expected).rowNumbers[0], 4);
+  assert.equal(readRowsWithMetadata(writeFile(t, 'plain.xlsx', daily), ['账号', '币种', '日期', 'In', 'Out']).rowNumbers[0], 4);
+  // 「账号,1234567,币种,USD」带着账号，是标签和值，下面另有一行带日期、金额也照常读；账号读成数字、带星号的一样
+  for (const id of ['7001000002', 7001000002, '6222 **** 1234']) {
+    const labelled = [['账号', id, '币种', 'USD'], ['开始日期', '2026-12-01', '期初余额', 1000], ...segment('7001000002').slice(1)];
+    assert.equal(readRowsWithMetadata(writeFile(t, 'labelled.xlsx', labelled), expected).rowNumbers[0], 3, String(id));
+  }
+  // 日期不是账号：变动列的列名就是日期的，少了固定列照样拦下
+  const dated = [['日期', '币种', '20261130', '2026-12-28'], ['2026-12-28', 'USD', 100, ''], ...segment('7001000002').slice(1)];
+  assert.throws(() => readRowsWithMetadata(writeFile(t, 'dated.xlsx', dated), expected), /第 1 行像另一段表头.*「账号」/);
+  // 一段表头都没有认出来的，多半是别的渠道的账单：不报缺列，照旧报没有匹配到表头
+  assert.throws(() => readRowsWithMetadata(writeFile(t, 'other.xlsx', daily.slice(0, 2)), expected), /未匹配到所选模板的表头/);
+});
+
+test('命中多个模板：先比列数，列数相同时固定列多的优先；它没有对上对方的每一段表头时两个都留下', () => {
+  const other = buildExpectedSourceHeaders(template({ variableHeaderConfig: config('流水号', '收入') }));
+  const pick = (...matches) => pickMostPreciseTemplates(matches.map(([template, expectedHeaders, headerRows = [1]]) => ({ template, expectedHeaders, headerRows })));
+  assert.deepEqual(pick(['少列', ['日期', '流水号']], ['变动', EXPECTED]), ['变动']);
+  assert.deepEqual(pick(['变动', EXPECTED], ['专用', HEADERS]), ['专用']);
+  assert.deepEqual(pick(['变动', EXPECTED], ['另一个', other]), ['变动', '另一个']);
+  assert.deepEqual(pick(['带空列', ['日期', '']], ['不带', ['日期']]), ['带空列', '不带'], '空列不计入列数');
+  // 专用模板只对上其中一段
+  assert.deepEqual(pick(['变动', EXPECTED, [1, 5]], ['专用', HEADERS, [5]]), ['变动', '专用']);
+  assert.deepEqual(pick(['变动', EXPECTED, [1]], ['专用', HEADERS, [5]]), ['变动', '专用']);
+  assert.deepEqual(pick(['变动', EXPECTED, [5]], ['专用', HEADERS, [1, 5]]), ['专用']);
+  assert.deepEqual(pick(['变动', EXPECTED, [1, 5]], ['专用1', HEADERS, [1]], ['专用2', HEADERS, [5]]), ['变动', '专用1', '专用2']);
+  // 列数少的不看对上几段：表头恰好是账单前几列的模板可能多对上一张小表
+  assert.deepEqual(pick(['少列', ['日期', '流水号'], [1, 5]], ['变动', EXPECTED, [5]]), ['变动']);
 });
 
 test('模板更新：只有变动列文字不同按表头没有变化；结构变了时保留仍在的变动字段，不再合规时取消勾选', () => {

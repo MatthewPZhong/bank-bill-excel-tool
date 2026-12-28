@@ -210,7 +210,8 @@ function collectPreHeaderContent(workbookRows, headerRowNumbers) {
     .filter((index) => Number.isInteger(index) && index >= 0);
   if (!headerIndexes.length) return { cells: [], unverifiable: true };
   const cells = new Set();
-  // 读成数字的整数单元格另记一份：读取时可能丢了前导零（网页表格里的 0012345、按 0000000 格式显示的数字都读成 12345）
+  // 读成数字的整数单元格另记一份：读取时可能丢了前导零（网页表格里的 0012345、按 0000000 格式显示的数字都读成 12345）。长整数
+  //   取回的原文同样算：xlsx 存的数值不带前导零
   const numericCells = new Set();
   let unverifiable = false;
   let scanned = 0;
@@ -222,7 +223,9 @@ function collectPreHeaderContent(workbookRows, headerRowNumbers) {
       // 按扫描过的非空单元格计数，超过上限即按无法核对处理
       if (scanned > CONTENT_CELL_LIMIT) return { cells: [], numericCells: [], unverifiable: true };
       if (rowText && rowText.has(columnIndex)) {
-        cells.add(normalizeText(rowText.get(columnIndex)));
+        const text = normalizeText(rowText.get(columnIndex));
+        cells.add(text);
+        numericCells.add(text);
       } else if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) {
         unverifiable = true;
       } else {

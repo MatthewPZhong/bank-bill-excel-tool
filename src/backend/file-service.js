@@ -74,9 +74,9 @@ const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
   buildExpectedSourceHeaders,
-  compareExpectedHeaderPrecision,
   matchesExpectedHeadersAt,
   normalizeVariableHeaderConfig,
+  pickMostPreciseTemplates,
   reconcileVariableHeaderConfig,
   validateVariableHeaderConfig
 } = require('./file-service/variable-headers');
@@ -4005,9 +4005,9 @@ module.exports = {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
   buildExpectedSourceHeaders,
-  compareExpectedHeaderPrecision,
   matchesExpectedHeadersAt,
   normalizeVariableHeaderConfig,
+  pickMostPreciseTemplates,
   reconcileVariableHeaderConfig,
   validateVariableHeaderConfig,
   hasSingleDateFilter,

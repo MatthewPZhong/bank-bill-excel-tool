@@ -415,6 +415,14 @@ test('v3.2.25 名称识别：读成数字的单元格可能丢了前导零，同
   // 文本单元格的 12345 是原样的写法：一致；没有带前导零的其他账号时数字单元格也一致
   assert.equal(statusOf(build([['账号', '12345']]), zeroPadded, known), 'ok');
   assert.equal(statusOf(build([['账号', 12345]]), [zeroPadded[1]], ['12345']), 'ok');
+  // 16 位以上的长整数取回了文件原文，xlsx 存的数值照样不带前导零
+  const longRows = Object.defineProperty([['账号', 9900123456789000], header], 'sourceText', { value: new Map([[0, new Map([[1, '9900123456789000']])]]) });
+  const longSource = (fileName) => buildBigAccountNameSources({ filePath: `/tmp/in/${fileName}`, sheetNames: ['Sheet1'], workbookRows: longRows, headerRowNumbers: [2] });
+  const longIds = ['9900123456789000', '09900123456789000'];
+  const longPadded = longIds.map((merchantId) => ({ merchantId, currencies: ['USD'], isMultiCurrency: false }));
+  assert.deepEqual(longSource('9900123456789000_USD.xlsx').content.numericCells, ['9900123456789000']);
+  assert.equal(statusOf(longSource('9900123456789000_USD.xlsx'), longPadded, longIds), 'content-other-account');
+  assert.equal(statusOf(longSource('9900123456789000_USD.xlsx'), [longPadded[0]], [longIds[0]]), 'ok');
 
   // 8888888 既是另一个已维护的大账号，又是映射到 7654321 的网银账单账户号：内容里出现它时两种归属都在
   const dual = buildBigAccountNameSources({

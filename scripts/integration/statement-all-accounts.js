@@ -2,7 +2,8 @@
 //   spec：changes/v3.2.37/feat/statement-range-all-accounts/spec.md）
 //   在真实应用（Main + Preload + Renderer）里验证：
 //     - 没有勾选：自有、不参与对账的账户仍不能用，提示可以勾选；同渠道没有勾选的子模板不受勾选的子模板影响；
-//     - 勾选后：账单表头上方写着账号的直接生成；没有写账号、或写着两个候选账号的进大账号确认页（抬头很长、另一个账号写在第 1 行的也一样）；
+//     - 勾选后：账单表头上方写着账号的直接生成；没有写账号、或写着两个候选账号的进大账号确认页（抬头很长、另一个账号写在第 1 行的，
+//       账号是数值、靠数字格式补零、候选里带零与不带零的都有的也一样）；
 //     - 账号取自账单列、勾选共用地区的模板：自有账户按账户表的地区分开；
 //     - Billflow：账单写着账号、或由文件名确定账号与币种的成功，不能唯一确定的失败且没有产物；没有交易的任务照样结转自有账户；
 //     - 另勾选「只识读文件名」时，界面与 Billflow 都以文件名为准：账单里写着别的账号也不按内容采用；
@@ -24,12 +25,12 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FIELD = '需要生成自有及其他账户账单';
 const MULTI = '__FIXED__:__MULTI_BIG_ACCOUNT__';
 // Z：ZXC-US（勾选）；Q：QAZ-US（不勾选）；R：渠道 RTY-US（一个子模板勾选）；W：QWE-US 与 HK 共用（账号取自账单列）；S：WSX-US（勾选，按文件名识别）；
-//   E：EDC-US（勾选，另勾选「只识读文件名」）；T：渠道 TGB-US（只有自有账户，一个子模板勾选）
+//   E：EDC-US（勾选，另勾选「只识读文件名」）；T：渠道 TGB-US（只有自有账户，一个子模板勾选）；Y：YHN-US（勾选，两个账号只差前导零）
 const A = {
   Z_CLIENT: '7001000000000001', Z_OWN: '7001000000000002', Z_IDLE: '7001000000000003', Z_CLOSED: '7001000000000004',
   Q_CLIENT: '7101000000000001', Q_OWN: '7101000000000002', R_CLIENT: '7201000000000001', R_OWN: '7201000000000002',
   W_US: '7301000000000001', W_HK: '7302000000000002', S_CLIENT: '7401000000000001', S_OWN: '7401000000000002',
-  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002', T_OWN: '7601000000000001'
+  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002', T_OWN: '7601000000000001', Y_CLIENT: '9900123456789000', Y_OWN: '09900123456789000'
 };
 const HEADERS = {
   ZXC: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
@@ -40,7 +41,8 @@ const HEADERS = {
   WSX: ['Entry Date', 'Entry Ccy', 'Entry In', 'Entry Out'],
   EDC: ['Log Date', 'Log Ccy', 'Log In', 'Log Out'],
   TGB_PLAIN: ['Plain Date', 'Plain Ccy', 'Plain In', 'Plain Out'],
-  TGB_OPEN: ['Open Date', 'Open Ccy', 'Open In', 'Open Out']
+  TGB_OPEN: ['Open Date', 'Open Ccy', 'Open In', 'Open Out'],
+  YHN: ['Long Date', 'Long Ccy', 'Long In', 'Long Out']
 };
 
 let passed = 0;
@@ -129,6 +131,7 @@ function parent() {
     const qweId = addTemplate('QWE-US', HEADERS.QWE, qweMappings(), { sharedLocations: ['HK'] });
     const wsxId = addTemplate('WSX-US', HEADERS.WSX, mappingsOf(HEADERS.WSX, MULTI, [map(FIELD, '是'), map('优先识读文件名/sheet名', '是')]));
     const edcId = addTemplate('EDC-US', HEADERS.EDC, mappingsOf(HEADERS.EDC, MULTI, [map(FIELD, '是'), map('只识读文件名', '是')]));
+    addTemplate('YHN-US', HEADERS.YHN, mappingsOf(HEADERS.YHN, MULTI, [map(FIELD, '是')]));
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'ZXC', ownerKind: 'template', ownerId: zxcId }, { institutionCode: 'WSX', ownerKind: 'template', ownerId: wsxId },
       { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }, { institutionCode: 'TGB', ownerKind: 'channel', ownerId: tgbChannelId }
@@ -143,13 +146,13 @@ function parent() {
       ['QWE', 'US', A.W_US, 'USD', '自有', '否'], ['QWE', 'HK', A.W_HK, 'HKD', '自有', '否'],
       ['WSX', 'US', A.S_CLIENT, 'USD', '客资', '是'], ['WSX', 'US', A.S_OWN, 'USD', '自有', '否'], ['WSX', 'US', A.S_OWN, 'EUR', '自有', '否'],
       ['EDC', 'US', A.E_CLIENT, 'USD', '客资', '是'], ['EDC', 'US', A.E_OWN, 'USD', '自有', '否'],
-      ['TGB', 'US', A.T_OWN, 'USD', '自有', '否']
+      ['TGB', 'US', A.T_OWN, 'USD', '自有', '否'], ['YHN', 'US', A.Y_CLIENT, 'USD', '客资', '否'], ['YHN', 'US', A.Y_OWN, 'USD', '自有', '否']
     ].map(([bankName, location, account, currency, nature, recon, status = '正常']) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: nature, 账户状态: status, 是否参与对账: recon
     })[header] ?? ''))]);
 
     [['ZXC-US', A.Z_CLIENT], ['ZXC-US', A.Z_OWN], ['ZXC-US', A.Z_IDLE], ['QAZ-US', A.Q_CLIENT], ['RTY-US', A.R_CLIENT], ['RTY-US', A.R_OWN],
-      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN], ['TGB-US', A.T_OWN]]
+      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN], ['TGB-US', A.T_OWN], ['YHN-US', A.Y_OWN]]
       .forEach(([templateName, merchantId, currency = 'USD', billDate = '2026-12-01']) => upsertBalanceSeedRecord(storageRoot, {
         templateName, merchantId, currency, billDate, endBalance: 100, generationMethod: '人工录入', overwrite: true
       }));
@@ -172,6 +175,9 @@ function parent() {
       pairOwn: zxc('z-pair-own.xlsx', '2026-12-04', A.Z_OWN),
       pairIdle: zxc('z-pair-idle.xlsx', '2026-12-04', A.Z_IDLE),
       closed: zxc('z-closed.xlsx', '2026-12-04', A.Z_CLOSED),
+      // 数值 9900123456789000 按 17 个 0 的格式显示成带零的那个账号；写成文本的就是原样
+      padded: bill('y-padded.xlsx', HEADERS.YHN, one('2026-12-02'), { t: 'n', v: Number(A.Y_CLIENT), z: '0'.repeat(17) }),
+      paddedText: bill('y-text.xlsx', HEADERS.YHN, one('2026-12-02', 23), A.Y_OWN),
       range: bill('z-range.xlsx', HEADERS.ZXC, manyRows, A.Z_CLIENT, { dimension: 'A1:E3' }),
       qazOwn: bill('q-own.xlsx', HEADERS.QAZ, one('2026-12-02'), A.Q_OWN),
       qazClient: bill('q-client.xlsx', HEADERS.QAZ, one('2026-12-02'), A.Q_CLIENT),
@@ -246,6 +252,7 @@ function parent() {
       ...run('longHead', files.longHead, zxcId),
       ...run('pair', [files.pairOwn, files.pairIdle]),
       ...run('closed', files.closed, zxcId),
+      ...run('padded', files.padded), ...run('paddedText', files.paddedText),
       ...run('range', files.range),
       ...run('qwe', files.qwe, qweId),
       // 没有勾选的独立模板、同渠道没有勾选的子模板
@@ -322,6 +329,9 @@ function parent() {
     equal([state.pair.status, newDetails('pair')], ['select-big-account', []], '同批两份文件写着不同的账号：进确认页，不全部归到其中一个');
     equal([state.closed.status, newDetails('closed')], ['select-big-account', []], '账单写着销户账户：不能用，进确认页');
 
+    equal([state.padded.status, newDetails('padded')], ['select-big-account', []], '账号是数值、靠格式补零：分不清是带零还是不带零的账户，进确认页');
+    equal([state.paddedText.status, detailsOf('paddedText')], ['success', [[A.Y_OWN, 'USD', 23, 0]]], `写成文本的带零账号：直接生成 ${state.paddedText.message || ''}`);
+
     // ===== 声明范围偏小（B161） =====
     const ranged = detailsOf('range');
     equal([state.range.status, ranged.length, ranged.filter((row) => row[2]).length, ranged.filter((row) => row[3]).length], ['success', 123, 64, 59],
@@ -355,7 +365,7 @@ function parent() {
     equal(state.bundle.status, 'success', `导出模板文件 ${state.bundle.message || ''}`);
     const bundle = JSON.parse(fs.readFileSync(path.join(documents, 'templates-bundle.json'), 'utf8'));
     const ticked = bundle.templates.filter((item) => item.mappings.some((mapping) => mapping.templateField === FIELD && mapping.mappedField === '是'));
-    equal([bundle.bundleVersion, ticked.length], [19, 6], '模板包写 v19 并带着六个模板的勾选');
+    equal([bundle.bundleVersion, ticked.length], [19, 7], '模板包写 v19 并带着七个模板的勾选');
 
     // ===== Billflow =====
     const outbox = (folder, name = '') => path.join(exchange, 'outbox', folder, name);

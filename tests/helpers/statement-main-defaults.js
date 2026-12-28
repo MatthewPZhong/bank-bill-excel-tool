@@ -82,12 +82,12 @@ function pendingBillDeps() {
 // v3.2.37「模板表头字段不固定」「只识读文件名」：期望表头的生成、匹配与校验用真实模块，没有勾选时与直接用模板表头相同
 function variableHeaderDeps() {
   const {
-    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
-    normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, pickMostPreciseTemplates, reconcileVariableHeaderConfig, validateVariableHeaderConfig
   } = require('../../src/backend/file-service');
   return {
-    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
-    normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig,
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, pickMostPreciseTemplates, reconcileVariableHeaderConfig, validateVariableHeaderConfig,
     loggedVariableHeaderNames: new Set(), VARIABLE_HEADER_BUNDLE_VERSION: 19,
     FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD: '只识读文件名', FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION: '是',
     FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION: 19

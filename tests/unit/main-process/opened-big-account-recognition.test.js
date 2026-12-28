@@ -130,6 +130,19 @@ test('表头上方说明很长：第 1 行写着本户、紧邻表头写着另�
   assert.deepEqual(recognize([...Array.from({ length: 60 }, () => Array(100).fill('x')), ...bill('无', OWN.merchantId)]), [OWN.merchantId, false]);
 });
 
+test('16 位以上的数值账号取回了文件原文，仍可能丢了前导零：另有带零的同尾号账号时转人工', () => {
+  const ids = ['9900123456789000', '09900123456789000'];
+  const bill = (cell) => {
+    const rawRows = [[cell], BILL_HEADER, ['2026-12-28', 'USD', 100, '']];
+    if (typeof cell === 'number') Object.defineProperty(rawRows, 'sourceText', { value: new Map([[0, new Map([[0, String(cell)]])]]) });
+    return rawRows;
+  };
+  const accounts = (...list) => list.map((merchantId) => ({ merchantId, currencies: ['USD'] }));
+  assert.deepEqual(recognize(bill(9900123456789000), { bigAccounts: accounts(...ids) }), [ids[0], false]);
+  assert.deepEqual(recognize(bill(9900123456789000), { bigAccounts: accounts(ids[0], OWN.merchantId) }), [ids[0], true]);
+  assert.deepEqual(recognize(bill(ids[0]), { bigAccounts: accounts(...ids) }), [ids[0], true], '写成文本的就是原样');
+});
+
 test('文件里有几段：窗口以上只看上一段最后一笔交易之后的行，上一段交易里的对方账号不算', () => {
   const trade = (counterparty = '') => ['2026-12-28', 'USD', 100, '', counterparty];
   const bill = (between) => [['本户', CLIENT.merchantId], BILL_HEADER, trade(OWN.merchantId), trade(), ...between, ['本户', CLIENT.merchantId], BILL_HEADER, trade()];
