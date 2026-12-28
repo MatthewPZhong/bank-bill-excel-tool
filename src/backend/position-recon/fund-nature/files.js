@@ -10,6 +10,9 @@ const { readMeta, invalidFile, assertMeta } = require('../files');
 
 // fund-2：对账单另存日期与是否已合并，订单另存两边的金额，批次里留下第③步要用的流水（match_flows、match_links）。旧文件要重新导入。
 const FORMAT = 'fund-2';
+// 核对口径（连同只给运行结果自己用的表）的版本，变了就加一，记在统计的 ruleset 里：软件升级以前跑出来、还没有确认的结果不再用，要重新运行；已确认的批次不受影响。
+// 2：调拨比金额只认加手续费之后的，另登记单号对得上的每一张单归哪个换汇渠道（v3.2.36 的没有这一项）。
+const RULESET = 2;
 // 买入方对账单每次补导都与已有的合并：已有的数据文件丢了，要先删掉才能接着补导。
 const LOST_BUYER = `「${INPUT_LABELS[INPUT_KINDS.BUYER]}」的数据文件已丢失，请先到【配置/数据管理】的「导入文件」里删除它，再重新补导`;
 
@@ -44,11 +47,12 @@ const ORDERS = 'CREATE TABLE order_rows (no TEXT NOT NULL, seq INTEGER NOT NULL,
 //   open_flows    由我处理、单号对得上调拨单的流水（unit：算到了哪一组收款上，没有为 0；by_me：可能是它的单全都由我发起，不能标“由发起方回填”；
 //                 grp：已合并的子账单，同一笔的编号相同，不是的为 0）；
 //                 open_bills 这一笔一共几行、整笔的合计：有的行不由我处理，不在 open_flows 里；bill_claims 这一笔归了哪几张单：设为不校验的行没有自己的 claims；
-//                 open_numbers 这些单号是哪几张调拨单、哪个方向、什么币种的。人工改过之后，据此登记归属、重算缺的收款
-//   receipts      已经到了的收款，由我发起的，一笔一行，按 unit 分组。人工认定流水不是它的，重新算缺（result-tables.js settleReceipts）；rule.asked 为假的不问缺不缺，
-//                 unit 为 0 的是其中找到过的流水分给了别的单的
-//   moved_claims  人工从一张单换到另一张单的收款，换到了哪一张（spec I42）；确认时改登记到那一张
-//   order_sides   单号对得上流水、本身没有问题的调拨单，付款、收款两边的币种与金额（第③步用）
+//                 open_numbers 这些单号是哪几张调拨单、哪个方向、什么币种的（shared：是多对1 的 Reference，几张单合用一行）。人工改过之后，据此登记归属、重算缺的收款
+//   receipts      已经到了的收款，由我发起的、和别人发起而单号与我的单相同的，一笔一行，按 unit 分组。人工认定流水不是它的，重新算缺（result-tables.js settleReceipts）；
+//                 rule.asked 为假的不问缺不缺，unit 为 0 的是其中还没有收款、单号对得上哪一行流水的。unit_flows 算作它们的流水各是多少钱（已合并的按整笔），认重复到账用：
+//                 其中有的行不由我处理，不在 open_flows 里；只有一笔收款、金额又与它相同的不记
+//   moved_claims  人工从一张单换到另一张单的收款，换到了哪一张；几张单各自都对得上、人工认定是其中哪几张的，也记在这里（spec I42）；确认时改登记到那几张
+//   order_sides   单号对得上流水的调拨单。fx 是它的流水该填哪个换汇渠道（transfers.js 的 fills）；付款、收款两边的币种与金额给第③步用，本身有问题的单没有（NULL）
 //   transfer_rows 调拨平盘对账单；channels 渠道映射
 //   missing_buyers 缺买入方流水，一笔一行。rule：哪些流水能算它的（JSON，见 transfers.js allotFilled）；filled：人工填好了，不再算缺
 const COLUMNS = 'src, seq, biz_id, scope, outcome, reason, old_type, old_fx, new_type, new_fx, basis';
@@ -65,12 +69,13 @@ const RESULTS = `${META};
     unit INTEGER NOT NULL, by_me INTEGER NOT NULL, grp INTEGER NOT NULL, PRIMARY KEY (src, seq)) WITHOUT ROWID;
   CREATE TABLE open_bills (grp INTEGER PRIMARY KEY, size INTEGER NOT NULL, amt TEXT NOT NULL, amt_fee TEXT);
   CREATE TABLE bill_claims (grp INTEGER NOT NULL, order_no TEXT NOT NULL, dir INTEGER NOT NULL, PRIMARY KEY (grp, order_no, dir)) WITHOUT ROWID;
-  CREATE TABLE open_numbers (no TEXT NOT NULL, dir INTEGER NOT NULL, order_no TEXT NOT NULL, cur TEXT NOT NULL, PRIMARY KEY (no, dir, order_no, cur)) WITHOUT ROWID;
-  CREATE TABLE order_sides (order_no TEXT PRIMARY KEY, out_cur TEXT NOT NULL, out_amt TEXT NOT NULL, in_cur TEXT NOT NULL, in_amt TEXT NOT NULL) WITHOUT ROWID;
+  CREATE TABLE open_numbers (no TEXT NOT NULL, dir INTEGER NOT NULL, order_no TEXT NOT NULL, cur TEXT NOT NULL, shared INTEGER NOT NULL, PRIMARY KEY (no, dir, order_no, cur)) WITHOUT ROWID;
+  CREATE TABLE order_sides (order_no TEXT PRIMARY KEY, fx TEXT, out_cur TEXT, out_amt TEXT, in_cur TEXT, in_amt TEXT) WITHOUT ROWID;
   CREATE TABLE transfer_rows (seq INTEGER PRIMARY KEY, out_ref TEXT NOT NULL, in_ref TEXT NOT NULL, pay_bank TEXT NOT NULL, recv_bank TEXT NOT NULL,
     note TEXT NOT NULL, cells TEXT NOT NULL);
   CREATE TABLE receipts (unit INTEGER NOT NULL, n INTEGER NOT NULL, order_no TEXT NOT NULL, channel TEXT NOT NULL, pay_channel TEXT NOT NULL, currency TEXT NOT NULL, amount TEXT NOT NULL,
     rule TEXT NOT NULL, PRIMARY KEY (unit, n)) WITHOUT ROWID;
+  CREATE TABLE unit_flows (unit INTEGER NOT NULL, n INTEGER NOT NULL, amt TEXT NOT NULL, amt_fee TEXT, PRIMARY KEY (unit, n)) WITHOUT ROWID;
   CREATE TABLE moved_claims (biz_id TEXT NOT NULL, order_no TEXT NOT NULL, PRIMARY KEY (biz_id, order_no)) WITHOUT ROWID;
   CREATE TABLE missing_buyers (id INTEGER PRIMARY KEY, order_no TEXT NOT NULL, status TEXT NOT NULL, channel TEXT NOT NULL, pay_channel TEXT NOT NULL,
     currency TEXT NOT NULL, amount TEXT NOT NULL, refs TEXT NOT NULL, main_ids TEXT NOT NULL, rule TEXT NOT NULL, note TEXT NOT NULL,
@@ -87,4 +92,4 @@ const MATCH = `CREATE TABLE match_flows (src INTEGER NOT NULL, seq INTEGER NOT N
   CREATE TABLE match_links (link TEXT NOT NULL, n INTEGER NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, order_no TEXT NOT NULL, sell_cur TEXT NOT NULL, sell_amt TEXT,
     buy_cur TEXT NOT NULL, buy_amt TEXT, PRIMARY KEY (link, n)) WITHOUT ROWID`;
 
-module.exports = { FORMAT, LOST_BUYER, assertInput, COLUMNS, DDL: Object.freeze({ META, BANK: `${META}; ${BANK}`, BANK_INDEX, TRANSFERS: `${META}; ${TRANSFERS}`, ORDERS: `${META}; ${ORDERS}`, RESULTS, FINAL_CELLS, MATCH }) };
+module.exports = { FORMAT, RULESET, LOST_BUYER, assertInput, COLUMNS, DDL: Object.freeze({ META, BANK: `${META}; ${BANK}`, BANK_INDEX, TRANSFERS: `${META}; ${TRANSFERS}`, ORDERS: `${META}; ${ORDERS}`, RESULTS, FINAL_CELLS, MATCH }) };

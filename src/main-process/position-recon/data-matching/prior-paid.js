@@ -232,12 +232,13 @@ function createRepeats(db, batches) {
   const totalOf = (rows, column = 'amt') => (!rows.length || rows.some(({ amt }) => amt === null) ? null : sumAmounts(rows.map((row) => row[column])));
   // 一笔的发生额、含手续费的金额；有一行手续费认不出的没有后一个。
   const measure = (rows) => { const total = totalOf(rows); return total === null ? [] : [total, ...(rows.some(({ fee }) => fee === '') ? [] : [totalOf(rows, 'fee')])]; };
-  // 一笔付的是它对着的哪几张网关单，次序同归笔（bundles.js）：只对着一张的就是它；几张合计等于它的，都是；恰好一张等于它的，就是那张，几张都等于它的说不准，一张都不算；一张都不等的分不出，几张都算。金额先用含手续费的。
+  // 一笔付的是它对着的哪几张网关单，次序同归笔（bundles.js），金额也只用含手续费的：只对着一张的就是它；几张合计等于它的，都是；恰好一张等于它的，就是那张，几张都等于它的说不准，一张都不算；
+  // 一张都不等的分不出，几张都算。rows 各行都能自动配，手续费都认得出。
   const paidGates = (gates, rows) => {
-    const values = measure(rows).reverse();
-    if (gates.length < 2 || values.includes(totalOf(gates))) return gates;
-    const equal = values.map((value) => gates.filter(({ amt }) => amt === value)).find(({ length }) => length);
-    if (!equal) return gates;
+    const total = totalOf(rows, 'fee');
+    if (gates.length < 2 || total === totalOf(gates)) return gates;
+    const equal = gates.filter(({ amt }) => amt === total);
+    if (!equal.length) return gates;
     return equal.length === 1 ? equal : [];
   };
   // 以前配过的已合并的几行（同一个 ReconciliationId 等）分成几笔：同一个批次里配上的是一笔；由人工分给几张单的，合起来是一笔，各自也算一笔。
@@ -352,7 +353,9 @@ function createRepeats(db, batches) {
       const [used, rest] = [links.filter(({ usage }) => usage.length), links.filter(({ usage }) => !usage.length)];
       if (!used.length) return null;
       const { values, isOwn } = rest.length ? pieceOf(row) : { values: [], isOwn: false };
-      const isSame = ({ amt }) => values.includes(amt);
+      // 与网关单比，先用含手续费的，对着的几张一张都不等才用发生额；与用掉它们的以前各笔比（paidAs），两种都看。
+      const value = values.toReversed().find((item) => links.some(({ amt }) => amt === item));
+      const isSame = ({ amt }) => value !== undefined && amt === value;
       // 据以判成重复的以前各笔：一张都不剩的，用掉它们的都是；还有剩的看金额，用掉金额相同那一张的，与自己金额相同的。
       const users = used.flatMap(({ usage }) => usage);
       const paidAs = ({ via, amounts }) => values.flatMap((value) => { const same = amounts.get(`${row.cur} ${value}`); return same ? [{ ...same, via }] : []; });

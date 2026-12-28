@@ -1,6 +1,6 @@
 // 平盘对账数据匹配 集成验证（真实 AppDatabase 完整启动迁移 + 三个功能的服务 + 真实 xlsx 读写 + 真实后台线程）
 //   覆盖：从「平盘订单销账处理」「平盘资金性质校验」各自导入、运行、确认起，到本功能运行 → 待确认表 → 回导调整 → 确认 → 导出四个文件 → 重启，全程用随包模板的表头；
-//         四个值来自三种网关单（调拨、入账、出账），含多对1、1对多、已合并的子账单、加手续费才相等、买入方流水；
+//         四个值来自三种网关单（调拨、入账、出账），含多对1、1对多、已合并的子账单、加手续费才相等、只有发生额相等（不算对上）、买入方流水；
 //         已销账、以前已处理、买卖同币种、只核对付款的渠道、不核对的渠道各归各的去处；
 //         渠道专属的字段规则改变配对；导出的四个文件与独立写定的期望逐格相同，没写到的格子与原表相同；
 //         前两步的批次删掉后照样能导出；再次运行沿用以前批次的结果，人工归组与取消都不丢；自己渠道的对账方式变了才要重新运行；
@@ -66,6 +66,7 @@ const STATEMENT_ROWS = [
   deal('12', 'FX-HSBC', ['EUR', 10], ['USD', 11]),                                                        // 入账订单：只有买入这一边的流水
   deal('13', 'FX-DOWN', ['USD', 250], ['PHP', 14000], { 'BankRef(SELL)': 'BR-13' }),                       // 两张同金额，日期上与对方的流水更近
   deal('14', 'FX-DOWN', ['USD', 250], ['PHP', 14000], { 账单日期: '2026-12-02', 交割日期: '2026-12-02', 'BankRef(SELL)': 'BR-14' }),
+  deal('15', 'FX-HSBC', ['USD', 820], ['EUR', 750]),                                                      // 出账订单对两行付款：发生额合计相等，加上手续费就不等
   deal('99', 'FX-UBS', ['USD', 5], ['EUR', 5])                                                            // 别人的渠道
 ];
 const SOURCE_ROWS = STATEMENT_ROWS.map((row) => ({ 业务主键: row.BizId, 账单日期: row.账单日期, 订单类型: '平盘交易单', 处理结果: row.BizId === 'P09' ? '已处理' : '未处理', 订单号: row.业务订单号, 换汇渠道: row.换汇渠道,
@@ -84,7 +85,8 @@ const REPAIR_ROWS = [repair('T1', 'out', '1对1', 'REF-1O', 'USD', 1000), repair
   repair('T3', 'in', '1对1', 'REF-3I', 'EUR', 450), repair('T4', 'in', '1对1', 'REF-4I', 'EUR', 630), repair('T6', 'out', '1对多', 'REF-6A', 'EUR', 40, 'M6A'), repair('T6', 'out', '1对多', 'REF-6B', 'EUR', 50, 'M6B'),
   repair('T6', 'in', '1对1', 'REF-6I', 'USD', 100), repair('T7', 'out', '1对1', 'REF-7O', 'USD', 300), repair('T7', 'in', '1对1', 'REF-7I', 'SGD', 402)];
 const INBOUND_ROWS = [{ orderNo: 'IN-1', tradeType: 'Inbound-VA', merchantId: 'NET001', reconId: 'IN-FX', currency: 'USD', amount: 11, originOutboundCurrency: 'EUR', originOutboundAmount: 10 }];
-const OUTBOUND_ROWS = [['OUT-A', 'PAY-A'], ['OUT-B', 'PAY-B']].map(([recon, no]) => ({ 主对账id: recon, 业务单号: no, 交易类型: 'Outbound', 账户号: 'NET001', 币种: 'PHP', 金额: 14000, 原始币种: 'USD', 原始金额: 250 }));
+const OUTBOUND_ROWS = [['OUT-A', 'PAY-A'], ['OUT-B', 'PAY-B']].map(([recon, no]) => ({ 主对账id: recon, 业务单号: no, 交易类型: 'Outbound', 账户号: 'NET001', 币种: 'PHP', 金额: 14000, 原始币种: 'USD', 原始金额: 250 }))
+  .concat({ 主对账id: 'OUT-C', 业务单号: 'PAY-C', 交易类型: 'Outbound', 账户号: 'NET001', 币种: 'EUR', 金额: 750, 原始币种: 'USD', 原始金额: 820 });
 const bank = (biz, type, values) => ({ BizId: biz, BillDate: '2026-12-01', MerchantId: 'NET001', Currency: 'USD', FundType: type, ...HSBC, ...values });
 const BANK_ROWS = [
   bank('B01', 'FundTransfer-out', { 'Debit Amount': 1000, ReconciliationId: 'REF-1O', 'Payee CardNo': '000123', 'Payment Detail': '首行\n次行' }),
@@ -103,7 +105,8 @@ const BANK_ROWS = [
   bank('B14', 'outbound', { 'Debit Amount': 250, ReconciliationId: 'OUT-A', BillDate: '2026-12-02', CustomerRef: 'BR-13', fxReconId: '旧值', ...DBS }),
   bank('B15', 'outbound', { 'Debit Amount': 250, ReconciliationId: 'OUT-B', BillDate: '2026-12-01', CustomerRef: 'BR-14', ...DBS }),
   bank('B16', 'FX-buy', { 'Credit Amount': 14000, Currency: 'PHP', fxChannel: 'FX-DOWN', ...DBS }),               // 只核对付款的渠道的收款
-  bank('B17', 'Inbound', { 'Credit Amount': 12, ReconciliationId: 'IN-NONE' })                                    // 不是换汇：不进这一步
+  bank('B17', 'Inbound', { 'Credit Amount': 12, ReconciliationId: 'IN-NONE' }),                                   // 不是换汇：不进这一步
+  bank('B18', 'outbound', { 'Debit Amount': 320, ReconciliationId: 'OUT-C' }), bank('B19', 'outbound', { 'Debit Amount': 500, 'Extra Fee': 2, ReconciliationId: 'OUT-C' })
 ];
 const BUYER_ROW = bank('U01', 'FundTransfer-in', { 'Credit Amount': 7800, Currency: 'HKD', ReconciliationId: 'REF-1I', 'Account Reference': '00012', Channel: 'UBS', 地区: 'LU' });
 
@@ -197,9 +200,9 @@ async function run() {
     }],
     ['按默认配置运行：三种网关单、多对1、1对多、合并账单、手续费都配上；每一行各归一类', async () => {
       const { run: { stats } } = ok(await match.run());
-      assert.deepEqual(stats.orders, { total: 14, kinds: { matching: 9, 'written-off': 2, processed: 1, 'same-currency': 1, channel: 1 } });
-      assert.deepEqual(stats.flows, { total: 17, kinds: { matching: 15, pending: 1, receipt: 1 } });
-      assert.deepEqual([stats.matched, stats.flowRows], [{ full: 7, half: 1, none: 1 }, { hits: 14, gaps: 1 }]);
+      assert.deepEqual(stats.orders, { total: 15, kinds: { matching: 10, 'written-off': 2, processed: 1, 'same-currency': 1, channel: 1 } });
+      assert.deepEqual(stats.flows, { total: 19, kinds: { matching: 17, pending: 1, receipt: 1 } });
+      assert.deepEqual([stats.matched, stats.flowRows], [{ full: 7, half: 1, none: 2 }, { hits: 14, gaps: 3 }]);
       assert.deepEqual(showPairs(pairsNow()), showPairs(BY_DATE));
     }],
     ['给 FX-DOWN 单独设一条字段规则：原来的结果作废，重新运行后两张同金额的平盘单各配自己的流水', async () => {
@@ -209,7 +212,7 @@ async function run() {
       const saved = ok(await match.saveConfig({ config: { ...config, channels: { 'FX-DOWN': { ...config.general, rules: [rule] } } } }));
       assert.deepEqual([saved.runDiscarded, match.getState().stage, list('runs')], [true, 'ready', []]);
       const { run: { stats } } = ok(await match.run());
-      assert.deepEqual([stats.source.rule, stats.matched], [2, { full: 7, half: 1, none: 1 }]);
+      assert.deepEqual([stats.source.rule, stats.matched], [2, { full: 7, half: 1, none: 2 }]);
       assert.deepEqual(showPairs(pairsNow()), showPairs(BY_RULE));
     }],
     ['待确认表六张工作表：四个值、手续费、网关单、日期差，不平的原因，单独列示与不核对的渠道', async () => {
@@ -225,13 +228,16 @@ async function run() {
       assert.deepEqual(detail.get('P13 B14'), [250, 250, 250, '字段规则（第 1 组）', '买卖四个值', '出账订单 PAY-A', '旧值', 'SO-13']);
       // 同一渠道里相差天数多的排在前面。
       assert.deepEqual(pick(book.匹配明细, '换汇渠道', '银行流水BizId', '相差天数').filter(([channel]) => channel === 'FX-SCB').map((row) => row.slice(1)), [['B08', 2], ['B09', 2], ['B10', 1]]);
-      assert.deepEqual(pick(book.平盘单不平, 'BizId', '缺哪一边', '原因', '匹配主对账ID'), [['P06', '卖出', '没有对应的', null], ['P06', '买入', '没有对应的', null], ['P12', '卖出', '没有对应的', 'SO-12']]);
-      assert.deepEqual(pick(book.银行流水不平, 'BizId', '原因', '含手续费金额', 'fxChannel'), [['B13', '没有对应的', 77, 'FX-HSBC']]);
+      assert.deepEqual(pick(book.平盘单不平, 'BizId', '缺哪一边', '原因', '匹配主对账ID'), [['P06', '卖出', '没有对应的', null], ['P06', '买入', '没有对应的', null], ['P12', '卖出', '没有对应的', 'SO-12'], ['P15', '卖出', '没有对应的', null], ['P15', '买入', '没有对应的', null]]);
+      // 两行付款的发生额合计等于出账订单，加上手续费就不等：不算对上，两头都写明差在哪里。
+      assert.deepEqual(pick(book.平盘单不平, 'BizId', '说明').filter(([biz]) => biz === 'P15').map((row) => row[1]), ['币种金额相同的有网关单 PAY-C，它的流水 B18、B19，不能自动配：与网关单对不上', '没有买入 EUR 750（卖出 USD 820）的流水']);
+      assert.deepEqual(pick(book.银行流水不平, 'BizId', '原因', '含手续费金额', 'fxChannel'), [['B13', '没有对应的', 77, 'FX-HSBC'], ['B18', '与网关单对不上', 320, 'FX-HSBC'], ['B19', '与网关单对不上', 502, 'FX-HSBC']]);
+      assert.deepEqual([...new Set(pick(book.银行流水不平, 'BizId', '说明').filter(([biz]) => biz !== 'B13').map((row) => row[1]))], ['网关单 PAY-C USD 820，2 行流水合计 USD 822（已加手续费，发生额 820），差 -2，差的是手续费']);
       assert.deepEqual(pick(book.单独列示, '类别', '换汇渠道', 'BizId', '币种', '金额'), [['买卖同币种', 'FX-HSBC', 'P10', 'CNY', 100], ['换汇下发渠道的收款', 'FX-DOWN', 'B16', 'PHP', 14000], ['资金性质待确认', null, 'B12', 'USD', 8]]);
       const totals = pick(book.渠道汇总, '换汇渠道', '是否核对', '边', '币种', '平盘单命中笔数', '平盘单命中金额', '平盘单不平笔数', '平盘单不平金额', '银行流水命中行数', '银行流水命中发生额', '银行流水不平行数', '银行流水不平发生额');
       assert.deepEqual(byKey(totals), byKey([
-        ['FX-HSBC', '核对', '卖出', 'USD', 4, 2500.5, 1, 60, 4, 2500.5, 1, 77], ['FX-HSBC', '核对', '卖出', 'EUR', 0, 0, 1, 10, 0, 0, 0, 0],
-        ['FX-HSBC', '核对', '买入', 'HKD', 1, 7800, 0, 0, 1, 7800, 0, 0], ['FX-HSBC', '核对', '买入', 'EUR', 2, 1080, 1, 55, 2, 1079, 0, 0], ['FX-HSBC', '核对', '买入', 'SGD', 1, 402, 0, 0, 1, 402, 0, 0], ['FX-HSBC', '核对', '买入', 'USD', 1, 11, 0, 0, 1, 11, 0, 0],
+        ['FX-HSBC', '核对', '卖出', 'USD', 4, 2500.5, 2, 880, 4, 2500.5, 3, 897], ['FX-HSBC', '核对', '卖出', 'EUR', 0, 0, 1, 10, 0, 0, 0, 0],
+        ['FX-HSBC', '核对', '买入', 'HKD', 1, 7800, 0, 0, 1, 7800, 0, 0], ['FX-HSBC', '核对', '买入', 'EUR', 2, 1080, 2, 805, 2, 1079, 0, 0], ['FX-HSBC', '核对', '买入', 'SGD', 1, 402, 0, 0, 1, 402, 0, 0], ['FX-HSBC', '核对', '买入', 'USD', 1, 11, 0, 0, 1, 11, 0, 0],
         ['FX-SCB', '核对', '卖出', 'EUR', 1, 90, 0, 0, 2, 90, 0, 0], ['FX-SCB', '核对', '买入', 'USD', 1, 100, 0, 0, 1, 100, 0, 0], ['FX-DOWN', '核对', '卖出', 'USD', 2, 500, 0, 0, 2, 500, 0, 0],
         ['FX-NET', '不核对', null, null, null, null, null, null, null, null, null, null]]));
       assert.match(pick(book.渠道汇总, '换汇渠道', '说明').find(([channel]) => channel === 'FX-NET')[1], /汇总轧差核对，本期不做/);
@@ -244,12 +250,12 @@ async function run() {
       assert.deepEqual([rejected.status, rejected.errorCount, match.getState().run.revision], ['rejected', 1, before]);
       const adjusted = ok(await adjustment('调整.xlsx', [{ 数据类型: '平盘单', BizId: 'P06', 匹配主对账ID: 'M-6' }, { 数据类型: '银行流水', BizId: 'B13', 匹配主对账ID: 'M-6' }, { 数据类型: '平盘单', BizId: 'P12' }, { 数据类型: '银行流水', BizId: 'B11' }]));
       assert.match(adjusted.message, /^已读取 4 行调整：归组 2 行，取消匹配 2 行；1 组合计不等，差额留在不平表$/);
-      assert.deepEqual([adjusted.run.stats.matched, adjusted.run.stats.flowRows, adjusted.run.stats.differences], [{ full: 7, half: 1, none: 1 }, { hits: 14, gaps: 1 }, 1]);
+      assert.deepEqual([adjusted.run.stats.matched, adjusted.run.stats.flowRows, adjusted.run.stats.differences], [{ full: 7, half: 1, none: 2 }, { hits: 14, gaps: 3 }, 1]);
       const book = await exportPending('待确认-调整后.xlsx');
       const gaps = pick(book.平盘单不平, 'BizId', '缺哪一边', '原因', '匹配主对账ID', '说明');
-      assert.deepEqual(gaps.map((row) => row.slice(0, 4)), [['P06', '卖出', '人工归组仍有差额', 'M-6'], ['P06', '买入', '没有对应的', 'M-6'], ['P12', '卖出', '没有对应的', null], ['P12', '买入', '人工取消匹配', null]]);
+      assert.deepEqual(gaps.map((row) => row.slice(0, 4)), [['P06', '卖出', '人工归组仍有差额', 'M-6'], ['P06', '买入', '没有对应的', 'M-6'], ['P12', '卖出', '没有对应的', null], ['P12', '买入', '人工取消匹配', null], ['P15', '卖出', '没有对应的', null], ['P15', '买入', '没有对应的', null]]);
       assert.match(gaps[0][4], /卖出：平盘单合计 USD 60，银行流水含手续费合计 77，差 -17$/);
-      assert.deepEqual(pick(book.银行流水不平, 'BizId', '原因'), [['B11', '人工取消匹配']]);
+      assert.deepEqual(pick(book.银行流水不平, 'BizId', '原因'), [['B11', '人工取消匹配'], ['B18', '与网关单对不上'], ['B19', '与网关单对不上']]);
     }],
     ['确认后导出四个文件：前两步的批次删掉也照样能导；没写到的格子与原表逐格相同', async () => {
       batch = ok(await match.confirm({ revision: match.getState().run.revision })).batch;
@@ -285,7 +291,7 @@ async function run() {
       const pending = readBack(file('待确认-调整后.xlsx'));
       assert.deepEqual(Object.keys(saved.gaps), ['平盘单不平', '银行流水不平', '渠道汇总', '单独列示']);
       for (const name of Object.keys(saved.gaps)) assert.deepEqual(saved.gaps[name], pending[name], name);
-      assert.deepEqual(saved.gaps.平盘单不平.slice(1).map((row) => row.slice(5)), ['P06', 'P06', 'P12', 'P12'].map((biz) => headers.statement.map((header) => orderOf(biz)[header] ?? null)));
+      assert.deepEqual(saved.gaps.平盘单不平.slice(1).map((row) => row.slice(5)), ['P06', 'P06', 'P12', 'P12', 'P15', 'P15'].map((biz) => headers.statement.map((header) => orderOf(biz)[header] ?? null)));
     }],
     ['重启后批次仍在；未登记的数据文件被清理，不是本模块生成的文件保留；依据的批次没了，不再说已确认', async () => {
       const orphan = path.join(dataRoot, 'runs', '11111111-1111-4111-8111-111111111111.sqlite');
@@ -303,7 +309,7 @@ async function run() {
       ok(await fund.run());
       ok(await fund.confirm({ revision: fund.getState().run.revision, force: true }));
       const { run: { stats, revision } } = ok(await match.run());
-      assert.deepEqual([stats.priorBatches, stats.basis, stats.matched, stats.differences], [['2026-12v1'], { order: '2026-12v2', flow: '2026-12v2' }, { full: 7, half: 1, none: 1 }, 1]);
+      assert.deepEqual([stats.priorBatches, stats.basis, stats.matched, stats.differences], [['2026-12v1'], { order: '2026-12v2', flow: '2026-12v2' }, { full: 7, half: 1, none: 2 }, 1]);
       const page = ok(match.listRows({ source: 'run', section: 'matching' }));
       const again = Object.fromEntries(pick([page.headers, ...page.rows], 'BizId', '匹配命中类型', '匹配主对账ID').filter(([, , id]) => id).map(([biz, hit, id]) => [biz, [hit, id]]));
       assert.deepEqual(again, FINAL);
@@ -322,7 +328,7 @@ async function run() {
       assert.match((await match.confirm({ revision: 'x' })).message, /依据的批次、分工、账期或配置变过/);
       const { run: { stats } } = ok(await match.run());
       // 这个渠道现在也要核对了：那张平盘单两边都没有流水。
-      assert.deepEqual([stats.orders.kinds.channel, stats.matched, stats.notices.filter((text) => text.includes('没有核对'))], [undefined, { full: 7, half: 1, none: 2 }, []]);
+      assert.deepEqual([stats.orders.kinds.channel, stats.matched, stats.notices.filter((text) => text.includes('没有核对'))], [undefined, { full: 7, half: 1, none: 3 }, []]);
       assert.deepEqual([list('runs').length, list('runs')[0] === kept], [1, false]);
       ok(await match.deleteData({ target: 'run', revision: match.getState().run.revision }));
       assert.deepEqual(list('runs'), []);

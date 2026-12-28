@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账（重做）· 第二步「平盘资金性质校验」的服务（口径见 changes/v3.2.36/feat/position-fund-nature-check/{spec,techdoc}.md）。
+// 平盘对账（重做）· 第二步「平盘资金性质校验」的服务（口径见 changes/v3.2.36/feat/position-fund-nature-check/{spec,techdoc}.md，后来改了的条目见 changes/v3.2.37/feat/position-fee-inclusive-amount/）。
 // 做法同 ../service.js，两边共用的编排在 ../feature-runtime.js。方法名与销账服务相同，IPC 按 feature 取其中一个。
 // 平盘渠道分工表、账单修复表、渠道分工、账期与“是否存储原始文件”登记在销账那一边（writeoff），这里读取，要改时交给它改。
 const path = require('node:path');
@@ -18,7 +18,7 @@ const { accountOf } = require('../../../backend/position-recon/fund-nature/accou
 const { CONCLUSION, CONCLUSION_LABELS, MAX_RULE_GROUPS, MAX_CONDITIONS, VALUE_MAX, RULE_OPERATORS, defaultConfig, normalizeConfig, parseStoredConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { REASON_LABELS } = require('../../../backend/position-recon/fund-nature/decide');
 const { MISSING, MISSING_LABELS } = require('../../../backend/position-recon/fund-nature/transfers');
-const { FORMAT } = require('../../../backend/position-recon/fund-nature/files');
+const { FORMAT, RULESET } = require('../../../backend/position-recon/fund-nature/files');
 const { openResult, rowsSql, changesOf } = require('../../../backend/position-recon/fund-nature/result-rows');
 const { batchFailure } = require('../originals');
 const { ADJUSTMENT_KIND, STAGES, stageOf: stageFor, notReady, pickRequest, createFeatureRuntime, listOriginalFiles, originalWarning, failure, digest, stampText, fileSafe, revisionOf } = require('../feature-runtime');
@@ -105,15 +105,15 @@ function createFundNatureService({ catalog, writeoff, settings, userDataDir, dat
     createdAt: run.createdAt, revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version, channels: batch.channels, stats: statsView(batch.stats),
     confirmedAt: batch.confirmedAt } : null);
-  // 只判断、不删除（见 ../service.js currentRun）。运行之后换了账户表、删了归属核对用到的批次时不会当场作废，在这里认出来。
+  // 只判断、不删除（见 ../service.js currentRun）。运行之后换了账户表、删了归属核对用到的批次、升级后口径变了时不会当场作废，在这里认出来。
   function currentRun(snap) {
     const run = catalog.getRun();
-    if (!run || run.inputFingerprint !== snap.fingerprint) return null;
+    if (!run || run.inputFingerprint !== snap.fingerprint || run.stats.ruleset !== RULESET) return null;
     const batches = new Set(catalog.listBatches().map((batch) => batch.batchNo));
     return run.stats.priorBatches.every((batchNo) => batches.has(batchNo)) ? run : null;
   }
   const rewritingRun = () => Boolean(lane.active) && lane.active.feature === FEATURE_ID && ['run', 'confirm', 'adjust'].includes(lane.active.kind);
-  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后输入或设置变过（例如账户管理里换了账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
+  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后输入或设置变过（例如账户管理里换了账户表，或删除了核对过归属的批次），或软件升级改了核对口径，之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
 
   const orderPathsOf = (snap) => Object.fromEntries([INPUT_KINDS.INBOUND, INPUT_KINDS.OUTBOUND, INPUT_KINDS.PAYOUT].map((kind) => [kind, pathOf(snap, kind)]));
   // 渠道归属要用的三项：映射、分工表里的全部换汇渠道、我的。

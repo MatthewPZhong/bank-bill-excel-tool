@@ -1,6 +1,6 @@
 'use strict';
 
-// 平盘对账（重做）· 第三步「平盘对账数据匹配」的服务（口径见 changes/v3.2.36/feat/position-data-matching/{spec,techdoc}.md）。
+// 平盘对账（重做）· 第三步「平盘对账数据匹配」的服务（口径见 changes/v3.2.36/feat/position-data-matching/{spec,techdoc}.md，后来改了的条目见 changes/v3.2.37/feat/position-fee-inclusive-amount/）。
 // 做法同 ../service.js、../fund-nature/service.js，共用的编排在 ../feature-runtime.js。方法名与前两步相同，IPC 按 feature 取其中一个。
 // 本步没有自己的输入表：平盘单、银行流水取前两步已确认的批次；平盘渠道分工表、渠道分工、账期与“是否存储原始文件”登记在销账那一边（writeoff），导入、修改都交给它做。
 const path = require('node:path');
@@ -12,7 +12,7 @@ const { FEATURE_NAME: FUND_NAME, OUTCOME } = require('../../../backend/position-
 const {
   FEATURE_ID, FEATURE_NAME, STATEMENT_HEADERS, BANK_HEADERS, SIDE_LABELS, METHOD_HEADER, methodOf, ORDER_DATES, FLOW_DATES, RELATIONS, DIRECTIONS, RULE_OPERATORS, REASON_LABELS, PENDING_SHEETS, CHECK_FAILED
 } = require('../../../backend/position-recon/data-matching/definitions');
-const { FORMAT, lostStep } = require('../../../backend/position-recon/data-matching/files');
+const { FORMAT, RULESET, lostStep } = require('../../../backend/position-recon/data-matching/files');
 const { MAX_FEATURE_VALUES, MAX_RULE_GROUPS, MAX_CONDITIONS, DEFAULT_LIMIT_DAYS, defaultConfig, normalizeConfig, parseStoredConfig } = require('../../../backend/position-recon/data-matching/config');
 const { FEATURE_FILTER_SEPARATOR_LABELS } = require('../../../backend/file-service/feature-filter');
 const { PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS } = require('../../../backend/position-recon/match-rules');
@@ -119,13 +119,13 @@ function createDataMatchingService({ catalog, writeoff, fund, settings, userData
   const stageOf = (snap, run) => stageFor({ ...readiness(snap), run, confirmed: confirmedBatch(snap) !== null });
   const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: statsView(run.stats), adjustments: run.adjustments, adjustFile: run.stats.adjustFile || null, createdAt: run.createdAt, revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version, channels: batch.channels, stats: statsView(batch.stats), confirmedAt: batch.confirmedAt } : null);
-  // 只判断、不删除（见 ../service.js currentRun）。换了分工表、依据的批次有了新的或被删掉，指纹就变了。
+  // 只判断、不删除（见 ../service.js currentRun）。换了分工表、依据的批次有了新的或被删掉，指纹就变了；升级后口径变了的，指纹不变，看 ruleset。
   function currentRun(snap) {
     const run = catalog.getRun();
-    return run && run.inputFingerprint === snap.fingerprint && keepsPriors(run) ? run : null;
+    return run && run.inputFingerprint === snap.fingerprint && run.stats.ruleset === RULESET && keepsPriors(run) ? run : null;
   }
   const rewritingRun = () => Boolean(lane.active) && lane.active.feature === FEATURE_ID && ['run', 'confirm', 'adjust'].includes(lane.active.kind);
-  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
+  const noRun = () => ({ status: 'error', message: catalog.getRun() ? '运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，或软件升级改了匹配口径，之前的结果不能再用，请重新运行' : '没有待确认的运行结果，请先运行' });
   const stepOf = ({ batch, path: filePath }) => ({ path: filePath, batchNo: batch.batchNo });
   const stepsOf = (snap) => ({ orderBatch: stepOf(snap.basis.order), flowBatch: stepOf(snap.basis.flow) });
   const assignmentRefs = () => shared.originalRefs().filter((ref) => ref.kind === INPUT_KINDS.ASSIGNMENT);

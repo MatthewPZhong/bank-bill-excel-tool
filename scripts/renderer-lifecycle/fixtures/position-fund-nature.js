@@ -531,7 +531,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('平盘资金性质校验 运行之后换了账户表：不能再确认，主面板说明要重新运行', async () => {
     await setup({ before: 'pf.staleRun = true' });
     const result = await run(`out.hint = pf.status(); out.disabled = pf.disabled(); await pf.press('RunBtn'); out.ran = pf.status();`);
-    assert.match(result.hint, /对账账期 2026-12。运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新点击【开始运行】。$/);
+    assert.match(result.hint, /对账账期 2026-12。运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），或软件升级改了核对口径，之前的结果不能再用，请重新点击【开始运行】。$/);
     assert.deepEqual(result.disabled, [false, false, true, false, true]);
     assert.match(result.ran, /^运行完成。/);
     assert.deepEqual(result.errors, []);
@@ -539,7 +539,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await setup({ stage: 'pending-confirm' });
     const late = await run(`pf.discard(); pf.staleRun = true; await pf.press('ExportBtn'); out.text = pf.text(pf.top().querySelector('.position-recon-message')); await pf.click('confirm');
       out.after = { modals: pf.root.children.length, status: pf.status(), disabled: pf.disabled() };`);
-    assert.equal(late.text, '运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），之前的结果不能再用，请重新点击【开始运行】。');
+    assert.equal(late.text, '运行之后输入或设置变过（例如换了账户管理里的账户表，或删除了核对过归属的批次），或软件升级改了核对口径，之前的结果不能再用，请重新点击【开始运行】。');
     assert.equal(late.after.modals, 0);
     assert.match(late.after.status, /对账账期 2026-12。运行之后输入或设置变过/);
     assert.deepEqual(late.after.disabled, [false, false, true, false, true]);

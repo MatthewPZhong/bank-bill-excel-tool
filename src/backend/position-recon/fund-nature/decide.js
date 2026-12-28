@@ -18,6 +18,7 @@ const REASON = Object.freeze({
 // 待确认的原因，按确认框、待确认表里排列的先后。
 const REASON_LABELS = Object.freeze({
   [REASON.MISMATCH]: '调拨单号对得上，但金额、币种或方向不符',
+  [REASON.FEE]: '调拨单号对得上，差的是手续费',
   [REASON.TAKEN]: '调拨单已经对上别的流水，这一行可能重复',
   [REASON.BANK]: '渠道与调拨单的付款 / 收款银行不一致',
   [REASON.TYPE]: '对上了调拨单，但 FundType 不是对应方向的调拨',

@@ -7,6 +7,7 @@ const { subtractCanonicalDecimals, absoluteDecimal } = require('../../../main-pr
 
 const ORDER = Object.freeze([REASON.RULE, REASON.DATE, REASON.MANUAL_CANCEL, REASON.ONE_SIDE, REASON.AMBIGUOUS, REASON.TAKEN, REASON.FEE, REASON.AMOUNT, REASON.NONE]);
 const NAMES = 3;
+const ALSO = '还有别的流水也对得上，分不出该配给哪一笔';
 
 // total：names 只是其中一部分时，一共有几个；数不清的给 null。
 function listNames(names, total = 0) {
@@ -17,6 +18,8 @@ function listNames(names, total = 0) {
 }
 // 名字后面接着写：汉字结尾的（F1 等 2 行）不空格。
 const named = (name) => (/[\u4e00-\u9fff）]$/.test(name) ? name : `${name} `);
+// 几张网关单合起来看的，写成它们的合计。
+const totalName = (nos) => `${named(listNames(nos))}的合计`;
 const moneyText = ({ cur, amt }) => `${cur || '（币种为空）'} ${amt || '（金额为空）'}`;
 const gapText = (gap) => (gap === null ? '启用的日期认不出' : gap === 0 ? '同一天' : gap > 0 ? `晚 ${gap} 天` : `早 ${-gap} 天`);
 
@@ -29,7 +32,7 @@ function pickReason(candidates) {
 // 一笔流水与平盘单的一边币种金额相同，却没有配上：对方是谁（name），卡在哪里。按下面的先后取第一个，都不是的为 null。isOrder：name 是平盘单；side：平盘单的哪一边；gap：相差几天；inRange：在不在日期范围内，isRule 按字段规则自己的天数看；
 // out：几行合成的一笔里超出范围的那一行 { bizId, gap }，它差的天数就是 gap 的为 null。state（taken、rivals 是写好的名字，没有的为空文本）：
 //   bad 平盘单不能自动配的原因；otherCur：{ order, gateway } 网关单的另一边只知道币种，与平盘单的不同；elsewhere 这笔流水那张网关单的另一边已经配给了谁；ruled 字段规则指到的是别的平盘单，这里写是哪几张；
-//   taken 平盘单的这一边配给了谁；closed 这一边在以前的批次里配过；vetoed 人工取消过这一对；holder 占着平盘单另一边、不让这笔来配的网关单；pointed 字段规则把别的流水指到了平盘单；rivals 只比得了一边时，平盘单留给了谁；isWaited 留给的网关单还有流水在第②步没有确认（同一边没有可点名的）；unclear 只比得了一边时，几张候选的平盘单分不出是哪张
+//   taken 平盘单的这一边配给了谁；closed 这一边在以前的批次里配过；vetoed 人工取消过这一对；holder 占着平盘单另一边、不让这笔来配的网关单；pointed 字段规则把别的流水指到了平盘单；rivals 只比得了一边时，平盘单留给了谁；isWaited 留给的网关单还有流水在第②步没有确认（同一边没有可点名的）；unclear 只比得了一边时，几张候选的平盘单分不出是哪张，isMixed 它们的另一边是不是不同
 function blockingReason({ name, isOrder, side, gap, inRange, out = null, isRule = false, state }) {
   const whose = isOrder ? '' : `但平盘单的${SIDE_LABELS[side]}`;
   const same = `${named(name)}的币种金额相同，`;
@@ -48,7 +51,7 @@ function blockingReason({ name, isOrder, side, gap, inRange, out = null, isRule 
   if (state.pointed) return { reason: REASON.TAKEN, note: `${same}但有字段规则指到${isOrder ? '它' : '平盘单'}的别的流水，留给那一行` };
   if (state.rivals) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还没有配上的${state.rivals}` };
   if (state.isWaited) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，平盘单留给四个值都相同、还有流水在第②步没有确认的网关单` };
-  if (state.unclear) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，候选的几张平盘单另一边各不相同，分不出是哪张` };
+  if (state.unclear) return { reason: REASON.ONE_SIDE, note: `${same}但只比得了一边，${state.isMixed ? '候选的几张平盘单另一边各不相同，分不出是哪张' : ALSO}` };
   return null;
 }
 // 查不出卡在哪里的，只写看到的。
@@ -66,4 +69,4 @@ function amountReason({ name, side, own, theirs, fees }) {
   return { reason, size, note: `最接近的是${name}：${SIDE_LABELS[side]} ${moneyText(theirs)}，与 ${moneyText(own)} ${text}` };
 }
 
-module.exports = { NAMES, listNames, named, moneyText, gapText, pickReason, blockingReason, unsettled, differenceOf, amountReason };
+module.exports = { NAMES, ALSO, listNames, named, totalName, moneyText, gapText, pickReason, blockingReason, unsettled, differenceOf, amountReason };

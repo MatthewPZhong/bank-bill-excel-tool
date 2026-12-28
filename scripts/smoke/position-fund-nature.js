@@ -83,10 +83,10 @@ function runPositionFundNatureSmokeTests() {
   const byMain = judge({ transfers: [transferRow({ no: 'T1', main: 'M1' })], bank: [pay('A', 'M1', 1000), pay('B', 'M1', 1000)] });
   check('P3.4 主对账Id 对上两行 → 待确认', Object.values(byMain.outcomes).map((item) => item.slice(0, 2)), [['pending', REASON.MULTIPLE], ['pending', REASON.MULTIPLE]]);
 
-  // P4：金额比两边合计，先加手续费、不等再用原金额；差一分列待确认；付了款而买入方不在对账单里的算缺。
-  const merged = judge({ transfers: [transferRow({ no: 'T1', out: ['USD', 500], into: ['HKD', 3900] }), transferRow({ no: 'T2', out: ['USD', 700], into: ['HKD', 5460] })],
-    repairs: ['T1', 'T2'].map((no, index) => repairRow({ no, side: 'out', type: '多对1', ref: 'RO', amount: [500, 700][index] })), bank: [pay('A', 'RO', 1195, { fee: 5 })] });
-  check('P4.1 多对1 比合计、含手续费', merged.outcomes.A, ['changed', '', 'Fundtransfer-out&FX', 'FX-HSBC']);
+  // P4：金额比两边合计，流水一律加上手续费；只有发生额相等的列待确认，写明差的是手续费；差一分列待确认；付了款而买入方不在对账单里的算缺。
+  const merged = (amount) => judge({ transfers: [transferRow({ no: 'T1', out: ['USD', 500], into: ['HKD', 3900] }), transferRow({ no: 'T2', out: ['USD', 700], into: ['HKD', 5460] })],
+    repairs: ['T1', 'T2'].map((no, index) => repairRow({ no, side: 'out', type: '多对1', ref: 'RO', amount: [500, 700][index] })), bank: [pay('A', 'RO', amount, { fee: 5 })] }).outcomes.A;
+  check('P4.1 多对1 比合计、含手续费；只有发生额相等的不算', [merged(1195), merged(1200).slice(0, 2)], [['changed', '', 'Fundtransfer-out&FX', 'FX-HSBC'], ['pending', REASON.FEE]]);
   const off = judge({ transfers: [transferRow({ no: 'T1' })], repairs: pair('T1', 'RO', 'RI'), bank: [pay('A', 'RO', 1000.01)] });
   check('P4.2 差一分 → 待确认；付款还在待确认的，照样查买入方流水', [off.outcomes.A.slice(0, 2), off.missing], [['pending', REASON.MISMATCH], 1]);
   const lonely = judge({ transfers: [transferRow({ no: 'T1' })], repairs: pair('T1', 'RO', 'RI'), bank: [pay('A', 'RO', 1000)] });

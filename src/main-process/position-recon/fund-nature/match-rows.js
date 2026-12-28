@@ -13,6 +13,7 @@ const { buildChannelIndex } = require('../../../backend/position-recon/fund-natu
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { isFx } = require('../../../backend/position-recon/fund-nature/decide');
 const { judgeOrder, sidesOfOrder, bySide } = require('../../../backend/position-recon/fund-nature/orders');
+const { namedOrders } = require('../../../backend/position-recon/fund-nature/transfers');
 const { currencyKey, sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { UNLINKED } = require('../../../backend/position-recon/data-matching/definitions');
 const { groupRows, follow, readDictionaries } = require('./scan');
@@ -125,43 +126,48 @@ function findShortBills(db, { dictionaries }) {
   close();
 }
 
-// 调拨：这一行归了哪几张单。自动对上的照登记的认；人工填出来的，单号只对得上一张的认那张，对得上几张的看金额（加不加手续费都算，已合并的按整笔）：
-// 合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。原来就填好而定为保持原值的，与人工填成同样的值一样认（spec §4.10）：本次对上、又换到另一张单的用换到的那几张；
-// 待确认、本次没有归到哪张单、原值又是这个方向的调拨的，按单号找。
+// 调拨：这一行归了哪几张单（spec §4.10）。
+//   本次对上的照登记的认，几张都带，由第③步归笔；人工换到了别的单、认定了是其中哪几张的（moved_claims），带那几张。待确认而保持原值的，归属不登记，单照样是这几张。
+//   本次没有归到哪张单、人工填成这个方向的调拨的，按单号认：只对得上一张的认那张。对得上几张的，金额都看加上手续费之后的，已合并的按整笔，手续费不能用的说不准：合计等于这一笔的全认；再看填的换汇渠道
+//   说的是哪几张（transfers.js namedOrders，抵缺口也是这样认的），就只看那几张，只剩一张的认那张；还有几张的，合计等于这一笔的全认，恰好一张正好相等的只认那张，其余说不准（unsure）。
+//   几张单合用一行的（多对1 的 Reference）当作一张，金额是它们的合计；合计不等、正好等于其中一张的，也可能只是那一张的。本身有问题的单没有登记金额，也算在几张里。原来就填好、待确认而定为保持原值的，
+//   与人工填成同样的值一样认。
 // 返回 { orders: [{ key, kind, no, sell, buy }], note }。
 function transferReader(db) {
   const claimsOf = db.prepare('SELECT order_no AS no FROM claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const autoOf = db.prepare('SELECT order_no AS no FROM scratch.auto_claims WHERE biz_id = ? AND dir = ? ORDER BY order_no');
   const movedOf = db.prepare('SELECT order_no AS no FROM moved_claims WHERE biz_id = ? ORDER BY order_no');
-  const sidesOf = db.prepare('SELECT out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
+  const sidesOf = db.prepare('SELECT fx, out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
   const billOf = db.prepare('SELECT b.amt AS amount, b.amt_fee AS amountWithFee FROM open_flows o JOIN open_bills b ON b.grp = o.grp WHERE o.src = ? AND o.seq = ?');
-  const numbersOf = db.prepare(`SELECT DISTINCT n.order_no AS no FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq JOIN open_flows o ON o.src = a.src AND o.seq = a.seq JOIN open_numbers n ON n.no = o.no
-    WHERE a.src = ? AND a.seq = ? AND a.outcome = ? AND r.outcome = ? AND n.dir = ? ORDER BY n.order_no`);
-  const load = ({ no }) => {
-    const sides = sidesOf.get(no);
-    return sides ? { key: `${SOURCE.TRANSFER}:${no}`, kind: SOURCE.TRANSFER, no, sell: { cur: sides.outCur, amt: sides.outAmt }, buy: { cur: sides.inCur, amt: sides.inAmt } } : null;
+  // 单号对得上的单。人工填的都算（最后一个参数为 1）；没有改过的，只有待确认而保持原值的才算。
+  const numbersOf = db.prepare(`SELECT n.order_no AS no, MAX(n.shared) AS shared FROM open_flows o JOIN open_numbers n ON n.no = o.no WHERE o.src = ? AND o.seq = ? AND n.dir = ?
+    AND (? = 1 OR EXISTS (SELECT 1 FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.src = o.src AND a.seq = o.seq AND a.outcome = ? AND r.outcome = ?)) GROUP BY n.order_no ORDER BY n.order_no`);
+  const load = ({ no, shared = 0 }) => {
+    const { fx, outCur, outAmt, inCur, inAmt } = sidesOf.get(no);
+    return { fx, shared, order: outCur === null ? null : { key: `${SOURCE.TRANSFER}:${no}`, kind: SOURCE.TRANSFER, no, sell: { cur: outCur, amt: outAmt }, buy: { cur: inCur, amt: inAmt } } };
+  };
+  // 按单号认：loaded 是单号对得上的几张。
+  const pick = (row, loaded) => {
+    if (loaded.length < 2) return loaded;
+    const side = row.dir === DIRECTION.DEBIT ? 'sell' : 'buy';
+    const { amount, amountWithFee } = billOf.get(row.src, row.seq) || { amount: row.amt, amountWithFee: row.amtFee };
+    const isTotal = (list) => list.every(({ order }) => order && order[side].cur === currencyKey(row.cur)) && sumAmounts(list.map(({ order }) => order[side].amt)) === (amountWithFee ?? amount);
+    const choicesOf = (list) => [list.filter(({ shared }) => shared), ...list.filter(({ shared }) => !shared).map((item) => [item])].filter(({ length }) => length);
+    const named = choicesOf(namedOrders(loaded, row.fx));
+    const near = named.length ? named : choicesOf(loaded);
+    const exact = [...near, ...near.filter((list) => list.length > 1).flat().map((item) => [item])].filter(isTotal);
+    return [loaded, near.flat()].find(isTotal) || (exact.length === 1 ? exact[0] : near.length === 1 ? near[0] : []);
   };
   return (row) => {
     const auto = autoOf.all(row.bizId, row.dir);
-    // 待确认而人工定为保持原值的（adjusted 为 0），归属不登记（settleClaims）：换到别的单上的用那几张，没有换的照旧沿用本次对上的（spec §4.10）；人工填了别的值而没有归属的，
-    // 找得到单也没有认定是它的。
-    const moved = row.pending || row.adjusted || !auto.length ? [] : movedOf.all(row.bizId);
+    const moved = row.pending ? [] : movedOf.all(row.bizId);
     const settled = row.pending ? auto : moved.length ? moved : claimsOf.all(row.bizId, row.dir);
-    const known = settled.length || row.adjusted ? settled : auto;
-    const isKept = !known.length && !row.adjusted && !row.pending && transferDirection(classifyType(row.type).family) === row.dir;
-    const claims = isKept ? numbersOf.all(row.src, row.seq, KEPT, OUTCOME.PENDING, row.dir) : known;
-    let orders = claims.map(load).filter(Boolean);
+    const isByNumber = !auto.length && !moved.length && !row.pending && (row.adjusted || !settled.length) && transferDirection(classifyType(row.type).family) === row.dir;
+    // 人工填了别的值、方向变了的，本次对上的不再是它的。
+    const claims = isByNumber ? numbersOf.all(row.src, row.seq, row.dir, row.adjusted, KEPT, OUTCOME.PENDING) : settled.length || row.adjusted ? settled : auto;
+    const loaded = claims.map(load);
+    const orders = (isByNumber ? pick(row, loaded) : loaded).map(({ order }) => order).filter(Boolean);
     if (!orders.length) return { orders, note: claims.length || auto.length ? UNLINKED.UNSURE : '' };
-    const isAuto = !isKept && !moved.length && (!row.adjusted || (auto.length === claims.length && auto.every(({ no }, index) => no === claims[index].no)));
-    if (!isAuto && claims.length > 1) {
-      const side = row.dir === DIRECTION.DEBIT ? 'sell' : 'buy';
-      const { amount, amountWithFee } = billOf.get(row.src, row.seq) || { amount: row.amt, amountWithFee: row.amtFee };
-      const isAmount = (cur, value) => cur === currencyKey(row.cur) && value !== null && (value === amount || value === amountWithFee);
-      const exact = orders.filter((order) => isAmount(order[side].cur, order[side].amt));
-      const isTotal = orders.length === claims.length && orders.every((order) => order[side].cur === orders[0][side].cur) && isAmount(orders[0][side].cur, sumAmounts(orders.map((order) => order[side].amt)));
-      if (!isTotal) orders = exact.length === 1 ? exact : [];
-      if (!orders.length) return { orders, note: UNLINKED.UNSURE };
-    }
     const useful = orders.filter(({ sell, buy }) => sell.cur !== buy.cur);
     return { orders: useful, note: useful.length ? '' : UNLINKED.PLAIN };
   };

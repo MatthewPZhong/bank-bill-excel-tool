@@ -209,6 +209,26 @@ test('配置：保存后原来的结果作废；不合格的不保存；换分�
   ok(match.resolveExport({ source: 'batch', batchId: newest.id, section: 'gaps' }));
 });
 
+test('软件升级改了匹配口径：升级以前跑出来、还没有确认的结果不能再用，重新运行后可以；已确认的批次不受影响，也照样沿用', async (t) => {
+  const context = await ready(t);
+  const { match, ok, db } = context;
+  const age = (table) => db.exec(`UPDATE ${table} SET stats_json = json_remove(stats_json, '$.ruleset')`); // v3.2.36 的统计里没有口径的版本
+  ok(await match.run());
+  age('position_match_runs');
+  const state = match.getState();
+  assert.deepEqual([state.stage, state.run, state.staleRun, match.listData().pending], [STAGES.READY, null, true, null]);
+  for (const result of [await match.confirm({ revision: 'x' }), await match.importAdjustments({ filePath: '不用读到' }), match.resolveExport()]) {
+    assert.deepEqual([result.status, /或软件升级改了匹配口径，之前的结果不能再用，请重新运行$/.test(result.message)], ['error', true], result.message);
+  }
+  ok(await match.run());
+  ok(await adjust(context, []));
+  ok(await confirmNow(match));
+  age('position_match_batches');
+  assert.deepEqual([match.getState().stage, match.resolveExport().status], [STAGES.CONFIRMED, 'choose']);
+  const { run } = ok(await match.run());
+  assert.deepEqual([run.stats.priorBatches, run.stats.source.prior], [['2026-12v1'], 3]);
+});
+
 test('确认：核对的须是界面上那一份；互不相干的几张单写成同一个主对账ID 时再问一次；分工表的原始文件存一份进批次', async (t) => {
   const shared = [order({ biz: 'S1', no: 'N1', 业务部门: '部门甲' }), order({ biz: 'S2', no: 'N2', sell: ['USD', 50], buy: ['HKD', 390], 业务部门: '部门甲' })];
   const flows = [flow({ biz: 'F1', sell: ['USD', 100], link: T1 }), flow({ biz: 'F2', sell: ['USD', 50], link: T2 })];
