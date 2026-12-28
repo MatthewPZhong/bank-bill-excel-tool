@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const sax = require('sax');
 const XLSX = require('xlsx');
+const { expandWorkbookRanges } = require('../file-service/sheet-range');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const { stopsWholeImport, throwIfCancelled } = require('./detail-importer');
 const { canonicalizeVccAmount } = require('./amount-rules');
@@ -563,11 +564,12 @@ function readSystemOpSnapshotCandidates(filePath, targetMonth, preferredSheetNam
   if (!normalizedMonth) throw new Error(`系统财务OP账期格式无效：${targetMonth}`);
 
   const sourceFile = path.basename(filePath);
-  const workbook = XLSX.readFile(filePath, {
+  // 工作表声明的范围小于实际数据时按实际内容读取，与逐行读取的正式导入一致（v3.2.37 B382）
+  const workbook = expandWorkbookRanges(XLSX.readFile(filePath, {
     cellFormula: true,
     cellDates: false,
     bookFiles: true
-  });
+  }));
   if (workbook.Workbook && workbook.Workbook.WBProps && workbook.Workbook.WBProps.date1904) {
     throw new Error(`${sourceFile}：系统财务OP暂不支持 1904 日期系统，请改为 1900 日期系统后重新导入`);
   }

@@ -6,13 +6,15 @@
 //   取值口径与 sheet_to_json({ header: 1, defval: '' }) 一致：s/n/b/d 取原值，空值、错误值与占位单元格按空处理（不返回）。
 
 const XLSX = require('xlsx');
+const { expandSheetRangeToContent } = require('../backend/file-service/sheet-range');
 
 const VALUE_TYPES = new Set(['s', 'n', 'b', 'd']);
 // 不限范围：按全部实际单元格计算（用于 <dimension> 声明小于实际单元格的文件）。
 const ALL_CELLS = Object.freeze({ s: Object.freeze({ r: 0, c: 0 }), e: Object.freeze({ r: Infinity, c: Infinity }) });
 
-// 声明范围（!ref）；没有声明时返回 null。
-function declaredRange(sheet) {
+// 使用范围：声明范围（!ref），小于实际内容时扩到全部有内容的单元格（v3.2.37 B382）；没有声明时返回 null。
+function usedRange(sheet) {
+  expandSheetRangeToContent(sheet);
   return sheet && sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']) : null;
 }
 
@@ -33,6 +35,6 @@ function sheetCells(sheet, range) {
 
 module.exports = {
   ALL_CELLS,
-  declaredRange,
+  usedRange,
   sheetCells
 };

@@ -6,6 +6,8 @@ const {
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const {
+  ALL_ACCOUNTS_ENABLED_OPTION,
+  ALL_ACCOUNTS_MAPPING_FIELD,
   TEMPLATE_TYPES,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,
@@ -24,6 +26,17 @@ const {
   hasCrossSheetBackfillSettings,
   normalizeCrossSheetBackfillRule
 } = require('../file-service/cross-sheet-backfill');
+
+// v3.2.37：「需要生成自有及其他账户账单」的勾选（t 为 templates 的别名），见 utils.js buildTemplateSummaryFromRow
+const ALL_ACCOUNTS_ENABLED_CONDITION = `am.template_field = '${ALL_ACCOUNTS_MAPPING_FIELD}' AND am.mapped_field = '${ALL_ACCOUNTS_ENABLED_OPTION}'`;
+const ALL_ACCOUNTS_COLUMNS = `
+      EXISTS (
+        SELECT 1 FROM template_mappings am WHERE am.template_id = t.id AND ${ALL_ACCOUNTS_ENABLED_CONDITION}
+      ) AS allAccountsEnabled,
+      EXISTS (
+        SELECT 1 FROM templates st JOIN template_mappings am ON am.template_id = st.id
+        WHERE (st.id = t.id OR st.channel_id = t.channel_id) AND ${ALL_ACCOUNTS_ENABLED_CONDITION}
+      ) AS scopeAllAccountsEnabled,`;
 
 // v3.2.31：显示名带上共用的地区（如 ZXC-US/EU/AU），只用于界面；子模板的地区由所属渠道行显示
 function buildTemplateSummary(row) {
@@ -57,7 +70,7 @@ function listTemplates(db) {
       t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
       t.preprocess_single_date_filter AS preprocessSingleDateFilter,
-      t.pending_bill_config_json AS pendingBillConfigJson,
+      t.pending_bill_config_json AS pendingBillConfigJson,${ALL_ACCOUNTS_COLUMNS}
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -106,7 +119,7 @@ function getTemplate(db, templateId) {
         t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
         t.preprocess_single_date_filter AS preprocessSingleDateFilter,
-        t.pending_bill_config_json AS pendingBillConfigJson,
+        t.pending_bill_config_json AS pendingBillConfigJson,${ALL_ACCOUNTS_COLUMNS}
         (
           SELECT COUNT(1)
           FROM template_mappings m

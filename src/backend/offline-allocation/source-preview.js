@@ -8,6 +8,7 @@ const XLSX = require('xlsx');
 
 const { normalizeCell } = require('../file-service/common');
 const { readRows } = require('../file-service/readers');
+const { expandSheetRangeToContent } = require('../file-service/sheet-range');
 
 const PREVIEW_MAX_ROWS = 2000;
 const PREVIEW_MAX_COLUMNS = 200;
@@ -27,6 +28,8 @@ function readSourcePreview(filePath, { maxRows = PREVIEW_MAX_ROWS, maxColumns = 
     [sheetName] = workbook.SheetNames;
     const sheet = workbook.Sheets[sheetName];
     if (sheet && sheet['!ref']) {
+      // v3.2.37（B161）：与生成调拨单的读取一致，声明的范围小于实际数据时按内容扩展
+      expandSheetRangeToContent(sheet);
       const range = XLSX.utils.decode_range(sheet['!ref']);
       firstRowNumber = range.s.r + 1;
       firstColumn = range.s.c;

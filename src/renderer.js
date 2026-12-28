@@ -42,6 +42,8 @@ const BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD = '采用双向子串识别账�
 const ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD = '币种取自账单内容';
 // v3.2.35：个性化映射设置「存在Pending账单」，与 main.js 同名常量保持一致
 const PENDING_BILL_MAPPING_FIELD = '存在Pending账单';
+// v3.2.37：个性化映射设置「需要生成自有及其他账户账单」，与 main.js 同名常量保持一致
+const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
 // v3.2.28：映射关系管理里这一组按名称字数排序（configuration.js orderPersonalizedMappingFields），数组顺序不决定界面顺序
 const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
@@ -52,7 +54,8 @@ const ADVANCED_MAPPING_FIELDS = [
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
-  PENDING_BILL_MAPPING_FIELD
+  PENDING_BILL_MAPPING_FIELD,
+  ALL_ACCOUNTS_MAPPING_FIELD
 ];
 const CONCAT_FIELDS_MAPPING_FIELD = '需要拼接字段';
 // v3.2.16：映射值「字段筛选特征值」，与 main.js 同名常量保持一致

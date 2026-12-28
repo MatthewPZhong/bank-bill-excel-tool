@@ -68,7 +68,7 @@ function inputStructureValues(spec, workbook, headerRow) {
   return inputStructureValuesFromHeaders(spec, spec.sheets.map((sheet) => sheetHeaders(workbook, sheet.name, headerRow)));
 }
 
-// 运行时 loader 的解析函数：FundType 枚举按其口径（声明范围的首列）计算，声明范围不从 A1 开始时也与场景配置实际读到的取值一致。
+// 运行时 loader 的解析函数：FundType 枚举按其口径（使用范围的首列）计算，使用范围不从 A1 开始时也与场景配置实际读到的取值一致。
 //   输入原表（含网关对账单）的取值为表头列表或入库后的列名，见 inputStructureValuesFromHeaders。
 const RUNTIME_VALUE_PARSERS = Object.freeze({
   'fund-type-enum': parseFundTypeEnumWorkbook,

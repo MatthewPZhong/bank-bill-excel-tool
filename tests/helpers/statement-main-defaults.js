@@ -23,6 +23,10 @@ function statementMainDefaults(functionSource) {
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
     restoreSplitEntries: (entries) => entries,
     readCurrencyAccountMapping: () => null,
+    // v3.2.37：账单声明范围偏小时的日志；没有勾选「需要生成自有及其他账户账单」，全部候选都是未勾选时的候选
+    logStatementRangeExpansion: () => {},
+    standardBigAccountsOf: (config) => (config && config.bigAccounts) || [],
+    recognizeOpenedBigAccount: () => null,
     // v3.2.35：没有勾选「存在Pending账单」
     buildPendingBillConfig: () => null,
     isPendingBillEnabled: () => false,
@@ -54,7 +58,8 @@ const MAIN_FUNCTIONS = [
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
   'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
-  'isDetailedImportErrorCode', 'assertPendingBillSavable'
+  'isDetailedImportErrorCode', 'assertPendingBillSavable', 'isAllAccountsEnabled',
+  'standardBigAccountsOf', 'recognizeOpenedBigAccount'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -70,8 +75,16 @@ function pendingBillDeps() {
   };
 }
 
+// v3.2.37「需要生成自有及其他账户账单」：开关存为映射行，常量与数据层 database/utils.js 一致
+function allAccountsDeps() {
+  const { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD } = require('../../src/backend/database/utils');
+  return { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD, ALL_ACCOUNTS_BUNDLE_VERSION: 19 };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
+    logStatementRangeExpansion: () => {},
+    ...require('../../src/main-process/opened-big-account-recognition'),
     buildAccountMappingByBankId,
     resolveClearingAccountByCurrency,
     ...require('../../src/backend/database/statement-shared-location-repository'),
@@ -82,6 +95,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     SHARED_LOCATION_BUNDLE_VERSION: 17,
     splitTemplateName: require('../../src/backend/balance-seed-store').splitTemplateName,
     ...pendingBillDeps(),
+    ...allAccountsDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };

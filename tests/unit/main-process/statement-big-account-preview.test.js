@@ -1967,7 +1967,7 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     'stagePendingBigAccountSelection', 'buildBigAccountSelectionRequiredResult', 'statementImportPreviewReady',
     'createNoTransactionDataResult', 'allEntriesHeaderOnly', 'isMultiBigAccountMapping', 'usesBigAccountMerchantMapping',
     'probeSourceFilesHeaderOnly', 'isAllTransactionsSkippedByBackfill', 'collectCrossSheetBackfillWarnings', 'createNoTransactionDataErrorResult',
-    'isDetailedImportErrorCode'
+    'isDetailedImportErrorCode', 'standardBigAccountsOf'
   ].forEach((name) => scope.set(name, evaluate(functionSource(name))));
   Object.entries(overrides).forEach(([name, value]) => scope.set(name, value));
   let handlerNode = null;

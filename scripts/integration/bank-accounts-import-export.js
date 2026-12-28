@@ -1,7 +1,7 @@
 // 设置 · 账户管理（清结算系统银行账户表）集成验证（真实 AppDatabase 完整启动迁移 + 真实模板文件服务）
 //   覆盖：首次启动为空且迁移可重复执行；.xlsx 导入后按渠道查询、重启后仍在、另存为与原文件字节一致；
 //         .xls 整份替换并清理旧原文件；模板文件启用新结构后只认新结构、缺「银行/通道简称」的结构被模板预检拒绝；
-//         失败的导入不改变已有账户表；原文件被改动时拒绝导出。
+//         失败的导入不改变已有账户表；原文件被改动时拒绝导出；工作表声明的范围小于实际数据时不漏账户（v3.2.37 B382）。
 //
 // 账户管理的表头识别结构取模板文件「清结算银行账户表」当前版本（与平盘共用）；原文件存 {userData}/bank-accounts/。
 // 用法：node scripts/integration/bank-accounts-import-export.js
@@ -19,6 +19,7 @@ const { AppDatabase } = require('../../src/backend/database');
 const { createTemplateResourceService } = require('../../src/main-process/template-resources/service');
 const { STRUCTURE_RESOURCE_ID, createBankAccountService } = require('../../src/main-process/bank-accounts/service');
 const { SOURCE_DEFINITIONS, SOURCE_TYPES } = require('../../src/main-process/template-resources/position-structures');
+const { rewriteDeclaredRange } = require('../../tests/helpers/xlsx-declared-range');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const HEADERS = [...SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers];
@@ -167,6 +168,14 @@ async function run() {
       assert.equal(fs.readFileSync(target, 'utf8'), 'user document');
       fs.writeFileSync(storedPath, original);
       assert.equal((await accounts.exportOriginal({ targetPath: target })).status, 'success');
+    }],
+    ['工作表声明的范围只到第 1 个账户：全部账户入库，Excel 行号正确', async () => {
+      const specs = [['SCB', '6222000011'], ['SCB', '6222000012'], ['花旗', '6222000013'], ['花旗', '6222000014']];
+      const file = rewriteDeclaredRange(writeWorkbook(path.join(files, '声明范围偏小.xlsx'), HEADERS, accountRows(HEADERS, specs)));
+      const { prepared, committed } = await importFile(file);
+      assert.deepEqual([prepared.rowCount, committed.status, committed.rowCount], [4, 'success', 4]);
+      assert.deepEqual(accounts.list({ channel: '花旗' }).rows.map((row) => [row.excelRowNumber, row.values[HEADERS.indexOf('银行账号')]]),
+        [[4, '6222000013'], [5, '6222000014']]);
     }]
   ];
 

@@ -419,7 +419,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
 }
 
 // 有内容但没有读取的行：layoutRows 按整行内容找出（表头之前的另一段、汇总行之后、只写在模板列范围以外的）；另加汇总行之后只有
-//   错误值或公式的行，以及工作表声明的范围之外的行。
+//   错误值或公式的行，以及有内容的行之后只有无结果公式的行。
 function unreadRowNumbersOf({ summaryBreak, beyondRangeRowNumbers = [] }, layoutRows) {
   const rows = [...layoutRows, ...(summaryBreak ? summaryBreak.trailingRowNumbers : []), ...beyondRangeRowNumbers];
   return [...new Set(rows)].sort((left, right) => left - right);

@@ -192,8 +192,8 @@ test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前�
   assert.deepEqual([dual.error.context.candidateNames, dual.error.accountValues], [['HKAB34EF'], ['HKAB34EF']]);
 });
 
-// Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；声明范围之后还有内容的文件整份拒绝
-test('余额校验导入：读取中途抛异常时带出已读到的账号；工作表声明范围之后还有内容时整份拒绝', () => {
+// Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；有内容的行之后还有读不到的行时整份拒绝
+test('余额校验导入：读取中途抛异常时带出已读到的账号；有内容的行之后还有只含无结果公式的行时整份拒绝', () => {
   const pathModule = require('node:path');
   const makeRows = (beyondRangeRowNumbers = []) => Object.assign([['MerchantId']], { beyondRangeRowNumbers, sourceDataRowCount: 1 });
   let reads = [];
@@ -224,7 +224,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   reads = [() => makeRows([5, 6])];
   const outside = session.buildBalanceCheckSession(['/a/outside.xlsx']);
   assert.equal(outside.error.errorCode, 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE');
-  assert.match(outside.error.message, /第 5、6 行（共 2 行）在工作表声明的数据范围以外/);
+  assert.match(outside.error.message, /第 5、6 行（共 2 行）只有没有计算结果的公式，读取不到/);
   assert.deepEqual(outside.error.accountValues.sort(), ['AB12CD', 'M001']);
 });
 
@@ -539,7 +539,7 @@ test('明细+余额账单：模板包 v14 起才有该类型；含该类型的�
   });
   assert.equal(CONSTANTS.DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION, 14);
   // v3.2.28：勾选「发生额存在负数」的包写 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16；v3.2.35：勾选「存在Pending账单」的包写 v18，可读最高版本随之为 18
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 18);
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 19);
   const entry = (templateType, channelName = '渠道') => ({ templateType, channelName });
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 14), 'detail-balance');
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 13), 'detail');

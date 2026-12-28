@@ -92,7 +92,10 @@ function buildOwner(database, { kind, id, outputName, templates, sharedNames = [
     bankName,
     sharedNames,
     fileIdentity: seedFileIdentity(bankName),
-    claims: claims || buildWriterClaims(database, templates)
+    claims: claims || buildWriterClaims(database, templates),
+    // v3.2.37：渠道内任一子模板（或模板自己）勾选「需要生成自有及其他账户账单」，与生成账单时判断账户所属地区同一口径
+    scopeAllAccountsEnabled: templates.some((template) => template.allAccountsEnabled === true
+      && Number(kind === OWNER_KINDS.channel ? template.channelId : template.id) === Number(id))
   };
 }
 
@@ -182,12 +185,21 @@ function listOwnerSeeds({ database, storageRoot, owner }) {
   return { owner: describeOwner(resolved, storageRoot), records };
 }
 
+// 按账户表判断账户所属地区时用的模板信息
+function ownerAccountScope(owner) {
+  return {
+    name: owner.outputName,
+    sharedLocations: owner.sharedNames.map((name) => splitTemplateName(name).location),
+    scopeAllAccountsEnabled: owner.scopeAllAccountsEnabled
+  };
+}
+
 // 与别的地区共用的渠道 / 模板：一条余额属于哪个地区先按账户表里账号 + 币种的地区；账户表里已经没有或停用的账户（只剩历史
 //   余额）按写入时记下的名称，都定不出时按渠道 / 模板自己的名称。没有共用地区时就是渠道 / 模板的名称。
 function createSeedOutputNameResolver(database, owner) {
   if (!owner.sharedNames.length) return () => owner.outputName;
   const { bankName, location: homeLocation } = splitTemplateName(owner.outputName);
-  const template = { name: owner.outputName, sharedLocations: owner.sharedNames.map((name) => splitTemplateName(name).location) };
+  const template = ownerAccountScope(owner);
   const cache = new Map();
   return (record) => {
     const key = seedKeyOf({ ...record, billDate: '' });
@@ -208,7 +220,7 @@ function createSeedOutputNameResolver(database, owner) {
 //   其余是渠道 / 模板改名、归入渠道之前的旧余额，照旧按本归属的名称输出
 function createSeedMisplacedChannelsResolver(database, owner) {
   const { bankName } = splitTemplateName(owner.outputName);
-  const template = { name: owner.outputName, sharedLocations: owner.sharedNames.map((name) => splitTemplateName(name).location) };
+  const template = ownerAccountScope(owner);
   const identity = (name) => normalizeCell(name).normalize('NFC').toLowerCase();
   const currentNames = new Set([owner.outputName, ...owner.sharedNames].map(identity));
   const rememberedNames = new Set(database.listRememberedSharedOutputNames().map(identity));

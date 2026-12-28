@@ -345,8 +345,8 @@ test('v3.2.25 顺序证据：指定模板导入时，名称里不写币种要按
   ]);
   const resolveScope = loadFunction(
     'resolveChannelScopedBigAccounts',
-    ['mergeBigAccountConfigurationsInto', 'database', 'getTemplateMappingConfig'],
-    [merge, { listStatementChannelTemplates: () => [{ id: 1 }, { id: 2 }] }, (id) => siblingConfigs.get(id) || null]
+    ['mergeBigAccountConfigurationsInto', 'database', 'getTemplateMappingConfig', 'standardBigAccountsOf'],
+    [merge, { listStatementChannelTemplates: () => [{ id: 1 }, { id: 2 }] }, (id) => siblingConfigs.get(id) || null, loadFunction('standardBigAccountsOf')]
   );
   const own = [{ merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false }];
   assert.deepEqual(resolveScope({ id: 1, channelId: 7 }, own), [
@@ -355,6 +355,9 @@ test('v3.2.25 顺序证据：指定模板导入时，名称里不写币种要按
   ]);
   assert.deepEqual(resolveScope({ id: 1, channelId: null }, own), own);
   assert.deepEqual(own, [{ merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false }]);
+  // v3.2.37：其他子模板勾选「需要生成自有及其他账户账单」放开的账户不进本模板的范围
+  siblingConfigs.set(2, { bigAccounts: [{ merchantId: '5555555', currencies: ['USD'] }], standardBigAccounts: [] });
+  assert.deepEqual(resolveScope({ id: 1, channelId: 7 }, own), own);
 });
 
 test('v3.2.25 识别依据：表头上方没有原文的 16 位及以上整数给该段打标记，15 位及以下、带原文的不打', () => {

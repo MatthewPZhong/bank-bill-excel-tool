@@ -18,7 +18,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 遇汇总标签停止读取的位置记在 `mappedRows.summaryBreak`，其后还有内容时主进程整份拒绝；
 - 四个字段的源单元格是 Excel 错误值、没有结果的公式（分隔符文本按原文标记判定，不看读出的值是否以等号开头）、编码有损（含 `="…"` 还原后的文本）、在合并区域（读取库不认的写法按工作表原文补上）或数组公式结果区域里且不是首格、工作表写法不规范时读成空白（`cellPresenceUnverified`）、文本型工作簿整行原文无法核对（读取层 `markRowUnknown`，逐格标记里键 -1）时记在 `rowMetas[i].unreadableFields`（区域按列二分查找），该行记为无法校验（不当成空值、不取兜底币种）；文本型工作簿（网页表格、扩展名为 `.xls` 的分隔符文本）按单元格原文取值（读取层 `includeTextSourceMarks`），拿不到原文的推断数值同样记入 `unreadableFields`。逻辑取值只核对取值时实际查看过的候补（`collectBalanceStatementUnreadableFields`）；
 - 账号单元格是数值、按数字格式显示的文本与数值不同（读取层 `markNumberDisplayTextCells`，只差千分位的不算）、数值账号在带数字格式的条件格式区域内（`markXlsxNumericCellFacts` 的 `conditionalNumberFormat`，xls 有 CF12 记录时整表按此处理）、自身没有样式而行列继承的格式无法确认原样显示（`inheritedNumberFormat`）、十进制原文被舍入或拿不到原文，账号含工作表写不进的字符，余额单元格是数值、超过 15 位有效数字时同样记入 `unreadableFields`；
-- 工作表声明范围之后仍有内容的行号记在 `mappedRows.beyondRangeRowNumbers`，主进程整份拒绝（`BALANCE_CHECK_ROWS_OUTSIDE_RANGE`）；xlsx 工作表写法无法核对（`isCanonicalSheetData` 不通过）时 `mappedRows.cellPresenceUnverified`，同样整份拒绝（`BALANCE_CHECK_SHEET_UNVERIFIED`）；xlsx 文本格逐格按原文解码核对（`markXlsxTextCellFacts`）；读取侧的残留风险见 backlog B173；
+- 工作表声明的范围小于实际数据时按实际内容读取（v3.2.37，`file-service/sheet-range.js`）；有内容的行之后只有无结果公式的行号记在 `mappedRows.beyondRangeRowNumbers`，主进程整份拒绝（`BALANCE_CHECK_ROWS_OUTSIDE_RANGE`）；xlsx 工作表写法无法核对（`isCanonicalSheetData` 不通过）时 `mappedRows.cellPresenceUnverified`，同样整份拒绝（`BALANCE_CHECK_SHEET_UNVERIFIED`）；xlsx 文本格逐格按原文解码核对（`markXlsxTextCellFacts`）；读取侧的残留风险见 backlog B173；
 - 只有错误值、公式、编码有损单元格的行不按空行略过（读取层 `keepCellMarkedRows`），汇总行之后出现时算「还有内容」；只解析第一个工作表（`onlyTargetSheet`）；
 - 没有币种列时兜底币种与 MerchantId 按同一个键（去掉账号中间的空白）查账户映射；
 - 模板或所属渠道勾选「不同地区共用该模板」时（v3.2.31），每行按账号 + 币种在银行账户信息表里的开户地定归属（`resolveOwner`）；查不到或地区没有勾选的行记「无法校验」，不比对也不补入，不默认归到模板自己的地区。
@@ -60,7 +60,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 
 - 银行侧：与制作网银账单读这份文件用同一份生成配置，只有三点不同——不套「过滤账单」规则（也不做重复账单过滤、单一日期过滤）；Balance 取「Balance（余额校验）」的列；按币种取大账号时未维护大账号的币种不让整次读取失败（`buildMappedRows` 的 `collectCurrencyBigAccountUnmapped`），这些行账号为空，按币种提示“未核对”。
 - 银行余额另取一列源值（`DUAL_TEMPLATE_BANK_BALANCE_FIELD`，`buildMappedRows` 的 `rawSourceTextField`：只按列名取这一列，网页表格、分隔符文本里换回单元格原文），按 `parseStatementBalance` 确认原值：`(1,200.50)` 是负数；写法或原文无法确认的不参与比对（含 Excel 错误值、没有结果的公式、超过 15 位有效数字的数值）。实际文件表头整行里该列名出现多次（`rawSourceTextDuplicateColumns`）、文件里有列名 / 列序不同的另一段表头（`rawSourceTextHeaderLayoutRowNumbers`）、该列同时是跨 Sheet 回填字段时不核对。为取这些逐格证据，银行文件在核对时另读一次（只取标记）。
-- 文件没有读完整（汇总行之后、工作表范围之外还有内容，或跨 Sheet 回填跳过了行，`describeDualTemplateBankFileGaps`；汇总行之后的单独汇总标签行不算）时提示未核对这部分，找不到相等的余额记未比（`bankBalancesIncomplete`）；有金额的行账单日期无效时不让读取失败（`buildMappedRows` 的 `keepInvalidBillDateRows`），按未核对计数；表头里有与校验余额列同名的列、本组银行文件的登记已被挤掉（登记只保留最近 1000 个按这类模板读取的文件，普通明细文件不占登记）、银行文件的账号经大账号确认改写过（`noteBigAccountAssignedSourceFiles`）时不核对。模板列范围内有 Excel 错误值或没有结果的公式的行（`rawSourceTextUnreadableRowNumbers`）同样按“无法确认”提示。
+- 文件没有读完整（汇总行之后还有内容、有内容的行之后还有只含无结果公式的行，或跨 Sheet 回填跳过了行，`describeDualTemplateBankFileGaps`；汇总行之后的单独汇总标签行不算）时提示未核对这部分，找不到相等的余额记未比（`bankBalancesIncomplete`）；有金额的行账单日期无效时不让读取失败（`buildMappedRows` 的 `keepInvalidBillDateRows`），按未核对计数；表头里有与校验余额列同名的列、本组银行文件的登记已被挤掉（登记只保留最近 1000 个按这类模板读取的文件，普通明细文件不占登记）、银行文件的账号经大账号确认改写过（`noteBigAccountAssignedSourceFiles`）时不核对。模板列范围内有 Excel 错误值或没有结果的公式的行（`rawSourceTextUnreadableRowNumbers`）同样按“无法确认”提示。
 - 明细侧：本次导入、同一渠道的明细行里会写出的行（收入、支出恰有一个不为 0，同 `buildDetailExportRows`）。会写出却归不到账户或日期的行计数提示未核对。
 - 只核对银行文件里出现过的账户；这些账户两边日期取并集，任一边没有的日期记不一致。明细里有、银行文件里没有的账户只汇总提示。
 - 收入合计、支出合计分别比（不比净额），十进制精确相加（`addDecimals`），差额绝对值小于 0.005 为一致；笔数不同只提示。

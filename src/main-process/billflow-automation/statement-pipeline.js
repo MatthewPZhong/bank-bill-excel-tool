@@ -1000,7 +1000,7 @@ function createStatementPipeline({
       if (preview.status === 'needs-big-account-selection') {
         throw new AutomationTaskError(
           'AUTOMATION_BIG_ACCOUNT_SELECTION_REQUIRED',
-          '账单需要手动选择大账号，自动化无法处理；请在界面导入该账单，或调整模板的 MerchantId 设置'
+          '账单需要手动选择大账号，自动化无法处理；请在界面导入该账单，或在模板勾选「优先识读文件名/sheet名」并让文件名带上账号与币种'
         );
       }
       if (preview.status !== 'ready') {

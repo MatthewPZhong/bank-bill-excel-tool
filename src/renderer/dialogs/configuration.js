@@ -26,6 +26,8 @@
     const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
     // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
     const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
+    // v3.2.37「个性化映射设置 → 需要生成自有及其他账户账单」的 Tips（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3.1）
+    const ALL_ACCOUNTS_TIPS = '默认只有银行账户信息表里状态为“正常”、参与对账的客资账户可以制作账单。勾选后，状态为“正常”的客资、自有账户都可以，不看是否参与对账。可选的账户变多后，账单里没有写账号、或账号有多个币种时需要手动选择大账号；Billflow 任务无法手动选择，会失败，可同时勾选「优先识读文件名/sheet名」，由文件名确定账号和币种。只对 MerchantId 为「取清结算系统银行账户信息表」或勾选了共用地区的模板有影响。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -5310,6 +5312,8 @@
       const BIDIRECTIONAL_ACCOUNT_MATCH_FIELD = '采用双向子串识别账户号';
       // 「个性化映射设置 → 币种取自账单内容」只有勾选框，带 Tips（与 main.js ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD 一致）
       const ROW_CURRENCY_FROM_CONTENT_FIELD = '币种取自账单内容';
+      // v3.2.37：「个性化映射设置 → 需要生成自有及其他账户账单」只有勾选框，带 Tips（与 main.js ALL_ACCOUNTS_MAPPING_FIELD 一致）
+      const ALL_ACCOUNTS_FIELD = '需要生成自有及其他账户账单';
       // v3.2.35：「个性化映射设置 → 存在Pending账单」（与 main.js PENDING_BILL_MAPPING_FIELD 一致），勾选后显示【设置】【Pending账单记录】
       const PENDING_BILL_FIELD = '存在Pending账单';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
@@ -5739,6 +5743,17 @@
           renderMappingToggleRow(fieldName, {
             label: fieldName,
             tips: BIDIRECTIONAL_ACCOUNT_MATCH_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === ALL_ACCOUNTS_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: ALL_ACCOUNTS_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''

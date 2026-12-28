@@ -272,7 +272,8 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   //   v3.2.27：含「明细+余额账单」模板的包写 v14；v3.2.28：勾选「发生额存在负数」的包写 v15
   //   v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16
   //   v3.2.35：勾选「存在Pending账单」的包写 v18
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 18);
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 19);
+  assert.equal(CONSTANTS.ALL_ACCOUNTS_BUNDLE_VERSION, 19);
   assert.equal(CONSTANTS.PENDING_BILL_BUNDLE_VERSION, 18);
   assert.equal(CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION, 16);
   assert.equal(CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION, 16);

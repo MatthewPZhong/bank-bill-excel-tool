@@ -20,6 +20,7 @@ const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
 const { numberFormatSectionsFor } = require('../xlsx/number-date');
 const { inspectCsvQuotes } = require('./csv-row-parser');
+const { expandSheetRangeToContent } = require('./sheet-range');
 
 function ensureSupportedFile(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -186,7 +187,8 @@ function collectSpecialCells(sheet, range) {
   const arrayFormulas = new Set();
   const record = (r, c, cell) => {
     if (cell.F) arrayFormulas.add(String(cell.F));
-    // 工作表声明的有效范围（!ref）小于实际数据时，sheet_to_json 读不到范围外的列：整行无法证明相同
+    // 有内容的单元格都已在有效范围内（v3.2.37 起按实际内容扩展，见 sheet-range.js），范围外的列只剩没有缓存结果的公式：
+    //   sheet_to_json 读不到，整行无法证明相同
     if (c < range.s.c || c > range.e.c) {
       const hasValue = cell.f || cell.F || (cell.t !== 'z' && cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== '');
       if (hasValue) setRowUnknown(r, '有效范围以外的单元格');
@@ -289,27 +291,6 @@ function collectErrorValueRows(sheet, range) {
     if (address[0] === '!') return;
     const { r, c } = XLSX.utils.decode_cell(address);
     if (r >= range.s.r && r <= range.e.r && hasError(sheet[address], c)) rows.add(r - range.s.r);
-  });
-  return rows;
-}
-
-// v3.2.22 R20：有效范围（!ref，如 xlsx 的 dimension）以外仍有内容的行（相对有效范围首行的下标，可为负）。有的导出工具追加行后
-//   不更新声明的范围，读取结果只到有效范围为止；网银账单据此不把这类文件判为「原表只有表头」（见 readRowsWithMetadata）
-function collectOutOfRangeContentRows(sheet, range) {
-  const rows = new Set();
-  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
-  const hasContent = (cell) => cell && cell.t !== 'z' && !(cell.t === 's' && String(cell.v ?? '').trim() === '');
-  const outside = (r, c) => r < range.s.r || r > range.e.r || c < range.s.c || c > range.e.c;
-  if (denseRows) {
-    denseRows.forEach((row, r) => {
-      if (Array.isArray(row) && row.some((cell, c) => hasContent(cell) && outside(r, c))) rows.add(r - range.s.r);
-    });
-    return rows;
-  }
-  Object.keys(sheet).forEach((address) => {
-    if (address[0] === '!') return;
-    const { r, c } = XLSX.utils.decode_cell(address);
-    if (outside(r, c) && hasContent(sheet[address])) rows.add(r - range.s.r);
   });
   return rows;
 }
@@ -4349,6 +4330,9 @@ function readWorkbookRowsUnchecked(filePath, {
       }
     }
     const isoDateCells = scanned.isoDateCells;
+    // v3.2.37（B161）：先把有效范围扩到包含全部有内容的单元格，再由它推出行号、列下标与各类标记，彼此保持对齐
+    //   （XLS 与文本容器的范围由读取库按单元格推算，没有这个问题）
+    const rangeExpansion = isZipContainer ? expandSheetRangeToContent(sheet) : null;
     const sheetRange = sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']) : null;
     // 不能单独填写的区域在 collectSpecialCells 删除占位单元格之前收集（没有缓存结果的数组公式锚点读成占位单元格）
     // 不能单独填写的区域（合并单元格、数组公式）只供跨 Sheet 回填（markCells）使用，重复账单过滤不扫描
@@ -4476,6 +4460,7 @@ function readWorkbookRowsUnchecked(filePath, {
     Object.defineProperty(result, 'firstRowNumber', { value: sheetRange ? sheetRange.s.r + 1 : 1, enumerable: false });
     // 同理，rows[i][0] 对应的物理列下标（A 列为 0）；只有查重按物理列对齐整行时使用
     Object.defineProperty(result, 'firstColumnIndex', { value: sheetRange ? sheetRange.s.c : 0, enumerable: false });
+    if (rangeExpansion) Object.defineProperty(result, 'rangeExpansion', { value: rangeExpansion, enumerable: false });
     // v3.2.21：工作簿的全部 sheet 名（顺序同 listSheetNames），调用方据此核对来源 sheet，不再为表名重开工作簿
     Object.defineProperty(result, 'sheetNames', { value: workbook.SheetNames.slice(), enumerable: false });
     // v3.2.25：是否 OOXML 工作簿（zip 容器且不是 ODS，按文件内容判断，不看扩展名）。按 Sheet 名识别大账号时据此确认
@@ -4524,15 +4509,10 @@ function readWorkbookRowsUnchecked(filePath, {
     if (markErrorValueRows && blankrows && sheetRange) {
       const errorValueRows = collectErrorValueRows(sheet, sheetRange);
       if (errorValueRows.size) Object.defineProperty(result, 'errorValueRows', { value: errorValueRows, enumerable: false });
-      const outOfRangeContentRows = collectOutOfRangeContentRows(sheet, sheetRange);
-      if (outOfRangeContentRows.size) Object.defineProperty(result, 'outOfRangeContentRows', { value: outOfRangeContentRows, enumerable: false });
-      // v3.2.24 余额校验：声明范围最后一行之后仍有内容的行（导出程序追加数据后没有更新范围），这些行整行都读不到
-      //   没有缓存结果的公式在读取库里没有值（不在 outOfRangeContentRows 里），按原文扫描到的公式单元格补上（Codex 审查第 7 轮）
-      const beyondRangeRows = new Set([
-        ...Array.from(outOfRangeContentRows).filter((rawIndex) => rawIndex > sheetRange.e.r - sheetRange.s.r),
-        ...(Array.isArray(scanned.formulaCells) ? scanned.formulaCells : [])
-          .filter((cell) => cell && Number.isInteger(cell.r) && cell.r > sheetRange.e.r).map((cell) => cell.r - sheetRange.s.r)
-      ]);
+      // v3.2.24 余额校验：有效范围最后一行之后只剩没有缓存结果的公式的行。读取库没有它们的值（不会扩展有效范围），整行都读不到，
+      //   按原文扫描到的公式单元格找出（Codex 审查第 7 轮）
+      const beyondRangeRows = new Set((Array.isArray(scanned.formulaCells) ? scanned.formulaCells : [])
+        .filter((cell) => cell && Number.isInteger(cell.r) && cell.r > sheetRange.e.r).map((cell) => cell.r - sheetRange.s.r));
       if (beyondRangeRows.size) Object.defineProperty(result, 'beyondRangeContentRows', { value: beyondRangeRows, enumerable: false });
     }
     return result;
@@ -5062,14 +5042,11 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // 整行第 0 个单元格对应的 Excel 物理列下标（A 列为 0），查重按物理列对齐时使用
     if (includeFullRows) matched.fullColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;
     // v3.2.22：表头以下的非空行数——任意列有值即算，在截取模板列宽、遇汇总行截断之前统计；供网银账单区分
-    //   「原表只有表头」与「原表有内容、映射后没有输出」。只有 Excel 错误值的行读出来是空行，按原表单元格另行计入；
-    //   有效范围以外仍有内容的行（R20）同样计入。不可枚举，不改变既有返回结构
+    //   「原表只有表头」与「原表有内容、映射后没有输出」。只有 Excel 错误值的行读出来是空行，按原表单元格另行计入。
+    //   不可枚举，不改变既有返回结构
     const headerRawIndex = rowsForCollect[matchedRowIndex].rowNumber - firstRowNumber;
     let hiddenRowsBelowHeader = 0;
-    const hiddenContentRows = new Set([
-      ...(rawRows.errorValueRows instanceof Set ? rawRows.errorValueRows : []),
-      ...(rawRows.outOfRangeContentRows instanceof Set ? rawRows.outOfRangeContentRows : [])
-    ]);
+    const hiddenContentRows = rawRows.errorValueRows instanceof Set ? rawRows.errorValueRows : new Set();
     hiddenContentRows.forEach((rawIndex) => {
       // keepCellMarkedRows 已保留下来的行（只有 Excel 错误值等标记）已在 rowsForCollect 里，不重复计入
       if (markedColumnsByRow && markedColumnsByRow.has(rawIndex)) return;
@@ -5081,7 +5058,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       value: rowsForCollect.length - matchedRowIndex - 1 + hiddenRowsBelowHeader,
       enumerable: false
     });
-    // v3.2.24 余额校验：表头以下、声明范围之后仍有内容的行号（读取结果里没有这些行），余额校验据此整份拒绝
+    if (rawRows.rangeExpansion) Object.defineProperty(matched, 'rangeExpansion', { value: rawRows.rangeExpansion, enumerable: false });
+    // v3.2.24 余额校验：表头以下、有效范围之后只有无缓存公式的行号（读取结果里没有这些行），余额校验据此整份拒绝
     const beyondRangeRowNumbers = rawRows.beyondRangeContentRows instanceof Set
       ? Array.from(rawRows.beyondRangeContentRows).filter((rawIndex) => rawIndex > headerRawIndex)
         .sort((left, right) => left - right).map((rawIndex) => rawIndex + firstRowNumber)

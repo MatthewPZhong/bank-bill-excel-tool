@@ -4,6 +4,7 @@
 //         按同一结构的入金表签名流式入库（14 个字段）；「链接表管理」识别为入金表并标明按当前版本读取；
 //         预置场景引用的银行字段不阻止启用；重复入账匹配导入按同一装配接受新结构；恢复默认后新结构文件被拒并附指引，
 //         内置结构文件照常。（平盘银行导入随 v3.2.26 平盘后端清空移除。）
+//         工作表声明的范围小于实际数据的银行对账单（v3.2.37 B382）：识别、读取与重复入账匹配都不漏行。
 //
 // 导入入口是 IPC + 对话框绑定，本脚本镜像其识别 / 读取 / 落库调用（与 linked-input-template-version.js 同范式）。
 // 用法：node scripts/integration/bank-statement-input-template-version.js
@@ -28,6 +29,7 @@ const { bankStatementSourceHeaders, resolveBankStatementStructure } = require('.
 const { createTemplateResourceService } = require('../../src/main-process/template-resources/service');
 const { createDuplicateInboundMatchService } = require('../../src/main-process/duplicate-inbound-match/service');
 const { BILL_HEADERS } = require('../../src/main-process/duplicate-inbound-match/document-statement-reader');
+const { rewriteDeclaredRange } = require('../../tests/helpers/xlsx-declared-range');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 // V2：「合并单号」按位置改名为「合并编号」，删除「分类人」，末尾新增一列；必用列与预置场景引用的列不动。
@@ -116,6 +118,22 @@ async function run() {
       const v2Counts = await counts(writeBank(path.join(temporary, 'dup-v2.xlsx'), BANK_V2, rows));
       assert.deepEqual(v2Counts, await counts(writeBank(path.join(temporary, 'dup-builtin.xlsx'), BANK_STATEMENT_FIELDS, rows)));
       assert.deepEqual(v2Counts, [3, 1, 2]);
+      const stale = rewriteDeclaredRange(writeBank(path.join(temporary, 'dup-stale-range.xlsx'), BANK_STATEMENT_FIELDS, rows));
+      assert.deepEqual(await counts(stale), [3, 1, 2], '声明范围只到第 1 笔的文件不漏行');
+    }],
+    ['声明范围小于实际数据的银行对账单：照常识别，读出行数与流式落入金表的行数一致', async () => {
+      const rows = Array.from({ length: 6 }, (_unused, index) => ({ ...DEPOSIT_ROW, BizId: `IT-RANGE-${index}`, ReconciliationId: `IT-RANGE-R-${index}` }));
+      const file = rewriteDeclaredRange(writeBank(path.join(temporary, '银行对账单-声明范围偏小.xlsx'), BANK_STATEMENT_FIELDS, rows));
+      const detected = await detectTableType(file, ALL_TABLE_SIGNATURES);
+      assert.deepEqual([detected.status, detected.tableKey], ['matched', 'bank-statement']);
+      const parsed = readBankStatement(file);
+      assert.deepEqual(parsed.rows.map((row) => row.BizId), rows.map((row) => row.BizId));
+      await database.upsertLinkedBankDepositStreaming(async (writeOne) => {
+        await streamLinkedRowsToInsert(file, BANK_DEPOSIT_SIGNATURE, writeOne,
+          (row) => linkedRepo.pickBankDepositFields(projectLinkedRow(BANK_DEPOSIT_SIGNATURE, row)));
+      }, { sourceFileName: path.basename(file) });
+      const stored = linkedRepo.readLinkedTableRows(database.db, 'bank-deposit').filter((row) => row.BizId.startsWith('IT-RANGE-'));
+      assert.equal(stored.length, parsed.rowCount);
     }],
     ['恢复默认后只认内置 46 列：新结构文件被拒并附指引，内置结构文件照常', async () => {
       const restored = await templates.setCurrentVersion({ resourceId: 'bank-statement-input', versionId: 'v1' });
