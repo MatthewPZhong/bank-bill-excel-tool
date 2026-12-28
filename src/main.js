@@ -641,6 +641,14 @@ const {
   collectPendingBillFeatureIds,
   normalizePendingBillConfig,
   validatePendingBillConfig,
+  VARIABLE_HEADER_LABEL,
+  alignVariableHeadersToTemplate,
+  buildExpectedSourceHeaders,
+  compareExpectedHeaderPrecision,
+  matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig,
+  reconcileVariableHeaderConfig,
+  validateVariableHeaderConfig,
   hasSingleDateFilter,
   scanSingleDateRows,
   getFeatureFilterRef,
@@ -787,6 +795,7 @@ const {
 const { validateAccountMappings } = require('./main-process/account-mapping-validation');
 const {
   NAME_SOURCE_LABELS: BIG_ACCOUNT_NAME_SOURCE_LABELS,
+  CONTENT_CONFLICT_LABELS: BIG_ACCOUNT_NAME_CONFLICT_LABELS,
   buildBigAccountNameSources,
   recognizeBigAccountFromNameSources
 } = require('./main-process/big-account-name-recognition');
@@ -1572,6 +1581,10 @@ const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
 //   statement-filename-account-recognition/spec.md）。开关存为映射行，没有规则。
 const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
 const FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION = '是';
+// v3.2.37：个性化映射设置「只识读文件名」——账户与币种只按文件名确定，不看 Sheet 名，账单内容不一致也不拦截（spec
+//   changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md）。与「优先识读文件名/sheet名」互斥，同时存在时以本项为准
+const FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD = '只识读文件名';
+const FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION = '是';
 // v3.2.28：个性化映射设置「发生额存在负数」——勾选时，取自 Credit / Debit 映射字段的负数发生额转到对侧并去掉负号
 //   （spec changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.2；判定与转换见 normalizers.js
 //   convertNegativeAmountPair）。开关存为映射行，没有规则。
@@ -1645,7 +1658,12 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   地区、全部按模板自己的地区出账，也会把同一账户号的多行映射当成重复）；都未用到时按上面的规则写 v5～v16。
 // v3.2.35：有模板勾选「存在Pending账单」或存有它的设置时写 v18，v3.2.34 及更早版本整包拒绝（旧版不认识这一映射行，会丢掉勾选，
 //   之后取消的账单不再冲销）；未用到时按上面的规则写 v5～v17。
-const SUPPORTED_BUNDLE_VERSION = 18;
+// v3.2.37：有模板勾选或存有「模板表头字段不固定」的设置（条目 variableHeaderConfig），或勾选「只识读文件名」（映射行）时写 v19，
+//   v3.2.36 及更早版本整包拒绝（旧版会忽略前者、换了表头的账单对不上模板；会丢掉后者，改按内容识别大账号）。两项在同一版本首次
+//   出现，共用 v19；未用到时按上面的规则写 v5～v18。
+const SUPPORTED_BUNDLE_VERSION = 19;
+const VARIABLE_HEADER_BUNDLE_VERSION = 19;
+const FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION = 19;
 const PENDING_BILL_BUNDLE_VERSION = 18;
 const SHARED_LOCATION_BUNDLE_VERSION = 17;
 const BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION = 16;
@@ -1684,6 +1702,7 @@ const ADVANCED_MAPPING_FIELDS = [
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
@@ -1711,6 +1730,7 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
@@ -2494,6 +2514,7 @@ function buildRecognizedBigAccountAssignments(pendingContext, evidence) {
       merchantId: rowEvidence.merchantId,
       currency: rowEvidence.currency,
       source: rowEvidence.nameSource,
+      ...(rowEvidence.contentConflict ? { contentConflict: rowEvidence.contentConflict } : {}),
       fileName: normalizeCell(row.fileName) || fileEvidence.fileName
     });
   }
@@ -2929,6 +2950,10 @@ function logRecognizedBigAccountAssignments(pendingContext, { automation = false
       ...recognized.map((item) => (
         `文件名：${normalizeCell(item.fileName) || 'N/A'}；账户号：${item.merchantId}；币种：${item.currency || '币种取自账单'}；`
           + `来源：${BIG_ACCOUNT_NAME_SOURCE_LABELS[item.source] || item.source}`
+          // v3.2.37「只识读文件名」：内容与文件名不一致时照样按文件名，这里注明供事后核对
+          + (item.contentConflict
+            ? `；注意：${BIG_ACCOUNT_NAME_CONFLICT_LABELS[item.contentConflict] || item.contentConflict}，已按「${FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD}」采用文件名`
+            : '')
       ))
     ]
   }) !== false;
@@ -3188,7 +3213,7 @@ function rebuildMatchedTemplateFileEntries({
         matchedTemplateId: entry.matchedTemplateId || entryTemplateConfig.template.id || null,
         matchedHeaders: Array.isArray(entry.matchedHeaders)
           ? entry.matchedHeaders.slice()
-          : (entryTemplateConfig.template.headers || []).slice(),
+          : buildExpectedSourceHeaders(entryTemplateConfig.template).slice(),
         selfInputMerchant: Boolean(entry.selfInputMerchant || merchantLookupFlags.selfInputMerchant),
         skipDirectMerchantLookup: Boolean(
           entry.skipDirectMerchantLookup || merchantLookupFlags.skipDirectMerchantLookup
@@ -3208,7 +3233,7 @@ function rebuildMatchedTemplateFileEntries({
       matchedTemplateId: entry.matchedTemplateId || entryTemplateConfig.template.id || null,
       matchedHeaders: Array.isArray(entry.matchedHeaders)
         ? entry.matchedHeaders.slice()
-        : (entryTemplateConfig.template.headers || []).slice(),
+        : buildExpectedSourceHeaders(entryTemplateConfig.template).slice(),
       selfInputMerchant: Boolean(entry.selfInputMerchant || merchantLookupFlags.selfInputMerchant),
       skipDirectMerchantLookup: Boolean(
         entry.skipDirectMerchantLookup || merchantLookupFlags.skipDirectMerchantLookup
@@ -3354,10 +3379,7 @@ function findHeaderRowNumbersInRawRows(rawRows, expectedSourceHeaders) {
       const cells = Array.isArray(row) ? row : [];
       const maxStart = cells.length - normalizedExpected.length;
       for (let start = 0; start <= maxStart; start += 1) {
-        const match = normalizedExpected.every(
-          (exp, ei) => normalizeCell(cells[start + ei]) === exp
-        );
-        if (match) {
+        if (matchesExpectedHeadersAt(cells, start, normalizedExpected)) {
           results.push(index + 1);
           break;
         }
@@ -3954,11 +3976,23 @@ function resolveDirectBigAccountRecognition({
     }
 
     const fileName = path.basename(entry.filePath || '');
+    // v3.2.37「只识读文件名」：只维护了一个大账号时也不按内容找，交给选择流程按文件名识别；文件名里没有这个账号时转人工确认，
+    //   不套用唯一的大账号
+    const nameSources = entry.detailRows && entry.detailRows.bigAccountRecognitionBasis
+      && entry.detailRows.bigAccountRecognitionBasis.nameSources;
+    if (nameSources && nameSources.fileNameOnly === true) {
+      return {
+        status: 'needs-selection',
+        candidates: expandedOptions,
+        message: `模板勾选了「${FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD}」，按文件名确定大账号。`,
+        detailLines: [`文件名：${fileName || 'N/A'}`, `模板名：${normalizeCell(templateName) || 'N/A'}`]
+      };
+    }
     const fileResult = entry.skipDirectMerchantLookup
       ? { accounts: [], isSingleAccount: false }
       : identifyAccountsFromFile({
           filePath: entry.filePath,
-          expectedSourceHeaders: entry.matchedHeaders || entryTemplateConfig.template?.headers || [],
+          expectedSourceHeaders: entry.matchedHeaders || buildExpectedSourceHeaders(entryTemplateConfig.template),
           allMerchantIds,
           allowSubstringMatch: false,
           recognitionBasis: entry.detailRows && entry.detailRows.bigAccountRecognitionBasis
@@ -4463,7 +4497,7 @@ function probeSourceFilesHeaderOnly({ template, inputFilePaths = [] }) {
     let source;
     try {
       // 只用表头定位与表头以下的行数（都按读取库的值），不还原长数字原文
-      source = readRowsWithMetadata(inputFilePath, (template && template.headers) || [], {
+      source = readRowsWithMetadata(inputFilePath, buildExpectedSourceHeaders(template), {
         readGuard: createStatementWorkbookReadGuard(inputFilePath)
       });
     } catch (error) {
@@ -4763,6 +4797,13 @@ function buildTemplateLibraryPayload(selection = null) {
 function resolveTemplateBundleVersion(templates, channels = []) {
   const entries = Array.isArray(templates) ? templates : [];
   // v3.2.31：不同地区共用模板、按币种维护的账户映射（v17，模板与渠道上都可能有）
+  // v3.2.37：模板表头字段不固定（v19，设置在条目 variableHeaderConfig）、只识读文件名（v19，开关是映射行）
+  if (entries.some((entry) => normalizeVariableHeaderConfig(entry && entry.variableHeaderConfig))) {
+    return VARIABLE_HEADER_BUNDLE_VERSION;
+  }
+  if (entries.some((entry) => isFileNameOnlyRecognitionEnabled(entry && entry.mappings))) {
+    return FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION;
+  }
   // v3.2.35：存在Pending账单（v18，开关是映射行，设置在条目 pendingBillConfig）
   if (entries.some((entry) => isPendingBillEnabled(entry && entry.mappings) || normalizePendingBillConfig(entry && entry.pendingBillConfig))) {
     return PENDING_BILL_BUNDLE_VERSION;
@@ -5045,6 +5086,8 @@ function readTemplateBundleFile(filePath) {
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(item.crossSheetBackfillRule),
     // v3.2.35（v18）：「存在Pending账单」的设置（只规范化；开关在 mappings 中，生成前再校验）
     pendingBillConfig: normalizePendingBillConfig(item.pendingBillConfig),
+    // v3.2.37（v19）：「模板表头字段不固定」的设置（只规范化；勾选时在导入处理器按包内表头校验）
+    variableHeaderConfig: normalizeVariableHeaderConfig(item.variableHeaderConfig),
     // v3.2.15（v5）：所属渠道；v≤4 的主/子模板字段只用于导入时转为渠道。
     channelName: bundleVersion >= 5 ? (normalizeCell(item.channelName) || null) : null,
     // v3.2.31（v17）：不属于渠道的模板共用的地区；包里没有带时不加这个字段，导入时保留本机已勾选的
@@ -5323,6 +5366,14 @@ function isFileNameAccountRecognitionEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
     normalizeCell(mapping && mapping.templateField) === FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+  ));
+}
+
+// v3.2.37：个性化映射设置「只识读文件名」是否勾选（开关是映射行）
+function isFileNameOnlyRecognitionEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION
   ));
 }
 
@@ -6502,7 +6553,9 @@ function buildTemplateSummary(template) {
     // v3.2.21：原始账单预处理「跨 Sheet 回填」规则，供【规则设置】回显（未设置为 null）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule),
     // v3.2.35：「存在Pending账单」的设置，供【设置】回显（未设置为 null）
-    pendingBillConfig: normalizePendingBillConfig(template.pendingBillConfig)
+    pendingBillConfig: normalizePendingBillConfig(template.pendingBillConfig),
+    // v3.2.37：「模板表头字段不固定」的勾选与变动字段，供映射关系对话框回显（未设置为 null）
+    variableHeaderConfig: normalizeVariableHeaderConfig(template.variableHeaderConfig)
   };
 }
 
@@ -10677,8 +10730,22 @@ function validateTemplateConfiguration({
     if (targetField === FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD) {
       cleanedMappings.push({
         templateField: targetField,
+        // v3.2.37：与「只识读文件名」互斥，同时勾选时以后者为准
         mappedField: normalizedSourceField === FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+          && !isFileNameOnlyRecognitionEnabled(mappings)
           ? FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
+    // v3.2.37：只识读文件名（只有勾选状态，不引用源字段）
+    if (targetField === FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION
+          ? FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION
           : '',
         mappedFields: []
       });
@@ -12281,6 +12348,14 @@ function registerTemplateHandlers() {
         template, pendingBillConfig || template.pendingBillConfig, template.featureFilters
       );
 
+      // v3.2.37：「模板表头字段不固定」的设置随映射【保存】提交：勾选时校验，未勾选时只规范化保存（保留草稿）；未传时保持原值。
+      //   余额账单模板不提供这项设置
+      let variableHeaderConfig = null;
+      if (!isBalanceTemplate && payload.variableHeaderConfig && typeof payload.variableHeaderConfig === 'object') {
+        variableHeaderConfig = normalizeVariableHeaderConfig(payload.variableHeaderConfig) || {};
+        if (variableHeaderConfig.enabled) variableHeaderConfig = validateVariableHeaderConfig(variableHeaderConfig, template.headers);
+      }
+
       // v1.5.3 R2 round 3 (Codex Finding 5)：透传 preserveOwn
       // 默认 false（向后兼容旧行为：DELETE all + INSERT all，caller 接管 own 全集）
       // 仅当前端显式传 preserveOwn=true（即维护大账号没被打开过 → bigAccountsLoadedWithOwn=false → currentBigAccounts 是 client-only）才走 DELETE-client-only 保留 own 路径
@@ -12305,6 +12380,7 @@ function registerTemplateHandlers() {
           preprocessSingleDateFilter,
           pendingBillConfig,
           pendingBillIdentityUpdates,
+          variableHeaderConfig,
           templateType: savedTemplateType,
           balanceCheckField: savedBalanceCheckField,
           // v3.2.31：取银行账户信息表的模板不改动库里原来维护的大账号；「不同地区共用该模板」的地区随映射【保存】提交，未传时不变
@@ -12886,6 +12962,10 @@ function registerTemplateHandlers() {
               mappings: validated.mappings, config: entry.pendingBillConfig, headers: entry.headers, featureFilters: bundleFeatureFilters
             });
           }
+          // v3.2.37：勾选了「模板表头字段不固定」的包按保存时的同一规则校验，不合规时跳过、不先覆盖掉可用的模板
+          if (!isBalanceEntry && entry.variableHeaderConfig && entry.variableHeaderConfig.enabled) {
+            validateVariableHeaderConfig(entry.variableHeaderConfig, entry.headers);
+          }
           // v3.2.35：覆盖已有模板时，已有的「Pending账单记录」按包里的识别字段重算识别值；算不出或重复时跳过这条模板。
           //   须在清空原映射（upsertTemplate）之前算，已有模板的找法与 upsertTemplate 相同
           const overwrittenTemplate = existingTemplate || database.getTemplateByName(entry.name);
@@ -12937,7 +13017,9 @@ function registerTemplateHandlers() {
               crossSheetBackfillRule: entry.crossSheetBackfillRule || {},
               // v3.2.35：同样以包为准
               pendingBillConfig: entry.pendingBillConfig || {},
-              pendingBillIdentityUpdates
+              pendingBillIdentityUpdates,
+              // v3.2.37：同样以包为准
+              variableHeaderConfig: entry.variableHeaderConfig || {}
             }
           );
 
@@ -14356,7 +14438,10 @@ function buildStatementGenerationConfig({
     // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
     //   取自源列的文件不参与大账号选择，账号按账单保留（v3.2.31，见 markAccountFromSourceEntries）
-    fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate && isFileNameAccountRecognitionEnabled(selectedMappings),
+    fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate
+      && (isFileNameAccountRecognitionEnabled(selectedMappings) || isFileNameOnlyRecognitionEnabled(selectedMappings)),
+    // v3.2.37：「只识读文件名」走同一套名称识别，只取文件名、不与内容核对——只在勾选时下发，未勾选时配置与此前逐字相同
+    ...(isMultiBigAccountTemplate && isFileNameOnlyRecognitionEnabled(selectedMappings) ? { fileNameOnlyRecognitionEnabled: true } : {}),
     // v3.2.30：个性化映射设置「采用双向子串识别账户号」——只在勾选时下发，未勾选时生成配置与此前逐字相同（配置戳不变）
     ...(isBidirectionalAccountMatchEnabled(selectedMappings) ? { bidirectionalAccountMatchEnabled: true } : {}),
     // 「币种取自账单内容」：只在勾选时下发，未勾选时生成配置与此前逐字相同
@@ -14745,6 +14830,8 @@ function buildMappedRowsForFile({
   batchTemplateIds = []
 }) {
   let provisionalRecognitionBasis = null;
+  // v3.2.37：「模板表头字段不固定」勾选时，变动列按列位置匹配（见 variable-headers.js）
+  const expectedSourceHeaders = buildExpectedSourceHeaders(config.template);
   // v3.2.25：模板勾选按文件名 / Sheet 名识别时的名称来源（文件名、Sheet 名、首个表头之前的内容与账户映射），读取时一并记下
   let bigAccountNameSources = null;
   const mappedRows = buildMappedRows({
@@ -14757,7 +14844,7 @@ function buildMappedRowsForFile({
     amountSplitByField: config.amountSplitByField,
     billSplitMerge: config.billSplitMerge,
     featureFilters: config.featureFilters || null,
-    expectedSourceHeaders: config.template.headers,
+    expectedSourceHeaders,
     selectedBigAccount: {
       merchantId: config.selectedMerchantId,
       currency: config.selectedCurrency,
@@ -14784,12 +14871,13 @@ function buildMappedRowsForFile({
             accountMappingByBankId: config.accountMappingByBankId,
             workbookRows: rawRows,
             headerRowNumbers,
-            ooxmlWorkbook: Boolean(rawRows && rawRows.ooxmlWorkbook === true)
+            ooxmlWorkbook: Boolean(rawRows && rawRows.ooxmlWorkbook === true),
+            fileNameOnly: config.fileNameOnlyRecognitionEnabled === true
           });
         }
         provisionalRecognitionBasis = buildBigAccountRecognitionBasis({
           rawRows,
-          expectedSourceHeaders: config.template.headers,
+          expectedSourceHeaders,
           accountMappingByBankId: config.accountMappingByBankId,
           matchedHeaderRowNumbers: headerRowNumbers,
           bidirectionalSubstring: config.bidirectionalAccountMatchEnabled === true
@@ -14826,7 +14914,32 @@ function buildMappedRowsForFile({
   });
   // v3.2.27：按明细+余额账单模板读取的文件记下来，生成后的自动核对据此找到银行文件
   rememberDualTemplateSourceFile(inputFilePath, config.template);
+  if (mappedRows.variableHeaderSegments) logVariableHeaderNames(inputFilePath, config.template, mappedRows.variableHeaderSegments);
   return mappedRows;
+}
+
+// v3.2.37「模板表头字段不固定」：变动列只按列位置取数、不核对文字，银行互换两列时软件看不出来，逐文件记下各段表头的实际文字
+//   供事后核对。同一次导入会多次读取同一份文件，当天同一内容只记一次
+const loggedVariableHeaderNames = new Set();
+function logVariableHeaderNames(inputFilePath, template, segments) {
+  const slots = new Map(normalizeVariableHeaderConfig(template.variableHeaderConfig).fields.map((field) => [field.header, field.slot]));
+  const lines = segments.map(({ rowNumber, columns }) => `第 ${rowNumber} 行：${columns
+    .map(({ header, actual }) => `变动${slots.get(header)}（${header}）= ${maskAccountLikeTextForLog(actual)}`).join('；')}`);
+  const key = JSON.stringify([new Date().toDateString(), Number(template.id), inputFilePath, lines]);
+  if (loggedVariableHeaderNames.has(key)) return;
+  if (loggedVariableHeaderNames.size >= 1000) loggedVariableHeaderNames.clear();
+  loggedVariableHeaderNames.add(key);
+  appendActivityLogEntry({
+    level: 'info',
+    source: 'main',
+    domain: 'statement',
+    message: `「${VARIABLE_HEADER_LABEL}」：本次读到的变动列表头`,
+    details: [
+      `模板名：${maskAccountLikeTextForLog(template.name)}`,
+      `文件名：${maskAccountLikeTextForLog(path.basename(inputFilePath))}`,
+      ...lines
+    ]
+  });
 }
 
 // ===== v3.2.27 明细+余额账单模板：制作网银账单时自动核对 =====
@@ -14981,7 +15094,7 @@ function readDualTemplateBankRows(templateConfig, inputFilePath) {
       amountSplitByField: bankConfig.amountSplitByField,
       billSplitMerge: bankConfig.billSplitMerge,
       featureFilters: bankConfig.featureFilters || null,
-      expectedSourceHeaders: template.headers,
+      expectedSourceHeaders: buildExpectedSourceHeaders(template),
       selectedBigAccount: { merchantId: '', currency: '' },
       currencyBigAccountMapping: bankConfig.currencyBigAccountMapping || null,
       // 币种的认法与制作明细时相同：共用地区的模板只认完全一致的名称（Codex 审查第 3 轮）
@@ -17313,12 +17426,16 @@ function matchFileToTemplatesByType(filePath, templates, wantedType) {
 
 function matchFileToTemplate(filePath, candidateTemplates) {
   const matches = [];
+  const expectedHeadersByTemplate = new Map();
+  // v3.2.37：固定字段都对得上、只是列数或变动列对不上的模板（见 variable-headers.js assertVariableHeaderLayout）
+  const layoutMismatches = [];
 
   for (const template of candidateTemplates) {
-    const headers = template.headers || [];
-    if (headers.length === 0) continue;
+    if ((template.headers || []).length === 0) continue;
 
     try {
+      const headers = buildExpectedSourceHeaders(template);
+      expectedHeadersByTemplate.set(template, headers);
       // 只解析第一个 sheet（与缺省读取的表一致），不为表头预检解析整本工作簿（v3.2.21：跨 Sheet 回填的来源表可能很大）
       // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）
       readRowsWithMetadata(filePath, headers, {
@@ -17330,6 +17447,7 @@ function matchFileToTemplate(filePath, candidateTemplates) {
     } catch (error) {
       // 区分文件读取错误和表头不匹配：文件本身不可读时向上抛出
       if (error instanceof FileValidationError && error.message.includes('表头')) {
+        if (error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH') layoutMismatches.push({ template, error });
         continue; // 表头不匹配，尝试下一个模板
       }
       if (error instanceof FileValidationError) {
@@ -17343,10 +17461,20 @@ function matchFileToTemplate(filePath, candidateTemplates) {
   // 过滤子集匹配：多个模板匹配时，只保留有效表头最多的（最精确匹配）。
   // v3.2.15（release 审查）：按非空表头计数。模板表头保留合并单元格占位的中间空列（K1）后，空占位不能算作精确度，
   //   否则空列多、有效字段少的模板（借去空口径匹配上）会挤掉有效字段更多的正确模板，漏读其余列。
+  // v3.2.37：列数相同时，固定列更多的优先（表头完全一致的专用模板胜过按变动列匹配的模板）。
   if (matches.length > 1) {
-    const effectiveHeaderCount = (template) => (template.headers || []).filter((header) => normalizeCell(header) !== '').length;
-    const maxHeaderCount = Math.max(...matches.map(effectiveHeaderCount));
-    return matches.filter((template) => effectiveHeaderCount(template) === maxHeaderCount);
+    const precision = (left, right) => compareExpectedHeaderPrecision(expectedHeadersByTemplate.get(left), expectedHeadersByTemplate.get(right));
+    const best = matches.reduce((current, template) => (precision(template, current) > 0 ? template : current));
+    return matches.filter((template) => precision(template, best) === 0);
+  }
+  // 没有模板能用、但有一个只差列数或变动列：说明差在哪里，不只报「没有匹配的模板」
+  if (!matches.length && layoutMismatches.length) {
+    const [{ template, error }] = layoutMismatches;
+    throw new FileValidationError(
+      error.code,
+      `文件「${path.basename(filePath)}」没有匹配到任何模板；它与模板「${template.name}」的固定字段一致，但${error.message}`,
+      { detailLines: error.detailLines }
+    );
   }
 
   return matches;
@@ -18952,7 +19080,7 @@ function buildBalanceCheckMappedRows({ config, inputFilePath }) {
     accountMappingByBankId: config.accountMappingByBankId,
     currencyMappings: config.currencyMappings,
     featureFilters: config.featureFilters || null,
-    expectedSourceHeaders: config.template.headers,
+    expectedSourceHeaders: buildExpectedSourceHeaders(config.template),
     currencyBigAccountMapping: config.currencyBigAccountMapping || null,
     dateParseOrder: config.dateParseOrder,
     balanceStatement: true,
@@ -20284,6 +20412,7 @@ function buildBigAccountOrderEvidence(pendingContext) {
           || windows.length > 1
           || windows.some((window) => window && window.longNumberWithoutSourceText === true)
           || (Array.isArray(detailRows.issues) && detailRows.issues.some((issue) => issue && issue.type === 'long-number-unverified')),
+        multipleHeaders: windows.length > 1,
         rowMerchantIds: columnValues('MerchantId'),
         merchantIds: entry.selfInputMerchant && Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
           ? recognitionBasis.bridgeClearingIdsByBlock
@@ -20333,7 +20462,8 @@ function buildBigAccountOrderEvidence(pendingContext) {
           matchKind: 'exact',
           accountKey: `${nameRecognition.merchantId}\u0000${nameRecognition.currency}`,
           ambiguityCode: null,
-          nameSource: nameRecognition.source
+          nameSource: nameRecognition.source,
+          ...(nameRecognition.contentConflict ? { contentConflict: nameRecognition.contentConflict } : {})
         });
       }
       // v3.2.30 取值顺序（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4.1）：与大账号完全相同的单元格 →
@@ -20627,7 +20757,8 @@ function prepareTemplateHeaderUpdate({ templateId, filePath }) {
       context: { templateId, templateName: template.name }
     });
   }
-  const headers = normalizeBundleTemplateHeaders(extractStatementTemplateHeaders(filePath));
+  // v3.2.37：「模板表头字段不固定」的模板，新文件只有变动列的文字不同时按表头没有变化处理
+  const headers = alignVariableHeadersToTemplate(template, normalizeBundleTemplateHeaders(extractStatementTemplateHeaders(filePath)));
   if (!headers.some((header) => header !== '')) {
     throw new FileValidationError('TEMPLATE_HEADERS_INVALID', '所选文件没有有效的表头');
   }
@@ -20662,8 +20793,19 @@ function prepareTemplateHeaderUpdate({ templateId, filePath }) {
     headers,
     diff,
     affectedMappings: templateHeaderUpdateTools.formatFieldReferenceLines(staleReferences),
-    activeStaleCount: staleReferences.filter((reference) => reference.active).length
+    activeStaleCount: staleReferences.filter((reference) => reference.active).length,
+    variableHeaderNote: diff.identical ? '' : describeVariableHeaderReconcile(template, headers)
   };
+}
+
+// v3.2.37：更新表头后「模板表头字段不固定」的设置有哪些变化（没有变化时为 ''）；库里的设置由 updateTemplateHeaders 按同一规则改写
+function describeVariableHeaderReconcile(template, headers) {
+  const { removed, disabled } = reconcileVariableHeaderConfig(template.variableHeaderConfig, headers);
+  if (!removed.length && !disabled) return '';
+  return `「${VARIABLE_HEADER_LABEL}」：${[
+    ...(removed.length ? [`「${removed.join('」「')}」已不在新表头或有多列同名，不再是变动字段`] : []),
+    ...(disabled ? ['剩下的设置不完整，已取消勾选，需要时请重新配置'] : [])
+  ].join('；')}`;
 }
 
 // 确认更新：只替换表头与源文件名，映射等配置全部保留；renderer 回传的表头在此全量复核。
@@ -20740,6 +20882,7 @@ function applyTemplateHeaderUpdate(payload = {}) {
   }
   clearLastErrorReport();
 
+  const variableHeaderNote = describeVariableHeaderReconcile(template, updatedTemplate.headers);
   const staleReferences = collectStaleTemplateFieldReferences(templateId, updatedTemplate.headers);
   const staleMappings = templateHeaderUpdateTools.formatFieldReferenceLines(staleReferences);
   const activeStaleCount = staleReferences.filter((reference) => reference.active).length;
@@ -20753,6 +20896,7 @@ function applyTemplateHeaderUpdate(payload = {}) {
       `删除字段：${diff.removed.join('、') || '（无）'}`,
       `字段顺序：${diff.orderChanged ? '有调整' : '无变化'}`,
       `失效映射：${staleMappings.length} 处（需修改后才能生成：${activeStaleCount} 处）`,
+      ...(variableHeaderNote ? [variableHeaderNote] : []),
       '映射、大账号、固定值、字段筛选与拆分规则均保留'
     ]
   });
@@ -20766,6 +20910,7 @@ function applyTemplateHeaderUpdate(payload = {}) {
     diff,
     staleMappings,
     activeStaleCount,
+    variableHeaderNote,
     librarySyncFailed
   };
 }
@@ -20783,11 +20928,10 @@ function findConflictingTemplateByHeaders(headers, excludeId) {
 // 复用 matchFileToTemplate 的捕获模式（main.js:5334）：FileValidationError + message.includes('表头') → 视为表头不匹配
 // 其他 FileValidationError（文件不可读等）与非业务异常向上抛出，让调用方走通用 catch
 function matchesTemplateHeaders(filePath, template) {
-  const headers = Array.isArray(template?.headers) ? template.headers : [];
-  if (headers.length === 0) return false;
+  if (!Array.isArray(template?.headers) || template.headers.length === 0) return false;
   try {
     // 表头取值与正式映射同一规则（见 matchFileToTemplate）
-    readRowsWithMetadata(filePath, headers, {
+    readRowsWithMetadata(filePath, buildExpectedSourceHeaders(template), {
       readGuard: createStatementWorkbookReadGuard(filePath),
       exactIsoDates: true
     });
@@ -21087,7 +21231,7 @@ async function handleFilenameMappingImport(prepared) {
         filePath,
         detailRows,
         matchedTemplateId: matchedId,
-        matchedHeaders: matchedConfig.template.headers || [],
+        matchedHeaders: buildExpectedSourceHeaders(matchedConfig.template),
         selfInputMerchant: merchantLookupFlags.selfInputMerchant,
         skipDirectMerchantLookup: merchantLookupFlags.skipDirectMerchantLookup,
         ...(merchantLookupFlags.rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})

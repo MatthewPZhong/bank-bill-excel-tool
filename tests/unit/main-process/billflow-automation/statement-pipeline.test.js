@@ -94,6 +94,17 @@ test('识别：无命中、命中多个模板、命中的渠道不在范围内�
   );
 });
 
+test('识别：「模板表头字段不固定」只差列数时回执写明原因并脱敏；其他读取错误照旧往上抛', () => {
+  const classifyError = (error) => classifyInputFiles({
+    files: [{ name: 'txn.xls', filePath: '/staging/txn.xls' }], scope: { owners: [{ key: 'channel:1' }] },
+    identifyInputFile: () => { throw error; }, institutionCode: 'CITI', mask: (text) => String(text).replaceAll(ACCOUNT, '****5678')
+  });
+  const mismatch = Object.assign(new Error(`文件「${ACCOUNT}.xls」有 6 列表头，模板是 5 列`), { code: 'VARIABLE_HEADER_LAYOUT_MISMATCH', detailLines: ['第 1 行'] });
+  rejects(() => classifyError(mismatch), 'VARIABLE_HEADER_LAYOUT_MISMATCH', /^文件「\*\*\*\*5678\.xls」有 6 列表头/);
+  const unreadable = Object.assign(new Error('文件不可读'), { code: 'FILE_READ' });
+  assert.throws(() => classifyError(unreadable), (error) => error === unreadable);
+});
+
 test('任务类型与文件核对：A 要明细 + 余额，B 只要明细，D 不带文件，C 不支持', () => {
   const detail = [{ name: 'txn.xls' }];
   const balance = [{ name: 'bal.xls' }];

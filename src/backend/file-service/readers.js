@@ -20,6 +20,9 @@ const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
 const { numberFormatSectionsFor } = require('../xlsx/number-date');
 const { inspectCsvQuotes } = require('./csv-row-parser');
+const {
+  assertVariableHeaderLayout, hasVariableHeaderToken, matchesExpectedHeadersAt, restoreTemplateHeaderNames, templateHeaderNameOf
+} = require('./variable-headers');
 
 function ensureSupportedFile(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -4765,7 +4768,8 @@ function collectMatchedRows({
 
 // 在「有意义行」二维数组里定位表头：找首个「连续子序列全等 normalizedExpectedHeaders」的行 + 起始列偏移。
 //   rowsCells：每行为一个 cell 数组（调用方负责已 trimTrailingEmptyCells + 过滤全空行）。
-//   normalizedExpectedHeaders：已 normalizeCell 的表头段；空项（''）按位置参与比较，只匹配空单元格。
+//   normalizedExpectedHeaders：已 normalizeCell 的表头段；空项（''）按位置参与比较，只匹配空单元格；
+//   「模板表头字段不固定」的变动列是 token，按 variable-headers.js matchesExpectedHeadersAt 比较（v3.2.37）。
 //   返回 { matchedRowIndex, matchedColumnIndex }；未命中均为 -1。
 // 这是表类型识别 / 表头定位的「连续子序列全等」匹配核心算法（大小写敏感，由 normalizeCell 仅 trim 保证）。
 //   readRowsWithMetadata 与 table-type-detector 的 L1 共用此函数；改动须同步回归两侧单测。
@@ -4784,11 +4788,7 @@ function findHeaderMatchPosition(rowsCells, normalizedExpectedHeaders) {
     const maximumStartIndex = row.length - expectedHeaderCount;
 
     for (let startIndex = 0; startIndex <= maximumStartIndex; startIndex += 1) {
-      const candidateHeaders = row
-        .slice(startIndex, startIndex + expectedHeaderCount)
-        .map((cell) => normalizeCell(cell));
-
-      if (candidateHeaders.every((cell, index) => cell === normalizedExpectedHeaders[index])) {
+      if (matchesExpectedHeadersAt(row, startIndex, normalizedExpectedHeaders)) {
         matchedRowIndex = rowIndex;
         matchedColumnIndex = startIndex;
         return true;
@@ -5181,21 +5181,28 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       && (current.matchedRowIndex < 0 || current.matchedColumnIndex < 0 || legacy.matchedRowIndex < current.matchedRowIndex);
     const { matchedRowIndex, matchedColumnIndex } = useLegacy ? legacy : current;
     if (matchedRowIndex < 0 || matchedColumnIndex < 0) continue;
-    if (!legacyHeaderCells) return finishMatch(meaningfulRows, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders);
-    const width = normalizedExpectedHeaders.length;
-    const headerSliceOf = (cells) => {
-      const sliced = cells.slice(matchedColumnIndex, matchedColumnIndex + width);
-      while (sliced.length < width) sliced.push('');
-      return sliced;
-    };
-    const rowsForCollect = meaningfulRows.map((row, index) => {
+    const isHeaderAtMatchedColumn = (cells) => matchesExpectedHeadersAt(cells, matchedColumnIndex, normalizedExpectedHeaders);
+    const rowsForCollect = !legacyHeaderCells ? meaningfulRows : meaningfulRows.map((row, index) => {
       if (!row.legacyCells || index < matchedRowIndex) return row;
       if (index === matchedRowIndex) return useLegacy ? { ...row, cells: row.legacyCells } : row;
-      if (isRepeatedMatchedHeader(headerSliceOf(row.cells), normalizedExpectedHeaders)) return row;
-      return isRepeatedMatchedHeader(headerSliceOf(row.legacyCells), normalizedExpectedHeaders) ? { ...row, cells: row.legacyCells } : row;
+      if (isHeaderAtMatchedColumn(row.cells)) return row;
+      return isHeaderAtMatchedColumn(row.legacyCells) ? { ...row, cells: row.legacyCells } : row;
     });
-    return finishMatch(rowsForCollect, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders);
+    if (!hasVariableHeaderToken(normalizedExpectedHeaders)) {
+      return finishMatch(rowsForCollect, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders);
+    }
+    // v3.2.37「模板表头字段不固定」：先确认没有对不上的表头行，再把各段表头的变动列换回模板列名，之后与普通模板走同一逻辑
+    assertVariableHeaderLayout(meaningfulRows, normalizedExpectedHeaders);
+    const restored = restoreTemplateHeaderNames(rowsForCollect, {
+      matchedRowIndex, matchedColumnIndex, expectedHeaders: normalizedExpectedHeaders, keepFullCells: includeFullRows
+    });
+    const matched = finishMatch(restored.rows, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders.map(templateHeaderNameOf));
+    matched.variableHeaderSegments = restored.segments;
+    return matched;
   }
+  // 固定列都在、只是列数或变动列对不上时，说明具体原因，不只报「未匹配到表头」
+  const lastCandidate = headerCandidates[headerCandidates.length - 1];
+  if (hasVariableHeaderToken(lastCandidate)) assertVariableHeaderLayout(meaningfulRows, lastCandidate);
 
   throw new FileValidationError(
     'FILE_READ',

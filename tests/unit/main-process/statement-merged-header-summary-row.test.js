@@ -31,7 +31,7 @@ const {
   upgradeLegacyFeatureFilter
 } = require('../../../src/backend/file-service');
 const { TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
-const { pendingBillDeps } = require('../../helpers/statement-main-defaults');
+const { pendingBillDeps, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 const { matchMerchantIds, resolveRecognizedBigAccount } = require('../../../src/main-process/big-account-recognition');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -64,7 +64,9 @@ const MAIN_DEPS = {
   // v3.2.21：原始账单预处理的跨 Sheet 回填规则
   normalizeCrossSheetBackfillRule,
   // v3.2.35：「存在Pending账单」的设置
-  ...pendingBillDeps()
+  ...pendingBillDeps(),
+  // v3.2.37：「模板表头字段不固定」的设置
+  ...variableHeaderDeps()
 };
 
 function loadMainFunction(name) {

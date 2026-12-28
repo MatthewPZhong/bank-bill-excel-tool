@@ -12,20 +12,25 @@ const acorn = require('acorn');
 const XLSX = require('xlsx');
 
 const { FileValidationError, normalizeCell } = require('../../../src/backend/file-service');
+const { variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 const { extractHeaders, readRowsWithMetadata } = require('../../../src/backend/file-service/readers');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
 
+function evaluateMainFunction(node, read) {
+  const deps = {
+    readRowsWithMetadata: read, createStatementWorkbookReadGuard: () => undefined, path, FileValidationError, normalizeCell, ...variableHeaderDeps()
+  };
+  return Function(...Object.keys(deps), `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...Object.values(deps));
+}
+
 function loadMatchFileToTemplate() {
   const node = MAIN_AST.body.find((item) => (
     item.type === 'FunctionDeclaration' && item.id && item.id.name === 'matchFileToTemplate'
   ));
-  const names = ['readRowsWithMetadata', 'createStatementWorkbookReadGuard', 'FileValidationError', 'normalizeCell'];
-  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(
-    readRowsWithMetadata, () => undefined, FileValidationError, normalizeCell
-  );
+  return evaluateMainFunction(node, readRowsWithMetadata);
 }
 
 function writeStatement(t, rows) {
@@ -75,8 +80,7 @@ test('按文件名匹配模板的表头预检只解析第一个 sheet（v3.2.21�
     seen.push(options);
     return readRowsWithMetadata(filePath, headers, options);
   };
-  const matchFileToTemplate = Function('readRowsWithMetadata', 'createStatementWorkbookReadGuard', 'FileValidationError', 'normalizeCell',
-    `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(spyRead, () => undefined, FileValidationError, normalizeCell);
+  const matchFileToTemplate = evaluateMainFunction(node, spyRead);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'template-match-only-first-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, 'statement.xlsx');
@@ -92,10 +96,7 @@ test('按文件名匹配模板的表头预检只解析第一个 sheet（v3.2.21�
 
 function loadMainFunction(name) {
   const node = MAIN_AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === name);
-  const names = ['readRowsWithMetadata', 'createStatementWorkbookReadGuard', 'FileValidationError', 'normalizeCell'];
-  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(
-    readRowsWithMetadata, () => undefined, FileValidationError, normalizeCell
-  );
+  return evaluateMainFunction(node, readRowsWithMetadata);
 }
 
 test('按文件名匹配模板的两个表头预检与正式映射同一表头取值规则：ODS 表头只写在 office:string-value 上（开闭标签之间没有文字，读取库读成空）时同样匹配', (t) => {

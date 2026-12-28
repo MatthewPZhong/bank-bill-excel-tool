@@ -33,6 +33,9 @@ function statementMainDefaults(functionSource) {
     PENDING_BILL_LABEL,
     PENDING_BILL_MAPPING_FIELD: PENDING_BILL_LABEL,
     PENDING_BILL_ENABLED_OPTION: '是',
+    // v3.2.37：没有勾选「模板表头字段不固定」「只识读文件名」
+    ...variableHeaderDeps(),
+    isFileNameOnlyRecognitionEnabled: () => false,
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -54,7 +57,8 @@ const MAIN_FUNCTIONS = [
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
   'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
-  'isDetailedImportErrorCode', 'assertPendingBillSavable'
+  'isDetailedImportErrorCode', 'assertPendingBillSavable',
+  'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -70,6 +74,21 @@ function pendingBillDeps() {
   };
 }
 
+// v3.2.37「模板表头字段不固定」「只识读文件名」：期望表头的生成、匹配与校验用真实模块，没有勾选时与直接用模板表头相同
+function variableHeaderDeps() {
+  const {
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig
+  } = require('../../src/backend/file-service');
+  return {
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, compareExpectedHeaderPrecision, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, reconcileVariableHeaderConfig, validateVariableHeaderConfig,
+    loggedVariableHeaderNames: new Set(), VARIABLE_HEADER_BUNDLE_VERSION: 19,
+    FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD: '只识读文件名', FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION: '是',
+    FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION: 19
+  };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
     buildAccountMappingByBankId,
@@ -82,6 +101,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     SHARED_LOCATION_BUNDLE_VERSION: 17,
     splitTemplateName: require('../../src/backend/balance-seed-store').splitTemplateName,
     ...pendingBillDeps(),
+    ...variableHeaderDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -102,4 +122,4 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
   return result;
 }
 
-module.exports = { completeStatementMain, pendingBillDeps, statementMainDefaults, withStatementMainDefaults };
+module.exports = { completeStatementMain, pendingBillDeps, statementMainDefaults, variableHeaderDeps, withStatementMainDefaults };
