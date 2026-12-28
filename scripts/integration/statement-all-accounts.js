@@ -5,6 +5,7 @@
 //     - 勾选后：账单表头上方写着账号的直接生成；没有写账号、或写着两个候选账号的进大账号确认页；
 //     - 账号取自账单列、勾选共用地区的模板：自有账户按账户表的地区分开；
 //     - Billflow：账单写着账号、或由文件名确定账号与币种的成功，不能唯一确定的失败且没有产物；没有交易的任务照样结转自有账户；
+//     - 另勾选「只识读文件名」时，界面与 Billflow 都以文件名为准：账单里写着别的账号也不按内容采用；
 //     - 模板包带着勾选导出；
 //     - 工作表声明 A1:E3、实际 123 笔的账单全部生成（B161）。
 //
@@ -22,11 +23,13 @@ const PREFIX = 'STATEMENT_ALL_ACCOUNTS_RESULT=';
 const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FIELD = '需要生成自有及其他账户账单';
 const MULTI = '__FIXED__:__MULTI_BIG_ACCOUNT__';
-// Z：ZXC-US（勾选）；Q：QAZ-US（不勾选）；R：渠道 RTY-US（一个子模板勾选）；W：QWE-US 与 HK 共用（账号取自账单列）；S：WSX-US（勾选，按文件名识别）
+// Z：ZXC-US（勾选）；Q：QAZ-US（不勾选）；R：渠道 RTY-US（一个子模板勾选）；W：QWE-US 与 HK 共用（账号取自账单列）；S：WSX-US（勾选，按文件名识别）；
+//   E：EDC-US（勾选，另勾选「只识读文件名」）
 const A = {
   Z_CLIENT: '7001000000000001', Z_OWN: '7001000000000002', Z_IDLE: '7001000000000003', Z_CLOSED: '7001000000000004',
   Q_CLIENT: '7101000000000001', Q_OWN: '7101000000000002', R_CLIENT: '7201000000000001', R_OWN: '7201000000000002',
-  W_US: '7301000000000001', W_HK: '7302000000000002', S_CLIENT: '7401000000000001', S_OWN: '7401000000000002'
+  W_US: '7301000000000001', W_HK: '7302000000000002', S_CLIENT: '7401000000000001', S_OWN: '7401000000000002',
+  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002'
 };
 const HEADERS = {
   ZXC: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
@@ -34,7 +37,8 @@ const HEADERS = {
   RTY_PLAIN: ['Txn Date', 'Txn Ccy', 'Paid In', 'Paid Out'],
   RTY_OPEN: ['Value Day', 'Value Ccy', 'Value In', 'Value Out'],
   QWE: ['Day', 'Account No', 'Ccy', 'In', 'Out'],
-  WSX: ['Entry Date', 'Entry Ccy', 'Entry In', 'Entry Out']
+  WSX: ['Entry Date', 'Entry Ccy', 'Entry In', 'Entry Out'],
+  EDC: ['Log Date', 'Log Ccy', 'Log In', 'Log Out']
 };
 
 let passed = 0;
@@ -119,8 +123,10 @@ function parent() {
     const qweMappings = (extra) => mappingsOf([qweDay, qweCcy, qweIn, qweOut], 'Account No', extra);
     const qweId = addTemplate('QWE-US', HEADERS.QWE, qweMappings(), { sharedLocations: ['HK'] });
     const wsxId = addTemplate('WSX-US', HEADERS.WSX, mappingsOf(HEADERS.WSX, MULTI, [map(FIELD, '是'), map('优先识读文件名/sheet名', '是')]));
+    const edcId = addTemplate('EDC-US', HEADERS.EDC, mappingsOf(HEADERS.EDC, MULTI, [map(FIELD, '是'), map('只识读文件名', '是')]));
     database.replaceAutomationInstitutionBindings([
-      { institutionCode: 'ZXC', ownerKind: 'template', ownerId: zxcId }, { institutionCode: 'WSX', ownerKind: 'template', ownerId: wsxId }
+      { institutionCode: 'ZXC', ownerKind: 'template', ownerId: zxcId }, { institutionCode: 'WSX', ownerKind: 'template', ownerId: wsxId },
+      { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }
     ]);
     database.close();
 
@@ -130,15 +136,16 @@ function parent() {
       ['ZXC', 'US', A.Z_CLOSED, 'USD', '客资', '是', '销户'], ['QAZ', 'US', A.Q_CLIENT, 'USD', '客资', '是'], ['QAZ', 'US', A.Q_OWN, 'USD', '自有', '是'],
       ['RTY', 'US', A.R_CLIENT, 'USD', '客资', '是'], ['RTY', 'US', A.R_OWN, 'USD', '自有', '否'],
       ['QWE', 'US', A.W_US, 'USD', '自有', '否'], ['QWE', 'HK', A.W_HK, 'HKD', '自有', '否'],
-      ['WSX', 'US', A.S_CLIENT, 'USD', '客资', '是'], ['WSX', 'US', A.S_OWN, 'USD', '自有', '否'], ['WSX', 'US', A.S_OWN, 'EUR', '自有', '否']
+      ['WSX', 'US', A.S_CLIENT, 'USD', '客资', '是'], ['WSX', 'US', A.S_OWN, 'USD', '自有', '否'], ['WSX', 'US', A.S_OWN, 'EUR', '自有', '否'],
+      ['EDC', 'US', A.E_CLIENT, 'USD', '客资', '是'], ['EDC', 'US', A.E_OWN, 'USD', '自有', '否']
     ].map(([bankName, location, account, currency, nature, recon, status = '正常']) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: nature, 账户状态: status, 是否参与对账: recon
     })[header] ?? ''))]);
 
     [['ZXC-US', A.Z_CLIENT], ['ZXC-US', A.Z_OWN], ['ZXC-US', A.Z_IDLE], ['QAZ-US', A.Q_CLIENT], ['RTY-US', A.R_CLIENT], ['RTY-US', A.R_OWN],
-      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR']]
-      .forEach(([templateName, merchantId, currency = 'USD']) => upsertBalanceSeedRecord(storageRoot, {
-        templateName, merchantId, currency, billDate: '2026-12-01', endBalance: 100, generationMethod: '人工录入', overwrite: true
+      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN]]
+      .forEach(([templateName, merchantId, currency = 'USD', billDate = '2026-12-01']) => upsertBalanceSeedRecord(storageRoot, {
+        templateName, merchantId, currency, billDate, endBalance: 100, generationMethod: '人工录入', overwrite: true
       }));
 
     // ===== 账单 =====
@@ -163,6 +170,9 @@ function parent() {
       rtyPlain: bill('r-plain.xlsx', HEADERS.RTY_PLAIN, one('2026-12-03'), A.R_OWN),
       rtyPlainBlank: bill('r-plain-blank.xlsx', HEADERS.RTY_PLAIN, one('2026-12-04')),
       rtyOpenBlank: bill('r-open-blank.xlsx', HEADERS.RTY_OPEN, one('2026-12-04')),
+      // 文件名与账单内容写着不同的账号；文件名没有账号、内容写着唯一的账号
+      nameOnly: bill(`${A.E_OWN}.xlsx`, HEADERS.EDC, one('2026-12-02', 21), A.E_CLIENT),
+      nameOnlyUnknown: bill('e-content.xlsx', HEADERS.EDC, one('2026-12-03', 22), A.E_CLIENT),
       qwe: bill('w-shared.xlsx', HEADERS.QWE, [['2026-12-02', A.W_US, 'USD', 5, ''], ['2026-12-02', A.W_HK, 'HKD', '', 6]])
     };
 
@@ -186,7 +196,9 @@ function parent() {
       carry: stageTask('2026-12-05_ZXC_carry', { billType: 'D', date: '2026-12-05' }),
       unresolved: stageTask('2026-12-06_ZXC_unresolved', { billType: 'B', date: '2026-12-06', name: 'blank.xlsx' }),
       byName: stageTask('2026-12-02_WSX_name', { billType: 'B', date: '2026-12-02', institutionCode: 'WSX', headers: HEADERS.WSX, name: `${A.S_OWN}_EUR.xlsx`, currency: 'EUR' }),
-      multiCurrency: stageTask('2026-12-03_WSX_multi', { billType: 'B', date: '2026-12-03', institutionCode: 'WSX', headers: HEADERS.WSX, name: 'content.xlsx', account: A.S_OWN })
+      multiCurrency: stageTask('2026-12-03_WSX_multi', { billType: 'B', date: '2026-12-03', institutionCode: 'WSX', headers: HEADERS.WSX, name: 'content.xlsx', account: A.S_OWN }),
+      nameOnly: stageTask('2026-12-03_EDC_name', { billType: 'B', date: '2026-12-03', institutionCode: 'EDC', headers: HEADERS.EDC, name: `${A.E_OWN}.xlsx`, account: A.E_CLIENT }),
+      nameOnlyUnknown: stageTask('2026-12-04_EDC_content', { billType: 'B', date: '2026-12-04', institutionCode: 'EDC', headers: HEADERS.EDC, name: 'content.xlsx', account: A.E_CLIENT })
     };
 
     const byName = '__FILENAME_MAPPING__';
@@ -227,6 +239,8 @@ function parent() {
       ...run('rtyOpen', files.rtyOpen), ...run('rtyPlain', files.rtyPlain),
       ...run('rtyBoth', [files.rtyPlainBlank, files.rtyOpenBlank]),
       ...choose('rtyBothDone', 'rtyBoth', [A.R_OWN, A.R_OWN]),
+      // 另勾选「只识读文件名」：按文件名映射、指定模板两种导入
+      ...run('nameOnly', files.nameOnly), ...run('nameOnlyUnknown', files.nameOnlyUnknown), ...run('nameOnlyUnknownById', files.nameOnlyUnknown, edcId),
       { op: 'call', id: 'bundle', api: 'templates.exportBundle', args: [null] },
       // Billflow
       { op: 'call', id: 'enable', api: 'automation.setEnabled', args: [true] },
@@ -314,11 +328,19 @@ function parent() {
     const blocked = JSON.stringify(state.rtyBothDone.detailLines);
     check(blocked.includes('r-plain-blank.xlsx') && !blocked.includes('r-open-blank.xlsx') && blocked.includes(`勾选「${FIELD}」`), '只列出没有勾选的子模板，并提示可以勾选', blocked);
 
+    // ===== 另勾选「只识读文件名」：以文件名为准 =====
+    equal([state.nameOnly.status, state.nameOnly.recognized, detailsOf('nameOnly')], ['success', true, [[A.E_OWN, 'USD', 21, 0]]],
+      `账单里写着客资账户，仍记到文件名的自有账户 ${state.nameOnly.message || ''}`);
+    equal(seedOf('nameOnlyTree', A.E_OWN, '2026-12-02'), [121, 'EDC-US'], '余额记到文件名的账户');
+    ['nameOnlyUnknown', 'nameOnlyUnknownById'].forEach((id) => {
+      equal([state[id].status, Boolean(state[id].autoAssign), newDetails(id)], ['select-big-account', false, []], `${id}：文件名没有账号，不按账单内容采用，进确认页`);
+    });
+
     // ===== 模板包 =====
     equal(state.bundle.status, 'success', `导出模板文件 ${state.bundle.message || ''}`);
     const bundle = JSON.parse(fs.readFileSync(path.join(documents, 'templates-bundle.json'), 'utf8'));
     const ticked = bundle.templates.filter((item) => item.mappings.some((mapping) => mapping.templateField === FIELD && mapping.mappedField === '是'));
-    equal([bundle.bundleVersion, ticked.length], [19, 4], '模板包写 v19 并带着四个模板的勾选');
+    equal([bundle.bundleVersion, ticked.length], [19, 5], '模板包写 v19 并带着五个模板的勾选');
 
     // ===== Billflow =====
     const outbox = (folder, name = '') => path.join(exchange, 'outbox', folder, name);
@@ -330,7 +352,10 @@ function parent() {
     equal([carried.status, (carried.files || []).map((file) => [file.billType, file.rows])], ['ok', [['BALANCE', 3]]], `没有交易的任务：客资、自有、不参与对账的账户都结转 ${carried.message || ''}`);
     const named = readResult(tasks.byName);
     equal([named.status, named.status === 'ok' && deliveredDetails(tasks.byName)], ['ok', [[A.S_OWN, 'EUR', 3, 0]]], `多币种的自有账户由文件名确定账号与币种：成功 ${named.message || ''}`);
-    [tasks.unresolved, tasks.multiCurrency].forEach((folder) => {
+    const nameOnly = readResult(tasks.nameOnly);
+    equal([nameOnly.status, nameOnly.status === 'ok' && deliveredDetails(tasks.nameOnly)], ['ok', [[A.E_OWN, 'USD', 3, 0]]],
+      `另勾选「只识读文件名」：记到文件名的账户 ${nameOnly.message || ''}`);
+    [tasks.unresolved, tasks.multiCurrency, tasks.nameOnlyUnknown].forEach((folder) => {
       const failed = readResult(folder);
       equal([failed.status, fs.readdirSync(outbox(folder))], ['error', ['result.json']], `${folder}：不能唯一确定，任务失败且没有产物`);
       check(/需要手动选择大账号.*优先识读文件名\/sheet名/.test(failed.message), '写明原因与处理办法', failed.message);
@@ -340,7 +365,9 @@ function parent() {
     const logs = [...listFiles(path.join(storageRoot, 'logs')), ...listFiles(path.join(storageRoot, 'automation')).filter((file) => file.endsWith('.txt'))]
       .flatMap((file) => fs.readFileSync(file, 'utf8').split('\n'))
       // 按文件名识别大账号的记录写完整账号，是 v3.2.25 经用户确认的例外（main.js logRecognizedBigAccountAssignments）
-      .filter((text) => !text.includes('按文件名 / Sheet 名识别大账号')).join('\n');
+      .filter((text) => !text.includes('按文件名 / Sheet 名识别大账号')).join('\n')
+      // 导入成功的记录照旧写源文件路径，这份文件的名称就是账号
+      .replaceAll(JSON.stringify(files.nameOnly).slice(1, -1), '');
     equal(Object.values(A).filter((account) => logs.includes(account)), [], '日志没有完整账号');
     check(/A1:E3/.test(logs), '日志记下声明范围偏小的账单');
 
