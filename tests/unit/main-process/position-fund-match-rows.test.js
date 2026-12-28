@@ -231,6 +231,25 @@ test('多对1 几张单合用一行收款、合计却不等：几张都带；正
   assert.deepEqual([await linked(9790, 'FX-JPM', {}, third), await linked(5000, 'FX-JPM', {}, third)], [[], ['T3']]);
 });
 
+test('多对1 的几张单收款币种不同：合不成一行，填的是哪一张的换汇渠道就只带、只登记、只抵那一张', async (t) => {
+  const { confirm } = setup(t);
+  // T1 由 HSBC-SG 付、收 900 EUR，T2 由 SCB-GB 付、收 15600 HKD，两张的收款修复记录都写多对1、Reference G。
+  const transfer = [transferRow({ no: 'T1', main: 'M1', into: ['EUR', 900] }), transferRow({ no: 'T2', main: 'M1', pay: 'SCB-GB', out: ['USD', 2000], into: ['HKD', 15600] })];
+  const repair = [['T1', 'EUR', 900], ['T2', 'HKD', 15600]].map(([no, currency, amount]) => repairRow({ no, side: 'in', ref: 'G', type: '多对1', currency, amount }));
+  const paid = [bankRow({ biz: 'P1', type: 'FundTransfer-out', debit: 1000, recon: 'M1' }), bankRow({ biz: 'P2', type: 'FundTransfer-out', debit: 2000, recon: 'M1', channel: 'SCB', region: 'GB' })];
+  const settled = async (credit, currency, fx, more = {}) => {
+    const batch = await confirm({ transfer, repair, bank: [...paid, bankRow({ biz: 'X', type: 'FundTransfer-in', credit, currency, recon: 'G', ...UBS, ...more })] }, [{ biz: 'X', type: 'Fundtransfer-in&FX', fx }]);
+    const flows = flowsOf(batch);
+    assert.deepEqual(['P1', 'P2'].map((biz) => flows[biz].links.length), [1, 1]);
+    return [flows.X.links.map((text) => text.split(' ')[1]), batch.query("SELECT order_no FROM claims WHERE biz_id = 'X' ORDER BY order_no").map((row) => row.order_no), batch.query('SELECT order_no FROM missing_buyers WHERE filled = 0 ORDER BY id').map((row) => row.order_no)];
+  };
+  assert.deepEqual(await settled(899, 'EUR', 'FX-HSBC'), [['T1'], ['T1'], ['T2']]);
+  assert.deepEqual(await settled(900, 'EUR', 'FX-HSBC', { fee: 1 }), [['T1'], ['T1'], ['T2']], '只有发生额相等');
+  assert.deepEqual(await settled(15590, 'HKD', 'FX-SCB'), [['T2'], ['T2'], ['T1']]);
+  // 填的是另一张的换汇渠道：说的是另一张，那一张要的是别的币种，抵不了。
+  assert.deepEqual(await settled(899, 'EUR', 'FX-SCB'), [['T2'], ['T2'], ['T1', 'T2']]);
+});
+
 test('用 Reference 合在一起对上的几张单，填的是哪一张的换汇渠道都带全部；与我的单共用单号也一样', async (t) => {
   const { confirm } = setup(t);
   // T8、T9 的收款多对1 合成 X；只有 T8 的主对账Id 与我的 T1 相同。JPM-US 对着两个换汇渠道，或没有映射，都要人工填。
@@ -335,7 +354,7 @@ function expectedOrders(flow, tables, family) {
   return found.size ? [...found].sort() : plain ? 'plain' : 'not-found';
 }
 // 人工认定的调拨，单号对得上几张单（spec §4.10）：合计正好的全认；再看填的换汇渠道是哪几张付款渠道的，只剩一张的认那张；还有几张的看合计、恰好一张相等。金额是整笔加上手续费之后的。
-// 多对1 的 Reference 是几张单合用一行，当作一张看：有一张的换汇渠道相同就是它们几张；正好等于其中一张的只认那张，只剩它们的，合计不等也都认。
+// 多对1 的 Reference 是几张单合用一行（币种也要与流水相同），当作一张看：有一张的换汇渠道相同就是它们几张；正好等于其中一张的只认那张，只剩它们的，合计不等也都认。
 // sides：各单两边的币种与金额，本身有问题的没有。返回哪几张，说不准为空。
 function pickOrders(nos, { flow, fx, direction, tables, sides }) {
   const amount = (text) => (/^-?\d+(\.\d+)?$/.test(String(text).trim()) ? Math.round(Number(text) * 100) : null);
@@ -359,10 +378,11 @@ function pickOrders(nos, { flow, fx, direction, tables, sides }) {
     }));
     return found.size > 1 ? '' : found.size ? [...found][0] : null;
   };
-  // 修复成功的行（没有就看全部的）都是多对1，Reference 只有这一个。
+  // 修复成功的行（没有就看全部的）都是多对1，Reference 只有这一个；这张单这一边的币种（内容有几份的，有一份是就算）与流水相同。
+  const isSameCurrency = (no) => tables.transfer.map((cells) => read(D.TRANSFER_HEADERS, cells)).some((row) => row.订单号 === no && code(direction === 2 ? row.付款币种 : row.收款币种) === code(flow.Currency));
   const isTogether = (no) => {
     const own = (tables.repair || []).map((cells) => read(REPAIR_HEADERS, cells)).filter((row) => row.本地订单号 === no && row.OriginBillSource.toLowerCase() === `gateway_fundtransfer-${direction === 2 ? 'out' : 'in'}` && row.处理结果 === '修复成功');
-    return own.length > 0 && own.every((row) => ['多对1', '2'].includes(String(row.Type).trim()) && row.Reference === flow.ReconciliationId);
+    return isSameCurrency(no) && own.length > 0 && own.every((row) => ['多对1', '2'].includes(String(row.Type).trim()) && row.Reference === flow.ReconciliationId);
   };
   const all = nos.map((no) => sides.get(no));
   if (all.length === 1 || is(all)) return all;

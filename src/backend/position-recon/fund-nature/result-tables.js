@@ -46,8 +46,8 @@ function mergeBill(rows, { size, amount, amountWithFee }, isWaiting) {
   return { ...rows[0], amount, amountWithFee, bizIds: (denied.length ? denied : rows).flatMap((row) => row.bizIds || []), isFilled, isDenied: denied.length > 0,
     isPlainIn: !denied.length && !isFilled && (rows[0].unit > 0 || isWaiting || isAll((row) => row.isPlainIn)) };
 }
-// 单号是哪几张单在这个方向上的：[{ orderNo, fx, shared }]，见 transfers.js namedOrders。
-const prepareLinks = (db) => { const links = db.prepare('SELECT n.order_no AS orderNo, s.fx, MAX(n.shared) AS shared FROM open_numbers n JOIN order_sides s ON s.order_no = n.order_no WHERE n.no = ? AND n.dir = ? GROUP BY n.order_no ORDER BY n.order_no'); return (no, direction) => links.all(no, direction); };
+// 单号是哪几张单在这个方向上的：[{ orderNo, fx, shared }]，见 transfers.js namedOrders；currency 是流水的币种，合用一行（shared）的只算同币种的。
+const prepareLinks = (db) => { const links = db.prepare('SELECT n.order_no AS orderNo, s.fx, MAX(n.shared AND n.cur = ?) AS shared FROM open_numbers n JOIN order_sides s ON s.order_no = n.order_no WHERE n.no = ? AND n.dir = ? GROUP BY n.order_no ORDER BY n.order_no'); return (no, direction, currency) => links.all(currency, no, direction); };
 function settleReceipts(db) {
   const billOf = db.prepare('SELECT size, amt AS amount, amt_fee AS amountWithFee FROM open_bills WHERE grp = ?');
   const waiting = new Set(); // 动过的合并账单里，自动结果有行待确认的
@@ -69,10 +69,10 @@ function settleReceipts(db) {
     for (const { grp } of db.prepare('SELECT o.grp FROM open_flows o JOIN results r ON r.src = o.src AND r.seq = o.seq WHERE o.grp > 0 AND r.outcome = ?').iterate(OUTCOME.PENDING)) if (bills.has(grp)) waiting.add(grp);
   }
   const rows = mergeBills(adjusted);
-  // 填的换汇渠道是哪几张单的（见 allotFilled 的 named、isPooled）。单号、渠道都相同的行一起查。
+  // 填的换汇渠道是哪几张单的（见 allotFilled 的 named、isPooled）。单号、币种、换汇渠道都相同的行一起查。
   const linksOf = prepareLinks(db);
-  for (const group of Map.groupBy(rows.filter((row) => row.isFilled), (row) => JSON.stringify([row.reconId, row.fxChannel])).values()) {
-    const links = namedOrders(linksOf(group[0].reconId, DIRECTION.CREDIT), group[0].fxChannel);
+  for (const group of Map.groupBy(rows.filter((row) => row.isFilled), (row) => JSON.stringify([row.reconId, row.currency, row.fxChannel])).values()) {
+    const links = namedOrders(linksOf(group[0].reconId, DIRECTION.CREDIT, group[0].currency), group[0].fxChannel);
     const found = { named: links.map(({ orderNo }) => orderNo), isPooled: links.some(({ shared }) => shared) };
     for (const row of group) Object.assign(row, found);
   }

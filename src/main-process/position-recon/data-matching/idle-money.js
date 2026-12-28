@@ -117,6 +117,7 @@ function fillIdle(db) {
   const teams = db.prepare(`SELECT t.team, f.id, f.ch, f.side, f.biz_id AS bizId, f.cur, f.amt AS gross, f.fee, f.link, ${IDLE.BLOCKED} AS kind FROM scratch.short_teams t CROSS JOIN flows f ON f.id = t.flow ORDER BY t.team, f.biz_id, f.id`).iterate();
   for (const [, rows] of groupRows(teams, ({ team }) => team)) {
     const [first] = rows;
+    if (rows.some(({ cur }) => cur !== first.cur)) continue; // 币种不同的合不成一个金额，下面逐行登记
     const { same, others } = facing(first.side, first.cur, totalsOf(rows), gatesOf(rows));
     if (!same.length) addBill(first.side, first, TEAM, rows, others);
   }

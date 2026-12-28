@@ -36,9 +36,9 @@ function match({ transfers, repairs = [], bank = [], buyers = [], prior = {}, ab
   }));
   const outcome = T.matchTransfers({ orders, flows, resolveOwner: CHANNELS.resolve, channelPresent: (key) => present.has(key), absentOf: (reference) => absent[reference] || [] });
   const byBiz = new Map([...outcome.verdicts].map(([flow, verdict]) => [flow.bizId, verdict]));
-  // 填这个换汇渠道，说的是单号对得上的哪几张单（allotFilled 的 named、isPooled）。
-  const namedBy = (no, fxChannel) => {
-    const links = T.namedOrders(outcome.linksOf(no).filter((link) => link.direction === DIRECTION.CREDIT).map((link) => ({ ...link, fx: outcome.fills.get(link.orderNo) })), fxChannel);
+  // 填这个换汇渠道，说的是单号对得上的哪几张单（allotFilled 的 named、isPooled）；合用一行的只算币种与流水相同的。
+  const namedBy = (no, fxChannel, currency) => {
+    const links = T.namedOrders(outcome.linksOf(no).filter((link) => link.direction === DIRECTION.CREDIT).map((link) => ({ ...link, shared: link.shared && link.currency === currency, fx: outcome.fills.get(link.orderNo) })), fxChannel);
     return { named: [...new Set(links.map((link) => link.orderNo))], isPooled: links.some(({ shared }) => shared) };
   };
   return { orders, missing: outcome.missing, idle: outcome.idle, linksOf: outcome.linksOf, namedBy, links: (no) => [...new Set(outcome.linksOf(no).map((item) => `${item.orderNo}|${item.direction}`))].sort(), counted: outcome.arrived.flatMap((item) => item.flows).filter((flow) => !byBiz.get(flow.bizId).matched).map((flow) => flow.bizId).sort(), arrived: outcome.arrived, claims: outcome.claims.map(({ flow, orderNo, direction }) => `${flow.bizId}|${orderNo}|${direction}`).sort(), of: (bizId) => byBiz.get(bizId),
@@ -601,7 +601,7 @@ const leftAfter = (result, bizIds, rows, fxChannel = 'FX-HSBC') => {
   const filled = rows.filter((cells) => bizIds.includes(bankColumns(cells).bizId)).map((cells) => {
     const { reconId, channel, region, currency, amount, amountWithFee } = bankColumns(cells);
     const currencyFits = result.linksOf(reconId).some((link) => link.direction === DIRECTION.CREDIT && link.currency === currency);
-    return { reconId, channelKey: identityKey(channel, region), currency, currencyFits, amount, amountWithFee, fxChannel, ...result.namedBy(reconId, fxChannel) };
+    return { reconId, channelKey: identityKey(channel, region), currency, currencyFits, amount, amountWithFee, fxChannel, ...result.namedBy(reconId, fxChannel, currency) };
   });
   const found = T.allotFilled([...result.missing, ...result.idle], filled); // 不问缺不缺的几笔也占着算给它的那一行
   return result.missing.filter((need) => !found.has(need)).map((need) => [need.orderNo, need.amount]);
@@ -653,7 +653,7 @@ test('填好的流水抵哪一笔：换汇渠道、金额、几笔合成一行�
   const show = (found) => Object.fromEntries([...found].map(([{ orderNo, amount }, { bizId }]) => [`${orderNo} ${amount}`, bizId]));
   // 填的说的是哪几张单，照各笔自己的规则认；others 是另外还有、不在缺口和已到的里面的单。
   const said = (row, needs) => {
-    const links = T.namedOrders(needs.filter(({ rule }) => [...rule.references, ...rule.mainIds].includes(row.reconId)).map(({ orderNo, rule }) => ({ orderNo, fx: rule.fxChannel, shared: rule.merged && rule.references.includes(row.reconId) })), row.fxChannel);
+    const links = T.namedOrders(needs.filter(({ rule }) => [...rule.references, ...rule.mainIds].includes(row.reconId)).map(({ orderNo, rule }) => ({ orderNo, fx: rule.fxChannel, shared: rule.merged && rule.references.includes(row.reconId) && rule.currency === row.currency })), row.fxChannel);
     return { named: links.map(({ orderNo }) => orderNo), isPooled: links.some(({ shared }) => shared) };
   };
   const filled = (needs, rows, arrived = [], others = []) => show(T.allotFilled(needs, rows.map((item) => ({ ...said(item, [...needs, ...arrived, ...others]), ...item })), arrived));

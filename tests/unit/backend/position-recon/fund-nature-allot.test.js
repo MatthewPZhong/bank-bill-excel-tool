@@ -21,11 +21,25 @@ test('一行只算一笔：先给金额正好的，再给只有发生额相等�
   assert.deepEqual(allot(['A', { x: 'close' }], ['B', { x: 'exact' }]), { B: 'x' });
   assert.deepEqual(allot(['A', { x: 'shared' }], ['B', { x: 'close' }]), { B: 'x' });
   assert.deepEqual(allot(['A', { x: 'alike', y: 'alike' }], ['B', { x: 'close' }]), { B: 'x', A: 'y' }, '金额不同的不占走只差手续费的那一行');
-  // byNearest 只管只差金额的那一遍：拿到的是还没用掉的行，先后听它的；只有单号对得上的那一遍照原来的先后。
+  // 差多少只管只差金额的那一遍：看的是还没用掉的行；只有单号对得上的那一遍照原来的先后。
   const seen = [];
   const table = new Map([['A', { x: 'alike', z: 'near', w: 'alike' }], ['B', { x: 'alike', z: 'near' }], ['C', { w: 'exact', z: 'near' }], ['D', { z: 'near' }]]);
-  const byNearest = (list) => { seen.push(list.map(({ need, rows }) => `${need} ${rows.join('')}`)); return list.toReversed(); };
-  assert.deepEqual([Object.fromEntries(allotRows([...table.keys()], { ...relationOf(table), byNearest })), seen], [{ C: 'w', B: 'x', A: 'z' }, [['A x', 'B x', 'D ']]]);
+  const gapsOf = (list) => { seen.push(list.map(({ need, rows }) => `${need} ${rows.join('')}`)); return (_row, need) => ({ A: 2, B: 1 }[need]); };
+  assert.deepEqual([Object.fromEntries(allotRows([...table.keys()], { ...relationOf(table), gapsOf })), seen], [{ C: 'w', B: 'x', A: 'z' }, [['A x', 'B x', 'D ']]]);
+});
+
+test('只差金额的，每次先给与剩下的哪一行差得最少的那一笔：最近的那一行给了别人，就看它与下一行差多少', () => {
+  // needs：[名称, { 流水: 差多少 }]，为 null 的比不了。
+  const nearest = (...needs) => { const table = new Map(needs); return Object.fromEntries(allotRows([...table.keys()], { rowsOf: (need) => Object.keys(table.get(need)), isExact: () => false, isShared: () => false, isAlike: () => true, gapsOf: () => (row, need) => table.get(need)[row] })); };
+  // C 离 x 比 B 离 y 近，但 x 给了 A；剩下的 y 离 B 近得多。
+  const [A, B, C] = [['A', { x: 1, y: 7790 }], ['B', { x: 7801, y: 10 }], ['C', { x: 9, y: 7782 }]];
+  for (const list of [[A, B, C], [C, B, A], [B, C, A], [C, A, B]]) assert.deepEqual(nearest(...list), { A: 'x', B: 'y' });
+  assert.deepEqual(nearest(['A', { x: 5, y: 5 }], ['B', { x: 5 }]), { A: 'y', B: 'x' }, '差得一样的照先后，后面的可以让前面的换一行');
+  assert.deepEqual(nearest(['A', { x: null }], ['B', { x: 100 }]), { B: 'x' }, '比不了的在后');
+  assert.deepEqual(nearest(['A', { x: null, y: null }], ['B', { x: 100, y: 3 }], ['C', { y: 4 }]), { B: 'x', C: 'y' }, '都给人挑走了的，在比不了的前面等别人让出来');
+  // 每一笔都只差一点、抢同几行的：一行一行往后看，都看完了的就没有。
+  const crowd = Array.from({ length: 6 }, (_value, at) => [`N${at}`, Object.fromEntries(Array.from({ length: 4 }, (_row, index) => [`r${index}`, 10 * index + at]))]);
+  assert.deepEqual(nearest(...crowd.toReversed()), { N0: 'r0', N1: 'r1', N2: 'r2', N3: 'r3' });
 });
 
 test('后面的可以让前面已经配上的换一行，但不会让它落空', () => {
@@ -110,7 +124,7 @@ test('小规模随机数据：分法总在穷举出来的合规分法里', () =>
   for (let seed = 1; seed <= 3000; seed += 1) {
     const { chance, pick, int } = randomizer(seed);
     const rows = Array.from({ length: 1 + int(5) }, (_value, index) => `r${index}`);
-    const needs = Array.from({ length: 1 + int(5) }, (_value, index) => ({ id: `n${index}`, order: `o${int(4)}`, own: Object.fromEntries(rows.filter(() => chance(0.45)).map((row) => [row, pick(['exact', 'close', 'near', 'alike', 'shared'])])), gaps: Object.fromEntries(rows.map((row) => [row, int(4)])) }));
+    const needs = Array.from({ length: 1 + int(5) }, (_value, index) => ({ id: `n${index}`, order: `o${int(4)}`, own: Object.fromEntries(rows.filter(() => chance(0.45)).map((row) => [row, pick(['exact', 'close', 'near', 'alike', 'shared'])])), gaps: Object.fromEntries(rows.map((row) => [row, chance(0.15) ? null : int(6)])) }));
     // 同一张单还没着落的哪几笔，合计正好是（或只有发生额是）哪一行：随机定下来，两边看的是同一份。
     const totals = new Map();
     const totalBy = (name) => (row, list) => { const key = [name, row, ...list.map((need) => need.id)].join(); if (!totals.has(key)) totals.set(key, chance(0.25)); return totals.get(key); };
@@ -118,10 +132,8 @@ test('小规模随机数据：分法总在穷举出来的合规分法里', () =>
     const bundlesBy = (fits) => (left) => [...Map.groupBy(left, (need) => need.order).values()].filter((list) => list.length > 1).map((list) => ({ needs: list, fits: (row) => fits(row, list) }));
     const { rowsOf, ...relation } = relationOf(new Map(needs.map((need) => [need, need.own])));
     const show = (map) => JSON.stringify(needs.map((need) => map.get(need) || ''));
-    const ways = allotments(needs, { rowsOf, ...relation, isTotal, isCloseTotal, gapOf: (row, need) => need.gaps[row] }).map(show);
-    const least = ({ need, rows: own }) => Math.min(...own.map((row) => need.gaps[row]));
-    const byNearest = (list) => list.toSorted((left, right) => (least(left) === least(right) ? 0 : least(left) - least(right)));
-    const found = allotRows(needs, { rowsOf, ...relation, bundlesOf: bundlesBy(isTotal), closeBundlesOf: bundlesBy(isCloseTotal), byNearest });
+    const ways = allotments(needs, { rowsOf, ...relation, isTotal, isCloseTotal, gapOf: (row, need) => need.gaps[row] ?? Infinity }).map(show);
+    const found = allotRows(needs, { rowsOf, ...relation, bundlesOf: bundlesBy(isTotal), closeBundlesOf: bundlesBy(isCloseTotal), gapsOf: () => (row, need) => need.gaps[row] });
     const got = show(found);
     assert.ok(ways.includes(got), `种子 ${seed}：${JSON.stringify(needs)} 分成了 ${got}，合规的是 ${ways.slice(0, 5).join(' ')}`);
     if (!found.size) seen.空 += 1;

@@ -144,10 +144,10 @@ function settleClaims(db) {
     const sides = links.map(({ orderNo }) => { const { outCur, outAmt, inCur, inAmt } = sidesOf.get(orderNo); return direction === DIRECTION.DEBIT ? { cur: outCur, amt: outAmt } : { cur: inCur, amt: inAmt }; });
     return sides.every(({ cur, amt }) => amt !== null && cur === sides[0].cur) ? { cur: sides[0].cur, amt: sumAmounts(sides.map(({ amt }) => amt)) } : null;
   };
-  const known = new Map(); // 单号、方向 → { links 对得上的各张, total, named: 填的换汇渠道 → 登记哪几张 }
+  const known = new Map(); // 单号、方向、币种 → { links 对得上的各张, total, named: 填的换汇渠道 → 登记哪几张 }
   const ordersOf = ({ no, newFx, cur, amt }, direction) => {
-    const key = JSON.stringify([no, direction]);
-    if (!known.has(key)) { const links = linksOf(no, direction); known.set(key, { links, total: links.length > 1 ? totalOf(links, direction) : null, named: new Map() }); }
+    const key = JSON.stringify([no, direction, cur]);
+    if (!known.has(key)) { const links = linksOf(no, direction, cur); known.set(key, { links, total: links.length > 1 ? totalOf(links, direction) : null, named: new Map() }); }
     const { links, total, named } = known.get(key);
     if (total && total.cur === cur && total.amt === amt) return links;
     if (!named.has(newFx)) { const list = newFx ? namedOrders(links, newFx) : []; named.set(newFx, list.length ? list : links); }

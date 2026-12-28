@@ -49,7 +49,20 @@ function natureOf(fundType) {
 //   一行一笔的几遍里，满足了哪几笔按先后记成 1、0 的串，取最大的：前面的先满足，也就满足得最多。后一遍不用前面用过的行。各个条件的最后一个参数是这一遍开始时的分法。
 //   further：前两遍以后照样再来一次的（另一组 isExact、isTotal、isClose、isCloseTotal）；pooled(分法, 各笔)：第三遍以前另外算上的；last(分法, 各笔)：另写第四、五遍，返回最后的分法。
 //   perOrder(way, 笔)：给了的，这一遍开始时还没有着落的单先各拿一行（哪一笔都行，或合成一行的几笔），都拿过了再配其余各笔；返回真的是已经有着落的单。
-//   gapOf(行, 笔)：差多少。给了的，第四遍先给与这一遍能用的哪一行差得最少的，差得一样的照原来的先后。
+//   gapOf(行, 笔)：差多少，比不了的为 Infinity。给了的，第四遍照 closestFirst 的先后。
+// 每次从还没有的各笔、剩下的行里挑差得最少的一对：挑到的依次在前，差得一样的照原来的先后，同一笔有几行一样近的，挑哪一行都行。没有挑到的在后面，照自己原来最近的那一行差多少。
+// rowsOf(笔)：能用的行。返回全部可能的先后 [[[笔, 挑到的行]]]，没有挑到的那一行为空。
+function closestFirst(list, rowsOf, gapOf) {
+  const least = (need, taken) => Math.min(...rowsOf(need).filter((row) => !taken.includes(row)).map((row) => gapOf(row, need)));
+  const walk = (rest, picked) => {
+    const taken = picked.map(([, row]) => row);
+    const gap = Math.min(...rest.map((need) => least(need, taken)));
+    if (gap === Infinity) return [[...picked, ...[...rest].sort((left, right) => (least(left, []) === least(right, []) ? 0 : least(left, []) - least(right, []))).map((need) => [need, null])]];
+    const next = rest.find((need) => least(need, taken) === gap);
+    return rowsOf(next).filter((row) => !taken.includes(row) && gapOf(row, next) === gap).flatMap((row) => walk(rest.filter((need) => need !== next), [...picked, [next, row]]));
+  };
+  return walk(list, []);
+}
 function allotments(needs, { rowsOf, isShared, isAlike, isOther = () => true, isFirst = null, further = [], pooled = (way) => [way], last = null, gapOf = null, ...nearest }) {
   const open = (way) => needs.filter((need) => !way.has(need));
   // items：一项是一笔，或合成一行的几笔。
@@ -81,12 +94,9 @@ function allotments(needs, { rowsOf, isShared, isAlike, isOther = () => true, is
   const equal = ({ isExact, isTotal = never, isClose = never, isCloseTotal = never, perOrder = null }) => [
     ...(perOrder ? [firstRow(perOrder, isExact, false), firstRow(perOrder, isTotal, true), firstRow(perOrder, isClose, false), firstRow(perOrder, isCloseTotal, true)] : []),
     ...inTwo(isExact), inOne(isTotal), ...inTwo(isClose), inOne(isTotal), inOne(isCloseTotal)];
-  const closestFirst = (list, way) => {
-    if (!gapOf) return list;
-    const least = new Map(list.map((need) => [need, Math.min(...rowsOf(need).filter((row) => ![...way.values()].includes(row) && isAlike(row, need, way)).map((row) => gapOf(row, need)))]));
-    return [...list].sort((left, right) => (least.get(left) === least.get(right) ? 0 : least.get(left) - least.get(right)));
-  };
-  const leftover = (way) => { const order = open(way); return single(isAlike, closestFirst(order, way))(way).flatMap(single(isOther, order)); };
+  // 第四遍的先后，全部可能的（只看笔的先后，去掉相同的）。
+  const turns = (list, way) => (gapOf ? [...new Map(closestFirst(list, (need) => rowsOf(need).filter((row) => ![...way.values()].includes(row) && isAlike(row, need, way)), gapOf).map((turn) => { const order = turn.map(([need]) => need); return [order.map((need) => needs.indexOf(need)).join(), order]; })).values()] : [list]);
+  const leftover = (way) => { const order = open(way); return turns(order, way).flatMap((turn) => single(isAlike, turn)(way)).flatMap(single(isOther, order)); };
   return [...[nearest, ...further].flatMap(equal), (way) => pooled(way, needs), together, last ? (way) => [last(way, needs)] : leftover].reduce((ways, step) => ways.flatMap((way) => step(way)), [new Map()]);
 }
 // 有共同候选行（rowsOf，或另外给的 linksOf：有相同的一项就一起看）的几笔分到一起，各组互不影响。
@@ -421,7 +431,7 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
   const withoutOwn = (need) => !arrivals(need.leg, need.ownRefs).length; // 没有自己 Reference 的流水在待确认里
 
   // —— 剩下的付款 ——：金额与谁都不等的，只给由我发起、还没有付款的单，一张单一行。
-  // 收款还缺着的在先：把它也算作付了款来分收款，缺的比原来多。同一类里先看拿得到渠道、币种相同的行的，再看其余的；再是与剩下的哪一行差得少的在前（加不加手续费看近的，币种不同的不比）。
+  // 收款还缺着的在先：把它也算作付了款来分收款，缺的比原来多。同一类里先看拿得到渠道、币种相同的行的，再看其余的；每一遍里与剩下的哪一行差得最少的在前（closestFirst，加不加手续费看近的，币种不同的不比）。
   // 一张一张来：前面已经有的都还有（可以换成自己的另一行），它又拿得到一行的，就有。
   const paidBy = (way) => (order) => order.out.gotRefs.length > 0 || (payRows.has(order.out) && joint(order.out)) || hasPayment(order.out, way);
   const lackKnown = new Map(); // 这些单算付了款时，收款缺几笔：金额相等的（几笔合成一行的也算）才不缺，设为不校验的行不算
@@ -443,19 +453,19 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
   const looseOnes = (way, some) => { // 一组一组分；别的组里哪些单付了款，看金额合得上的那几遍（sent）
     const used = [...way.values()];
     const paid = (order) => paidBy(some.some((need) => need.order === order) ? way : sent)(order);
-    const list = some.filter(({ leg, index }) => leg.order.payer && !leg.gotRefs.length && index === 0 && !hasPayment(leg, way)).map((need) => ({ need, rows: payRows.get(need.leg).filter((flow) => !used.includes(flow)) })).filter(({ rows }) => rows.length)
-      .map((item) => ({ ...item, gap: Math.min(...item.rows.filter((flow) => sameMoney(flow, item.need.leg)).flatMap((flow) => [flow.withFee, flow.amount]).filter((value) => value !== null && Number.isFinite(item.need.leg.amount)).map((value) => Math.abs(value - item.need.leg.amount))) }))
-      .sort((left, right) => (left.gap === right.gap ? 0 : left.gap - right.gap));
+    const list = some.filter(({ leg, index }) => leg.order.payer && !leg.gotRefs.length && index === 0 && !hasPayment(leg, way)).map((need) => ({ need, rows: payRows.get(need.leg).filter((flow) => !used.includes(flow)) })).filter(({ rows }) => rows.length);
+    const apartBy = (flow, { need: { leg } }) => (sameMoney(flow, leg) ? gapOf(flow, leg) : Infinity);
     const owed = list.filter(({ need: { order } }) => !order.in.netted && lackCount((other) => other === order || paid(other)) > lackCount(paid));
     const seated = [];
     let rows = [];
     // 先给渠道、币种都相同的那一遍，前面已经有的只能换成自己另一行这样的、金额离它最近的那一行，或不动。
-    const closest = ({ need: { leg }, rows: own, gap }) => own.find((flow) => sameMoney(flow, leg) && [flow.withFee, flow.amount].some((value) => value !== null && Math.abs(value - leg.amount) === gap));
+    const closest = (item) => item.rows.find((flow) => apartBy(flow, item) === Math.min(...item.rows.map((other) => apartBy(other, item))));
     for (const some of [owed, list.filter((item) => !owed.includes(item))]) for (const fits of [(flow, leg) => here(flow, leg) && sameMoney(flow, leg), () => true]) {
       const held = new Map(seated.map((item, index) => [item, rows[index]]));
-      for (const item of some) {
+      const [turn] = closestFirst(some.filter((item) => !seated.includes(item)), (item) => item.rows.filter((flow) => !rows.includes(flow) && fits(flow, item.need.leg)), apartBy);
+      for (const [item, first] of turn) {
         const allowed = (other) => other.rows.filter((flow) => fits(flow, other.need.leg) || flow === closest(other) || flow === held.get(other));
-        const full = seated.includes(item) ? null : seat([[item, item.rows.filter((flow) => fits(flow, item.need.leg))], ...seated.map((other) => [other, allowed(other)])]);
+        const full = first ? [first, ...rows] : seat([[item, item.rows.filter((flow) => fits(flow, item.need.leg))], ...seated.map((other) => [other, allowed(other)])]);
         if (full) { seated.unshift(item); rows = full; }
       }
     }
@@ -851,11 +861,11 @@ function referenceRun({ bank, buyer = [], transfer = [], repair = [], inbound = 
   };
   // 单号在这个方向上对得上哪几张单：Reference 只算它自己那一笔，主对账Id 两边都算，轧差合并的净额方向可能相反，也都算。
   const linkedTo = (flow, side) => orders.filter((order) => order.legs.some((leg) => leg.nets.includes(flow.recon) || (leg.side === side && leg.numbers.includes(flow.recon))));
-  // 其中填的换汇渠道说的是哪几张：付款渠道的换汇渠道相同、或定不下来的；多对1 的 Reference 是几张单合用一行，说的是其中一张就是说它们几张。一张都不是的为空。
+  // 其中填的换汇渠道说的是哪几张：付款渠道的换汇渠道相同、或定不下来的；多对1 的 Reference 是几张单合用一行（币种也要与流水相同），说的是其中一张就是说它们几张。一张都不是的为空。
   const meantBy = (flow, side, fx) => {
     const linked = linkedTo(flow, side);
     const said = linked.filter((order) => ['', fx].includes(order.fill));
-    const mates = linked.filter((order) => order.legs.some((leg) => leg.side === side && leg.merged && leg.refs.includes(flow.recon)));
+    const mates = linked.filter((order) => order.legs.some((leg) => leg.side === side && leg.merged && leg.refs.includes(flow.recon) && leg.versions.some((version) => version.cur === flow.cur)));
     return linked.filter((order) => said.includes(order) || (mates.includes(order) && mates.some((mate) => said.includes(mate))));
   };
   // —— 确认后登记的归属（I16）——：按最后的去向。没处理的待确认、待确认而保持原值的都不登记；改成别的资金性质的去掉；从一张单换到另一张的、从几张单里认定了哪几张的（movedTo），登记那几张，

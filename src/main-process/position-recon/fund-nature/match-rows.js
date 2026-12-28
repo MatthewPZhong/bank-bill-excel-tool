@@ -139,8 +139,8 @@ function transferReader(db) {
   const movedOf = db.prepare('SELECT order_no AS no FROM moved_claims WHERE biz_id = ? ORDER BY order_no');
   const sidesOf = db.prepare('SELECT fx, out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
   const billOf = db.prepare('SELECT b.amt AS amount, b.amt_fee AS amountWithFee FROM open_flows o JOIN open_bills b ON b.grp = o.grp WHERE o.src = ? AND o.seq = ?');
-  // 单号对得上的单。人工填的都算（最后一个参数为 1）；没有改过的，只有待确认而保持原值的才算。
-  const numbersOf = db.prepare(`SELECT n.order_no AS no, MAX(n.shared) AS shared FROM open_flows o JOIN open_numbers n ON n.no = o.no WHERE o.src = ? AND o.seq = ? AND n.dir = ?
+  // 单号对得上的单；合用一行（shared）的只算币种与流水相同的。人工填的都算（最后一个参数为 1）；没有改过的，只有待确认而保持原值的才算。
+  const numbersOf = db.prepare(`SELECT n.order_no AS no, MAX(n.shared AND n.cur = o.cur) AS shared FROM open_flows o JOIN open_numbers n ON n.no = o.no WHERE o.src = ? AND o.seq = ? AND n.dir = ?
     AND (? = 1 OR EXISTS (SELECT 1 FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.src = o.src AND a.seq = o.seq AND a.outcome = ? AND r.outcome = ?)) GROUP BY n.order_no ORDER BY n.order_no`);
   const load = ({ no, shared = 0 }) => {
     const { fx, outCur, outAmt, inCur, inAmt } = sidesOf.get(no);

@@ -666,6 +666,23 @@ test('对上别人发起的单的收款：照它的发起方填，不能抵我�
   }
 });
 
+test('几张单共用主对账Id、来的几行与哪张都差一点：每次先给与剩下的哪一行差得最少的那张，没到的是差得最多的那张；付款算给哪张单也一样', async (t) => {
+  // T3 离 7799 只差 9，那一行却先给了只差 1 的 T1；剩下的 15590 离 T2 只差 10，离 T3 差 7782。
+  const orders = [['T1', 1000, 7800], ['T2', 2000, 15600], ['T3', 1001, 7808]];
+  const [paid, received] = [[['P1', 1000], ['P2', 2000], ['P3', 1001]], [['A', 7799], ['B', 15590]]];
+  const tables = (list, out, into) => ({ skipMissingBuyers: true, inbound: null, transfer: list.map(([no, usd, hkd]) => transferRow({ no, main: 'K', out: ['USD', usd], into: ['HKD', hkd] })),
+    bank: [...out.map(([biz, debit]) => bankRow({ biz, type: 'FundTransfer-out', debit, recon: 'K' })), ...into.map(([biz, credit]) => bankRow({ biz, type: 'FundTransfer-in', credit, currency: 'HKD', recon: 'K', ...UBS }))] });
+  for (const [list, rows] of [[orders, received], [orders.toReversed(), received.toReversed()]]) {
+    const { run, adjust } = await setup(t, tables(list, paid, rows));
+    assert.deepEqual(lackingOf(run), ['T1|mismatch|7800', 'T2|mismatch|15600', 'T3|row-absent|7808']);
+    const first = await adjust(both({ A: 'FX-HSBC', B: 'FX-HSBC' }));
+    const left = ['T1|mismatch|7800|已抵', 'T2|mismatch|15600|已抵', 'T3|row-absent|7808'];
+    assert.deepEqual([lackingOf(first), lackingOf(await adjust(both({ A: 'FX-HSBC', B: 'FX-HSBC' }), {}, first))], [left, left], '原样再回导一次也一样');
+  }
+  // 付款只来了两行，都差一点：算付了款的是 T1、T2，只查它们的收款。
+  for (const out of [[['P1', 999.9], ['P2', 1998]], [['P2', 1998], ['P1', 999.9]]]) assert.deepEqual(lackingOf((await setup(t, tables(orders, out, []))).run).map((line) => line.split('|')[0]), ['T1', 'T2']);
+});
+
 test('整笔到账的 1对多 被人工否掉：各笔重新算缺；填好的另一行先抵差得少的那一笔，差得一样的先抵没有自己流水的那一笔', async (t) => {
   // 收款在我的 SCB-GB。整笔 X 用主对账Id 对上；R8 那一笔自己有一行差 10 的 Z；W、V 的单号是主对账Id，W 离两笔一样远，V 离 R8 那一笔近。
   const place = { type: 'FundTransfer-in', currency: 'HKD', channel: 'SCB', region: 'GB' };

@@ -719,7 +719,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
       for (const [out, flow] of pairUp([...useOf.keys()], (item) => [...useOf.get(item).keys()])) { pay(out, flow); for (const item of useOf.get(out).get(flow)) paidItems.add(item); }
     }
     unpaidItems = unpaidItems.filter((item) => !paidItems.has(item));
-    const rowsLeft = new Map(unpaidItems.map(({ out }) => [out, rowsFor(out)]));
+    const rowsLeft = new Map([...new Set(unpaidItems.map(({ out }) => out))].map((out) => [out, rowsFor(out)])); // 1对多 的各笔共用一份：拆得多时一笔建一份会撑满内存
     const partsPaidBy = (isEqual) => (list) => [...Map.groupBy(list.filter(({ isPart }) => isPart), ({ out }) => out)].filter(([, own]) => own.length > 1)
       .map(([out, own]) => { const whole = { out, amount: sumAmounts(own.map(({ amount }) => amount)) }; return { needs: own, fits: (flow) => isPayment(isNear, isEqual)(flow, whole) }; });
     const equalRows = allotRows(unpaidItems, { rowsOf: ({ out }) => rowsLeft.get(out), isExact, bundlesOf: partsPaidBy(isAmount), isClose,
@@ -803,8 +803,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
   const bundlesBy = (isEqual) => (list) => [...Map.groupBy(list.filter(({ split }) => split > 1), ({ into }) => into).values()].filter((own) => own.length > 1)
     .map((own) => { const amount = sumOf(own); return { needs: own, fits: (flow) => !flow.skip && isSame(flow, own[0].into, amount, isEqual) && own.every(({ rows }) => rows.includes(flow)) }; });
   // 剩下的付款一行一张，只给由我发起的单，别人发起的只占金额相等的（spec I31）：收款还缺着的在先；同一类里渠道、币种相同的先拿，别的单号对得上的再拿；再是金额与剩下的哪一行最接近的。
-  const looseRows = new Map(byNearest(outsInTurn.filter((out) => out.state.payer && isUnpaid(out)).map((out) => ({ need: out, rows: payments.get(out).filter((flow) => !givenRows.has(flow)) })).filter(({ rows }) => rows.length), ({ leg }) => leg)
-    .map(({ need, rows }) => [need, rows]));
+  const looseRows = new Map(outsInTurn.filter((out) => out.state.payer && isUnpaid(out)).map((out) => [out, payments.get(out).filter((flow) => !givenRows.has(flow))]).filter(([, rows]) => rows.length));
   // 收款还缺着的：把它也算作付了款来分收款，缺的会多一笔。它本来就占着自己的那一行，算作付了款只是在 needsInTurn 里挪到前面去，排在它后面的缺不缺不变；所以只看排在它前面的，加上它还够不够分。1对多 按各笔拆分看的，几笔一起加。
   const lacking = new Set();
   if (looseRows.size) {
@@ -834,7 +833,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
       }
     }
   }
-  for (const [out, flow] of allotLoose([...looseRows.keys()], { rowsOf: (out) => looseRows.get(out), isFirst: ({ state }) => lacking.has(state), isAlike: (flow, out) => at(flow, out) && maybeSame(flow.currency, out.leg.currency) })) pay(out, flow);
+  for (const [out, flow] of allotLoose([...looseRows.keys()], { rowsOf: (out) => looseRows.get(out), isFirst: ({ state }) => lacking.has(state), isAlike: (flow, out) => at(flow, out) && maybeSame(flow.currency, out.leg.currency), gapsOf: gapsWith(({ leg }) => leg) })) pay(out, flow);
   // 不问缺不缺的，没有哪一行可能是它的就不用占；已经算给别的单的那一行可能是它的也留着：分不到，但人工说是它的时要认得出（spec I42）。
   const isNeeded = ({ asked, rows, into }) => asked || rows.length > 0 || into.numbers.some((no) => flowsOf(no).some((flow) => claims.has(flow) && fits(flow, into) && maybeAt(flow, into)));
   let needs = [...involved].flatMap((state) => needsOf(state, true)).filter(isNeeded);
@@ -848,7 +847,7 @@ function matchFlows({ orders, flows, resolveOwner, channelPresent, absentOf = ()
   };
   for (let again = true; again;) {
     inRows = allotRows(needsInTurn(needs), { rowsOf: (need) => need.rows, isExact: isWhole, bundlesOf: bundlesBy(isAmount), isClose: (flow, need) => isSame(flow, need.into, need.amount, isGrossOnly),
-      closeBundlesOf: bundlesBy(isGrossOnly), isShared: (flow, need) => sharesRow(need.rule, flow), isAlike: (flow, need) => flow.currency === need.rule.currency, byNearest: receiptsByNearest });
+      closeBundlesOf: bundlesBy(isGrossOnly), isShared: (flow, need) => sharesRow(need.rule, flow), isAlike: (flow, need) => flow.currency === need.rule.currency, gapsOf: receiptGaps });
     sharers = Map.groupBy(inRows.keys(), (need) => inRows.get(need));
     // 按整笔看、却没有分到整笔的（几张单用主对账Id 对上同一行），如果是 1对多，改按各笔拆分看：不拆开的话，人工填好其中一笔就会把整张单都当成填好了（spec I31、I36）。
     // 分到的整笔设为不校验、自己的 Reference 又有流水在待确认里的，同样要拆。
@@ -966,21 +965,22 @@ function madeUpOf(priced, rows) {
   }
   return rows.map((flow) => [amountsToCompare(flow).map((text) => choices.get(units.get(text))).find(Boolean) || 0, flow]).filter(([some]) => some).map(([some, flow]) => [priced.filter((_out, index) => some & 2 ** index), [flow]]);
 }
-// 排先后：金额与自己的哪一行（加不加手续费，看近的）差得最少的在前，币种不同的不比，没有能比的在后；一样近的次序不变。各自最接近的那一行挪到最前面。list：[{ need, rows }]，返回写法相同；
-// moneyOf(need)：这一笔的 { amount, currency }。
-function byNearest(list, moneyOf) {
-  const flows = [...new Set(list.flatMap(({ rows }) => rows))];
-  const units = toUnits([...list.map(({ need }) => moneyOf(need).amount).filter(Boolean), ...flows.flatMap(amountsToCompare)]);
-  const unitsOf = new Map(flows.map((flow) => [flow, amountsToCompare(flow).map((text) => units.get(text))]));
-  return list.map(({ need, rows }) => {
-    let nearest = null;
+// 一笔与一行流水的金额差多少（加不加手续费，看近的），给 allot.js 排先后用：gapsOf([{ need, rows }]) 返回 gapOf(流水, need)，币种不同、没有金额的不比，为 null。moneyOf(need)：这一笔的 { amount, currency }。
+const gapsWith = (moneyOf) => (list) => {
+  const flows = new Set();
+  for (const { rows } of list) for (const flow of rows) flows.add(flow);
+  const units = toUnits([...list.map(({ need }) => moneyOf(need).amount).filter(Boolean), ...[...flows].flatMap(amountsToCompare)]);
+  const unitsOf = new Map([...flows].map((flow) => [flow, amountsToCompare(flow).map((text) => units.get(text))]));
+  return (flow, need) => {
     const { amount, currency } = moneyOf(need);
     const own = units.get(amount);
-    if (own !== undefined) for (const flow of rows) if (maybeSame(flow.currency, currency)) for (const value of unitsOf.get(flow)) { const gap = value < own ? own - value : value - own; if (!nearest || gap < nearest.gap) nearest = { gap, flow }; }
-    return { need, rows: nearest ? [nearest.flow, ...rows.filter((flow) => flow !== nearest.flow)] : rows, gap: nearest?.gap ?? null };
-  }).sort((left, right) => (left.gap === right.gap ? 0 : right.gap === null || (left.gap !== null && left.gap < right.gap) ? -1 : 1));
-}
-const receiptsByNearest = (list) => byNearest(list, ({ amount, rule: { currency } }) => ({ amount, currency }));
+    if (own === undefined || !maybeSame(flow.currency, currency)) return null;
+    let least = null;
+    for (const value of unitsOf.get(flow)) { const gap = value < own ? own - value : value - own; if (least === null || gap < least) least = gap; }
+    return least;
+  };
+};
+const receiptGaps = gapsWith(({ amount, rule: { currency } }) => ({ amount, currency }));
 // 排先后：满足前面的条件的在前，其余的次序不变。
 const inTurn = (items, ...firsts) => firsts.reduceRight((list, first) => [...list.filter(first), ...list.filter((item) => !first(item))], items);
 // 几张单可以合用一行收款吗：都是多对1，这一行的单号就是它们共同的 Reference，币种也相同。其余的一行只算一笔。
@@ -990,8 +990,8 @@ const sharesRow = ({ references, currency, merged }, flow) => merged && referenc
 const canFill = (row, { references, mainIds, channels, currency }) => [...references, ...mainIds].includes(row.reconId) && (channels === null || channels.includes(row.channelKey)) && (maybeSame(row.currency, currency) || !row.currencyFits);
 const isPayer = (row, { fxChannel }) => fxChannel === '' || row.fxChannel === fxChannel;
 // isMeant：填的说的是不是这一笔的单。多对1 几张单合用一行，填的是其中哪一张的（isPooled，见 namedOrders）都算。
-const isMeant = (row, rule) => isPayer(row, rule) || Boolean(row.isPooled && rule.merged && rule.references.includes(row.reconId));
-// 填的换汇渠道说的是单号对得上的哪几张单。links：[{ orderNo, fx, shared }]，fx 是它的流水该填哪个（fills），shared 见 linksOf：几张单合用一行的，有一张是就都是。哪张的都不是的返回空。
+const isMeant = (row, rule) => isPayer(row, rule) || Boolean(row.isPooled && sharesRow(rule, row));
+// 填的换汇渠道说的是单号对得上的哪几张单。links：[{ orderNo, fx, shared }]，fx 是它的流水该填哪个（fills），shared 见 linksOf，只算币种与流水相同的（同 sharesRow）：几张单合用一行的，有一张是就都是。哪张的都不是的返回空。
 function namedOrders(links, fxChannel) {
   const isNamed = ({ fx }) => isPayer({ fxChannel }, { fxChannel: fx });
   const isPooled = links.some((link) => link.shared && isNamed(link));
@@ -1034,7 +1034,7 @@ function allotFilled(needs, rows, arrived = []) {
   const received = (found) => [...arrived, ...[...found].map(([need, row]) => ({ ...need, flows: [row] }))];
   return allotRows(inTurn(needs, ({ rule }) => rule.asked, ({ rule }) => !rule.own), { ...exact, isClose: close.isExact, closeBundlesOf: close.bundlesOf, isFirst,
     rowsOf: ({ rule }) => numbersOfRule(rule).flatMap(rowsBy).filter((row) => canFill(row, rule) && isMine(row, rule)),
-    bannedAfter: (found, pass) => (pass === 2 ? repeatsOf(rows, received(found), (flow) => [amountWithFee(flow)], isMine) : repeatsOf(rows, received(found), amountsOf)), isShared: (row, { rule }) => sharesRow(rule, row), isAlike: (row, { rule }) => row.currency === rule.currency, byNearest: receiptsByNearest });
+    bannedAfter: (found, pass) => (pass === 2 ? repeatsOf(rows, received(found), (flow) => [amountWithFee(flow)], isMine) : repeatsOf(rows, received(found), amountsOf)), isShared: (row, { rule }) => sharesRow(rule, row), isAlike: (row, { rule }) => row.currency === rule.currency, gapsOf: receiptGaps });
 }
 // rows 里哪些是重复到账：单号、渠道、币种对得上，金额等于到了的哪一笔、同一张单到了的几笔的合计，或算作它的哪一行流水。amountsIn(流水)：流水拿哪几种金额来比；isHis(流水, rule)：另外的条件。返回 Set(流水)。
 function repeatsOf(rows, received, amountsIn, isHis = () => true) {

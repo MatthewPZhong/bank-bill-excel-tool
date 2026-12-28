@@ -344,12 +344,13 @@ test('只差手续费、没有归成一笔的几行：平盘单按含手续费�
   assert.equal(notesOf({ orders: [dealOf(5, ['USD', 73], BUY)], flows: [paid('F1', 70, 3, both)] })['P5 sell'], 'none 卖出相同的有流水 F1，不能自动配：与网关单对不上，网关单上的买入是 HKD 546');
 });
 
-test('与网关单对不上的几行，合起来的金额也拿来找：每一行只写一遍，有一行手续费认不出的不合', () => {
+test('与网关单对不上的几行，合起来的金额也拿来找：每一行只写一遍，有一行手续费认不出的、币种不同的不合', () => {
   const paid = (biz, amount, on, more) => flow({ biz, sell: ['USD', amount], link: on, ...more });
   const [A, B] = [link('A'), link('B', ...HALF)];
   const noteOf = (deal, flows) => notesOf({ orders: [dealOf(5, ...deal)], flows })['P5 sell'];
   assert.equal(noteOf([['USD', 70], BUY], [paid('F1', 60, A), paid('F2', 10, A)]), 'none 币种金额相同的有流水 F1 等 2 行，不能自动配：与网关单对不上');
   assert.equal(noteOf([['USD', 70], BUY], [paid('F1', 60, A), paid('F2', 10, A), paid('F3', 5, A, { fee: 'bad' })]), 'none 没有卖出 USD 70（买入 HKD 780）的流水');
+  for (const [one, two] of [[['USD', 60], ['EUR', 10]], [['EUR', 10], ['USD', 60]]]) assert.equal(noteOf([['USD', 70], BUY], [paid('F1', 0, A, { sell: one }), paid('F2', 0, A, { sell: two })]), 'none 没有卖出 USD 70（买入 HKD 780）的流水', `${one} ${two}`);
   // 两行合起来就是 A 的，按 A 写过了；只有一行的，按这一行写过了。
   assert.equal(noteOf([SELL, BUY], [paid('F1', 60, [A, B]), paid('F2', 40, [A, B])]), 'none 币种金额相同的有网关单 A，它的流水 F1、F2，不能自动配：与网关单对不上');
   assert.equal(noteOf([['USD', 90], ['HKD', 1170]], [paid('F1', 90, [A, B])]), 'none 币种金额相同的有流水 F1，不能自动配：与网关单对不上');
