@@ -21,7 +21,7 @@ const { decodeExcelStXstring } = require('../xlsx/excel-text');
 const { numberFormatSectionsFor } = require('../xlsx/number-date');
 const { inspectCsvQuotes } = require('./csv-row-parser');
 const {
-  assertVariableHeaderLayout, hasVariableHeaderToken, matchesExpectedHeadersAt, restoreTemplateHeaderNames, templateHeaderNameOf
+  assertNoHeaderAfterSummary, assertVariableHeaderLayout, hasVariableHeaderToken, matchesExpectedHeadersAt, restoreTemplateHeaderNames, templateHeaderNameOf
 } = require('./variable-headers');
 const { expandSheetRangeToContent } = require('./sheet-range');
 
@@ -5155,10 +5155,12 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   const legacyHeaderCells = meaningfulRows.some((row) => row.legacyCells)
     ? meaningfulRows.map((row) => row.legacyCells || row.cells)
     : null;
-  // 核对变动表头用：有 Excel 错误值的行另给这些格的坐标
+  // 核对变动表头用：有 Excel 错误值的行另给这些格的下标（与 cells 同）与坐标
   const rowsWithErrorCells = () => (!errorValueRows.size ? meaningfulRows : meaningfulRows.map((row) => {
     const columns = errorValueRows.get(row.rowNumber - firstRowNumber);
-    return columns ? { ...row, errorCells: columns.map((column) => `${XLSX.utils.encode_col(column)}${row.rowNumber}`) } : row;
+    return columns
+      ? { ...row, errorCells: columns.map((column) => ({ column: column - firstColumnIndex, address: `${XLSX.utils.encode_col(column)}${row.rowNumber}` })) }
+      : row;
   }));
   // 先按完整结构定位；命中的口径同时决定截取宽度与重复表头判定，保证取值下标与物理列一致。
   for (const normalizedExpectedHeaders of headerCandidates) {
@@ -5188,6 +5190,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       matchedRowIndex, matchedColumnIndex, expectedHeaders: normalizedExpectedHeaders, keepFullCells: includeFullRows
     });
     const matched = finishMatch(restored.rows, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders.map(templateHeaderNameOf));
+    assertNoHeaderAfterSummary(restored.segments, matched.summaryBreak);
     matched.variableHeaderSegments = restored.segments;
     return matched;
   }

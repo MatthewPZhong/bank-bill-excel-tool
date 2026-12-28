@@ -119,15 +119,40 @@ function filledCount(cells) {
   return cells.filter((cell) => normalizeCell(cell) !== '').length;
 }
 
+// 固定列名缺了几个、又有 Excel 错误值的行，是不是表头：错误值的格可能是任何文字。逐格比对时其余各格都对得上（至少一个固定列名）；
+//   或位置对不上，但固定列名至少有两个、缺的不多于错误值的格数
+function isHeaderWithErrorCells(row, expectedHeaders, fixed, errorColumns) {
+  const present = fixed.filter((name) => row.some((cell) => normalizeCell(cell) === name)).length;
+  if (present >= VARIABLE_HEADER_MIN_FIXED_COUNT && fixed.length - present <= errorColumns.size) return true;
+  // 行尾的错误值读成空白后被裁掉，右边界计入最右边的错误值
+  const lastStart = Math.max(row.length, ...Array.from(errorColumns, (column) => column + 1)) - expectedHeaders.length;
+  for (let start = 0; start <= lastStart; start += 1) {
+    let hasFixedName = false;
+    const isAligned = expectedHeaders.every((expected, offset) => {
+      if (errorColumns.has(start + offset)) return true;
+      const cell = normalizeCell(row[start + offset]);
+      if (isVariableHeaderToken(expected)) return cell !== '';
+      if (cell === expected && expected !== '') hasFixedName = true;
+      return cell === expected;
+    });
+    if (isAligned && hasFixedName) return true;
+  }
+  return false;
+}
+
 // 固定列名都在、却不是完整表头的行：说明原因；其他行返回 ''。这样的行不能当数据行略过，否则会漏读一段，或把一段的交易算到
 //   上一段的账户（⚠️ 资金口径）
-//   errorCells：这一行的 Excel 错误值（#N/A 等）所在的单元格。读取库读成空白，看不出是不是多出来的一列
+//   errorCells：这一行的 Excel 错误值（#N/A 等）[{ column, address }]，column 与 cells 同下标。读取库读成空白，看不出是不是多出来
+//     的一列；固定列名本身是错误值时，这一段表头就认不出来，见 isHeaderWithErrorCells
 //   firstHeader：第一段表头 { rowNumber, columnIndex }。各段都按它的列取数，后面的表头换了起始列时整段会漏读
 function describeVariableHeaderMismatch(cells, expectedHeaders, { errorCells = [], firstHeader = null } = {}) {
   const row = Array.isArray(cells) ? cells : [];
   const fixed = expectedHeaders.filter((expected) => expected !== '' && !isVariableHeaderToken(expected));
-  if (!fixed.every((name) => row.some((cell) => normalizeCell(cell) === name))) return '';
-  if (errorCells.length) return `的 ${errorCells.join('、')} 是 Excel 错误值（如 #N/A），无法确认有几列表头`;
+  const hasAllFixed = fixed.every((name) => row.some((cell) => normalizeCell(cell) === name));
+  if (errorCells.length && (hasAllFixed || isHeaderWithErrorCells(row, expectedHeaders, fixed, new Set(errorCells.map(({ column }) => column))))) {
+    return `的 ${errorCells.map(({ address }) => address).join('、')} 是 Excel 错误值（如 #N/A），无法核对这一行表头`;
+  }
+  if (!hasAllFixed) return '';
   for (let start = 0; start < row.length; start += 1) {
     if (matchesExpectedHeadersAt(row, start, expectedHeaders)) {
       return firstHeader && start !== firstHeader.columnIndex ? `的表头与第 ${firstHeader.rowNumber} 行的表头不从同一列开始` : '';
@@ -147,6 +172,16 @@ function describeVariableHeaderMismatch(cells, expectedHeaders, { errorCells = [
   return expectedCount === actualCount
     ? '列的顺序或位置与模板不同'
     : `有 ${actualCount} 列表头，模板是 ${expectedCount} 列`;
+}
+
+// 读到汇总行（总收入笔数等，见 readers.js collectMatchedRows）就停止，后面的内容不读。汇总行以下还有表头时整份拒绝：普通模板向来
+//   只读到这里；变动表头的各段已经逐段认出来了，不能只读前几段，按文件名识别账号时也看不出文件不止一段（⚠️ 资金口径）
+function assertNoHeaderAfterSummary(segments, summaryBreak) {
+  const unread = summaryBreak ? segments.filter(({ rowNumber }) => rowNumber > summaryBreak.rowNumber) : [];
+  if (!unread.length) return;
+  const message = `账单第 ${summaryBreak.rowNumber} 行是汇总行「${summaryBreak.labelText}」，其下第 ${unread.map(({ rowNumber }) => rowNumber).slice(0, 5).join('、')} 行还有表头：`
+    + '软件读到汇总行就停止，后面的交易会漏掉。请把各段分成几份文件，或删去中间的汇总行后再导入';
+  throw new FileValidationError('VARIABLE_HEADER_LAYOUT_MISMATCH', message, { detailLines: [message] });
 }
 
 // 逐行检查（rows：[{ rowNumber, cells, legacyCells?, errorCells? }]），有对不上的表头行时整份拒绝
@@ -224,6 +259,7 @@ module.exports = {
   VARIABLE_HEADER_LABEL,
   VARIABLE_HEADER_SLOT_COUNT,
   alignVariableHeadersToTemplate,
+  assertNoHeaderAfterSummary,
   assertVariableHeaderLayout,
   buildExpectedSourceHeaders,
   compareExpectedHeaderPrecision,

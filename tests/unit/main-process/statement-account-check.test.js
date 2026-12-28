@@ -3,7 +3,10 @@
 // 生成前逐行核对账号、账户表可用性提示、按地区拆分（spec changes/v3.2.31/feat/statement-account-table/spec.md §3.2–§3.4）
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
+const acorn = require('acorn');
 const { buildStatementAccountIndex, describeScopeAvailability, listAccountLocations, resolveAccountLocation } = require('../../../src/backend/database/statement-account-source');
 const { createStatementAccountCheck } = require('../../../src/main-process/statement-account-check');
 const { restoreSplitEntries, splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
@@ -325,4 +328,27 @@ test('勾选「需要生成自有及其他账户账单」后只有自有账户�
   const line = load({ templates: [opened], accounts: inactive }).describeUnavailableAccounts([opened])[0];
   assert.match(line, /没有可用账户/);
   assert.doesNotMatch(line, /参与对账/);
+});
+
+test('Billflow 任务开始前的账户核对：同渠道有一个子模板有账户可用就不拦；都没有时拦下，同一渠道只提示一次', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
+  const node = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' }).body
+    .find((item) => item.type === 'FunctionDeclaration' && item.id.name === 'getAutomationAccountTableBlockingMessage');
+  const own = [['ZXC', 'US', 'C6', 'USD', '正常', '自有', '否']];
+  const plain = { ...TABLE_TEMPLATE, channelId: 3, channelName: 'ZXC-US', name: 'ZXC-US-1' };
+  const opened = { ...plain, id: 8, name: 'ZXC-US-2', allAccountsEnabled: true };
+  const blocking = (templates, accounts) => {
+    const { database, describeUnavailableAccounts } = load({ templates, accounts });
+    return Function('database', 'normalizeTemplateType', 'TEMPLATE_TYPES', 'statementAccountCheck', `return (${source.slice(node.start, node.end)});`)(
+      { ...database, listStatementChannelTemplates: () => templates }, (type) => type || 'detail', { balance: 'balance' }, () => ({ describeUnavailableAccounts })
+    )([{ kind: 'channel', id: 3 }]);
+  };
+  assert.equal(blocking([plain, opened], own), '');
+  assert.equal(blocking([opened, plain], own), '');
+  assert.match(blocking([plain], own), /没有可用账户.*勾选「需要生成自有及其他账户账单」/);
+  const frozen = blocking([opened, plain], [['ZXC', 'US', 'C6', 'USD', '冻结', '自有']]);
+  assert.equal(frozen.match(/没有可用账户/g).length, 1, frozen);
+  // 余额账单模板不算；有子模板的账号取自账单列时照旧不在这里拦
+  assert.match(blocking([plain, { ...opened, templateType: 'balance' }], own), /没有可用账户/);
+  assert.equal(blocking([plain, { ...plain, id: 9, bigAccountMode: 'from-source' }], own), '');
 });

@@ -24,12 +24,12 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FIELD = '需要生成自有及其他账户账单';
 const MULTI = '__FIXED__:__MULTI_BIG_ACCOUNT__';
 // Z：ZXC-US（勾选）；Q：QAZ-US（不勾选）；R：渠道 RTY-US（一个子模板勾选）；W：QWE-US 与 HK 共用（账号取自账单列）；S：WSX-US（勾选，按文件名识别）；
-//   E：EDC-US（勾选，另勾选「只识读文件名」）
+//   E：EDC-US（勾选，另勾选「只识读文件名」）；T：渠道 TGB-US（只有自有账户，一个子模板勾选）
 const A = {
   Z_CLIENT: '7001000000000001', Z_OWN: '7001000000000002', Z_IDLE: '7001000000000003', Z_CLOSED: '7001000000000004',
   Q_CLIENT: '7101000000000001', Q_OWN: '7101000000000002', R_CLIENT: '7201000000000001', R_OWN: '7201000000000002',
   W_US: '7301000000000001', W_HK: '7302000000000002', S_CLIENT: '7401000000000001', S_OWN: '7401000000000002',
-  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002'
+  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002', T_OWN: '7601000000000001'
 };
 const HEADERS = {
   ZXC: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
@@ -38,7 +38,9 @@ const HEADERS = {
   RTY_OPEN: ['Value Day', 'Value Ccy', 'Value In', 'Value Out'],
   QWE: ['Day', 'Account No', 'Ccy', 'In', 'Out'],
   WSX: ['Entry Date', 'Entry Ccy', 'Entry In', 'Entry Out'],
-  EDC: ['Log Date', 'Log Ccy', 'Log In', 'Log Out']
+  EDC: ['Log Date', 'Log Ccy', 'Log In', 'Log Out'],
+  TGB_PLAIN: ['Plain Date', 'Plain Ccy', 'Plain In', 'Plain Out'],
+  TGB_OPEN: ['Open Date', 'Open Ccy', 'Open In', 'Open Out']
 };
 
 let passed = 0;
@@ -119,6 +121,9 @@ function parent() {
     addTemplate('RTY-US-open', HEADERS.RTY_OPEN, mappingsOf(HEADERS.RTY_OPEN, MULTI, [map(FIELD, '是')]), {
       channelAssignment: { mode: 'join', channelId: database.getTemplate(rtyPlainId).channelId }
     });
+    const tgbPlainId = addTemplate('TGB-US', HEADERS.TGB_PLAIN, mappingsOf(HEADERS.TGB_PLAIN, MULTI), { channelAssignment: { mode: 'create' } });
+    const tgbChannelId = database.getTemplate(tgbPlainId).channelId;
+    addTemplate('TGB-US-open', HEADERS.TGB_OPEN, mappingsOf(HEADERS.TGB_OPEN, MULTI, [map(FIELD, '是')]), { channelAssignment: { mode: 'join', channelId: tgbChannelId } });
     const [qweDay, , qweCcy, qweIn, qweOut] = HEADERS.QWE;
     const qweMappings = (extra) => mappingsOf([qweDay, qweCcy, qweIn, qweOut], 'Account No', extra);
     const qweId = addTemplate('QWE-US', HEADERS.QWE, qweMappings(), { sharedLocations: ['HK'] });
@@ -126,7 +131,7 @@ function parent() {
     const edcId = addTemplate('EDC-US', HEADERS.EDC, mappingsOf(HEADERS.EDC, MULTI, [map(FIELD, '是'), map('只识读文件名', '是')]));
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'ZXC', ownerKind: 'template', ownerId: zxcId }, { institutionCode: 'WSX', ownerKind: 'template', ownerId: wsxId },
-      { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }
+      { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }, { institutionCode: 'TGB', ownerKind: 'channel', ownerId: tgbChannelId }
     ]);
     database.close();
 
@@ -137,13 +142,14 @@ function parent() {
       ['RTY', 'US', A.R_CLIENT, 'USD', '客资', '是'], ['RTY', 'US', A.R_OWN, 'USD', '自有', '否'],
       ['QWE', 'US', A.W_US, 'USD', '自有', '否'], ['QWE', 'HK', A.W_HK, 'HKD', '自有', '否'],
       ['WSX', 'US', A.S_CLIENT, 'USD', '客资', '是'], ['WSX', 'US', A.S_OWN, 'USD', '自有', '否'], ['WSX', 'US', A.S_OWN, 'EUR', '自有', '否'],
-      ['EDC', 'US', A.E_CLIENT, 'USD', '客资', '是'], ['EDC', 'US', A.E_OWN, 'USD', '自有', '否']
+      ['EDC', 'US', A.E_CLIENT, 'USD', '客资', '是'], ['EDC', 'US', A.E_OWN, 'USD', '自有', '否'],
+      ['TGB', 'US', A.T_OWN, 'USD', '自有', '否']
     ].map(([bankName, location, account, currency, nature, recon, status = '正常']) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: nature, 账户状态: status, 是否参与对账: recon
     })[header] ?? ''))]);
 
     [['ZXC-US', A.Z_CLIENT], ['ZXC-US', A.Z_OWN], ['ZXC-US', A.Z_IDLE], ['QAZ-US', A.Q_CLIENT], ['RTY-US', A.R_CLIENT], ['RTY-US', A.R_OWN],
-      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN]]
+      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN], ['TGB-US', A.T_OWN]]
       .forEach(([templateName, merchantId, currency = 'USD', billDate = '2026-12-01']) => upsertBalanceSeedRecord(storageRoot, {
         templateName, merchantId, currency, billDate, endBalance: 100, generationMethod: '人工录入', overwrite: true
       }));
@@ -202,7 +208,10 @@ function parent() {
       byName: stageTask('2026-12-02_WSX_name', { billType: 'B', date: '2026-12-02', institutionCode: 'WSX', headers: HEADERS.WSX, name: `${A.S_OWN}_EUR.xlsx`, currency: 'EUR' }),
       multiCurrency: stageTask('2026-12-03_WSX_multi', { billType: 'B', date: '2026-12-03', institutionCode: 'WSX', headers: HEADERS.WSX, name: 'content.xlsx', account: A.S_OWN }),
       nameOnly: stageTask('2026-12-03_EDC_name', { billType: 'B', date: '2026-12-03', institutionCode: 'EDC', headers: HEADERS.EDC, name: `${A.E_OWN}.xlsx`, account: A.E_CLIENT }),
-      nameOnlyUnknown: stageTask('2026-12-04_EDC_content', { billType: 'B', date: '2026-12-04', institutionCode: 'EDC', headers: HEADERS.EDC, name: 'content.xlsx', account: A.E_CLIENT })
+      nameOnlyUnknown: stageTask('2026-12-04_EDC_content', { billType: 'B', date: '2026-12-04', institutionCode: 'EDC', headers: HEADERS.EDC, name: 'content.xlsx', account: A.E_CLIENT }),
+      onlyOwn: stageTask('2026-12-02_TGB_open', { billType: 'B', date: '2026-12-02', institutionCode: 'TGB', headers: HEADERS.TGB_OPEN, name: 'open.xlsx', account: A.T_OWN }),
+      onlyOwnCarry: stageTask('2026-12-03_TGB_carry', { billType: 'D', date: '2026-12-03', institutionCode: 'TGB' }),
+      onlyOwnPlain: stageTask('2026-12-04_TGB_plain', { billType: 'B', date: '2026-12-04', institutionCode: 'TGB', headers: HEADERS.TGB_PLAIN, name: 'plain.xlsx', account: A.T_OWN })
     };
 
     const byName = '__FILENAME_MAPPING__';
@@ -346,7 +355,7 @@ function parent() {
     equal(state.bundle.status, 'success', `导出模板文件 ${state.bundle.message || ''}`);
     const bundle = JSON.parse(fs.readFileSync(path.join(documents, 'templates-bundle.json'), 'utf8'));
     const ticked = bundle.templates.filter((item) => item.mappings.some((mapping) => mapping.templateField === FIELD && mapping.mappedField === '是'));
-    equal([bundle.bundleVersion, ticked.length], [19, 5], '模板包写 v19 并带着五个模板的勾选');
+    equal([bundle.bundleVersion, ticked.length], [19, 6], '模板包写 v19 并带着六个模板的勾选');
 
     // ===== Billflow =====
     const outbox = (folder, name = '') => path.join(exchange, 'outbox', folder, name);
@@ -367,6 +376,14 @@ function parent() {
       check(/需要手动选择大账号.*优先识读文件名\/sheet名/.test(failed.message), '写明原因与处理办法', failed.message);
     });
     check(!state.final.seeds.some(([merchantId, billDate]) => billDate === '2026-12-06' && merchantId.startsWith('7001')), '失败的任务没有留下余额');
+    // 渠道只有自有账户、两个子模板勾选不同：识别文件之前不拦，命中哪个子模板就按哪个的账户核对
+    const onlyOwn = readResult(tasks.onlyOwn);
+    equal([onlyOwn.status, onlyOwn.status === 'ok' && deliveredDetails(tasks.onlyOwn)], ['ok', [[A.T_OWN, 'USD', 3, 0]]], `命中勾选的子模板：成功 ${onlyOwn.message || ''}`);
+    const onlyOwnCarry = readResult(tasks.onlyOwnCarry);
+    equal([onlyOwnCarry.status, (onlyOwnCarry.files || []).map((file) => [file.billType, file.rows])], ['ok', [['BALANCE', 1]]], `没有交易的任务照样结转 ${onlyOwnCarry.message || ''}`);
+    const onlyOwnPlain = readResult(tasks.onlyOwnPlain);
+    equal([onlyOwnPlain.status, fs.readdirSync(outbox(tasks.onlyOwnPlain))], ['error', ['result.json']], '命中没有勾选的子模板：没有可用的账户，任务失败且没有产物');
+    check(onlyOwnPlain.message.includes('没有可用账户') && onlyOwnPlain.message.includes(`勾选「${FIELD}」`), '写明没有可用账户，并提示可以勾选', onlyOwnPlain.message);
 
     const logs = [...listFiles(path.join(storageRoot, 'logs')), ...listFiles(path.join(storageRoot, 'automation')).filter((file) => file.endsWith('.txt'))]
       .flatMap((file) => fs.readFileSync(file, 'utf8').split('\n'))

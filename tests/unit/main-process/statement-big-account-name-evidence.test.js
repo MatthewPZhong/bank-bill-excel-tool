@@ -42,10 +42,11 @@ const BIG_ACCOUNTS = [
 //   longNumberWindows：表头上方有没有原文的 16 位及以上数字的段；mappedAccount：[MerchantId, Currency]，行里已映射出的值
 //   preHeaderRows / accountMappingByBankId：首个表头之前的原表内容与账户映射（读取时记入名称来源）
 //   bidirectionalSubstring：模板勾选了「采用双向子串识别账户号」（v3.2.30；识别依据带同名标记）
+//   fileNameOnly：模板勾选了「只识读文件名」（v3.2.37）
 function createEntry(filePath, {
   contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
   unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], preHeaderRows = [],
-  accountMappingByBankId = {}, issues = null, bidirectionalSubstring = false
+  accountMappingByBankId = {}, issues = null, bidirectionalSubstring = false, fileNameOnly = false
 } = {}) {
   const detailRows = [['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['', '', '', '100'], [...mappedAccount, '10', '']];
   detailRows.rowMetas = [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }];
@@ -64,7 +65,7 @@ function createEntry(filePath, {
       ...(bidirectionalSubstring ? { bidirectionalSubstring: true } : {}),
       ...(named ? {
         nameSources: buildBigAccountNameSources({
-          filePath, sheetNames, accountMappingByBankId, ooxmlWorkbook: true,
+          filePath, sheetNames, accountMappingByBankId, ooxmlWorkbook: true, fileNameOnly,
           workbookRows: [...preHeaderRows, ['交易日期', '收入', '支出'], ['2026-11-01', '', '100']],
           headerRowNumbers: [preHeaderRows.length + 1]
         })
@@ -117,6 +118,8 @@ function buildContext(entries, rows = entries.map((entry, index) => selectionRow
 }
 
 const buildAssignments = loadFunction('buildRecognizedBigAccountAssignments', ['path', 'normalizeCell'], [path, normalize]);
+const extractOrder = loadFunction('extractBigAccountOrderFromEvidence', ['selectPendingBigAccountRows', 'path', 'normalizeCell'],
+  [loadFunction('selectPendingBigAccountRows'), path, normalize]);
 
 test('v3.2.25 顺序证据：勾选的文件采用名称识别结果，未勾选的文件只按内容识别', () => {
   const buildEvidence = loadEvidenceBuilder();
@@ -246,6 +249,29 @@ test('v3.2.25 自动分配：整批每个账号块都由名称唯一识别才给
   const sameAccount = buildContext([sameA, sameB]);
   assert.deepEqual(buildAssignments(sameAccount, buildEvidence(sameAccount)).map((item) => [item.rowIndex, item.merchantId, item.currency]),
     [[0, '1234567', 'USD'], [1, '1234567', 'USD']]);
+});
+
+test('v3.2.37「只识读文件名」：提取大账号顺序时，账单内容里没有维护的账号不终止整批；没有勾选的照旧终止', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  // 两份账单的内容都由旧的账户映射换出 9999999，它不在可用账户里；第一份能按文件名认出
+  const contextOf = (options) => {
+    const entries = [
+      createEntry('/private/in/1234567_USD.xlsx', { bridgeClearingIds: ['9999999'], ...options }),
+      createEntry('/private/in/daily.xlsx', { contentWindows: [['7654321']], ...options }),
+      createEntry('/private/in/other.xlsx', { bridgeClearingIds: ['9999999'], ...options })
+    ];
+    const context = buildContext(entries);
+    return { ...context, bigAccountOrderEvidence: buildEvidence(context) };
+  };
+  const only = contextOf({ fileNameOnly: true });
+  assert.deepEqual(extractOrder(only, [0, 1]).accounts.map(({ merchantId, currency }) => [merchantId, currency]), [['1234567', 'USD'], ['7654321', 'USD']]);
+  // 文件名与内容都认不出的留给用户选
+  assert.deepEqual([extractOrder(only, [0, 1, 2]).status, extractOrder(only, [0, 1, 2]).failedRows], ['error', [{ index: 2, fileName: 'other.xlsx' }]]);
+  [{}, { named: false }].forEach((options) => {
+    const result = extractOrder(contextOf(options), [0, 1]);
+    assert.deepEqual([result.errorCode, result.unmaintainedAccounts.map((item) => [item.merchantId, item.fileName])],
+      ['BIG_ACCOUNT_NOT_MAINTAINED', [['9999999', '1234567_USD.xlsx'], ['9999999', 'other.xlsx']]]);
+  });
 });
 
 test('v3.2.25 顺序证据：表头上方有无法核对原值的长数字时不按名称识别（那个数字可能正是另一个账号）', () => {

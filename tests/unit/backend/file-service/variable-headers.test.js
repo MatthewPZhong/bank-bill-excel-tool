@@ -182,17 +182,20 @@ test('读取：后面的表头换了起始列时整份拒绝，不把那一段�
   assert.deepEqual([same.headerBreaks, text(same.rows).slice(1).map((cells) => cells[3])], [[3], ['50', '80']]);
 });
 
+// errorCells：这些单元格是 Excel 错误值（#N/A）；declared：把工作表声明的范围改成它
+function writeWithErrors(t, name, rows, errorCells, declared) {
+  const directory = path.dirname(writeFile(t, name, [['x']]));
+  const sheet = XLSX.utils.aoa_to_sheet(rows);
+  errorCells.forEach((address) => { sheet[address] = { t: 'e', v: 42, w: '#N/A' }; });
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+  const filePath = path.join(directory, name);
+  XLSX.writeFile(workbook, filePath);
+  return declared ? rewriteDeclaredRange(filePath, () => declared) : filePath;
+}
+
 test('读取：表头行里有 Excel 错误值时看不出有几列，整份拒绝并指出单元格；数据行的错误值不受影响', (t) => {
-  const file = (name, rows, errorCells, declared) => {
-    const directory = path.dirname(writeFile(t, name, [['x']]));
-    const sheet = XLSX.utils.aoa_to_sheet(rows);
-    errorCells.forEach((address) => { sheet[address] = { t: 'e', v: 42, w: '#N/A' }; });
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
-    const filePath = path.join(directory, name);
-    XLSX.writeFile(workbook, filePath);
-    return declared ? rewriteDeclaredRange(filePath, () => declared) : filePath;
-  };
+  const file = (...args) => writeWithErrors(t, ...args);
   const rows = [['日期', '流水号', '币种', '手续费', '收入(月)', 'x'], ['2026-12-28', 'S1', 'USD', '', 100, 0]];
   const rejected = (pattern) => (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && pattern.test(error.message);
   ['xlsx', 'xls'].forEach((extension) => {
@@ -205,6 +208,45 @@ test('读取：表头行里有 Excel 错误值时看不出有几列，整份拒�
   assert.deepEqual(text(data.rows)[1].slice(0, 4), ['2026-12-28', 'S1', 'USD', '100']);
   // 没有变动列的模板照旧不看
   assert.equal(readRowsWithMetadata(file('plain.xlsx', [[...HEADERS, 'x'], ['2026-12-28', 'S1', 'USD', 100, '', 0]], ['F1']), HEADERS).rows.length, 2);
+});
+
+test('读取：固定列的表头是 Excel 错误值时，那一段不会被当成表头以上的内容或数据行漏掉，整份拒绝并指出单元格', (t) => {
+  const data = (id, credit, debit) => ['2026-12-28', id, 'USD', credit, debit];
+  const segments = [HEADERS, data('A1', 100, ''), ['日期', '流水号', '币种', 'Dec In', 'Dec Out'], data('B1', '', 30)];
+  const rejects = (name, rows, errorCells, declared) => assert.throws(
+    () => readRowsWithMetadata(writeWithErrors(t, name, rows, errorCells, declared), EXPECTED),
+    (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && error.message.includes(`第 ${/\d+/.exec(errorCells[0])[0]} 行的 ${errorCells.join('、')} 是 Excel 错误值`), `${name} ${errorCells}`
+  );
+  ['xlsx', 'xls'].forEach((extension) => {
+    rejects(`first.${extension}`, segments, ['B1']);
+    rejects(`second.${extension}`, segments, ['A3']);
+  });
+  rejects('narrow.xlsx', segments, ['B1'], 'A2:E4');
+  // 表头不从 A 列开始；行首的列是错误值；行尾的变动列也是错误值（读出来比模板短）
+  rejects('shifted.xlsx', segments.map((row) => ['', '', ...row]), ['D1']);
+  rejects('leading.xlsx', segments.map((row) => ['', '', ...row]), ['C1']);
+  rejects('tail.xlsx', segments, ['B1', 'D1', 'E1']);
+  // 位置也对不上（多了一列）：两个固定列名在，缺的那个可能就是错误值
+  rejects('extra.xlsx', [['日期', 'x', '手续费', '币种', '收入', '支出'], ...segments.slice(1)], ['B1']);
+  // 数据行、账户说明行里的错误值照旧不影响：没有固定列名，或缺的列名比错误值多
+  const kept = readRowsWithMetadata(writeWithErrors(t, 'data.xlsx', [['账号', '7001000002', '币种', 'USD', 'x'], HEADERS, ['x', 'S1', 'USD', 100, ''], ['2026-12-28', 'x', 'x', '', 5]], ['E1', 'A3', 'B4', 'C4']), EXPECTED);
+  assert.deepEqual([kept.rowNumbers, text(kept.rows).slice(1).map((cells) => cells.slice(3))], [[2, 3, 4], [['100', ''], ['', '5']]]);
+});
+
+// 普通模板读到汇总行就停止；变动表头已逐段认出，后面还有表头时不能只读前几段（⚠️ 资金口径）
+test('读取：汇总行下面还有一段表头时整份拒绝，写明汇总行与表头的行号；汇总行在最后的照常读取', (t) => {
+  const changed = ['日期', '流水号', '币种', 'New In', 'New Out'];
+  const first = [['7001000002'], ['日期', '流水号', '币种', 'Dec In', 'Dec Out'], ['2026-12-28', 'A1', 'USD', 100, '']];
+  const second = [['7001000002'], changed, ['2026-12-28', 'B1', 'USD', '', 30]];
+  for (const extension of ['xlsx', 'csv']) {
+    const read = (rows, name) => readRowsWithMetadata(writeFile(t, `${name}.${extension}`, rows), EXPECTED);
+    assert.throws(() => read([...first, ['总收入笔数', 1], ...second], 'middle'), (error) => (
+      error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && /第 4 行是汇总行「总收入笔数」，其下第 6 行还有表头/.test(error.message) && error.message.includes('后面的交易会漏掉')
+    ));
+    assert.throws(() => read([...first, ['总收入笔数：1'], ...second, ['总支出笔数', 1], ...second], 'three'), /第 4 行是汇总行「总收入笔数：1」，其下第 6、10 行还有表头/);
+    const { rows, variableHeaderSegments } = read([...first, ...second, ['总收入笔数', 1], ['总支出笔数', 1]], 'last');
+    assert.deepEqual([variableHeaderSegments.map(({ rowNumber }) => rowNumber), text(rows).slice(1).map((cells) => cells[1])], [[2, 5], ['A1', '', 'B1']]);
+  }
 });
 
 test('精确度：先比列数，列数相同时固定列多的优先', () => {
