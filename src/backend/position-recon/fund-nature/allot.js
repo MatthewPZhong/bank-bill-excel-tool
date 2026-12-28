@@ -48,11 +48,13 @@ function pairInTurn(needs, rowsOf, isFirst) {
 function byGap(rows, need, gapOf) {
   const gaps = new Map(rows.map((row) => [row, gapOf(row, need)]));
   const [near, others] = [true, false].map((isNear) => rows.filter((row) => (gaps.get(row) !== null) === isNear));
-  return [...near.sort((left, right) => (gaps.get(left) === gaps.get(right) ? 0 : gaps.get(left) < gaps.get(right) ? -1 : 1)), ...others];
+  return near.sort((left, right) => (gaps.get(left) === gaps.get(right) ? 0 : gaps.get(left) < gaps.get(right) ? -1 : 1)).concat(others);
 }
+// 给 gapsOf 看的各笔 { need, rows }：一笔一笔地取，看过就不留，几十万笔各留一份候选会撑满内存。
+function* rowsInTurn(needs, rowsOf) { for (const need of needs) yield { need, rows: rowsOf(need) }; }
 // 排先后：每次从还没有挑到的各笔、还没有挑走的行里挑差得最少的一对，挑到的依次在前。差得一样的先给 list 里排在前面的笔，同一笔取 rows 里排在前面的行。没有挑到的在后面，照自己最近的那一行差多少排：
 // 能比的行都给别人挑走了，只能等别人让出来；没有能比的排在最后。list：[{ need, rows, nearest }]，rows 照 byGap 排好的；nearest：自己最近的那一行，不给就是 rows 的第一行，前一遍已经给了别人的不在 rows 里，
-// 要另外给。返回 [{ need, rows }]，挑到的那一行挪到最前面。
+// 要另外给。返回 [{ need, rows }]，挑到的那一行挪到最前面。rows 是就地改的，不另留一份：一个单号被很多笔、很多行共用时，每多留一份都要占很多内存。
 function nearestFirst(list, gapOf) {
   const items = list.map(({ need, rows, nearest = rows[0] }, turn) => ({ need, rows, turn, at: 0, gap: rows.length ? gapOf(rows[0], need) : null, first: nearest === undefined ? null : gapOf(nearest, need), isPicked: false }));
   const isBefore = (left, right) => (left.gap === right.gap ? left.turn < right.turn : left.gap < right.gap);
@@ -75,7 +77,12 @@ function nearestFirst(list, gapOf) {
     while (item.at < rows.length && used.has(rows[item.at])) item.at += 1; // 最近的给别人挑走了，看下一行
     const gap = item.at < rows.length ? gapOf(rows[item.at], need) : null;
     if (gap !== null && gap !== item.gap) { item.gap = gap; sink(0); continue; }
-    if (gap !== null) { used.add(rows[item.at]); picked.push({ need, rows: item.at ? [rows[item.at], ...rows.toSpliced(item.at, 1)] : rows }); item.isPicked = true; }
+    if (gap !== null) {
+      used.add(rows[item.at]);
+      if (item.at) rows.unshift(...rows.splice(item.at, 1));
+      picked.push({ need, rows });
+      item.isPicked = true;
+    }
     const last = heap.pop();
     if (heap.length) { heap[0] = last; sink(0); }
   }
@@ -99,7 +106,7 @@ function allotExact(needs, { rowsOf, isExact, isFirst, bundlesOf = () => [] }) {
 const noGaps = () => () => null;
 // 分五遍，后一遍不用前面用过的行：1 金额正好相等的（allotExact）；2 只有发生额相等、差的是手续费的（isClose、closeBundlesOf），办法同第 1 遍，各笔配完以后，剩下的几笔再看一次有没有
 // 正好合成一行的；3 单号就是这一笔的 Reference 的，几笔可以合用一行（多对1 是几张单合成一行）；4 只差金额的（渠道、币种相同），一行算一笔，与剩下的哪一行差得最少的先配（nearestFirst）；
-// 5 其余单号对得上的（isOther），一行算一笔。gapsOf([{ need, rows }])：返回 gapOf(row, need)，这一笔与这一行差多少，比不了的为 null；不给就照 needs、rowsOf 的先后。
+// 5 其余单号对得上的（isOther），一行算一笔。gapsOf(各笔的 { need, rows })（一笔一笔地给，只能从头到尾看一遍，见 rowsInTurn）：返回 gapOf(row, need)，这一笔与这一行差多少，比不了的为 null；不给就照 needs、rowsOf 的先后。
 // bannedAfter(到这时为止配上的, 第几遍)：从这一遍起不能再用的行，第 2、3 遍开始前各问一次；正好合成一行的不受限制。其余参数与返回同 allotExact。
 function allotRows(needs, { rowsOf, isExact, isClose = () => false, isFirst, isShared, isAlike, isOther = () => true, gapsOf = noGaps, bundlesOf = () => [], closeBundlesOf = () => [], bannedAfter = () => new Set() }) {
   const found = allotExact(needs, { rowsOf, isExact, isFirst, bundlesOf });
@@ -114,9 +121,9 @@ function allotRows(needs, { rowsOf, isExact, isClose = () => false, isFirst, isS
   take(bundleUp(closeBundlesOf(left()), rowsFor(() => true)));
   rowsFor = allowing(bannedAfter(found, 3));
   take(left().map((need) => [need, rowsFor(isShared)(need)[0]]).filter(([, row]) => row));
-  const alike = left().map((need) => ({ need, rows: rowsFor(isAlike)(need) }));
-  const gapOf = gapsOf(alike);
-  const inTurn = new Map(nearestFirst(alike.map(({ need, rows }) => ({ need, rows: byGap(rows, need, gapOf) })), gapOf).map(({ need, rows }) => [need, rows]));
+  const alike = left();
+  const gapOf = gapsOf(rowsInTurn(alike, rowsFor(isAlike)));
+  const inTurn = new Map(nearestFirst(alike.map((need) => ({ need, rows: byGap(rowsFor(isAlike)(need), need, gapOf) })), gapOf).map(({ need, rows }) => [need, rows]));
   take(pairUp([...inTurn.keys()], (need) => inTurn.get(need)));
   take(pairUp(left(), rowsFor(isOther)));
   return found;
@@ -159,7 +166,7 @@ function linked(needs, linksOf) {
 // 说不准是谁的几行，一笔算一行：isFirst 的各笔配完，再配其余的；每一批先给拿得到 isAlike 的行的，再放开到 rowsOf 的每一行；每一遍里，与这时还空着的哪一行差得最少的先配（gapsOf 见 allotRows）。
 // 先配上的不会落空，只可能换成自己的另一行，让出来给还没有的。返回 Map(need → 流水)。
 function allotLoose(needs, { rowsOf, isAlike, isFirst, gapsOf = noGaps }) {
-  const gapOf = gapsOf(needs.map((need) => ({ need, rows: rowsOf(need) })));
+  const gapOf = gapsOf(rowsInTurn(needs, rowsOf));
   const rowsBy = new Map(needs.map((need) => [need, byGap(rowsOf(need), need, gapOf)]));
   let found = new Map();
   for (const list of [needs.filter(isFirst), needs.filter((need) => !isFirst(need))]) {
@@ -168,8 +175,8 @@ function allotLoose(needs, { rowsOf, isAlike, isFirst, gapsOf = noGaps }) {
     const isKept = (row, need) => row === rowsBy.get(need)[0] || row === held.get(need) || isAlike(row, need);
     for (const [fits, canMove] of [[isAlike, isKept], [() => true, () => true]]) {
       const used = new Set(found.values());
-      const inTurn = nearestFirst(list.filter((need) => !found.has(need)).map((need) => { const rows = rowsBy.get(need).filter((row) => fits(row, need)); return { need, rows: rows.filter((row) => !used.has(row)), nearest: rows[0] }; }), gapOf);
-      const firstOf = new Map(inTurn.map(({ need, rows }) => [need, rows[0]]));
+      const firstOf = new Map(nearestFirst(list.filter((need) => !found.has(need)).map((need) => { const rows = rowsBy.get(need).filter((row) => fits(row, need)); return { need, rows: rows.filter((row) => !used.has(row)), nearest: rows[0] }; }), gapOf)
+        .map(({ need, rows }) => [need, rows[0]]));
       found = pairUp([...firstOf.keys()], (need) => { const rows = rowsBy.get(need).filter((row) => canMove(row, need)); const first = firstOf.get(need); return first === undefined ? rows : [first, ...rows.filter((row) => row !== first)]; }, { given: found, fits });
     }
   }

@@ -1897,6 +1897,34 @@ test('付款先让每一张单各拿一行，再配 1对多 余下的各笔：�
   }
 });
 
+test('1对多 付款的各笔只认自己的 Reference 或主对账Id：另一张单用同一个 Reference 的付款，金额碰巧等于它的别的一笔也不算它的', () => {
+  // A 付 1000 = X 700 + Y 300；B 付 300，Reference 也是 X。单号谁在前都一样。
+  for (const [A, B] of [['A', 'B'], ['B', 'A']]) {
+    const run = (flows, { paid = 300, parts = [['X', 700], ['Y', 300]] } = {}) => unpaidOf({ orders: [[A, HSBC, UBS, 1000, 7800], [B, HSBC, UBS, paid, 2301]],
+      repairs: [...parts.map(([ref, amount]) => [A, '1对多', ref, amount]), [B, '1对1', 'X', paid]], flows: flows.map(([number, ...money], index) => [`P${index}`, HSBC, number, ...money]) });
+    // 来了一行 X 300：等于 A 的另一笔，单号却是 X，是 B 的。差手续费的一样；Y 300、X 700 才是 A 的，主对账Id 的哪一笔都行。
+    assert.deepEqual([null, 2].map((fee) => run([['X', 300, fee]])), [[`${B} P0`], [`${B} P0`]], `${A} 是 1对多`);
+    // （Y 300 与下面的 K 1000 自动对上了，说明里不再写它。）
+    assert.deepEqual([['Y', 300], ['X', 700], ['K', 700]].map((flow) => run([flow])), [[A], [`${A} P0`], [`${A} P0`]]);
+    assert.deepEqual(run([['X', 300], ['Y', 300]]), [A, `${B} P0`].sort());
+    // 整笔合成一行的，单号要对得上其中每一笔：X 1000 是付 1000 的 B 的；两笔的 Reference 都是 X，或写主对账Id 的，才是 A 的。
+    assert.deepEqual(run([['X', 1000, 2]], { paid: 1000 }), [`${B} P0`]);
+    assert.deepEqual([run([['X', 1000, 2]], { paid: 5000, parts: [['X', 700], ['X', 300]] }), run([['K', 1000]], { paid: 5000 })], [[`${A} P0`], [A]]);
+    // 合着付的，A 在 X 上只有 700：X 1000 正好是 A 的 700 与 B 的 300。主对账Id 上才是整笔的 1000。
+    assert.deepEqual([run([['X', 1000, 2]]), run([['K', 1300]])], [[`${A} P0`, `${B} P0`].sort(), [`${A} P0`, `${B} P0`].sort()]);
+    // 金额与谁都不等的，也只拿 X 上的那一笔来比远近：X 105 离 A 的 100 最近，不拿 A 的整笔 1000 去比。
+    assert.deepEqual(run([['X', 105]], { parts: [['X', 100], ['Y', 900]] }), [`${A} P0`]);
+  }
+});
+
+test('一张单的每个单号要拿去找几笔：1对多 的主对账Id 按各笔算，同一个 Reference 的几笔各算一笔，收付两边取多的', () => {
+  const repairs = [...[['RO-1', 400], ['RO-2', 600]].map(([ref, amount]) => repairRow({ no: 'T1', side: 'out', ref, type: '1对多', amount })), ...splitIn('T1', [['RI-1', 800], ['RI-2', 3000], ['RI-2', 4000]])];
+  const sizes = (main, rows) => { const { orders: [order] } = match({ transfers: [transferRow({ no: 'T1', main })], repairs: rows }); assert.deepEqual([...T.numberSizes(order).keys()].sort(), T.numbersOf(order).sort()); return Object.fromEntries(T.numberSizes(order)); };
+  assert.deepEqual(sizes('M1', repairs), { 'RO-1': 1, 'RO-2': 1, 'RI-1': 1, 'RI-2': 2, M1: 3 });
+  assert.deepEqual(sizes('RI-2', repairs), { 'RO-1': 1, 'RO-2': 1, 'RI-1': 1, 'RI-2': 3 }, '主对账Id 就是其中一笔的 Reference');
+  assert.deepEqual([sizes('M1', oneToOne), sizes('M1', splitIn('T1', [['RI-1', 800], ['RI-2', 9]]))], [{ RO: 1, RI: 1, M1: 1 }, { 'RI-1': 1, 'RI-2': 1, M1: 1 }], '1对1，与拆分合计不等、用不上的');
+});
+
 test('付款的先后：Reference 就是主对账Id 的，那一行不算它自己的，排在没有修复记录的单后面、另有自己流水的单前面', () => {
   // A 自己的那一行（RA）已经来了，K 的一行是 B 的：B 的 Reference 就是 K，或没有修复记录，或写着别的，都一样。
   for (const [first, second] of [['A', 'B'], ['B', 'A']]) for (const own of [[[second, '1对1', 'K', 1200]], [], [[second, '1对1', 'RB', 1200]]]) {

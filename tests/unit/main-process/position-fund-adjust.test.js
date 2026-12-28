@@ -946,6 +946,9 @@ test('重复到账：原来那一行用 Reference 在别的渠道对上，又在
     const { adjust } = await setup(t, tables(input));
     for (const list of fills) assert.deepEqual(stillOf(await adjust(both(Object.fromEntries(list.map((biz) => [biz, 'FX-HSBC']))))), left, `${name}，填 ${list}`);
   }
+  // R1 人工认定不是 OA 的，OA 由收款渠道里的 R3 填好：JPM 不再是 OA 到过账的渠道，R2 是 OB 的。R1 没有动过的，R2 仍是重复到账。
+  const denied = await setup(t, tables({ repair: [single], rows: [received('R1', 'RA', 9100), received('R2', 'K9', 9100), received('R3', 'K9', 9100, UBS)] }));
+  assert.deepEqual([stillOf(await denied.adjust(both({ R1: '', R2: 'FX-HSBC', R3: 'FX-HSBC' }))), stillOf(await denied.adjust(both({ R2: 'FX-HSBC', R3: 'FX-HSBC' })))], [[], ['OB|6400']]);
   // 不是重复、只是差几块的，照样抵掉 OB 的。
   const near = await setup(t, tables({ repair: [single], rows: [received('R1', 'RA', 9100), received('R2', 'K9', 6395)] }));
   assert.deepEqual(stillOf(await near.adjust(both({ R2: 'FX-HSBC' }))), []);
@@ -988,6 +991,17 @@ test('重复到账：同一个 Reference 的几行合起来等于已经到了的
   for (const [extra, left] of [[{ channel: 'DB', region: 'US' }, lack], [{ currency: 'EUR' }, [`${lack}|已抵`]]]) {
     const apart = await make(extra);
     assert.deepEqual([lackingOf(apart.run), lackingOf(await apart.adjust(both({ U: 'FX-HSBC' })))], [lack, left], JSON.stringify(extra));
+  }
+});
+
+test('重复到账：另一张同额的单这次才抵上、主对账Id 又正好是那个 Reference 的，原来那张照样认得出重复，不抵别的单真缺的', async (t) => {
+  // 甲的 Reference 是 G，收 7800，由 R 对上；U、V 合起来又是 7800，是甲的重复到账。丙也收 7800，主对账Id 是 G、Reference 是 H，由 S 填好（差手续费）。乙的主对账Id 也是 G，收 15600，没有到。
+  for (const [one, two, three] of [['A', 'B', 'C'], ['C', 'B', 'A'], ['B', 'C', 'A']]) {
+    const { run, adjust } = await setup(t, numbered([[one, 'K', 1000, 7800], [two, 'G', 2000, 15600], [three, 'G', 3000, 7800]], [[one, '1对1', 'G', 7800], [three, '1对1', 'H', 7800]],
+      [['R', 'K', 7800], ['U', 'G', 3000, { fee: 1 }], ['V', 'G', 4800], ['S', 'H', 7800, { fee: 2 }]]));
+    const still = async (...bizIds) => lackingOf(await adjust(both(Object.fromEntries(bizIds.map((biz) => [biz, 'FX-HSBC']))))).filter((line) => !line.endsWith('已抵')).map((line) => line.replace(/\|[a-z-]+\|/, '|'));
+    const [big, small] = [`${two}|15600`, `${three}|7800`];
+    assert.deepEqual([finalOf(run).R[0], await still('U', 'V', 'S'), await still('U', 'S'), await still('U', 'V'), await still('S')], ['changed', [big], [big], [big, small].sort(), [big]], `甲乙丙是 ${one}${two}${three}`);
   }
 });
 

@@ -46,6 +46,7 @@ const EXTRA = 'JPM-GB'; // 只用来记错渠道的付款；有映射，不归�
 // 几张单共用一个主对账Id，付款的到账方式各种各样；收款有的各到各的，有的用同一个 Reference 合成一行（多对1）。金额也各不相同，但几张单合着付的、对不上金额的，程序不一定认得准是谁的：
 // 真正缺的要一笔不少地列出来，可以多问。付款（out）：
 //   exact 自己的一行；gross 只有发生额相等；away 记在别的渠道，有的还差手续费；split 拆成两笔，第二笔写主对账Id，有的记在别的渠道；odd 少了几块；together 与别的单合成一行；absent 没付。
+//   shared 两张单里前一张拆成两笔，第一笔的 Reference 也是后一张的，后一张的金额又正好等于前一张的第二笔：来的是谁的，单号与金额合起来说得清。
 // 收款（got）：absent 没到；exact、gross、bad 同上；whole 与别的单合成一行，short 合成一行、少了几块；alone 该合成一行的，只来了这一张的。
 // 返回写法同 chainedTransfers，legs 另有 out 和 isPooled（收款是不是该合成一行的）。
 function groupedTransfers(seed, groups = 40) {
@@ -63,10 +64,24 @@ function groupedTransfers(seed, groups = 40) {
     const isPooled = chance(0.4);
     const own = Array.from({ length: pick([2, 3, 3, 4]) }, (_value, index) => ({ no: `T${group}-${index}`, pay: pick(PLACES.filter((place) => place !== recv)), recv, out: next(), into: next() }));
     const paying = own.length > 1 && chance(0.4) ? own.slice(0, pick([2, own.length])) : []; // 合着付的几张
+    const [lender, borrower] = chance(0.4) ? own.slice(paying.length) : [];
+    if (borrower) {
+      const [ref, first] = [`S${group}`, 400 + group];
+      borrower.out = lender.out - first;
+      if (chance(0.7)) borrower.pay = lender.pay;
+      for (const [order, number, amount, type] of [[lender, ref, first, '1对多'], [lender, `R${lender.no}`, borrower.out, '1对多'], [borrower, ref, borrower.out, '1对1']]) repair.push(repairRow({ no: order.no, side: 'out', ref: number, type, amount, origin: `O${order.no}` }));
+      const how = pick(['borrower', 'borrower', 'lender', 'half', 'both', 'joint', 'none']); // 来了哪几笔；joint 这个 Reference 上的两笔合成一行，只有发生额相等
+      const comes = { [lender.no]: ['lender', 'half', 'both', 'joint'].includes(how), [borrower.no]: ['borrower', 'both', 'joint'].includes(how) };
+      for (const order of [lender, borrower]) order.paid = comes[order.no] ? 'shared' : 'absent';
+      if (['lender', 'half', 'both'].includes(how)) flow(`F${lender.no}-out1`, 'out', lender.pay, 'USD', ref, first);
+      if (['lender', 'both'].includes(how)) flow(`F${lender.no}-out2`, 'out', lender.pay, 'USD', `R${lender.no}`, borrower.out);
+      if (['borrower', 'both'].includes(how)) flow(`F${borrower.no}-out`, 'out', borrower.pay, 'USD', ref, borrower.out, pick([null, null, 2]));
+      if (how === 'joint') flow(`F${group}-joint`, 'out', borrower.pay, 'USD', ref, first + borrower.out, 2);
+    }
     for (const [index, order] of own.entries()) {
       const { no, pay, out, into } = order;
       transfer.push(transferRow({ no, main, pay, recv, out: ['USD', out], into: ['HKD', into] }));
-      order.paid = paying.includes(order) ? 'together' : pick(['exact', 'exact', 'gross', 'away', 'split', 'odd', 'absent', 'absent']);
+      order.paid ||= paying.includes(order) ? 'together' : pick(['exact', 'exact', 'gross', 'away', 'split', 'odd', 'absent', 'absent']);
       const fee = pick([2, -2, 5.5]);
       if (order.paid === 'exact') flow(`F${no}-out`, 'out', pay, 'USD', main, out);
       if (order.paid === 'gross') flow(`F${no}-out`, 'out', pay, 'USD', main, out, fee);

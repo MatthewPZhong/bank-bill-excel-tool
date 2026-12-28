@@ -120,7 +120,8 @@ function settleReceipts(db) {
     if (!gone.length) continue;
     const goneIds = gone.flatMap((row) => row.bizIds);
     const note = `原来算作这一笔的流水 ${goneIds.slice(0, 3).join('、')}${goneIds.length > 3 ? ` 等 ${goneIds.length} 行` : ''}，人工认定不是`;
-    for (const receipt of own) opened.push({ ...receipt, note });
+    // 原来那一行不算它的了，那一行所在的渠道（seen）也不再是认重复到账的依据（spec §4.9）。
+    for (const receipt of own) opened.push({ ...receipt, rule: { ...receipt.rule, seen: undefined }, note });
     for (const row of changed) if (row.isFilled) free.push(row);
     for (const row of gone) if (!row.isDenied) moved.add(row);
   }

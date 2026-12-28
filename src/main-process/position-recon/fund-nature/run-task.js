@@ -12,7 +12,7 @@ const { randomUUID } = require('node:crypto');
 const { B, INPUT_KINDS, INPUT_LABELS, OUTCOME } = require('../../../backend/position-recon/fund-nature/definitions');
 const { SOURCE, DIRECTION, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { OWNER, OWNER_LABELS, buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
-const { repairColumns, buildOrder, numbersOf, sizeOfNumber, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
+const { repairColumns, buildOrder, numberSizes, orderNote, matchTransfers } = require('../../../backend/position-recon/fund-nature/transfers');
 const { judgeOrder, combineOrders } = require('../../../backend/position-recon/fund-nature/orders');
 const { buildAccountIndex, judgeAccounts } = require('../../../backend/position-recon/fund-nature/accounts');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
@@ -29,6 +29,8 @@ const ORDER_KINDS = Object.freeze([INPUT_KINDS.INBOUND, INPUT_KINDS.OUTBOUND, IN
 // 一个单号被（订单数 × 流水数）这么多对共用，或者单是一边就有这么多行时，多半是“-”之类的占位值：逐对核对没有意义，也跑不完、放不进内存。
 // 调拨单的 1对多 按拆成几笔算：每一笔都要拿这些流水比一遍，各留一份候选。
 const MAX_SHARED_PAIRS = 5000000;
+// 几个单号由同一些调拨单连成一批的，一次全放进内存，合起来不能超过这么多对：后台线程的内存（task-lane.js 的 WORKER_HEAP_MB）放得下这么多。
+const MAX_BATCH_PAIRS = 10000000;
 const MAX_SHARED_ROWS = 20000;
 const SAMPLE_LIMIT = 20;
 
@@ -71,7 +73,7 @@ function prepareOrders(db, index) {
     for (const row of rows) if (!variants.has(row.content)) variants.set(row.content, { ...JSON.parse(row.data), seq: row.seq });
     const order = buildOrder({ id: count, variants: [...variants.values()], repairs: repairsOf.all(orderNo).map((row) => JSON.parse(row.data)) });
     insertOrder.run(count, orderNo, JSON.stringify(order));
-    for (const no of numbersOf(order)) insertNumber.run(no, count, sizeOfNumber(order, no));
+    for (const [no, size] of numberSizes(order)) insertNumber.run(no, count, size);
     if (order.fx) {
       const owner = order.out.region === null ? null : index.resolve(order.out.bank, order.out.region);
       insertRow.run(order.seq, order.out.shown.join('/'), order.in.shown.join('/'), order.out.label, order.in.label, orderNote(order, owner), cellsOf.get(order.seq).cells);
@@ -99,10 +101,14 @@ function collectFlows(db, { hasBuyer, maxSharedPairs, maxSharedRows }) {
   }
   const crowded = db.prepare(`SELECT f.recon_id AS no, n.orders, n.size, COUNT(*) AS flows FROM scratch.flows f JOIN scratch.numbers n ON n.no = f.recon_id
     GROUP BY f.recon_id HAVING COUNT(*) * n.size > ? OR COUNT(*) > ? OR n.orders > ? LIMIT 1`).get(maxSharedPairs, maxSharedRows, maxSharedRows);
-  if (!crowded) return;
-  const { repaired } = db.prepare('SELECT COUNT(DISTINCT order_no) AS repaired FROM scratch.repairs WHERE reference = ?').get(crowded.no);
-  const kinds = [...(repaired < crowded.orders ? [INPUT_KINDS.TRANSFER] : []), ...(repaired ? [INPUT_KINDS.REPAIR] : [])];
-  throw sharedNumberError(kinds.map((kind) => INPUT_LABELS[kind]).join('」「'), crowded.no, crowded.orders, crowded.flows, crowded.size);
+  if (crowded) throw sharedNumberError(numberTables(db, [crowded]), crowded.no, crowded.orders, crowded.flows, crowded.size);
+}
+// 这几个单号写在哪几张表里：主对账Id 在调拨单里，Reference 在账单修复表里。numbers：[{ no, orders }]。
+function numberTables(db, numbers) {
+  const repairedOf = db.prepare('SELECT COUNT(DISTINCT order_no) AS repaired FROM scratch.repairs WHERE reference = ?');
+  const counts = numbers.map(({ no, orders }) => ({ orders, repaired: repairedOf.get(no).repaired }));
+  const kinds = [...(counts.some(({ orders, repaired }) => repaired < orders) ? [INPUT_KINDS.TRANSFER] : []), ...(counts.some(({ repaired }) => repaired) ? [INPUT_KINDS.REPAIR] : [])];
+  return kinds.map((kind) => INPUT_LABELS[kind]).join('」「');
 }
 // 有共同的单号、这个单号又有流水的几张单放在同一批里核对，各批互不影响。没有流水的单号不用看：占位的主对账Id 可能把上万张单连在一起。
 function groupOrders(db, count) {
@@ -124,6 +130,21 @@ function groupOrders(db, count) {
   }
   const insertMember = db.prepare('INSERT INTO scratch.members (batch, id) VALUES (?, ?)');
   for (let id = 0; id < count; id += 1) if (used[id]) insertMember.run(rootOf(id), id);
+}
+// 连成一批的几个单号，各自都没有超过上限，合起来也可能放不下。点名对数最多的几个：清空它们以后，其余的就放得下了。
+function checkBatches(db, maxBatchPairs) {
+  const counted = 'FROM (SELECT recon_id AS no, COUNT(*) AS flows FROM scratch.flows GROUP BY recon_id) f JOIN scratch.numbers n ON n.no = f.no';
+  const crowded = db.prepare(`SELECT n.batch, SUM(f.flows * n.size) AS pairs ${counted} GROUP BY n.batch HAVING pairs > ? ORDER BY n.batch LIMIT 1`).get(maxBatchPairs);
+  if (!crowded) return;
+  const numbers = [];
+  let rest = crowded.pairs;
+  for (const row of db.prepare(`SELECT n.no, n.orders, f.flows * n.size AS pairs ${counted} WHERE n.batch = ? ORDER BY pairs DESC, n.no`).iterate(crowded.batch)) {
+    if (rest <= maxBatchPairs) break;
+    numbers.push(row);
+    rest -= row.pairs;
+  }
+  throw Object.assign(new Error(`单号${numbers.slice(0, SAMPLE_LIMIT).map(({ no }) => `「${no}」`).join('')}${numbers.length > SAMPLE_LIMIT ? ` 等 ${numbers.length} 个` : ''}被「${numberTables(db, numbers)}」里的同一批单共用，这一批与流水合计要核对 ${
+    crowded.pairs} 对，多半是占位的值，没法逐一核对。请在这张表里清空${numbers.length > 1 ? '它们' : '它'}后重新导入`), { code: 'POSITION_RECON_SHARED_NUMBER' });
 }
 // 这些流水在以前的批次里归过哪几张调拨单：从新到旧逐个批次查，以最近一个登记过的为准（spec I16）。数据文件丢了的、格式不同的核对不了，一次说全是哪几个。
 function collectPriorClaims(db, batches) {
@@ -351,11 +372,11 @@ const skippedTypes = (db, types) => db.prepare('SELECT ft, SUM(n) AS rows FROM b
 
 // payload：各输入文件的绝对路径（buyerPath、orderPaths 里的各项可以没有）；mapping、assigned、mine 见 channels.js buildChannelIndex；config；
 //   accounts：账户管理里的账户 [{ bankNo, systemNo, status, nature, currency }]；batches：以前的批次 [{ batchPath, batchNo }]，新的在前；
-//   buyerFiles：补导过的文件（目录行里记着的）；skipMissingBuyers：缺买入方流水也继续。maxSharedPairs、maxSharedRows 只给测试用。
+//   buyerFiles：补导过的文件（目录行里记着的）；skipMissingBuyers：缺买入方流水也继续。maxSharedPairs、maxBatchPairs、maxSharedRows 只给测试用。
 // 返回 { status: 'success', stats } 或 { status: 'missing-buyers', missing: { count, groups: [{ channel, status, currency, count, amount }] } }。
 function runFundNature(payload, { checkCancel }) {
   const { bankPath, buyerPath = null, transferPath, repairPath, orderPaths = {}, mapping, assigned, mine, config: rawConfig, accounts = [], batches = [], buyerFiles = [],
-    skipMissingBuyers = false, maxSharedPairs = MAX_SHARED_PAIRS, maxSharedRows = MAX_SHARED_ROWS, resultPath } = payload;
+    skipMissingBuyers = false, maxSharedPairs = MAX_SHARED_PAIRS, maxBatchPairs = MAX_BATCH_PAIRS, maxSharedRows = MAX_SHARED_ROWS, resultPath } = payload;
   const compiled = compileConfig(normalizeConfig(rawConfig));
   const index = buildChannelIndex({ mapping, assigned, mine });
   const kinds = ORDER_KINDS.filter((kind) => orderPaths[kind]);
@@ -393,6 +414,7 @@ function runFundNature(payload, { checkCancel }) {
     checkCancel();
     collectFlows(db, { hasBuyer: Boolean(buyerPath), maxSharedPairs, maxSharedRows });
     groupOrders(db, transfers.orders);
+    checkBatches(db, maxBatchPairs);
     collectPriorClaims(db, batches);
     matchFlows(db, { index, dictionaries, insertResult, checkCancel });
     const missing = summarizeMissing(db);

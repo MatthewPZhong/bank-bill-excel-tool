@@ -24,7 +24,7 @@ test('一行只算一笔：先给金额正好的，再给只有发生额相等�
   // 差多少只管只差金额的那一遍：看的是还没用掉的行；只有单号对得上的那一遍照原来的先后。
   const seen = [];
   const table = new Map([['A', { x: 'alike', z: 'near', w: 'alike' }], ['B', { x: 'alike', z: 'near' }], ['C', { w: 'exact', z: 'near' }], ['D', { z: 'near' }]]);
-  const gapsOf = (list) => { seen.push(list.map(({ need, rows }) => `${need} ${rows.join('')}`)); return (_row, need) => ({ A: 2, B: 1 }[need]); };
+  const gapsOf = (list) => { seen.push([...list].map(({ need, rows }) => `${need} ${rows.join('')}`)); return (_row, need) => ({ A: 2, B: 1 }[need]); };
   assert.deepEqual([Object.fromEntries(allotRows([...table.keys()], { ...relationOf(table), gapsOf })), seen], [{ C: 'w', B: 'x', A: 'z' }, [['A x', 'B x', 'D ']]]);
 });
 

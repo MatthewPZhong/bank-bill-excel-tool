@@ -161,7 +161,7 @@ function randomTables(seed, { orders = 26, others = 60 } = {}) {
   return { bank, buyer, transfer, repair, ...tables, accounts, prior, config, mapping: MAPPING, assigned: ['FX-A', 'FX-B', 'FX-C'], mine: ['FX-A', 'FX-B'] };
 }
 
-// 密集的一组：两三张单共用一个主对账Id，金额只有几种，收（或付）款渠道只有两个，流水的单号在主对账Id 与各 Reference 里随便挑。一行流水像是好几笔的、几笔合成
+// 密集的一组：两三张单共用一个主对账Id，金额只有几种，收（或付）款渠道只有两个，流水的单号在主对账Id 与各 Reference 里随便挑，拆分的 Reference 偶尔与另一张单共用。一行流水像是好几笔的、几笔合成
 // 一行的、对上一部分的、多出来一行的，都比上面的造法多得多。
 function denseTables(seed, { clusters = 12 } = {}) {
   const { chance, pick, int } = randomizer(seed);
@@ -185,6 +185,7 @@ function denseTables(seed, { clusters = 12 } = {}) {
     const tight = chance(0.2) ? 'out' : 'in'; // 密集的那一边；另一边各用各的 Reference，多半对得上
     const places = tight === 'out' ? ['HSBC-SG', pick(['HSBC-SG', 'SCB-GB'])] : [pick(['UBS-LU', 'DB-US']), pick(['UBS-LU', 'DB-US', 'SCB-GB', 'HSBC-SG'])];
     const numbers = [main, main, main];
+    const splitRefs = []; // 前面的单拆分用的 Reference：后面的单偶尔也用其中一个
     const count = pick([1, 2, 2, 2, 3]);
     for (let index = 0; index < count; index += 1) {
       const no = `T${cluster}-${index}`;
@@ -204,7 +205,8 @@ function denseTables(seed, { clusters = 12 } = {}) {
       const kind = pick(['split', 'split', 'split', 'one', 'one', 'merge', 'none', 'none', chance(0.3) ? 'net' : 'one']);
       const parts = kind === 'split' ? pick(SPLITS[amount]) : [amount];
       const sameRef = chance(0.3);
-      const refs = parts.map((_value, part) => (kind === 'merge' ? `G${cluster}` : kind === 'net' ? `N${cluster}` : `R${no}${kind === 'split' && !sameRef ? `-${part}` : ''}`));
+      const refs = parts.map((_value, part) => (kind === 'merge' ? `G${cluster}` : kind === 'net' ? `N${cluster}` : splitRefs.length && chance(0.25) ? pick(splitRefs) : `R${no}${kind === 'split' && !sameRef ? `-${part}` : ''}`));
+      if (kind === 'split') splitRefs.push(...refs);
       if (kind !== 'none') parts.forEach((value, part) => repair.push(repairRow({ no, side: tight, ref: refs[part], type: { split: '1对多', one: '1对1', merge: '多对1', net: '多对1（轧差合并）' }[kind], currency, amount: value, origin: `O${no}` })));
       if (kind !== 'none') numbers.push(...refs);
       const numberOf = (part) => (kind === 'none' || chance(0.35) ? main : refs[part]);
