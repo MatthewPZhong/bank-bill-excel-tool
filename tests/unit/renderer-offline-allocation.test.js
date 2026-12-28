@@ -23,7 +23,7 @@ const { SUPPORT_ACTION_POLICIES, EXCLUDED_CHANNELS_BY_REASON } = require('../../
 const SUPPORT_CHANNELS = [
   'template:commit-import', 'template:commit-update', 'template:rename', 'template:delete', 'template:save-mappings',
   'template:save-feature-filters', 'template:save-account-mappings', 'template:save-strategies', 'template-file:commit-import', 'template-file:export',
-  'import:commit', 'export:result', 'data:save-file', 'data:delete-file', 'data:export'
+  'import:commit', 'export:result', 'data:save-file', 'data:delete-file', 'data:delete', 'data:export'
 ].map((name) => `offlineAllocation:${name}`);
 const PLAIN_CHANNELS = [
   'state', 'template:list', 'template:prepare-import', 'template:prepare-update', 'template:discard-import',

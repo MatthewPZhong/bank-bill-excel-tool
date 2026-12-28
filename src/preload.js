@@ -222,6 +222,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     getRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:get-raw-file', payload),
     saveRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:save-raw-file', payload),
     deleteRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:delete-raw-file', payload),
+    deleteData: (payload) => ipcRenderer.invoke('amazonInbounds:data:delete', payload),
     exportData: (payload) => ipcRenderer.invoke('amazonInbounds:data:export', payload),
     prepareLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:prepare', payload),
     discardLinkImport: (token) => ipcRenderer.invoke('amazonInbounds:data:link-import:discard', token),
@@ -302,6 +303,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     previewSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:preview-file', payload),
     saveSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:save-file', payload),
     deleteSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:delete-file', payload),
+    deleteData: (payload) => ipcRenderer.invoke('offlineAllocation:data:delete', payload),
     exportData: (payload) => ipcRenderer.invoke('offlineAllocation:data:export', payload)
   },
   errors: {

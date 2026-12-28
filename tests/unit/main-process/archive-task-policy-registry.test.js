@@ -142,11 +142,11 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   //   IPC 总数 312 → 316
   // v3.2.36 平盘订单销账处理：originals:list（exclude 172 → 173）、import-options:save / data:delete / originals:export（support 61 → 64）；
   //   IPC 总数 316 → 320
-  assert.equal(actual.length, 320);
+  assert.equal(actual.length, 322);
   assert.equal(registry.channels('reserve').length, 36);
   assert.equal(registry.channels('no-file').length, 47);
   assert.equal(registry.channels('exclude').length, 173);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 64);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 66);
   assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));

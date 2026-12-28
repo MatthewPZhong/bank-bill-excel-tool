@@ -695,7 +695,7 @@ function verifyFeatureCandidates(dir, database, main) {
   const bundlePath = path.join(dir, 'feature-bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   const legacyReader = createMain(database, { SUPPORTED_BUNDLE_VERSION: 8 });
-  assertEq(message(() => legacyReader.readTemplateBundleFile(bundlePath)), '模板文件版本（9）高于当前应用支持的版本（8），请升级应用后再导入',
+  assertEq(message(() => legacyReader.readTemplateBundleFile(bundlePath)), '模板配置版本（9）高于当前应用支持的版本（8），请升级应用后再导入',
     '⑦ 模板包：旧版（支持到 v8）整包拒绝');
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
   const target = openDatabase(path.join(dir, 'feature-import.sqlite'));

@@ -497,7 +497,8 @@
   flex: 1 1 auto;
 }
 
-/* 底栏底色与禁用按钮的底色接近：【导入】不可用时仍保留胶囊外形。 */
+/* 底栏底色与禁用按钮的底色接近：【删除】【导入】不可用时仍保留胶囊外形。 */
+.amazon-inbounds-manager-footer .danger-btn:disabled,
 .amazon-inbounds-manager-footer .primary-btn:disabled {
   border-color: var(--line-soft, #ececec);
   background: var(--panel, #fff);

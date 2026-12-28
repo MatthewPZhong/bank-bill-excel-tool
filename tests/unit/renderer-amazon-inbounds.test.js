@@ -25,6 +25,7 @@ const SUPPORT_CHANNELS = [
   'amazonInbounds:export:result',
   'amazonInbounds:data:save-raw-file',
   'amazonInbounds:data:delete-raw-file',
+  'amazonInbounds:data:delete',
   'amazonInbounds:data:export',
   'amazonInbounds:data:link-import:commit'
 ];
@@ -107,11 +108,11 @@ test('不接存档中心：不在存档范围内，也不出现在存档中心�
   assert.match(preview, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => !ARCHIVE_UNUSED_MODULE_IDS\.includes\(module\.id\)\)/);
 });
 
-test('preload 的 17 个方法与主进程 channel 一一对应，渲染层不传文件路径', () => {
+test('preload 的 18 个方法与主进程 channel 一一对应，渲染层不传文件路径', () => {
   const namespace = preloadNamespace();
-  assert.equal(namespace.length, 17);
+  assert.equal(namespace.length, 18);
   assert.deepEqual(namespace.map((item) => item.channel).sort(), [...SUPPORT_CHANNELS, ...PLAIN_CHANNELS].sort());
-  assert.equal(new Set(namespace.map((item) => item.method)).size, 17);
+  assert.equal(new Set(namespace.map((item) => item.method)).size, 18);
 
   for (const channel of SUPPORT_CHANNELS) {
     assert.ok(main.includes(`supportIpcHandle('${channel}',`), `${channel} 须经 supportIpcHandle 登记`);

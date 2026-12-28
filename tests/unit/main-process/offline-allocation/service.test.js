@@ -224,6 +224,88 @@ test('数据管理：按日期与文字查询；查看、另存为给回原文�
   assert.equal(context.service.resolveResultExport().status, 'failed');
 });
 
+// v3.2.37 数据管理【删除】：12 月 17 日导入 db.xlsx（1 行），12 月 18 日导入 scb.xlsx（2 行）与 scb-2.xlsx（1 行）。
+async function threeBills(t) {
+  const context = setup(t, { clock: { value: new Date(2026, 11, 17, 9, 0, 0) } });
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  createTemplate(context, 'DB', DB_ROWS, DB_MAPPINGS);
+  await importFiles(context, [context.file('db.xlsx', DB_ROWS)]);
+  context.clock.value = new Date(2026, 11, 18, 9, 30, 0);
+  await importFiles(context, [
+    context.file('scb.xlsx', SCB_ROWS), context.file('scb-2.xlsx', [SCB_HEADERS, ['18/12/2026', '000201', '0012345678', '0011112222', '9.00', 'USD', 'OUT']])
+  ]);
+  return context;
+}
+const billCounts = ({ service }) => Object.fromEntries(service.listSourceFiles({}).files.map((file) => [file.fileName, file.rowCount]));
+function deleteListed({ service }, section, { date = '', query = '', ...patch } = {}) {
+  const listed = (section === 'rows' ? service.listRows : service.listSourceFiles)({ date, query, limit: 1 });
+  return service.deleteData({ section, date, query, expectedCount: listed.total, revision: listed.revision, ...patch });
+}
+
+test('数据管理【删除】调拨单：按日期、查询条件或两者同时；原始账单保留，记的行数改成剩下的', async (t) => {
+  const cases = [
+    [{ date: '2026-12-18' }, 3, { 'db.xlsx': 1, 'scb.xlsx': 0, 'scb-2.xlsx': 0 }],
+    [{ query: '000102' }, 1, { 'db.xlsx': 1, 'scb.xlsx': 1, 'scb-2.xlsx': 1 }],
+    [{ date: '2026-12-18', query: 'scb.xlsx' }, 2, { 'db.xlsx': 1, 'scb.xlsx': 0, 'scb-2.xlsx': 1 }],
+    [{}, 4, { 'db.xlsx': 0, 'scb.xlsx': 0, 'scb-2.xlsx': 0 }]
+  ];
+  for (const [filter, rowCount, counts] of cases) {
+    const context = await threeBills(t);
+    const deleted = await deleteListed(context, 'rows', filter);
+    assert.deepEqual([deleted.status, deleted.rowCount, deleted.fileCount, deleted.state.rowCount], ['success', rowCount, 0, 4 - rowCount], JSON.stringify(filter));
+    assert.deepEqual(billCounts(context), counts);
+    assert.equal(context.list('source-files').length, 3);
+  }
+  // 删掉之后重新导入同一份账单，按替换处理，行数照实写。
+  const context = await threeBills(t);
+  await deleteListed(context, 'rows', { query: '000102' });
+  const { prepared } = await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  assert.deepEqual(prepared.replacing.map(({ rowCount, newRowCount }) => [rowCount, newRowCount]), [[1, 2]]);
+  assert.equal(billCounts(context)['scb.xlsx'], 2);
+});
+
+test('数据管理【删除】原始账单：连同生成的调拨单行，存档一起清掉；列表给出连带行数；清不掉的说明还剩几个', async (t) => {
+  const context = await threeBills(t);
+  const listed = context.service.listSourceFiles({ date: '2026-12-18', limit: 1 });
+  assert.deepEqual([listed.total, listed.files.length, listed.rowTotal], [2, 1, 3]);
+  const deleted = await deleteListed(context, 'files', { date: '2026-12-18', query: 'SCB SG' });
+  assert.deepEqual([deleted.fileCount, deleted.rowCount, deleted.remainingFiles, deleted.state.lastBatch], [2, 3, 0, null]);
+  assert.deepEqual([billCounts(context), context.list('source-files').length, context.service.listRows({}).total], [{ 'db.xlsx': 1 }, 1, 1]);
+
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (target, options) => (
+    String(target).includes('source-files') ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : rm(target, options)
+  ));
+  const busy = await deleteListed(context, 'files');
+  assert.deepEqual([busy.status, busy.remainingFiles, busy.state.fileCount], ['success', 1, 0]);
+});
+
+test('数据管理【删除】：列表过期、条数对不上、请求缺内容时都不删；中途出错整体回滚；日志不写查询内容', async (t) => {
+  const context = await threeBills(t);
+  const snapshot = () => JSON.stringify([context.service.listRows({}), context.service.listSourceFiles({}), context.list('source-files')]);
+  const before = snapshot();
+  const { revision } = context.service.listRows({});
+  for (const section of ['rows', 'files']) {
+    assert.equal((await deleteListed(context, section, { revision: revision - 1 })).code, 'state-changed');
+    assert.equal((await deleteListed(context, section, { expectedCount: 2 })).code, 'state-changed');
+    // 缺日期、缺查询词不能当成“全部”。
+    const request = { section, date: '', query: '', expectedCount: section === 'rows' ? 4 : 3, revision };
+    for (const key of Object.keys(request)) {
+      const { [key]: _omitted, ...rest } = request;
+      assert.equal((await context.service.deleteData(rest)).status, 'failed', key);
+    }
+    assert.equal((await context.service.deleteData({ ...request, date: '2026-02-31' })).code, 'invalid-date');
+  }
+  context.db.exec("CREATE TRIGGER stop_delete BEFORE DELETE ON offline_allocation_source_files WHEN OLD.file_name = 'scb-2.xlsx' BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+  assert.match((await deleteListed(context, 'files')).message, /删除原始账单失败：blocked/);
+  context.db.exec('DROP TRIGGER stop_delete');
+  assert.equal(snapshot(), before);
+
+  context.logs.length = 0;
+  await deleteListed(context, 'rows', { date: '2026-12-18', query: '0011112222' });
+  assert.deepEqual(context.logs.map((entry) => entry.details), [['范围：2026-12-18，按查询条件', '调拨单行数：2']]);
+});
+
 test('同一行与多份旧账单重复时列出全部来源；开始读新文件后，上一次没确认的那份不能再提交', async (t) => {
   const context = setup(t);
   createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
@@ -445,15 +527,15 @@ test('特征值：正被已保存映射使用的不能删', (t) => {
   assert.match(context.service.saveFeatureFilters({ templateId, featureFilters: [] }).message, /正被已保存的映射使用/);
 });
 
-test('模板配置：导出再导入还原全部设置；网银模板文件与其他文件明确拒绝；同名先确认再覆盖', async (t) => {
+test('模板配置：导出再导入还原全部设置；网银模板配置与其他文件明确拒绝；同名先确认再覆盖', async (t) => {
   const source = setup(t);
   const templateId = createTemplate(source, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
   source.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '0012 345678', officeAccount: 'MO-1' }, { billAccount: '', officeAccount: '' }] });
   source.service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: '0012 3', payeeAccount: '0099' }, { payerAccount: '', payeeAccount: '' }] });
-  assert.equal(source.service.resolveTemplateFileExport().defaultFileName, '线下调拨单模板配置_20261218.json');
+  assert.equal(source.service.resolveTemplateFileExport().defaultFileName, '2026-12-18_线下调拨单制作-template.json');
   const bundlePath = path.join(source.directory, 'templates.json');
   assert.equal((await source.service.exportTemplateFile({ targetPath: bundlePath })).templateCount, 1);
-  // 网银账单的【导入模板文件】认 templates 键：这里不能有，免得选错文件被它导进去。
+  // 网银账单的【导入模板配置】认 templates 键：这里不能有，免得选错文件被它导进去。
   assert.equal(JSON.parse(fs.readFileSync(bundlePath, 'utf8')).templates, undefined);
 
   const target = setup(t);
@@ -484,7 +566,7 @@ test('模板配置：导出再导入还原全部设置；网银模板文件与�
 
   const write = (content) => { const filePath = path.join(target.directory, 'x.json'); fs.writeFileSync(filePath, content); return filePath; };
   const message = async (content) => (await target.service.prepareTemplateFileImport({ filePath: write(content) })).message;
-  assert.match(await message(JSON.stringify({ bundleVersion: 9, templates: [] })), /「网银账单生成」的模板文件/);
+  assert.match(await message(JSON.stringify({ bundleVersion: 9, templates: [] })), /「网银账单生成」的模板配置/);
   assert.match(await message('not json'), /这不是模板配置/);
   assert.match(await message(JSON.stringify({ ...JSON.parse(fs.readFileSync(bundlePath, 'utf8')), version: 3 })), /来自更新版本的软件/);
   const bad = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));

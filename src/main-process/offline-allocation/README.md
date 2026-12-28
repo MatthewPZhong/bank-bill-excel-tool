@@ -19,7 +19,7 @@ v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映
 | `file-store.js` | 原始账单的暂存、核对 SHA-256 后入库与取回、清理 |
 | `workbook-writer.js` | 按 `assets/线下调拨单.xlsx` 的列宽与样式写出，写后读回逐格核对。模板文件在「设置 → 模板文件」登记为由程序生成，可查看、不可替换 |
 | `service.js` | 编排：模板、导入预检与提交、导出、数据管理 |
-| `src/main.js` `registerOfflineAllocationHandlers` | 26 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/main.js` `registerOfflineAllocationHandlers` | 27 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
 | `src/renderer-offline-allocation.js`、`src/renderer/dialogs/offline-allocation.js`、`src/styles-offline-allocation.css` | 主面板与数据管理；模板管理、命名、映射、账户映射、调拨策略表弹窗；样式 |
 
 ## 存储
@@ -34,6 +34,7 @@ v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映
 - 日期、金额认不出（日期格式的单元格、原生日期格不当成金额、账号；分段格式只看这个数用到的那一段），或单元格读不出原文：整批不生成，提示到文件、行号、列名。其余可疑情况照常生成并提示，完整列表见 spec 第 5 节。
 - 金额全程按十进制文本处理，写出时核对 Excel 能精确保存；存成数值的金额按 8 位以内小数认，后面的浮点尾差去掉，说不准的不生成。账户号、流水号写文本，前导零与长数字不变。
 - 过滤之前先看映射到日期、金额的列，写着认不出的文字就当成另一段表头，整份不读；csv 有的行比表头多出列（各行末尾统一多出空列、又不像有数字被拆开的除外）、引号没有关闭或写在文字中间又夹着逗号与换行、扩展名是 .xls 的逗号分隔文本同样不读。不按错位的列取值，代价是会多拦一些账单。
+- 只有文字的行（如末尾的打印说明，v3.2.37，[spec](../../../changes/v3.2.37/feat/template-config-data-delete/spec.md) §4）：整行没有日期、数字、金额，金额取自的列（含特征值来源列）与按特征值取日期的来源列都是空的，没有错误值或读不出的单元格，才过滤并在提示里列出行号与文字（`header-layout.js` `isTextOnlyRow`）。在上一条的另一段表头检查之后判断，那条检查不放宽：放过换了列序的表头会让付款、收款账户取反。
 - xlsx 里数值的原文核对不了（工作表写法异常）时按读不出处理，不用读取库猜出来的数。固定值里的日期序号一律按 1900 日期系统读，不随账单变。
 - 数值账号按单元格显示取值（补零、分段），显示与数值对不上、或读不出显示成什么样的不生成。
 - csv 列数对得上、但有数字像被逗号拆开、拼回去以后金额、账户或币种列会变时，照常生成并提示核对；判断是把可能拆开的几格拼回去，看哪种读法与表头、与别的行更对得上（`file-service/csv-split-number.js`，与表格文件数据处理共用，已知限制见 backlog B333）。
@@ -44,11 +45,12 @@ v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映
 - 账户映射、策略表、固定值里不收空字符（NUL）：Electron 自带的 SQLite 读回来会截断，系统 Node 不会，单测看不出来。旧版本已经存进库的，账户映射与固定值按字节整段读出（仓储 `fullText`），保存、制单与导出模板配置时拦下。账单原文里的还没有处理，见 backlog B347。
 - 调拨单的账户在导入时定下来，之后改账户映射或策略表不影响已生成的行，要重新导入账单。
 - 同内容（SHA-256）的文件再次导入，确认后替换上次的行；不同文件出现 20 列完全相同的行只提示。
+- 数据管理整批删除（v3.2.37，同一 spec §3）：`deleteData` 删当前栏在所选日期与查询条件下的全部数据，在事务里核对修订号与条数，对不上整体拒绝；日期、查询词缺失按请求无效拒绝。删调拨单行后重算原始账单的行数，删原始账单连同它生成的行与存档文件。
 - 活动日志只写文件数与行数，不写账号、金额与单元格内容。
 
 ## IPC
 
-channel 前缀 `offlineAllocation:`，preload 命名空间 `window.desktopApi.offlineAllocation`。登记在 `task-policy-registry.js` 与 `legacy-task-policies.js`：查询类（`state`、`template:list`、`data:list-rows`、`data:list-files`、`data:preview-file`）为 read-only-query；预检与放弃类（`*:prepare-*`、`*:discard*`）为 staging-preflight-only；其余 15 个写入与导出为 support-action。
+channel 前缀 `offlineAllocation:`，preload 命名空间 `window.desktopApi.offlineAllocation`。登记在 `task-policy-registry.js` 与 `legacy-task-policies.js`：查询类（`state`、`template:list`、`data:list-rows`、`data:list-files`、`data:preview-file`）为 read-only-query；预检与放弃类（`*:prepare-*`、`*:discard*`）为 staging-preflight-only；其余 16 个写入与导出为 support-action。
 
 ## 验证入口
 

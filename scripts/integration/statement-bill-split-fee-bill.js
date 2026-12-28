@@ -455,7 +455,7 @@ function verifyBundle(dir, database, main) {
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
   assertEq(readEntry.billSplitMeta, entry.billSplitMeta, '④ 读包保留费用账单公式');
   const legacyReader = createMain(database, { SUPPORTED_BUNDLE_VERSION: 7 });
-  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板文件版本（8）高于当前应用支持的版本（7）/,
+  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板配置版本（8）高于当前应用支持的版本（7）/,
     '④ 旧版（支持到 v7）读 v8 包整包拒绝');
 
   // 导入覆盖已有同名模板：目标库里第 1 份原是费用账单
@@ -690,7 +690,7 @@ function verifyFeeFieldMapping(dir, database, main) {
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
   assertEq(readEntry.billSplitMeta, entry.billSplitMeta, '⑤ 读包保留字段映射特殊处理');
   const legacyReader = createMain(database, { SUPPORTED_BUNDLE_VERSION: 8 });
-  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板文件版本（9）高于当前应用支持的版本（8）/,
+  assertThrows(() => legacyReader.readTemplateBundleFile(bundlePath), /模板配置版本（9）高于当前应用支持的版本（8）/,
     '⑤ 旧版（支持到 v8）读 v9 包整包拒绝');
   const target = openDatabase(path.join(dir, 'field-mapping-import.sqlite'));
   const targetMain = createMain(target);

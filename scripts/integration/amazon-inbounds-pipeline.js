@@ -5,7 +5,7 @@
 //         跨天重新制单沿用原制单日期、当天序号与 Ref（payment_id 不变），只改汇率 / USD 并留痕；
 //         关联表导出 → 修改 → 回导后结果表同步、重启后保持；按日期回导只替换这一天，文件里有别的日期、或抄进别的日期现有的行时整份拒绝；
 //         数据管理按日期查看与导出三栏、日期清空为全量；原始表按导入日期导出与另存为可再次被识别；
-//         删除原始表连同关联表行一起删除；重启后【导出文件】不可用；
+//         删除原始表连同关联表行一起删除；重启后【导出文件】不可用；数据管理【删除】按日期与查询条件整批删除并留痕；
 //         同一行更正过两次、当天序号被复用之后导回中间那一版关联表，恢复的行挂回自己的原始行；
 //         v3.2.31 及之前的关联表（6 位 Batch #、8 位 Ref）升级时先备份，原行原样保留、按 Ref 的日期归日。
 //
@@ -609,10 +609,47 @@ async function run() {
       }
       assert.deepEqual([links().length, links().filter((row) => row.statementNumber === 'ST-d2').length], [before, 1]);
     }],
+    ['数据管理【删除】：按日期与查询条件整批删除关联表行并留痕，原始表保留、重新导入可重新制单；条数或修订号对不上、缺条件时一行都不删；原始表整批删除后重启仍是空的', async () => {
+      const remove = (section, options) => service.deleteData({ section, date: '', query: '', ...options });
+      const before = links().length;
+      const listed = service.listLinks({ date: '2026-09-12', query: 'ST-d2', offset: 0, limit: 10 });
+      assert.equal(listed.total, 1);
+      const scope = { date: '2026-09-12', query: 'ST-d2', expectedCount: 1, expectedRevision: listed.revision };
+      for (const wrong of [{ expectedCount: 2 }, { expectedRevision: listed.revision - 1 }, { date: undefined }, { query: undefined }]) {
+        assert.equal(remove('links', { ...scope, ...wrong }).status, 'failed');
+      }
+      assert.equal(links().length, before);
+      const removed = remove('links', scope);
+      assert.deepEqual([removed.status, removed.deletedLinkRows, removed.deletedFiles], ['success', 1, 0]);
+      assert.deepEqual([links().length, links().some((row) => row.statementNumber === 'ST-d2')], [before - 1, false]);
+      assert.equal(repo.listLinkHistory(database.db).filter((item) => item.operation === 'link-delete').length, 1);
+      const rawD = () => service.listRawFiles({ query: 'PS-100004' }).rows[0];
+      assert.deepEqual([rawD().statusText, rawD().linkRowCount], ['已制单', 1]);
+
+      // 重新制单只补回删掉的那一行。
+      const again = await service.prepareImport({ filePaths: [path.join(files, 'PS-100004.csv')] });
+      assert.equal(again.kind, 'remake', again.message);
+      const { preflight } = makeOrder('80', { remakeToken: again.remakeToken });
+      assert.deepEqual([preflight.keptRows, preflight.newRows, links().length], [1, 1, before]);
+
+      // 结果表按日期整批删除，别的日期不动。
+      const dated = service.listResults({ date: '2026-09-10', query: '', offset: 0, limit: 10 });
+      const others = links().filter((row) => row.batchDate !== '20260910').map(paymentId);
+      assert.ok(dated.total > 0 && others.length > 0);
+      assert.equal(remove('results', { date: '2026-09-10', expectedCount: dated.total, expectedRevision: dated.revision }).deletedLinkRows, dated.total);
+      assert.deepEqual(links().map(paymentId), others);
+
+      const raw = service.listRawFiles({ query: '', date: '' });
+      const all = remove('raw', { expectedCount: raw.rows.length, expectedRevision: raw.revision });
+      assert.deepEqual([all.status, all.deletedFiles, all.deletedRawRows], ['success', raw.rows.length, raw.rows.reduce((sum, file) => sum + file.rowCount, 0)]);
+      restart();
+      assert.deepEqual([service.listRawFiles().rows.length, links().filter((row) => row.rawFileId !== null).length], [0, 0]);
+      assert.equal(database.db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_raw_rows').get().total, 0);
+    }],
     ['活动日志只记文件数、行数、payment_id 起止与回导范围，不出现店铺、卖家 ID 与金额', async () => {
       const text = JSON.stringify(logs);
       assert.ok(logs.length >= 8, `日志条数 ${logs.length}`);
-      for (const secret of ['合成店铺', 'SELLER-', 'ST-a1', '8350', '104.38', '83.5']) {
+      for (const secret of ['合成店铺', 'SELLER-', 'ST-a1', 'ST-d2', '8350', '104.38', '83.5']) {
         assert.equal(text.includes(secret), false, `日志不应包含 ${secret}`);
       }
       assert.ok(text.includes('20260910-0001') && text.includes('20260910-0004'));

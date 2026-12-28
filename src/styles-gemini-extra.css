@@ -245,7 +245,7 @@ td .muted { color: var(--muted); }
 .big-account-footer-left { display: flex; gap: 8px; }
 /* 模板管理底栏：左侧【余额管理】（v3.2.24 起为「设置 → 余额管理」的快捷入口），右侧导入/导出；余额管理提示行与分页 */
 .template-manager-bundle-right { display: flex; gap: 10px; }
-/* v3.2.28：导出模板文件——勾选列定宽，名称列可换行（长模板名不撑破弹窗），模板类型列定宽 */
+/* v3.2.28：导出模板配置——勾选列定宽，名称列可换行（长模板名不撑破弹窗），模板类型列定宽 */
 .template-bundle-export-card { width: min(100%, 640px); }
 .template-bundle-export-table { table-layout: fixed; }
 .template-bundle-export-table .template-bundle-export-check-cell { width: 56px; padding-right: 0; }

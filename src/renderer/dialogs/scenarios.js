@@ -1013,7 +1013,7 @@
         </div>
         <!-- 2026-05-27 fix1-N5-UI-4：footer 重排为「左组 + spacer + 右组」
              左组：新增场景 + 批量操作（普通模式）/ 新增场景 + 退出批量 + 转移 + 删除（批量模式）
-             右组：导入模板文件 + 导出模板文件 + 完成（始终紧贴右）
+             右组：导入模板配置 + 导出模板配置 + 完成（始终紧贴右）
              spacer 用 margin-left:auto 把右组推到最右；左组按钮紧贴；右组按钮间隙缩小 -->
         <div class="dialog-actions scenarios-manager-footer">
           <button class="primary-btn small" type="button" data-action="add-scenario">新增场景</button>
@@ -1024,8 +1024,8 @@
           <div class="scenarios-footer-spacer" style="flex: 1 1 auto;"></div>
           <!-- v2.1.9 N7 Phase 7 T28：场景模板按渠道导入/导出 -->
           <div class="scenarios-footer-right-group">
-            <button class="secondary-btn small" type="button" data-action="import-scenario-bundle">导入模板文件</button>
-            <button class="secondary-btn small" type="button" data-action="export-scenario-bundle">导出模板文件</button>
+            <button class="secondary-btn small" type="button" data-action="import-scenario-bundle">导入模板配置</button>
+            <button class="secondary-btn small" type="button" data-action="export-scenario-bundle">导出模板配置</button>
             <button class="primary-btn small" type="button" data-action="finish">返回</button>
           </div>
         </div>
@@ -1599,7 +1599,7 @@
         });
       }
 
-      // v2.1.9 N7 Phase 7 T28：「导入模板文件」按钮 — 调 scenarioCommands.scenarios.importBundle()
+      // v2.1.9 N7 Phase 7 T28：「导入模板配置」按钮 — 调 scenarioCommands.scenarios.importBundle()
       //   流程：openFile → main 解析 → 二阶段处理
       //     - status='cancelled'  → 静默回 reopen
       //     - status='failed'     → 弹错误 + reopen
@@ -1614,7 +1614,7 @@
             result = await scenarioCommands.scenarios.importBundle();
           } catch (err) {
             pushAlert(overlay, () => createAlertDialog(
-              `导入场景模板文件异常：${err && err.message ? err.message : err}`,
+              `导入场景模板配置异常：${err && err.message ? err.message : err}`,
               { onConfirm: () => (() => { returnToModal(overlay); refreshChannelFilter(); refreshTable(); })() }
             ));
             return;
@@ -1731,7 +1731,7 @@
         }));
       }
 
-      // v2.1.9 N7 Phase 7 T29：「导出模板文件」按钮 — 弹出导出选择弹框
+      // v2.1.9 N7 Phase 7 T29：「导出模板配置」按钮 — 弹出导出选择弹框
       //   弹框：多选渠道下拉 → 「导出」按钮 → 调 scenarioCommands.scenarios.exportBundle(channelIds)
       //   main 端 saveDialog 让用户选路径；返回 status=ok/cancelled/failed
       const exportBundleBtn = dialog.querySelector('[data-action="export-scenario-bundle"]');
