@@ -260,6 +260,14 @@ test('只有文字的行：日期、金额列空着，但文字填满半行以�
   const rowFilter = { enabled: true, rules: [{ seq: 1, conditions: [{ field: 'Currency', op: '等于', value: 'USD' }] }] };
   const filtered = build(workFile(t, rows), template(BASE, { rowFilter }));
   assert.deepEqual([filtered.problemCount, filtered.rows.map((item) => item.sourceRowNumber)], [0, [2, 4]]);
+  // 金额另从说明里取：说明列写着文字、取不出金额时同样是表头；取得出的是交易行，照旧生成
+  const featureFilters = [{ id: '1', name: '金额', sourceField: 'Details', separator: 'space', length: 4, letterPrefixCount: 0, digitsOnly: true }];
+  const feature = template({ ...BASE, remark: undefined, payment_amount: { mode: 'logic', sources: ['Debit', FEATURE_REF] } }, { featureFilters });
+  const fromDetails = build(workFile(t, rows), feature);
+  assert.deepEqual([fromDetails.rows.length, fromDetails.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '表头']]]);
+  const trade = ['', '转账', '甲公司', '乙公司', '', '', '美元', 'AMOUNT 1234 pending'];
+  const kept = build(workFile(t, [HEADERS, rows[1], trade, rows[3]]), feature);
+  assert.deepEqual([kept.problemCount, kept.rows.map((item) => item.sourceRowNumber)], [0, [2, 3, 4]]);
   // 差一格不到半行的仍按说明过滤
   const note = build(workFile(t, [HEADERS, rows[1], ['', '说明一', '说明二', '说明三', '', '', '', ''], rows[3]]), template(BASE));
   assert.deepEqual([note.problemCount, note.rows.length, note.notices.map(({ kind }) => kind)], [0, 2, ['text-only']]);

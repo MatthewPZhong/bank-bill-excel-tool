@@ -119,10 +119,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       return ref === null ? item : features.get(ref).sourceField;
     });
   };
-  // 其中按特征值取的来源列。
-  const featureColumnsOf = ({ mode, sources }) => {
+  // 其中按特征值取的，用的是哪几条特征值。
+  const featureRulesOf = ({ mode, sources }) => {
     const refs = mode === MODE.FEATURE ? sources : sources.map(parseLogicValueFeatureFilterRef).filter((ref) => ref !== null);
-    return [MODE.FEATURE, MODE.LOGIC].includes(mode) ? refs.map((ref) => features.get(ref).sourceField) : [];
+    return [MODE.FEATURE, MODE.LOGIC].includes(mode) ? refs.map((ref) => features.get(ref)) : [];
   };
   const mappedColumns = new Set(activeMappings.flatMap(usedColumnsOf));
   // 直接取值的日期列、金额列（行数组里的列下标）；经特征值筛选的列本来就是说明文字，不在内。
@@ -187,12 +187,16 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   // 只有文字的行不生成调拨单，只提示（v3.2.37，spec §4）。要先看过没有另一段表头：换了列序的表头不能当成说明行放过去。
   //   没有一个金额取自账单列时不判断：看不出这一行有没有金额。有读不出的单元格、没有计算结果的公式的也不算。
   //   文字填满半行以上的（headerLikeRows）可能是日期、金额列没写列名的表头：没有被「过滤账单」去掉时整批不生成。
-  const columnsOfKind = (kind, columnsOf) => activeMappings.filter(({ field }) => FIELD_BY_KEY.get(field).kind === kind).flatMap(columnsOf);
-  const amountSources = columnsOfKind(KIND.AMOUNT, usedColumnsOf);
+  const sourcesOfKind = (kind, sourcesOf) => activeMappings.filter(({ field }) => FIELD_BY_KEY.get(field).kind === kind).flatMap(sourcesOf);
+  const sheetColumnOf = (name) => firstColumn + columnByName.get(name);
+  const amountSources = sourcesOfKind(KIND.AMOUNT, usedColumnsOf);
+  const dateRules = sourcesOfKind(KIND.DATE, featureRulesOf);
+  const amountAndDateRules = [...sourcesOfKind(KIND.AMOUNT, featureRulesOf), ...dateRules];
   const textRowOptions = {
     names: new Set(headerRow.filter(Boolean)),
-    blankColumns: [...amountSources, ...columnsOfKind(KIND.DATE, featureColumnsOf)].map((name) => firstColumn + columnByName.get(name)),
-    isData
+    blankColumns: [...amountSources, ...dateRules.map((rule) => rule.sourceField)].map(sheetColumnOf),
+    isData,
+    hasFeatureValue: (cells) => amountAndDateRules.some((rule) => extractFeatureValue(cellText(cells[sheetColumnOf(rule.sourceField)]), rule) !== '')
   };
   const textOnlyRows = new Map();
   const headerLikeRows = new Set();

@@ -37,15 +37,17 @@ function isForeignHeader(cells, { names, dateColumns, amountColumns, isData }) {
 }
 
 // 整行只有文字的行（v3.2.37）：账单末尾的打印说明、页码、落款这类，没有一格是日期、数字或金额。cells 为工作表的整行，含模板列范围以外的。
-//   blankColumns：金额取自的列（含特征值的来源列），以及按特征值取日期的来源列，都要空着才算——写着文字的可能是另一段表头，
-//   也可能是要从说明里取出来的金额。含两个以上模板列名的也不算，可能是只填了几格的表头。
+//   blankColumns：金额取自的列（含特征值的来源列），以及按特征值取日期的来源列，都要空着才算说明——写着文字的可能是另一段表头，
+//   也可能是要从说明里取出来的金额。含两个以上模板列名的也不算，可能是只填了几格的表头。hasFeatureValue：能不能按特征值取出金额
+//   或日期，取得出的是交易行。
 //   返回 'note'：说明文字；'header'：文字填满半行以上，可能是日期、金额列没写列名的另一段表头，它的下面收款、付款列可能对调；
 //   ''：不是这样的行。
-function textRowKindOf(cells, { names, blankColumns, isData }) {
-  if (cells.some(isData) || blankColumns.some((column) => textOf(cells[column]) !== '')) return '';
+function textRowKindOf(cells, { names, blankColumns, isData, hasFeatureValue }) {
+  if (cells.some(isData)) return '';
   const texts = cells.map(textOf).filter(Boolean);
-  if (fillsHalfRow(texts, names)) return 'header';
-  return new Set(texts.filter((text) => names.has(text))).size < 2 ? 'note' : '';
+  const blank = blankColumns.every((column) => textOf(cells[column]) === '');
+  if (fillsHalfRow(texts, names)) return blank || !hasFeatureValue(cells) ? 'header' : '';
+  return blank && new Set(texts.filter((text) => names.has(text))).size < 2 ? 'note' : '';
 }
 
 // rows：工作表从 firstRowNumber 起的逐行读取值；headerRowNumbers：与模板一致的表头行号（升序）；readRowNumbers：读取了的数据行；

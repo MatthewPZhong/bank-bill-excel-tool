@@ -39,7 +39,7 @@
 
 ## 3. 纯文字行
 
-- 判断在 `header-layout.js` 的 `textRowKindOf`，条件与 spec §4.1 对应：可以过滤的返回 `note`，文字填满半行以上的返回 `header`。后者在 csv 列数核对与「过滤账单」之后仍在的，按「表头」报问题，整批不生成；`row-builder.js` 在 `assertSingleLayout`（另一段表头）之后、取值之前找出这些行。
+- 判断在 `header-layout.js` 的 `textRowKindOf`，条件与 spec §4.1 对应：可以过滤的返回 `note`，文字填满半行以上的返回 `header`，金额列、特征值的来源列写着文字的，看按特征值（`hasFeatureValue`）取不取得出金额或日期，取得出的是交易行，返回空。后者在 csv 列数核对与「过滤账单」之后仍在的，按「表头」报问题，整批不生成；`row-builder.js` 在 `assertSingleLayout`（另一段表头）之后、取值之前找出这些行。
 - `cellStatesOf` 从取值循环里抽出，判断与取值看的是同一份单元格事实（错误值、读不出、空白公式）。
 - 纯文字行不传给 `inspectCsvColumns`；主循环里计入 `sourceRowCount`、记 `text-only` 提示后跳过。
 - 提示文字在 `service.js` 的 `NOTICE_TEXT`。
