@@ -4,7 +4,14 @@
 //   （spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §4）⚠️ 资金口径
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
+const acorn = require('acorn');
+const { buildExpectedHeaderCandidates, normalizeCell } = require('../../../src/backend/file-service/common');
+const { isZeroOrBlankAmount } = require('../../../src/backend/file-service/normalizers');
+const { matchesExpectedHeadersAt } = require('../../../src/backend/file-service/variable-headers');
+const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
 const { confirmsOpenedBigAccount } = require('../../../src/main-process/opened-big-account-recognition');
 
 const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
@@ -52,10 +59,84 @@ test('内容里另有候选账号、另一账号的网银账单账户号，或�
 
 test('各行已有账号、币种与账号不同、有无法核对的长数字或丢了前导零时不采用', () => {
   assert.equal(confirm({ rows: [['2026-12-01', OWN.merchantId, 'USD', '1', '']] }), false);
+  assert.equal(confirm({ rows: [['2026-12-01', CLIENT.merchantId, 'USD', '1', ''], ['2026-12-01', '', 'USD', '', '2']] }), true, '拆分行自带的就是这个账号');
+  assert.equal(confirm({ rows: [['2026-12-01', CLIENT.merchantId, 'EUR', '1', '']] }), false);
   assert.equal(confirm({ rows: [['2026-12-01', '', 'EUR', '1', '']] }), false);
   assert.equal(confirm({ windowExtra: { longNumberWithoutSourceText: true } }), false);
   assert.equal(confirm({ recognitionExtra: { hasUnverifiedLongNumber: true } }), false);
   assert.equal(confirm({ bigAccounts: [CLIENT, { merchantId: `00${CLIENT.merchantId}`, currencies: ['USD'] }] }), false);
+});
+
+test('识别只看每个表头上方 9 行，核对看全：更上面的行、分不清归属的带发生额的行写着别的账号，或没有看全时不采用', () => {
+  const above = (...rows) => ({ windowExtra: { rowsAboveWindow: rows.map((cells, index) => ({ sourceRow: index + 1, cells })) } });
+  assert.equal(confirm(above(['本户', CLIENT.merchantId], ['地址'])), true);
+  assert.equal(confirm(above(['地址'], ['本户', OWN.merchantId])), false);
+  assert.equal(confirm(above([`本户 ${OWN.merchantId}`])), false);
+  assert.equal(confirm({ ...above(['P-88']), accountMappings: [{ bankId: 'P-88', clearingAccountId: OWN.merchantId }] }), false);
+  assert.equal(confirm({ windowExtra: { rowsAboveWindow: [{ sourceRow: 1, cells: [], unverifiable: true }] } }), false);
+  assert.equal(confirm({ windowExtra: { undatedAmountRows: [[`转自 ${OWN.merchantId}`, '5']] } }), false);
+});
+
+// main.js 的识别依据：表头行号、窗口以上的行、上一段交易的界线
+const SOURCE = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
+const AST = acorn.parse(SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
+const deps = { buildExpectedHeaderCandidates, isZeroOrBlankAmount, matchMerchantIds, matchesExpectedHeadersAt, normalizeCell };
+['isHeaderOnlyDetailRows', 'identifyAccountBlocks', 'findHeaderRowNumbersInRawRows', 'buildBigAccountRecognitionBasis', 'finalizeBigAccountRecognitionBasis',
+  'findBigAccountMatchInRows', 'identifyAccountsFromRecognitionBasis'].forEach((name) => {
+  const node = AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id.name === name);
+  deps[name] = Function(...Object.keys(deps), `return (${SOURCE.slice(node.start, node.end)});`)(...Object.values(deps));
+});
+const BILL_HEADER = ['日期', '币种', '收入', '支出'];
+const notes = (count) => Array.from({ length: count }, (_unused, index) => [`说明 ${index + 1}`]);
+
+// rawRows：整张表；返回按内容认出的账号，以及是否可以直接采用
+function recognize(rawRows, { firstRowNumber } = {}) {
+  const offset = (firstRowNumber || 1) - 1;
+  if (firstRowNumber) Object.defineProperty(rawRows, 'firstRowNumber', { value: firstRowNumber });
+  const headerRowNumbers = deps.findHeaderRowNumbersInRawRows(rawRows, BILL_HEADER).map((rowNumber) => rowNumber + offset);
+  const detailRows = [HEADER];
+  detailRows.rowMetas = [];
+  rawRows.forEach((row, index) => {
+    const sourceRowNumber = index + 1 + offset;
+    if (sourceRowNumber <= headerRowNumbers[0] || headerRowNumbers.includes(sourceRowNumber)) return;
+    detailRows.push([/^\d{4}-/.test(row[0]) ? row[0] : '', '', row[1] === 'USD' ? 'USD' : '', row[2] ?? '', row[3] ?? '']);
+    detailRows.rowMetas.push({ sourceRowNumber });
+  });
+  detailRows.headerBreaks = headerRowNumbers.slice(1);
+  const basis = deps.finalizeBigAccountRecognitionBasis(deps.buildBigAccountRecognitionBasis({
+    rawRows, expectedSourceHeaders: BILL_HEADER, matchedHeaderRowNumbers: headerRowNumbers
+  }), detailRows);
+  detailRows.bigAccountRecognitionBasis = basis;
+  const allMerchantIds = [CLIENT.merchantId, OWN.merchantId];
+  const recognition = deps.identifyAccountsFromRecognitionBasis({ basis, allMerchantIds, allowSubstringMatch: false });
+  const merchantId = recognition.matches[0] ? recognition.matches[0].merchantId : '';
+  return [merchantId, confirmsOpenedBigAccount({
+    selected: { merchantId, currency: 'USD' }, entry: { detailRows }, recognition, bigAccounts: [CLIENT, OWN], knownMerchantIds: allMerchantIds
+  })];
+}
+
+test('表头上方说明很长：第 1 行写着本户、紧邻表头写着另一个账号时转人工；全文只有一个账号时照常采用', () => {
+  const trade = ['2026-12-28', 'USD', 100, ''];
+  const bill = (first, near, count = 8) => [['本户', first], ...notes(count), ['结算户', near], BILL_HEADER, trade];
+  assert.deepEqual(recognize(bill(CLIENT.merchantId, OWN.merchantId)), [OWN.merchantId, false]);
+  assert.deepEqual(recognize(bill(CLIENT.merchantId, OWN.merchantId, 7)), [OWN.merchantId, false], '表头在第 10 行，两个账号都在窗口内');
+  assert.deepEqual(recognize(bill(OWN.merchantId, OWN.merchantId)), [OWN.merchantId, true]);
+  assert.deepEqual(recognize(bill('无', OWN.merchantId, 40)), [OWN.merchantId, true]);
+  assert.deepEqual(recognize(bill(CLIENT.merchantId, OWN.merchantId, 40), { firstRowNumber: 5 }), [OWN.merchantId, false], '有效范围不从第 1 行开始');
+  // 说明多到没有看全
+  assert.deepEqual(recognize([...Array.from({ length: 60 }, () => Array(100).fill('x')), ...bill('无', OWN.merchantId)]), [OWN.merchantId, false]);
+});
+
+test('文件里有几段：窗口以上只看上一段最后一笔交易之后的行，上一段交易里的对方账号不算', () => {
+  const trade = (counterparty = '') => ['2026-12-28', 'USD', 100, '', counterparty];
+  const bill = (between) => [['本户', CLIENT.merchantId], BILL_HEADER, trade(OWN.merchantId), trade(), ...between, ['本户', CLIENT.merchantId], BILL_HEADER, trade()];
+  assert.deepEqual(recognize(bill(notes(12))), [CLIENT.merchantId, true]);
+  assert.deepEqual(recognize(bill([['结算户', OWN.merchantId], ...notes(12)])), [CLIENT.merchantId, false]);
+  // 上一段很长：没有看全的部分都是上一段的交易
+  const long = Array.from({ length: 3000 }, () => trade(OWN.merchantId));
+  assert.deepEqual(recognize(bill([...long, ...notes(12)])), [CLIENT.merchantId, true]);
+  // 没写日期、带发生额的行分不清属于哪一段
+  assert.deepEqual(recognize(bill([['', 'USD', 5, '', OWN.merchantId], ...notes(12)])), [CLIENT.merchantId, false]);
 });
 
 test('没有识别依据时不采用', () => {

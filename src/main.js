@@ -3486,33 +3486,54 @@ function buildBigAccountRecognitionBasis({
     && (!isWrittenInFull(cellText, bankId)
       || bridgeMappings.some((other) => isStrictlyLonger(other.bankId, bankId) && isWrittenInFull(cellText, other.bankId)));
   const bridgeCandidatesByBlock = [];
-  const headerWindows = headerRowNumbers.map((headerRowNumber, index) => {
-    const previousBoundary = index === 0 ? 0 : headerRowNumbers[index - 1];
-    const startIndex = Math.max(previousBoundary, headerRowNumber - 10);
-    const endIndex = headerRowNumber - 2;
+  const readCandidateRow = (rowIndex) => {
+    const rowText = sourceText && sourceText.get(rowIndex);
     let unverifiedLongNumber = false;
     // v3.2.25：没有原文的 16 位及以上整数（仍在 JS 安全整数范围内，但 Excel 按 15 位有效数字存数，可能已不是原账号）。
     //   只供按文件名 / Sheet 名识别大账号时保守处理，不改变按内容识别的口径
     let longNumberWithoutSourceText = false;
-    const candidateRowsWithSource = rows
-      .slice(startIndex, Math.max(startIndex, endIndex + 1))
-      .map((row, candidateIndex) => {
-        const rowText = sourceText && sourceText.get(startIndex + candidateIndex);
-        return {
-          sourceRow: startIndex + candidateIndex + 1 + rowNumberOffset,
-          // v3.2.22（B133 审查）：没有原文、无法核对原值的长整数不参与识别，有这样的数字时整段不自动识别、不按账户映射
-          //   桥接（与 applyBigAccountRecognitionSourceText 同一口径）
-          cells: (Array.isArray(row) ? row : [])
-            .map((cell, columnIndex) => {
-              if (rowText && rowText.has(columnIndex)) return normalizeCell(rowText.get(columnIndex));
-              if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) longNumberWithoutSourceText = true;
-              if (!(typeof cell === 'number' && Number.isInteger(cell) && !Number.isSafeInteger(cell))) return normalizeCell(cell);
-              unverifiedLongNumber = true;
-              return '';
-            })
-            .filter((cell) => cell !== '')
-        };
-      });
+    // v3.2.22（B133 审查）：没有原文、无法核对原值的长整数不参与识别，有这样的数字时整段不自动识别、不按账户映射
+    //   桥接（与 applyBigAccountRecognitionSourceText 同一口径）
+    const cells = (Array.isArray(rows[rowIndex]) ? rows[rowIndex] : [])
+      .map((cell, columnIndex) => {
+        if (rowText && rowText.has(columnIndex)) return normalizeCell(rowText.get(columnIndex));
+        if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) longNumberWithoutSourceText = true;
+        if (!(typeof cell === 'number' && Number.isInteger(cell) && !Number.isSafeInteger(cell))) return normalizeCell(cell);
+        unverifiedLongNumber = true;
+        return '';
+      })
+      .filter((cell) => cell !== '');
+    return { sourceRow: rowIndex + 1 + rowNumberOffset, cells, unverifiedLongNumber, longNumberWithoutSourceText };
+  };
+  // v3.2.37 ⚠️ 资金口径：识别窗口以上、上一段表头（第一段为文件开头）以下有内容的行，由近及远。识别不用它们；「需要生成自有及其他
+  //   账户账单」据此确认表头上方没有写着别的账号（见 opened-big-account-recognition.js）。单元格超过上限时停下，停在的那一行
+  //   标 unverifiable，表示它及以上没有看过
+  const ROWS_ABOVE_WINDOW_CELL_LIMIT = 5000;
+  const collectRowsAboveWindow = (firstIndex, startIndex) => {
+    const collected = [];
+    let cellCount = 0;
+    for (let rowIndex = startIndex - 1; rowIndex >= firstIndex; rowIndex -= 1) {
+      if (cellCount > ROWS_ABOVE_WINDOW_CELL_LIMIT) {
+        collected.push(Object.freeze({ sourceRow: rowIndex + 1 + rowNumberOffset, cells: Object.freeze([]), unverifiable: true }));
+        break;
+      }
+      const { sourceRow, cells, longNumberWithoutSourceText } = readCandidateRow(rowIndex);
+      cellCount += cells.length;
+      if (cells.length || longNumberWithoutSourceText) {
+        collected.push(Object.freeze({ sourceRow, cells: Object.freeze(cells), ...(longNumberWithoutSourceText ? { unverifiable: true } : {}) }));
+      }
+    }
+    return collected;
+  };
+  const headerWindows = headerRowNumbers.map((headerRowNumber, index) => {
+    const previousBoundary = index === 0 ? 0 : headerRowNumbers[index - 1];
+    const startIndex = Math.max(previousBoundary, headerRowNumber - 10);
+    const endIndex = headerRowNumber - 2;
+    const candidateRowsWithSource = [];
+    for (let rowIndex = startIndex; rowIndex <= endIndex; rowIndex += 1) candidateRowsWithSource.push(readCandidateRow(rowIndex));
+    const unverifiedLongNumber = candidateRowsWithSource.some((row) => row.unverifiedLongNumber);
+    const longNumberWithoutSourceText = candidateRowsWithSource.some((row) => row.longNumberWithoutSourceText);
+    const rowsAboveWindow = collectRowsAboveWindow(previousBoundary, startIndex);
     // v3.2.21 B112：精确命中的候选排在模糊命中之前（与 findBigAccountMatchInRows 同一口径）。长账号按原文读取后，
     //   完整账号与其较短后缀可能同时命中，不能按账户映射的枚举顺序取。各自仍按离表头由近到远排列
     //   v3.2.29：有带空格的账户号时，没有完整写出的模糊命中（「期初余额 0」里的 0 也是 622200010002 的一部分）再往后排
@@ -3557,7 +3578,8 @@ function buildBigAccountRecognitionBasis({
       ...(unverifiedLongNumber ? { unverifiedLongNumber: true } : {}),
       ...(longNumberWithoutSourceText ? { longNumberWithoutSourceText: true } : {}),
       // v3.2.21：各候选行的物理行号（与 candidateRows 同序），定稿时按上一段被过滤 / 跳过的交易行收窄直接匹配窗口
-      candidateSourceRows: Object.freeze(candidateRowsWithSource.map((candidateRow) => candidateRow.sourceRow))
+      candidateSourceRows: Object.freeze(candidateRowsWithSource.map((candidateRow) => candidateRow.sourceRow)),
+      ...(rowsAboveWindow.length ? { rowsAboveWindow: Object.freeze(rowsAboveWindow) } : {})
     });
   });
   return Object.freeze({
@@ -3711,11 +3733,18 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
   //   交易行为界（不带发生额的说明行仍可作为本段账号的候选）。没有这类行时窗口不变（不带行号的旧窗口也不变）。
   // v3.2.30（release 审查）：再按上面两条规则去掉上一段保留下来的行。上一段末尾几笔交易离下一段表头不到 10 行时，
   //   其中写着另一个已维护大账号（如对方账户）的单元格曾被当成下一段的精确命中，认错账号与币种
-  const directWindows = headerWindows.map((window, blockOrdinal) => {
+  const directWindows = headerWindows.map((headerWindow, blockOrdinal) => {
     const boundary = Math.max(
       lastDroppedTransactionRowBefore(blockOrdinal, droppedAmountRowNumbers),
       lastRetainedTransactionRowBefore(blockOrdinal)
     );
+    // v3.2.37：窗口以上的行同样以上一段的最后一笔交易为界；其后没写日期、带发生额的行分不清属于哪一段，照样留下供核对
+    let window = headerWindow;
+    if (boundary > 0 && window && Array.isArray(window.rowsAboveWindow)) {
+      const { rowsAboveWindow, ...rest } = window;
+      const ownRows = rowsAboveWindow.filter((row) => row.sourceRow > boundary);
+      window = Object.freeze({ ...rest, ...(ownRows.length ? { rowsAboveWindow: Object.freeze(ownRows) } : {}) });
+    }
     const sourceRows = window && Array.isArray(window.candidateSourceRows) ? window.candidateSourceRows : null;
     if (blockOrdinal <= 0 || !sourceRows || !Array.isArray(window.candidateRows)) return window;
     const keep = sourceRows.map((sourceRow) => Number(sourceRow) > boundary && !amountSourceRows.has(Number(sourceRow)));

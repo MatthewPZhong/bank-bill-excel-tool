@@ -1090,7 +1090,9 @@ class AppDatabase {
   resolveStatementAccountLocation(template, merchantId, currency, options = {}) {
     return statementAccountSource.resolveAccountLocation(
       this.getStatementAccountIndex(), this.getStatementAccountScope(template), merchantId, currency,
-      { allAccounts: Boolean(template.scopeAllAccountsEnabled), ...options }
+      options.allAccounts === undefined
+        ? { ...options, allAccounts: Boolean(template.scopeAllAccountsEnabled), keepsOriginal: true }
+        : options
     );
   }
 

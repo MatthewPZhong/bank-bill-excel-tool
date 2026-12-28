@@ -278,22 +278,28 @@ function collectSpecialCells(sheet, range) {
 //   不为成千上万的空行逐行分配标记）
 // v3.2.22：有效范围内含 Excel 错误值（#N/A、#DIV/0! 等，t='e'）的行（相对 rows 的下标）。读取库把错误值读成空串，
 //   只有错误值的行在读取结果里与空行无异；网银账单据此区分「原表只有表头」与「原表有内容、读出来是空」（见 readRowsWithMetadata）
+//   v3.2.37：另记这些格的物理列下标，供核对变动表头的列数。返回 Map<行下标, 列下标[]>
 function collectErrorValueRows(sheet, range) {
-  const rows = new Set();
+  const rows = new Map();
   const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
-  const hasError = (cell, c) => cell && cell.t === 'e' && c >= range.s.c && c <= range.e.c;
+  const visit = (cell, r, c) => {
+    if (!cell || cell.t !== 'e' || c < range.s.c || c > range.e.c) return;
+    const index = r - range.s.r;
+    if (rows.has(index)) rows.get(index).push(c);
+    else rows.set(index, [c]);
+  };
   if (denseRows) {
     const last = Math.min(range.e.r, denseRows.length - 1);
     for (let r = range.s.r; r <= last; r += 1) {
       const row = denseRows[r];
-      if (Array.isArray(row) && row.some(hasError)) rows.add(r - range.s.r);
+      if (Array.isArray(row)) row.forEach((cell, c) => visit(cell, r, c));
     }
     return rows;
   }
   Object.keys(sheet).forEach((address) => {
     if (address[0] === '!') return;
     const { r, c } = XLSX.utils.decode_cell(address);
-    if (r >= range.s.r && r <= range.e.r && hasError(sheet[address], c)) rows.add(r - range.s.r);
+    if (r >= range.s.r && r <= range.e.r) visit(sheet[address], r, c);
   });
   return rows;
 }
@@ -5017,6 +5023,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   }
 
   const meaningfulCells = meaningfulRows.map((row) => row.cells);
+  const errorValueRows = rawRows.errorValueRows instanceof Map ? rawRows.errorValueRows : new Map();
 
   const finishMatch = (rowsForCollect, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders) => {
     const matched = collectMatchedRows({
@@ -5046,8 +5053,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     //   不可枚举，不改变既有返回结构
     const headerRawIndex = rowsForCollect[matchedRowIndex].rowNumber - firstRowNumber;
     let hiddenRowsBelowHeader = 0;
-    const hiddenContentRows = rawRows.errorValueRows instanceof Set ? rawRows.errorValueRows : new Set();
-    hiddenContentRows.forEach((rawIndex) => {
+    errorValueRows.forEach((_columns, rawIndex) => {
       // keepCellMarkedRows 已保留下来的行（只有 Excel 错误值等标记）已在 rowsForCollect 里，不重复计入
       if (markedColumnsByRow && markedColumnsByRow.has(rawIndex)) return;
       if (rawIndex > headerRawIndex && !isRowMeaningful(trimTrailingEmptyCells(Array.isArray(rawRows[rawIndex]) ? rawRows[rawIndex] : []))) {
@@ -5149,6 +5155,11 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   const legacyHeaderCells = meaningfulRows.some((row) => row.legacyCells)
     ? meaningfulRows.map((row) => row.legacyCells || row.cells)
     : null;
+  // 核对变动表头用：有 Excel 错误值的行另给这些格的坐标
+  const rowsWithErrorCells = () => (!errorValueRows.size ? meaningfulRows : meaningfulRows.map((row) => {
+    const columns = errorValueRows.get(row.rowNumber - firstRowNumber);
+    return columns ? { ...row, errorCells: columns.map((column) => `${XLSX.utils.encode_col(column)}${row.rowNumber}`) } : row;
+  }));
   // 先按完整结构定位；命中的口径同时决定截取宽度与重复表头判定，保证取值下标与物理列一致。
   for (const normalizedExpectedHeaders of headerCandidates) {
     const current = findHeaderMatchPosition(meaningfulCells, normalizedExpectedHeaders);
@@ -5170,7 +5181,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       return finishMatch(rowsForCollect, matchedRowIndex, matchedColumnIndex, normalizedExpectedHeaders);
     }
     // v3.2.37「模板表头字段不固定」：先确认没有对不上的表头行，再把各段表头的变动列换回模板列名，之后与普通模板走同一逻辑
-    assertVariableHeaderLayout(meaningfulRows, normalizedExpectedHeaders);
+    assertVariableHeaderLayout(rowsWithErrorCells(), normalizedExpectedHeaders, {
+      firstHeader: { rowNumber: meaningfulRows[matchedRowIndex].rowNumber, columnIndex: matchedColumnIndex }
+    });
     const restored = restoreTemplateHeaderNames(rowsForCollect, {
       matchedRowIndex, matchedColumnIndex, expectedHeaders: normalizedExpectedHeaders, keepFullCells: includeFullRows
     });
@@ -5180,7 +5193,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   }
   // 固定列都在、只是列数或变动列对不上时，说明具体原因，不只报「未匹配到表头」
   const lastCandidate = headerCandidates[headerCandidates.length - 1];
-  if (hasVariableHeaderToken(lastCandidate)) assertVariableHeaderLayout(meaningfulRows, lastCandidate);
+  if (hasVariableHeaderToken(lastCandidate)) assertVariableHeaderLayout(rowsWithErrorCells(), lastCandidate);
 
   throw new FileValidationError(
     'FILE_READ',

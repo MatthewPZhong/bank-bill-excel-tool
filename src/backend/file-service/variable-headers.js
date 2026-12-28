@@ -8,13 +8,12 @@
 //
 // 期望表头：buildExpectedSourceHeaders 把变动列换成 token（NUL 开头，真实表头不会含 NUL，见 common.js 同类前缀），读取与各处
 //   表头定位都传它的结果，不再直接传 template.headers。没有生效的设置时原样返回模板表头，行为不变。
-const { FileValidationError, normalizeCell } = require('./common');
+const { FileValidationError, VARIABLE_HEADER_TOKEN_PREFIX, isVariableHeaderToken, normalizeCell } = require('./common');
 
 const VARIABLE_HEADER_LABEL = '模板表头字段不固定';
 const VARIABLE_HEADER_SLOT_COUNT = 9;
 // 固定列太少时，别的账单、甚至数据行也可能对得上
 const VARIABLE_HEADER_MIN_FIXED_COUNT = 2;
-const VARIABLE_HEADER_TOKEN_PREFIX = '\u0000__VARIABLE_HEADER__:';
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -89,10 +88,6 @@ function buildExpectedSourceHeaders(template) {
   return headers.map((header) => (names.has(normalizeCell(header)) ? `${VARIABLE_HEADER_TOKEN_PREFIX}${normalizeCell(header)}` : header));
 }
 
-function isVariableHeaderToken(expected) {
-  return typeof expected === 'string' && expected.startsWith(VARIABLE_HEADER_TOKEN_PREFIX);
-}
-
 function hasVariableHeaderToken(expectedHeaders) {
   return expectedHeaders.some(isVariableHeaderToken);
 }
@@ -126,12 +121,17 @@ function filledCount(cells) {
 
 // 固定列名都在、却不是完整表头的行：说明原因；其他行返回 ''。这样的行不能当数据行略过，否则会漏读一段，或把一段的交易算到
 //   上一段的账户（⚠️ 资金口径）
-function describeVariableHeaderMismatch(cells, expectedHeaders) {
+//   errorCells：这一行的 Excel 错误值（#N/A 等）所在的单元格。读取库读成空白，看不出是不是多出来的一列
+//   firstHeader：第一段表头 { rowNumber, columnIndex }。各段都按它的列取数，后面的表头换了起始列时整段会漏读
+function describeVariableHeaderMismatch(cells, expectedHeaders, { errorCells = [], firstHeader = null } = {}) {
   const row = Array.isArray(cells) ? cells : [];
   const fixed = expectedHeaders.filter((expected) => expected !== '' && !isVariableHeaderToken(expected));
   if (!fixed.every((name) => row.some((cell) => normalizeCell(cell) === name))) return '';
+  if (errorCells.length) return `的 ${errorCells.join('、')} 是 Excel 错误值（如 #N/A），无法确认有几列表头`;
   for (let start = 0; start < row.length; start += 1) {
-    if (matchesExpectedHeadersAt(row, start, expectedHeaders)) return '';
+    if (matchesExpectedHeadersAt(row, start, expectedHeaders)) {
+      return firstHeader && start !== firstHeader.columnIndex ? `的表头与第 ${firstHeader.rowNumber} 行的表头不从同一列开始` : '';
+    }
   }
   const alignedStart = row.findIndex((_cell, start) => expectedHeaders.every((expected, index) => (
     isVariableHeaderToken(expected) || expected === '' || normalizeCell(row[start + index]) === expected
@@ -149,12 +149,13 @@ function describeVariableHeaderMismatch(cells, expectedHeaders) {
     : `有 ${actualCount} 列表头，模板是 ${expectedCount} 列`;
 }
 
-// 逐行检查（rows：[{ rowNumber, cells, legacyCells? }]），有对不上的表头行时整份拒绝
-function assertVariableHeaderLayout(rows, expectedHeaders) {
+// 逐行检查（rows：[{ rowNumber, cells, legacyCells?, errorCells? }]），有对不上的表头行时整份拒绝
+function assertVariableHeaderLayout(rows, expectedHeaders, { firstHeader = null } = {}) {
   const problems = [];
   rows.forEach((row) => {
     // 表头含原生日期时有两种表示（见 readers.js legacyCells），任一种对得上即可
-    const reasons = [row.cells, row.legacyCells].filter(Boolean).map((cells) => describeVariableHeaderMismatch(cells, expectedHeaders));
+    const reasons = [row.cells, row.legacyCells].filter(Boolean)
+      .map((cells) => describeVariableHeaderMismatch(cells, expectedHeaders, { errorCells: row.errorCells, firstHeader }));
     if (reasons.every(Boolean)) problems.push(`第 ${row.rowNumber} 行${reasons[0]}`);
   });
   if (!problems.length) return;

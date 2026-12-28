@@ -153,6 +153,60 @@ test('读取：工作表声明的范围比表头还窄、数据区外另有备�
   ));
 });
 
+// 模板中间有空列（合并单元格占位等）：普通模板兼容「账单没有这个空列」，有变动列时不兼容——后面的列前移，收入会读成支出
+for (const extension of ['xlsx', 'csv']) {
+  test(`读取 ${extension}：模板中间有空列时，账单缺了这一列、或这一列有了文字都拒绝，不去掉空列再匹配`, (t) => {
+    const headers = ['日期', '账号', '币种', '', '收入', '支出'];
+    const expected = buildExpectedSourceHeaders(template({ headers }));
+    const read = (rows, against = expected) => readRowsWithMetadata(writeFile(t, `a.${extension}`, rows), against);
+    const mismatch = (pattern) => (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && pattern.test(error.message);
+    assert.deepEqual(text(read([['日期', '账号', '币种', '', 'In', 'Out'], ['2026-12-28', 'A1', 'USD', '', '100', '']]).rows)[1], ['2026-12-28', 'A1', 'USD', '', '100', '']);
+    // 列数同为 5，收入落在第 5 列
+    assert.throws(() => read([['日期', '账号', '币种', '手续费', '收入(12月)'], ['2026-12-28', 'A1', 'USD', '', '100']]), mismatch(/第 1 行变动列「支出」的位置没有表头文字/));
+    assert.throws(() => read([['日期', '账号', '币种', 'In', 'Out'], ['2026-12-28', 'A1', 'USD', '100', '']]), mismatch(/第 1 行变动列「支出」的位置没有表头文字/));
+    assert.throws(() => read([['日期', '账号', '币种', '手续费', 'In', 'Out'], ['2026-12-28', 'A1', 'USD', '1', '100', '']]), mismatch(/第 1 行有 6 列表头，模板是 5 列/));
+    // 没有变动列的模板照旧兼容
+    assert.deepEqual(text(read([['日期', '账号', '币种', '收入', '支出'], ['2026-12-28', 'A1', 'USD', '100', '']], headers).rows)[1], ['2026-12-28', 'A1', 'USD', '100', '']);
+  });
+}
+
+test('读取：后面的表头换了起始列时整份拒绝，不把那一段当空行漏掉', (t) => {
+  const row = (...values) => ['2026-12-28', 'S1', 'USD', ...values];
+  const shifted = (cells) => ['', '', '', '', '', ...cells];
+  const rows = [['日期', '流水号', '币种', 'A1', 'B1'], row(50, ''), shifted(['日期', '流水号', '币种', 'A2', 'B2']), shifted(row(80, ''))];
+  assert.throws(() => readRowsWithMetadata(writeFile(t, 'a.xlsx', rows), EXPECTED), (error) => (
+    error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && /第 3 行的表头与第 1 行的表头不从同一列开始/.test(error.message)
+  ));
+  // 都从 F 列开始时照常读取
+  const same = readRowsWithMetadata(writeFile(t, 'b.xlsx', [shifted(rows[0]), shifted(rows[1]), rows[2], rows[3]]), EXPECTED);
+  assert.deepEqual([same.headerBreaks, text(same.rows).slice(1).map((cells) => cells[3])], [[3], ['50', '80']]);
+});
+
+test('读取：表头行里有 Excel 错误值时看不出有几列，整份拒绝并指出单元格；数据行的错误值不受影响', (t) => {
+  const file = (name, rows, errorCells, declared) => {
+    const directory = path.dirname(writeFile(t, name, [['x']]));
+    const sheet = XLSX.utils.aoa_to_sheet(rows);
+    errorCells.forEach((address) => { sheet[address] = { t: 'e', v: 42, w: '#N/A' }; });
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+    const filePath = path.join(directory, name);
+    XLSX.writeFile(workbook, filePath);
+    return declared ? rewriteDeclaredRange(filePath, () => declared) : filePath;
+  };
+  const rows = [['日期', '流水号', '币种', '手续费', '收入(月)', 'x'], ['2026-12-28', 'S1', 'USD', '', 100, 0]];
+  const rejected = (pattern) => (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && pattern.test(error.message);
+  ['xlsx', 'xls'].forEach((extension) => {
+    assert.throws(() => readRowsWithMetadata(file(`a.${extension}`, rows, ['F1']), EXPECTED), rejected(/第 1 行的 F1 是 Excel 错误值/));
+  });
+  assert.throws(() => readRowsWithMetadata(file('narrow.xlsx', rows, ['F1'], 'A1:E2'), EXPECTED), rejected(/第 1 行的 F1 是 Excel 错误值/));
+  // 变动列本身是错误值：没有表头文字，同样拒绝
+  assert.throws(() => readRowsWithMetadata(file('blank.xlsx', [HEADERS, rows[1].slice(0, 5)], ['E1']), EXPECTED), rejected(/第 1 行的 E1 是 Excel 错误值/));
+  const data = readRowsWithMetadata(file('data.xlsx', [HEADERS, ['2026-12-28', 'S1', 'USD', 100, 'x']], ['E2']), EXPECTED);
+  assert.deepEqual(text(data.rows)[1].slice(0, 4), ['2026-12-28', 'S1', 'USD', '100']);
+  // 没有变动列的模板照旧不看
+  assert.equal(readRowsWithMetadata(file('plain.xlsx', [[...HEADERS, 'x'], ['2026-12-28', 'S1', 'USD', 100, '', 0]], ['F1']), HEADERS).rows.length, 2);
+});
+
 test('精确度：先比列数，列数相同时固定列多的优先', () => {
   const narrow = ['日期', '流水号'];
   assert.ok(compareExpectedHeaderPrecision(EXPECTED, narrow) > 0);

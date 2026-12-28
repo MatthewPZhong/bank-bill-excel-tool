@@ -40,14 +40,20 @@ function confirmsOpenedBigAccount({
     const index = (Array.isArray(header) ? header : []).findIndex((name) => normalizeText(name) === fieldName);
     return index < 0 ? [] : rows.map((row) => (Array.isArray(row) ? normalizeText(row[index]) : ''));
   };
-  const cells = windows.flatMap((window) => (window && Array.isArray(window.candidateRows) ? window.candidateRows : []))
+  // 识别只看每个表头上方的 9 行，核对要看全：更上面的行（rowsAboveWindow），以及分不清属于哪一段的带发生额的行（undatedAmountRows）
+  const listOf = (window, key) => (window && Array.isArray(window[key]) ? window[key] : []);
+  const rowsAboveWindow = windows.flatMap((window) => listOf(window, 'rowsAboveWindow'));
+  const cells = windows.flatMap((window) => [...listOf(window, 'candidateRows'), ...listOf(window, 'undatedAmountRows')])
+    .concat(rowsAboveWindow.map((row) => row.cells))
     .flatMap((row) => (Array.isArray(row) ? row : []))
     .map(normalizeText);
   const conflict = findNameRecognitionContentConflict({ merchantId, currency }, {
-    // 表头上方有无法核对原值的长数字（可能正是另一个账号）
+    // 表头上方有无法核对原值的长数字（可能正是另一个账号），或内容太多没有看全
     unverifiable: recognition.hasUnverifiedLongNumber === true
-      || windows.some((window) => window && window.longNumberWithoutSourceText === true),
-    rowMerchantIds: columnValues('MerchantId'),
+      || windows.some((window) => window && window.longNumberWithoutSourceText === true)
+      || rowsAboveWindow.some((row) => row.unverifiable === true),
+    // 「拆分/合并明细账单」的拆分行自带账号：与认出的相同时不算疑点，只看别的账号
+    rowMerchantIds: columnValues('MerchantId').filter((id) => id !== merchantId),
     merchantIds: Array.isArray(basis.bridgeClearingIdsByBlock) ? basis.bridgeClearingIdsByBlock : [],
     extractedMerchantIds: matches.map(accountIdOf),
     currencies: columnValues('Currency'),

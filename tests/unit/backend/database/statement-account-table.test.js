@@ -210,22 +210,30 @@ test('勾选「需要生成自有及其他账户账单」后账户属于哪个�
     { bankName: 'ZXC', location: 'US', merchantId: 'OWN', currency: 'USD', recon: '否' },
     { bankName: 'ZXC', location: 'US', merchantId: 'TWO', currency: 'USD', recon: '否' },
     { bankName: 'ZXC', location: 'EU', merchantId: 'TWO', currency: 'USD', nature: '自有', recon: '否' },
-    { bankName: 'ZXC', location: 'EU', merchantId: 'NEW', currency: 'USD', recon: '否' }
+    { bankName: 'ZXC', location: 'EU', merchantId: 'NEW', currency: 'USD', recon: '否' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'MIXED', currency: 'USD', nature: '其他' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'MIXED', currency: 'USD', nature: '自有', recon: '否' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'OTHER', currency: 'USD', nature: '其他' }
   ]);
   const locate = (id, merchantId, options) => {
     const { status, location } = appDb.resolveStatementAccountLocation(appDb.getTemplate(id), merchantId, 'USD', options);
     return location || status;
   };
-  assert.deepEqual(['BOTH', 'NEW'].map((id) => locate(t.id, id)), ['US', 'account-unusable']);
+  assert.deepEqual(['BOTH', 'NEW', 'MIXED', 'OTHER'].map((id) => locate(t.id, id)), ['US', 'account-unusable', 'US', 'EU']);
 
   save(templateId, {}, [...SELF_INPUT, ALL_ACCOUNTS]);
   const [first, second] = [appDb.getTemplate(t.id), appDb.getTemplate(templateId)];
   assert.deepEqual([first.allAccountsEnabled, first.scopeAllAccountsEnabled, second.allAccountsEnabled], [false, true, true]);
   // OWN：参与对账的自有账户在 EU，先于不参与对账的 US；TWO：两个地区都不参与对账，不猜
   assert.deepEqual(['BOTH', 'OWN', 'TWO', 'NEW'].map((id) => locate(t.id, id, { clientOnly: true, allAccounts: true })), ['US', 'EU', 'ambiguous', 'EU']);
+  // MIXED：US 的账户性质是「其他」，放开后不能用，不归 US；OTHER：只有性质不明的账户
+  [true, false].forEach((clientOnly) => {
+    assert.deepEqual(['MIXED', 'OTHER'].map((id) => locate(templateId, id, { clientOnly, allAccounts: true })), ['EU', 'nature-unsupported']);
+  });
+  assert.deepEqual(['MIXED', 'OTHER'].map((id) => locate(t.id, id)), ['EU', 'EU'], '只问属于哪个地区：放开后定不出的按原来的口径');
   assert.equal(locate(t.id, 'NEW'), 'EU', '没有勾选的子模板判断地区时同样认得');
   assert.equal(locate(t.id, 'NEW', { clientOnly: true, allAccounts: false }), 'account-unusable', '能不能用按模板自己的勾选');
-  assert.deepEqual(appDb.listStatementScopeAccounts({ channelId }).sort(), ['BOTH', 'NEW', 'OWN', 'TWO']);
+  assert.deepEqual(appDb.listStatementScopeAccounts({ channelId }).sort(), ['BOTH', 'MIXED', 'NEW', 'OWN', 'TWO']);
   assert.deepEqual(appDb.getTemplateMappings(t.id).bigAccounts.map((item) => item.merchantId), ['BOTH']);
 });
 

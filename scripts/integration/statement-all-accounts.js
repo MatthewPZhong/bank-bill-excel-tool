@@ -2,7 +2,7 @@
 //   spec：changes/v3.2.37/feat/statement-range-all-accounts/spec.md）
 //   在真实应用（Main + Preload + Renderer）里验证：
 //     - 没有勾选：自有、不参与对账的账户仍不能用，提示可以勾选；同渠道没有勾选的子模板不受勾选的子模板影响；
-//     - 勾选后：账单表头上方写着账号的直接生成；没有写账号、或写着两个候选账号的进大账号确认页；
+//     - 勾选后：账单表头上方写着账号的直接生成；没有写账号、或写着两个候选账号的进大账号确认页（抬头很长、另一个账号写在第 1 行的也一样）；
 //     - 账号取自账单列、勾选共用地区的模板：自有账户按账户表的地区分开；
 //     - Billflow：账单写着账号、或由文件名确定账号与币种的成功，不能唯一确定的失败且没有产物；没有交易的任务照样结转自有账户；
 //     - 另勾选「只识读文件名」时，界面与 Billflow 都以文件名为准：账单里写着别的账号也不按内容采用；
@@ -153,6 +153,8 @@ function parent() {
     const zxc = (name, date, account, amount) => bill(name, HEADERS.ZXC, one(date, amount), account);
     // 123 笔：收入 64 笔、支出 59 笔；工作表声明的范围只到第 1 笔
     const manyRows = Array.from({ length: 123 }, (_unused, index) => ['2026-12-03', 'USD', index < 64 ? 2 : '', index < 64 ? '' : 1, `r${index}`]);
+    // 第 1 行写着客资账户，隔很多行、紧挨着表头的一行写着自有账户
+    const longHead = [['Statement of account', A.Z_CLIENT], ...Array.from({ length: 8 }, (_unused, index) => [`Note ${index + 1}`]), [`Settlement account ${A.Z_OWN}`]];
     const files = {
       unticked: zxc('z-unticked.xlsx', '2026-12-02', A.Z_OWN),
       own: zxc('z-own.xlsx', '2026-12-02', A.Z_OWN, 11),
@@ -160,6 +162,7 @@ function parent() {
       client: zxc('z-client.xlsx', '2026-12-02', A.Z_CLIENT, 13),
       blank: zxc('z-blank.xlsx', '2026-12-03', '', 14),
       two: zxc('z-two.xlsx', '2026-12-04', [A.Z_CLIENT, A.Z_OWN]),
+      longHead: writeXlsx(path.join(sources, 'z-long-head.xlsx'), [...longHead, HEADERS.ZXC, ...one('2026-12-04')]),
       pairOwn: zxc('z-pair-own.xlsx', '2026-12-04', A.Z_OWN),
       pairIdle: zxc('z-pair-idle.xlsx', '2026-12-04', A.Z_IDLE),
       closed: zxc('z-closed.xlsx', '2026-12-04', A.Z_CLOSED),
@@ -177,12 +180,12 @@ function parent() {
     };
 
     // ===== Billflow 任务 =====
-    const stageTask = (folder, { billType, date, institutionCode = 'ZXC', name = '', headers = HEADERS.ZXC, account = '', currency = 'USD' }) => {
+    const stageTask = (folder, { billType, date, institutionCode = 'ZXC', name = '', headers = HEADERS.ZXC, account = '', above = account ? [['Account No.', account]] : [], currency = 'USD' }) => {
       const directory = path.join(exchange, 'inbox', folder);
       fs.mkdirSync(directory, { recursive: true });
       const inputs = [];
       if (name) {
-        const bytes = fs.readFileSync(writeXlsx(path.join(directory, name), [...(account ? [['Account No.', account]] : []), headers, ...one(date, 3, currency)]));
+        const bytes = fs.readFileSync(writeXlsx(path.join(directory, name), [...above, headers, ...one(date, 3, currency)]));
         inputs.push({ name, billType: 'TRANSACTION', bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), rows: 1 });
       }
       fs.writeFileSync(path.join(directory, 'request.json'), JSON.stringify({
@@ -195,6 +198,7 @@ function parent() {
       own: stageTask('2026-12-04_ZXC_own', { billType: 'B', date: '2026-12-04', name: 'own.xlsx', account: A.Z_OWN }),
       carry: stageTask('2026-12-05_ZXC_carry', { billType: 'D', date: '2026-12-05' }),
       unresolved: stageTask('2026-12-06_ZXC_unresolved', { billType: 'B', date: '2026-12-06', name: 'blank.xlsx' }),
+      longHead: stageTask('2026-12-06_ZXC_long_head', { billType: 'B', date: '2026-12-06', name: 'long-head.xlsx', above: longHead }),
       byName: stageTask('2026-12-02_WSX_name', { billType: 'B', date: '2026-12-02', institutionCode: 'WSX', headers: HEADERS.WSX, name: `${A.S_OWN}_EUR.xlsx`, currency: 'EUR' }),
       multiCurrency: stageTask('2026-12-03_WSX_multi', { billType: 'B', date: '2026-12-03', institutionCode: 'WSX', headers: HEADERS.WSX, name: 'content.xlsx', account: A.S_OWN }),
       nameOnly: stageTask('2026-12-03_EDC_name', { billType: 'B', date: '2026-12-03', institutionCode: 'EDC', headers: HEADERS.EDC, name: `${A.E_OWN}.xlsx`, account: A.E_CLIENT }),
@@ -230,6 +234,7 @@ function parent() {
       ...run('blank', files.blank),
       ...choose('blankDone', 'blank', [A.Z_OWN]),
       ...run('two', files.two),
+      ...run('longHead', files.longHead, zxcId),
       ...run('pair', [files.pairOwn, files.pairIdle]),
       ...run('closed', files.closed, zxcId),
       ...run('range', files.range),
@@ -304,6 +309,7 @@ function parent() {
       ['select-big-account', [A.Z_CLIENT, A.Z_OWN, A.Z_IDLE], []], '账单没有写账号：进确认页，不默认取客资账户');
     equal([state.blankDone.status, detailsOf('blankDone')], ['success', [[A.Z_OWN, 'USD', 14, 0]]], `选定后生成 ${state.blankDone.message || ''}`);
     equal([state.two.status, newDetails('two')], ['select-big-account', []], '账单写着两个候选账号：进确认页');
+    equal([state.longHead.status, newDetails('longHead')], ['select-big-account', []], '抬头很长，两个候选账号隔了很多行：同样进确认页，不只看紧挨着表头的几行');
     equal([state.pair.status, newDetails('pair')], ['select-big-account', []], '同批两份文件写着不同的账号：进确认页，不全部归到其中一个');
     equal([state.closed.status, newDetails('closed')], ['select-big-account', []], '账单写着销户账户：不能用，进确认页');
 
@@ -355,7 +361,7 @@ function parent() {
     const nameOnly = readResult(tasks.nameOnly);
     equal([nameOnly.status, nameOnly.status === 'ok' && deliveredDetails(tasks.nameOnly)], ['ok', [[A.E_OWN, 'USD', 3, 0]]],
       `另勾选「只识读文件名」：记到文件名的账户 ${nameOnly.message || ''}`);
-    [tasks.unresolved, tasks.multiCurrency, tasks.nameOnlyUnknown].forEach((folder) => {
+    [tasks.unresolved, tasks.longHead, tasks.multiCurrency, tasks.nameOnlyUnknown].forEach((folder) => {
       const failed = readResult(folder);
       equal([failed.status, fs.readdirSync(outbox(folder))], ['error', ['result.json']], `${folder}：不能唯一确定，任务失败且没有产物`);
       check(/需要手动选择大账号.*优先识读文件名\/sheet名/.test(failed.message), '写明原因与处理办法', failed.message);

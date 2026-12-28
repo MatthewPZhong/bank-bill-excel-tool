@@ -20,8 +20,8 @@
 ## 2. 账户数据层
 
 - 开关存为映射行，模板摘要查询带出两个标记（`template-repository.js`、`utils.js`）：`allAccountsEnabled` 是模板自己的勾选；`scopeAllAccountsEnabled` 是自己或同渠道任一子模板的勾选。
-- `statement-account-source.js` 的 `listScopeAccountRows`、`resolveAccountLocation`、`describeScopeAvailability` 加 `allAccounts` 选项。`resolveAccountLocation` 新增状态 `nature-unsupported`、`account-inactive`。
-- `AppDatabase.resolveStatementAccountLocation` 缺省按 `scopeAllAccountsEnabled` 判断地区；核对账户能不能用时，由 `statement-account-check.js` 显式传模板自己的 `allAccounts`。
+- `statement-account-source.js` 的 `listScopeAccountRows`、`resolveAccountLocation`、`describeScopeAvailability` 加 `allAccounts` 选项。`resolveAccountLocation` 新增状态 `nature-unsupported`、`account-inactive`；放开时每一步都只看客资、自有的行，否则一条性质不能用的行会先定出地区，盖住真正能用的那一行。
+- `AppDatabase.resolveStatementAccountLocation` 缺省按 `scopeAllAccountsEnabled` 判断地区，并带 `keepsOriginal`：都定不出时再按没有放开的口径。核对账户能不能用时，由 `statement-account-check.js` 显式传模板自己的 `allAccounts`。
 - `getTemplateMappings` 在勾选时另给 `standardBigAccounts`（未勾选时的候选），`main.js` 的 `standardBigAccountsOf(config)` 统一读取。
 - `balance-seed-management.js` 的归属带 `scopeAllAccountsEnabled`。
 
@@ -29,7 +29,7 @@
 
 ## 3. 大账号确定
 
-- `src/main-process/opened-big-account-recognition.js` 的 `confirmsOpenedBigAccount`：纯函数，核对一个条目能否只归到识别出的账号，复用 `findNameRecognitionContentConflict`。
+- `src/main-process/opened-big-account-recognition.js` 的 `confirmsOpenedBigAccount`：纯函数，核对一个条目能否只归到识别出的账号，复用 `findNameRecognitionContentConflict`。识别只看每个表头上方 9 行；核对另看 `main.js` `buildBigAccountRecognitionBasis` 收集的窗口以上各行（`rowsAboveWindow`，由近及远，超过 5,000 个单元格停下并标 `unverifiable`，按无法确认处理），第二个及以后的表头由 `finalizeBigAccountRecognitionBasis` 截到上一段最后一笔交易之后。
 - `main.js` 的 `recognizeOpenedBigAccount` 先调 `resolveDirectBigAccountRecognition`，再逐条目核对；返回账号或 `null`。
 - 按文件名映射：`aggregatedBigAccounts` 供确认页，命中的模板放开、没有命中的兄弟子模板只给原口径候选；`bigAccountsByTemplateId` 是各模板自己的范围。只有放开后候选多于一个、原口径候选不多于一个时才走新规则。
 - 指定模板导入：同一判断，预检的临时条目复用，不重复读文件。

@@ -23,8 +23,8 @@
 ## 2. 模板表头字段不固定
 
 1. **期望表头**：`buildExpectedSourceHeaders(template)` 把变动列换成 `\u0000__VARIABLE_HEADER__:<列名>`，其余列原样。没有生效的设置（未勾选、余额账单模板）时**原样返回 `template.headers`**，所以其他模板走的仍是原来的逐格全等。main.js 里凡是把模板表头当期望表头传出去的地方都经过它：明细映射、大账号识别依据、按表头识别模板、指定模板的表头预检、仅表头探测、条目的 `matchedHeaders`、明细+余额核对、余额校验。按列名取值、校验引用、判断失效映射的地方仍用 `template.headers`。
-2. **匹配**：`matchesExpectedHeadersAt` 逐格比较；含变动列时，这一段以外不能再有内容。
-3. **列数检查**：`assertVariableHeaderLayout` 逐行检查，固定列名都在、却对不上的行抛 `VARIABLE_HEADER_LAYOUT_MISMATCH`。命中与未命中都检查，未命中时用它代替「未匹配到表头」。错误文案含「表头」，按表头识别模板时仍算不匹配、继续比较下一个模板；一个都没匹配上时才由 `matchFileToTemplate` 抛出。
+2. **匹配**：`matchesExpectedHeadersAt` 逐格比较；含变动列时，这一段以外不能再有内容。`buildExpectedHeaderCandidates`（`common.js`）在有变动列时只给保留空白列的一种候选，不再试去掉空白列的旧口径；变动列的前缀因此放在 `common.js`。
+3. **列数检查**：`assertVariableHeaderLayout` 逐行检查，固定列名都在、却对不上的行抛 `VARIABLE_HEADER_LAYOUT_MISMATCH`；这一行有错误值（`collectErrorValueRows` 按物理位置收集）、或与第一段表头（`firstHeader`）不从同一列开始的同样抛出。命中与未命中都检查，未命中时用它代替「未匹配到表头」。错误文案含「表头」，按表头识别模板时仍算不匹配、继续比较下一个模板；一个都没匹配上时才由 `matchFileToTemplate` 抛出。
 4. **换回列名**：`restoreTemplateHeaderNames` 把命中的各段表头行里变动列换成模板列名，之后的取值、分段、筛选、特征值、跨 Sheet 回填都不需要改。`fullCells` 保留原文，「重复账单过滤」因此按原文比较（spec §3.3）。
 5. **精确度**：`compareExpectedHeaderPrecision` 先比总列数，再比固定列数。计划写的是先比固定列数；那样会让列数少、恰好是账单前几列的模板胜过完整匹配的变动列模板，漏读后面的列，所以改为先比总列数。表头完全一致的专用模板在列数相同时仍优先。
 6. **保存**：`template:save-mappings` 勾选时调 `validateVariableHeaderConfig`；未勾选只规范化保存，保留草稿。`payload.variableHeaderConfig` 未传时库里的值不变。

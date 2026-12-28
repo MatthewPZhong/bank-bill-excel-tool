@@ -120,8 +120,9 @@ function canonicalLocation(scope, location) {
 //   / nature-unsupported（allAccounts：性质不是客资或自有）/ account-inactive（allAccounts：账户状态不是「正常」）。
 //   currency 为空时按账号全部币种判断。
 //   allAccounts（v3.2.37）：先按原口径，定不出时依次放开到参与对账的客资、自有账户，再到不参与对账的，取第一个能定出地区的结果——
-//   原来能确定的账号不会因为多看了几行变成「同时属于多个地区」
-function resolveAccountLocation(index, scope, merchantId, currency = '', { clientOnly = false, allAccounts = false } = {}) {
+//   原来能确定的账号不会因为多看了几行变成「同时属于多个地区」。性质不是客资、自有的账户放开后不能用，每一步都不看；
+//   keepsOriginal：都定不出时再按没有放开的口径（只问账户属于哪个地区时用，同渠道没有勾选的子模板原来定得出的地区不变）
+function resolveAccountLocation(index, scope, merchantId, currency = '', { clientOnly = false, allAccounts = false, keepsOriginal = false } = {}) {
   const rows = index.accountsById.get(normalizeText(merchantId)) || [];
   if (!rows.length) return { status: 'account-not-found' };
   const currencyCode = normalizeText(currency).toUpperCase();
@@ -146,14 +147,20 @@ function resolveAccountLocation(index, scope, merchantId, currency = '', { clien
     return { status: 'ok', location: canonicalLocation(scope, accepted[0].location) };
   };
   const usable = rows.filter((row) => row.usable);
-  const standard = locate(usable, (inScope) => (
+  const standardOf = (inScope) => (
     clientOnly && !inScope.some((row) => row.accountNature === 'client') ? { status: 'not-client', accepted: [] } : { accepted: inScope }
-  ));
+  );
+  if (!allAccounts) return locate(usable, standardOf);
   const settled = ({ status }) => status === 'ok' || status === 'ambiguous';
-  if (!allAccounts || settled(standard)) return standard;
   const clientOrOwn = (inScope) => ({ status: 'nature-unsupported', accepted: inScope.filter((row) => row.accountNature !== '') });
+  const standard = locate(usable.filter((row) => row.accountNature !== ''), standardOf);
+  if (settled(standard)) return standard;
   const reconciled = locate(usable, clientOrOwn);
-  return settled(reconciled) ? reconciled : locate(rows.filter((row) => row.normal), clientOrOwn, 'account-inactive');
+  if (settled(reconciled)) return reconciled;
+  const opened = locate(rows.filter((row) => row.normal), clientOrOwn, 'account-inactive');
+  if (settled(opened) || !keepsOriginal) return opened;
+  const original = locate(usable, standardOf);
+  return settled(original) ? original : opened;
 }
 
 // 账户表里该账号属于同一银行的哪些地区，余额导入核对文件的开户地用。先按账号 + 币种，没有该币种时按账号；停用的账户一样算
