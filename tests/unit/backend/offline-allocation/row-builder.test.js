@@ -244,6 +244,27 @@ test('只有文字的行：带数字、日期或金额的，以及要取金额�
   assert.equal(kinds(['', 'see note', '', '', '', '', '', ''], fixed)[2], false, '金额是固定值');
 });
 
+test('只有文字的行：日期、金额列空着，但文字填满半行以上的像另一段表头，整批不生成；「过滤账单」去掉的不算', (t) => {
+  const row = (date, ref, payer, payee, amount) => [date, ref, payer, payee, amount, '', 'USD', 'A'];
+  // 收款、付款两列对调的第二段表头，没写日期、金额的列名
+  const second = ['', '流水号', '收款账户', '付款账户', '', '', '交易币种', '备注'];
+  const rows = [HEADERS, row('2026-12-27', 'R1', '001', '002', '5'), second, row('2026-12-28', 'R2', '003', '004', '80')];
+  ['bill.xlsx', 'bill.csv'].forEach((name) => {
+    const built = build(workFile(t, rows, name), template(BASE));
+    assert.deepEqual([built.rows.length, built.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '表头']]], name);
+    assert.match(built.problems[0].reason, /像是另一段表头/);
+  });
+  // csv 里多一列时照旧按列数拦下
+  const wide = build(workFile(t, [HEADERS, rows[1], [...second, '分行'], rows[3]], 'bill.csv'), template(BASE));
+  assert.deepEqual([wide.rows.length, wide.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '列数']]]);
+  const rowFilter = { enabled: true, rules: [{ seq: 1, conditions: [{ field: 'Currency', op: '等于', value: 'USD' }] }] };
+  const filtered = build(workFile(t, rows), template(BASE, { rowFilter }));
+  assert.deepEqual([filtered.problemCount, filtered.rows.map((item) => item.sourceRowNumber)], [0, [2, 4]]);
+  // 差一格不到半行的仍按说明过滤
+  const note = build(workFile(t, [HEADERS, rows[1], ['', '说明一', '说明二', '说明三', '', '', '', ''], rows[3]]), template(BASE));
+  assert.deepEqual([note.problemCount, note.rows.length, note.notices.map(({ kind }) => kind)], [0, 2, ['text-only']]);
+});
+
 test('只有文字的行：像表头的不过滤，有错误值、没有结果的公式的不过滤', (t) => {
   const row = ['2026-12-18', 'R1', '001', '002', '5', '', 'USD', 'A'];
   const swapped = ['Date', 'Ref', 'Credit Account', 'Debit Account', 'Credit', 'Debit', 'Currency', 'Details'];

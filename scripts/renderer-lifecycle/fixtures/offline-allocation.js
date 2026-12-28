@@ -679,6 +679,20 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       oa.hold.listRows.resolve(); delete oa.hold.listRows;
       await oa.settle();
       out.loaded = [disabled(), q('[data-action="delete-listed"]').title, q('[data-action="delete-listed"]').className, q('[data-role="count"]').textContent];
+
+      // 滚动续载期间不可用，读完、失败后都恢复。
+      const scroller = q('[data-role="scroller"]');
+      scroller.style.height = '200px'; scroller.style.overflow = 'auto';
+      const loadMore = async (reply) => {
+        const gate = oa.hold.listRows = oa.defer();
+        if (reply) oa.results.listRows = [reply];
+        const before = oa.count('listRows');
+        scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); await oa.settle();
+        const during = disabled();
+        delete oa.hold.listRows; gate.resolve(); await oa.settle();
+        return [oa.count('listRows') - before, during, disabled()];
+      };
+      out.loadingMore = [await loadMore({ status: 'failed', message: '读取失败' }), q('[data-role="count"]').textContent, await loadMore()];
       const search = q('[data-field="search"]');
       search.value = 'SCB';
       search.dispatchEvent(new Event('input', { bubbles: true }));
@@ -719,6 +733,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       return out;
     })()`);
     assert.deepEqual(result.loaded.slice(0, 3), [false, '删除所选日期、查询条件下的全部数据', 'danger-btn small']);
+    assert.deepEqual(result.loadingMore, [[1, true, false], '续载失败：读取失败', [1, true, false]]);
     assert.deepEqual([result.loading, result.typing, result.searched, result.partialDate], [true, true, false, true]);
     assert.deepEqual([result.ask.title, result.ask.focus, result.cancelled], ['删除调拨单', 'cancel', 0]);
     assert.ok(result.ask.text.includes(`确认删除列出的 2 行调拨单？ 生成日期：${result.today} 查询条件：SCB 原始账单保留，「调拨单行数」随之减少；重新导入同一份账单可以再次生成。 删除后不可恢复。`), result.ask.text);

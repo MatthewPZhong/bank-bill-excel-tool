@@ -15,7 +15,7 @@ const { readRowsWithMetadata } = require('../file-service/readers');
 const { collectRowFilterRuleFields, compileRowFilterRules, matchesRowFilterRules } = require('../file-service/row-filter-rules');
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS } = require('../xlsx/excel-text');
 const { FIELDS, FIELD_BY_KEY, FIELD_INDEX, KIND, MODE, MODE_LABELS } = require('./definitions');
-const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, isTextOnlyRow } = require('./header-layout');
+const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, textRowKindOf } = require('./header-layout');
 const { compactAccount, validateTemplateSettings } = require('./mappings');
 const { resolveSourceCell } = require('./source-cell');
 const { listUnreadSheets } = require('./source-preview');
@@ -186,6 +186,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   };
   // 只有文字的行不生成调拨单，只提示（v3.2.37，spec §4）。要先看过没有另一段表头：换了列序的表头不能当成说明行放过去。
   //   没有一个金额取自账单列时不判断：看不出这一行有没有金额。有读不出的单元格、没有计算结果的公式的也不算。
+  //   文字填满半行以上的（headerLikeRows）可能是日期、金额列没写列名的表头：没有被「过滤账单」去掉时整批不生成。
   const columnsOfKind = (kind, columnsOf) => activeMappings.filter(({ field }) => FIELD_BY_KEY.get(field).kind === kind).flatMap(columnsOf);
   const amountSources = columnsOfKind(KIND.AMOUNT, usedColumnsOf);
   const textRowOptions = {
@@ -194,12 +195,19 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     isData
   };
   const textOnlyRows = new Map();
+  const headerLikeRows = new Set();
   for (let index = 1; amountSources.length && index < rawRows.length; index += 1) {
     const rowNumber = rowNumbers[index];
     const cells = shownRows[rowNumber - firstRowNumber] || [];
-    if (headerRows.has(rowNumber) || markedRowNumbers.has(rowNumber) || !isTextOnlyRow(cells, textRowOptions)) continue;
+    if (headerRows.has(rowNumber) || markedRowNumbers.has(rowNumber)) continue;
+    const kind = textRowKindOf(cells, textRowOptions);
+    if (!kind) continue;
     const states = cellStatesOf(index);
     if (states.some((cell) => cell.unreadable || cell.blankFormula) || states.every((cell) => normalizeCell(cell.value) === '')) continue;
+    if (kind === 'header') {
+      headerLikeRows.add(rowNumber);
+      continue;
+    }
     const text = cells.map(normalizeCell).filter(Boolean).join(' ');
     textOnlyRows.set(rowNumber, text.length > TEXT_ROW_SAMPLE_LENGTH ? `${text.slice(0, TEXT_ROW_SAMPLE_LENGTH)}…` : text);
   }
@@ -431,6 +439,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
         if (accountColumns.has(name) && cell.accountUncertain) notices.add('account-format', name, rowNumber, cellText(cell.value));
       });
       if (!matchesRowFilterRules(row, compiledFilter)) continue;
+    }
+    if (headerLikeRows.has(rowNumber)) {
+      addProblem(rowNumber, '表头', '整行只有文字，又填满半行以上，像是另一段表头，按模板的列位置读取会取错列。请把各段拆成单独的文件；确认只是说明文字的，删掉这一行，或用模板的「过滤账单」去掉');
+      continue;
     }
     rows.push({ sourceRowNumber: rowNumber, values: buildRow(row, rowNumber, cellStates) });
   }

@@ -749,6 +749,20 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       await ai.settle();
       out.loaded = [disabled(), q('[data-action="delete-listed"]').title, q('[data-action="delete-listed"]').className];
 
+      // 滚动续载期间不可用，读完、失败后都恢复。
+      const scroller = q('[data-role="scroller"]');
+      scroller.style.height = '200px'; scroller.style.overflow = 'auto';
+      const loadMore = async (reply) => {
+        const gate = ai.hold.listResults = ai.defer();
+        if (reply) ai.results.listResults = [reply];
+        const before = ai.count('listResults');
+        scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); await ai.settle();
+        const during = disabled();
+        delete ai.hold.listResults; gate.resolve(); await ai.settle();
+        return [ai.count('listResults') - before, during, disabled()];
+      };
+      out.loadingMore = [await loadMore({ status: 'failed', message: '读取失败' }), q('[data-role="count"]').textContent, await loadMore()];
+
       // 查询词输入后、生效前不可用；回车生效后按它的结果删。
       const search = q('[data-field="search"]');
       search.value = 'SELLER-1';
@@ -797,6 +811,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       return out;
     })()`);
     assert.deepEqual(result.loaded, [false, '删除所选日期、查询条件下的全部数据', 'danger-btn small']);
+    assert.deepEqual(result.loadingMore, [[1, true, false], '续载失败：读取失败', [1, true, false]]);
     assert.deepEqual([result.loading, result.typing, result.searched, result.partialDate], [true, true, false, true]);
     assert.equal(result.ask.title, '删除结果表');
     assert.ok(result.ask.text.includes(`确认删除列出的 2 行结果表数据？ 制单日期：${result.today} 查询条件：SELLER-1 结果表与关联表是同一批数据，两栏都减少 2 行。`), result.ask.text);

@@ -575,7 +575,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
 
       function updateButtons() {
         const loaded = view.section === managerState.section;
-        deleteButton.disabled = managerState.busy || !loaded || !listedCount() || !filtersApplied();
+        deleteButton.disabled = managerState.busy || !loaded || view.loadingMore || !listedCount() || !filtersApplied();
         deleteButton.title = '删除所选日期、查询条件下的全部数据';
         importButton.disabled = managerState.busy || managerState.section !== 'links';
         importButton.title = managerState.section === 'links'
@@ -618,6 +618,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const generation = renderGeneration;
         const version = renderVersion;
         view.loadingMore = true;
+        updateButtons();
         try {
           const page = await listPage(section, {
             query: managerState.queries[section], date: managerState.dates[section], offset: view.rows.length, limit: PAGE_SIZE
@@ -634,11 +635,13 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           view.rows = view.rows.concat(page.rows);
           view.total = page.rows.length ? page.total : view.rows.length;
           setCount();
-          updateButtons();
         } catch (error) {
           if (current(generation, version)) count.textContent = `续载失败：${error.message || error}`;
         } finally {
-          if (current(generation, version)) view.loadingMore = false;
+          if (current(generation, version)) {
+            view.loadingMore = false;
+            updateButtons();
+          }
         }
       }
 

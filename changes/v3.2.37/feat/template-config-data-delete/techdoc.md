@@ -35,11 +35,11 @@
 
 ### 2.4 界面
 
-`filtersApplied()` 比较日期框、查询框与已生效的条件，不一致时【删除】不可用。`confirmDialog` 增加 `initialAction`，整批删除传 `cancel`；原有的确认框不变。
+`filtersApplied()` 比较日期框、查询框与已生效的条件，不一致时【删除】不可用；续载后面的数据时（`loadingMore`）也不可用，读完或读失败后恢复。`confirmDialog` 增加 `initialAction`，整批删除传 `cancel`；原有的确认框不变。
 
 ## 3. 纯文字行
 
-- 判断在 `header-layout.js` 的 `isTextOnlyRow`，条件与 spec §4.1 对应；`row-builder.js` 在 `assertSingleLayout`（另一段表头）之后、取值之前找出这些行。
+- 判断在 `header-layout.js` 的 `textRowKindOf`，条件与 spec §4.1 对应：可以过滤的返回 `note`，文字填满半行以上的返回 `header`。后者在 csv 列数核对与「过滤账单」之后仍在的，按「表头」报问题，整批不生成；`row-builder.js` 在 `assertSingleLayout`（另一段表头）之后、取值之前找出这些行。
 - `cellStatesOf` 从取值循环里抽出，判断与取值看的是同一份单元格事实（错误值、读不出、空白公式）。
 - 纯文字行不传给 `inspectCsvColumns`；主循环里计入 `sourceRowCount`、记 `text-only` 提示后跳过。
 - 提示文字在 `service.js` 的 `NOTICE_TEXT`。

@@ -16,6 +16,9 @@ const textOf = (cell) => {
   return DECORATION.test(text) ? '' : text;
 };
 
+// 文字填满半行以上（按模板有名称的列数算）
+const fillsHalfRow = (texts, names) => texts.length >= Math.max(2, Math.ceil(names.size / 2));
+
 // 另一段表头：看映射到日期、金额的列。这些列里有认得出的日期或数字，就是交易行；写的是认不出的文字，才像表头。
 //   日期列、金额列都写着文字的直接算；只有其中一种的，整行还要没有一个日期或数字，并且写着文字的是金额列，或整行填了一半以上
 //   （说明、落款常写在第一列，也就是日期列）。日期、金额都不从账单列取时，按整行没有日期和数字、又含两个以上模板列名判断。
@@ -29,16 +32,20 @@ function isForeignHeader(cells, { names, dateColumns, amountColumns, isData }) {
   if (written(amountColumns)) return true;
   const texts = cells.map(textOf).filter(Boolean);
   return keyColumns.length
-    ? texts.length >= Math.max(2, Math.ceil(names.size / 2))
+    ? fillsHalfRow(texts, names)
     : new Set(texts.filter((text) => names.has(text))).size >= 2;
 }
 
 // 整行只有文字的行（v3.2.37）：账单末尾的打印说明、页码、落款这类，没有一格是日期、数字或金额。cells 为工作表的整行，含模板列范围以外的。
 //   blankColumns：金额取自的列（含特征值的来源列），以及按特征值取日期的来源列，都要空着才算——写着文字的可能是另一段表头，
 //   也可能是要从说明里取出来的金额。含两个以上模板列名的也不算，可能是只填了几格的表头。
-function isTextOnlyRow(cells, { names, blankColumns, isData }) {
-  if (cells.some(isData) || blankColumns.some((column) => textOf(cells[column]) !== '')) return false;
-  return new Set(cells.map(normalizeCell).filter((text) => names.has(text))).size < 2;
+//   返回 'note'：说明文字；'header'：文字填满半行以上，可能是日期、金额列没写列名的另一段表头，它的下面收款、付款列可能对调；
+//   ''：不是这样的行。
+function textRowKindOf(cells, { names, blankColumns, isData }) {
+  if (cells.some(isData) || blankColumns.some((column) => textOf(cells[column]) !== '')) return '';
+  const texts = cells.map(textOf).filter(Boolean);
+  if (fillsHalfRow(texts, names)) return 'header';
+  return new Set(texts.filter((text) => names.has(text))).size < 2 ? 'note' : '';
 }
 
 // rows：工作表从 firstRowNumber 起的逐行读取值；headerRowNumbers：与模板一致的表头行号（升序）；readRowNumbers：读取了的数据行；
@@ -130,4 +137,4 @@ function isCommaSeparatedText(filePath) {
   return text.includes(',') && ['\t', ';', '|'].every((separator) => count(',') >= count(separator));
 }
 
-module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, isTextOnlyRow };
+module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, textRowKindOf };
