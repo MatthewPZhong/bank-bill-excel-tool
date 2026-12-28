@@ -4684,10 +4684,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md）
   // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板配置先选渠道与模板（D6）
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
-  // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方
+  // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方；v3.2.37：新增「需要生成自有及其他账户账单」
   // v3.2.37：新增「模板表头字段不固定」（不是映射字段）与固定在「优先识读文件名/sheet名」正上方的「只识读文件名」，专项用例见 variable-header-dialog.js
   const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '模板表头字段不固定', '存在Pending账单',
-    '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
+    '需要生成自有及其他账户账单', '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
   // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
@@ -4716,7 +4716,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 6, 14, 11, 10, 11, 12]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 13, 6, 14, 11, 10, 11, 12]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4739,6 +4739,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.negBox().checked'), true);
     await js(`cfg.setNeg(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedNegative()'), [['']]);
+  });
+
+  await test('需要生成自有及其他账户账单（v3.2.37）：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
+    const FIELD = '需要生成自有及其他账户账单';
+    const prepare = `cfg.allRow=()=>cfg.overlay.querySelector('tr[data-template-field="${FIELD}"]');
+      cfg.setAll=checked=>{const box=cfg.allRow().querySelector('.mapping-toggle-checkbox');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.savedAll=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings.filter(m=>m.templateField==='${FIELD}').map(m=>m.mappedField));void 0;`;
+    const state = `(()=>{const row=cfg.allRow(),tips=row.querySelector('.title-tips').dataset.floatingTips;
+      return {name:cfg.rowName(row),checked:row.querySelector('.mapping-toggle-checkbox').checked,button:Boolean(row.querySelector('.mapping-field-editor button')),
+        tips:['自有账户','不看是否参与对账','Billflow 任务无法手动选择','优先识读文件名/sheet名'].filter(text=>!tips.includes(text))};})()`;
+    await openPersonalizedMapping(); await js(prepare);
+    assert.deepEqual(await js(state), { name: FIELD, checked: false, button: false, tips: [] });
+    await js(`cfg.setAll(true);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedAll()'), [['是']]);
+    await openPersonalizedMapping({ mappings: [{ templateField: FIELD, mappedField: '是', mappedFields: [] }] }); await js(prepare);
+    assert.equal((await js(state)).checked, true);
+    await js(`cfg.setAll(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedAll()'), [['']]);
   });
 
   await test('采用双向子串识别账户号：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {

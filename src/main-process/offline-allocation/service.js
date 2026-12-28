@@ -103,7 +103,7 @@ function fileNoticeLines(built) {
   }
   if (built.unreadRowNumbers.length) {
     const count = built.unreadRowNumbers.length;
-    lines.push(`有内容但没有读取的有 ${rowsText(built.unreadRowNumbers.slice(0, 5), count)}：在表头之前、汇总行（总收入笔数等）之后，或模板的列、工作表声明的范围之外，请核对`);
+    lines.push(`有内容但没有读取的有 ${rowsText(built.unreadRowNumbers.slice(0, 5), count)}：在表头之前、汇总行（总收入笔数等）之后，或在模板的列之外，或只有没有计算结果的公式，请核对`);
   }
   if (built.trailingColumns) lines.push(`csv 每行末尾都比表头多 ${built.trailingColumns} 个空列，按多余的逗号处理，请核对各列有没有错位`);
   return lines;

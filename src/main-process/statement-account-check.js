@@ -7,6 +7,7 @@ const path = require('node:path');
 const { FileValidationError } = require('../backend/file-service/common');
 const { parseNumericValue } = require('../backend/file-service/normalizers');
 const { splitName } = require('../backend/database/statement-shared-location-repository');
+const { ALL_ACCOUNTS_MAPPING_FIELD } = require('../backend/database/utils');
 const { resolveStatementOutputName } = require('./statement-channel-identity');
 
 const normalizeCell = (value) => (value === null || value === undefined ? '' : String(value).trim());
@@ -21,11 +22,16 @@ const ROW_ACCOUNT_PROBLEM_LABELS = Object.freeze({
   'account-not-found': ({ account }) => `账号「${account}」不在清结算系统银行账户信息表里`,
   'currency-not-found': ({ account, currency }) => `账号「${account}」在银行账户信息表里没有币种「${currency}」`,
   'account-unusable': ({ account, currency }) => `账号「${account}」币种「${currency}」的账户状态不是“正常”，或不参与对账`,
+  'account-inactive': ({ account, currency }) => `账号「${account}」币种「${currency}」的账户状态不是“正常”`,
   'not-client': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里不是客资账户`,
+  'nature-unsupported': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里的账户性质不是客资或自有`,
   'out-of-scope': ({ account, currency, channels }) => `账号「${account}」币种「${currency}」属于 ${(channels || []).join('、')}，不属于本模板或已勾选的共用地区`,
   ambiguous: ({ account, currency, channels }) => `账号「${account}」币种「${currency}」在银行账户信息表里同时属于 ${(channels || []).join('、')}`,
   'location-changed': ({ account, currency, channels }) => `账号「${account}」币种「${currency}」属于共用地区 ${(channels || []).join('、')}，导入之后共用地区或账户表有变化，请重新导入`
 });
+
+// 账户只因为自有、不参与对账而不能用，模板勾选「需要生成自有及其他账户账单」后可用
+const OPENABLE_ACCOUNT_HINT = `；要制作这类账户的账单，请在映射关系管理的「个性化映射设置」勾选「${ALL_ACCOUNTS_MAPPING_FIELD}」`;
 
 const STATEMENT_ACCOUNT_AVAILABILITY_LABELS = Object.freeze({
   'not-imported': () => '「设置 → 账户管理」还没有清结算系统银行账户信息表，请点击【导入银行账户信息】导入后重新导入账单',
@@ -33,7 +39,10 @@ const STATEMENT_ACCOUNT_AVAILABILITY_LABELS = Object.freeze({
   'invalid-name': (name) => `「${name}」不是「银行渠道名-地区」形式的名称，与银行账户信息表对不上，请在模板管理中【重命名】`,
   'channel-not-found': (name) => `银行账户信息表里没有「${name}」的账户：账户表不是最新的，请在「设置 → 账户管理」点击【导入银行账户信息】；`
     + '名称与账户表的「银行/通道简称」「开户地」不一致，请在模板管理中【重命名】',
-  'no-usable-account': (name) => `银行账户信息表里「${name}」没有可用账户，请核对账户状态是否为“正常”、是否参与对账，以及账户性质、银行账号与币种`
+  'no-usable-account': (name, _headers, allAccounts) => `银行账户信息表里「${name}」没有可用账户，请核对账户状态是否为“正常”、`
+    + (allAccounts
+      ? '账户性质是否为客资或自有，以及银行账号与币种'
+      : `是否参与对账，以及账户性质、银行账号与币种；要制作自有、不参与对账账户的账单，请在映射关系管理勾选「${ALL_ACCOUNTS_MAPPING_FIELD}」`)
 });
 
 function createStatementAccountCheck({ database, maskAccounts, readTemplateAccountValues }) {
@@ -41,7 +50,8 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
   //   模板的做法）⚠️ 资金口径：会进入明细的行（收入或支出有非 0 值）不满足时整批不生成，按文件、账号、币种列出行号。
   //   - 所有模板：按币种维护的网银账单账户号没有换出清结算账号的行（rowMetas[].unmappedAccount）；
   //   - MerchantId 取银行账户信息表的模板、勾选了「不同地区共用该模板」的模板：账号与币种都不为空，账号 + 币种在账户表里、正常且
-  //     参与对账，并属于本模板（子模板取渠道）或已勾选的共用地区；取账户表的模板还须是客资账户。
+  //     参与对账，并属于本模板（子模板取渠道）或已勾选的共用地区；取账户表的模板还须是客资账户。模板自己勾选了「需要生成自有
+  //     及其他账户账单」时，客资、自有账户都可以，不看是否参与对账（v3.2.37）。
   //   条目按自己的模板判断，没有记下模板的按组配置的模板。只读主库，本次核对内按模板缓存。
   function assertRowAccounts({ config, fileEntries = [] } = {}) {
     const configTemplate = config && config.template ? config.template : null;
@@ -74,15 +84,25 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
       const creditIndex = header.indexOf('Credit Amount');
       const debitIndex = header.indexOf('Debit Amount');
       const checked = new Map();
-      // 账号 + 币种的问题：{ problem, channels }，没有问题时为 null
+      // 账号 + 币种的问题：{ problem, channels, openable }，没有问题时为 null
       const checkAccount = (merchantId, currency) => {
         const key = JSON.stringify([merchantId, currency]);
         if (checked.has(key)) return checked.get(key);
         let result = null;
         if (currencyIndex >= 0 && !currency) result = { problem: 'currency-blank' };
         else {
-          const resolved = database.resolveStatementAccountLocation(template, merchantId, currency, { clientOnly: usesAccountTable });
-          if (resolved.status !== 'ok') result = { problem: resolved.status, channels: resolved.channels };
+          const allAccounts = template.allAccountsEnabled === true;
+          const resolve = (opened) => database.resolveStatementAccountLocation(
+            template, merchantId, currency, { clientOnly: usesAccountTable, allAccounts: opened }
+          );
+          const resolved = resolve(allAccounts);
+          if (resolved.status !== 'ok') {
+            result = {
+              problem: resolved.status,
+              channels: resolved.channels,
+              openable: !allAccounts && resolve(true).status === 'ok'
+            };
+          }
           // 勾选共用地区后，账号属于别的地区的行须已拆到那个地区输出；没有拆的入口（如导入之后才勾选，用记下的明细重新生成）不能记到本地区
           else if (sharesLocations && resolved.location.toLowerCase() !== outputLocation.toLowerCase()) {
             result = { problem: 'location-changed', channels: [resolved.location] };
@@ -183,7 +203,7 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
       return unique.length > ROW_LIMIT ? `第 ${shown} 等 ${unique.length} 行` : `第 ${shown} 行`;
     };
     const detailLines = groups.map((group) => (
-      `${group.fileName ? `文件「${group.fileName}」` : ''}${ROW_ACCOUNT_PROBLEM_LABELS[group.problem](group)}：${describeRows(group.rowNumbers)}`
+      `${group.fileName ? `文件「${group.fileName}」` : ''}${ROW_ACCOUNT_PROBLEM_LABELS[group.problem](group)}${group.openable ? OPENABLE_ACCOUNT_HINT : ''}：${describeRows(group.rowNumbers)}`
     ));
     const rowCount = groups.reduce((sum, group) => sum + new Set(group.rowNumbers).size, 0);
     const error = new FileValidationError(
@@ -211,7 +231,9 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
       const reason = database.describeStatementAccountAvailability(template);
       if (!reason) continue;
       seen.add(outputName);
-      lines.push(STATEMENT_ACCOUNT_AVAILABILITY_LABELS[reason](outputName, database.getStatementAccountIndex().missingHeaders));
+      lines.push(STATEMENT_ACCOUNT_AVAILABILITY_LABELS[reason](
+        outputName, database.getStatementAccountIndex().missingHeaders, template.allAccountsEnabled === true
+      ));
     }
     return lines.length ? Array.from(new Set(lines)) : null;
   }

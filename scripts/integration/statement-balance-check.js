@@ -716,7 +716,8 @@ async function run() {
       if (stylesEdit) zip.file('xl/styles.xml', stylesEdit(await zip.file('xl/styles.xml').async('string')));
       fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
     };
-    // 导出程序追加数据后没有更新声明范围（A1:D3）：第 4 行在汇总行之后、范围之外，读取不到，余额校验整份拒绝
+    // 导出程序追加数据后没有更新声明范围（A1:D3）：第 4 行在汇总行之后、范围之外。v3.2.37（B161）起按实际内容读取，这一行由
+    //   「汇总行之后还有内容」整份拒绝
     const outsideFile = path.join(dir, 'CITI余额账单-范围外.xlsx');
     writeXlsx(outsideFile, [BALANCE_HEADERS, ['2026-12-04', 'M090', 'USD', 1], ['总收入笔数', '', '', ''], ['2026-12-04', 'M090', 'USD', 2]]);
     await editSheetXml(outsideFile, (xml) => {
@@ -724,7 +725,10 @@ async function run() {
       return xml.replace('<dimension ref="A1:D4"/>', '<dimension ref="A1:D3"/>');
     });
     const outsideRead = readBalanceStatement(database, balanceTemplate.id, outsideFile);
-    assertEq([outsideRead.rows.map((row) => row.balance), outsideRead.mappedRows.beyondRangeRowNumbers], [[1], [4]], 'Step12.声明范围之后的行号');
+    assertEq([
+      outsideRead.rows.map((row) => row.balance), outsideRead.mappedRows.beyondRangeRowNumbers,
+      outsideRead.mappedRows.summaryBreak && outsideRead.mappedRows.summaryBreak.trailingRowNumbers
+    ], [[1], [], [4]], 'Step12.声明范围之后的行归入汇总行之后的内容');
     // SpreadsheetML 2003：数值原文按原文核对，舍入后变短的数值不当成原值
     const xmlLiteralFile = path.join(dir, 'CITI余额账单-xml2003-原文.xls');
     fs.writeFileSync(xmlLiteralFile, [
@@ -801,7 +805,7 @@ async function run() {
     assertEq(importBalanceStatement(database, asciiTemplate.id, noBomXls).map((row) => [row.rowNumber, /编码无法确认/.test(row.invalidReason), row.invalidReason === '']), [
       [2, true, false], [3, false, true]
     ], 'Step13.无 BOM 的分隔符 .xls 里的中文账号');
-    // 声明范围之后只有一个没有缓存结果的公式：同样算范围外的内容
+    // 有内容的行之后只有一个没有缓存结果的公式：读取库没有它的值，不能扩展有效范围，仍记为读不到的行
     const formulaOutsideFile = path.join(dir, 'CITI余额账单-范围外公式.xlsx');
     writeXlsx(formulaOutsideFile, [BALANCE_HEADERS, ['2026-12-05', 'M103', 'USD', 3]]);
     await editSheetXml(formulaOutsideFile, (xml) => xml.replace('</sheetData>', '<row r="3"><c r="A3"><f>1+1</f></c></row></sheetData>'));

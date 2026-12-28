@@ -1682,6 +1682,27 @@ test('内容为 xlsm 的账单转换写出：workbook.xml 注释中有旧 date19
   assert.equal(fs.existsSync(outputPath), false);
 });
 
+// v3.2.37（B161）：声明的范围小于实际数据时，留档文件同样保留范围外的行（主表与其他表）
+test('内容为 xlsm 的账单转换写出：工作表声明的范围小于实际数据时，范围外的行不丢失', async (t) => {
+  const dir = makeTempDir(t);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    ['ValueDate', 'Desc', 'Channel'], [46290, 'x', 'NIP'], ['', 'Trade - $65.45', ''], [46291, 'y', 'NIP']
+  ]), 'NGN');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['备注'], ['第二行']]), '其他');
+  let sourceBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsm' });
+  for (const [entryName, ref] of [['xl/worksheets/sheet1.xml', 'A1:C2'], ['xl/worksheets/sheet2.xml', 'A1']]) {
+    sourceBuffer = await rewriteZipBuffer(sourceBuffer, entryName, (xml) => xml.replace(/<dimension ref="[^"]+"\/>/, `<dimension ref="${ref}"/>`));
+  }
+  const outputPath = path.join(dir, 'xlsm-stale-range_回填.xlsx');
+  await writeCrossSheetBackfillWorkbook({
+    sourceFilePath: path.join(dir, 'xlsm-stale-range.xlsx'), sourceBuffer, outputFilePath: outputPath,
+    patches: [{ rowNumber: 3, cells: [{ columnIndex: 0, value: '2026-09-26', kind: 'date' }] }], source: BIFF_SOURCE
+  });
+  const output = XLSX.readFile(outputPath);
+  assert.deepEqual([output.Sheets.NGN['!ref'], output.Sheets.NGN.B4.v, output.Sheets['其他'].A2.v], ['A1:C4', 'y', '第二行']);
+});
+
 test('ODS 转换写出：日期单元格被扩展属性误读成文本时按标准日期写出；只写在属性上的文本保留连续空格；mimetype 被压缩时同样按 ODS 处理', async (t) => {
   const dir = makeTempDir(t);
   let sourceBuffer = buildOdsSource({

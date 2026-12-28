@@ -19,6 +19,7 @@ const {
 
 const { FileValidationError } = require('../backend/file-service/common');
 const { describeHeaderMismatch } = require('../backend/file-service/header-structure-diff');
+const { expandWorkbookRanges } = require('../backend/file-service/sheet-range');
 const {
   RECON_RESULT_FIELDS,
   BUSINESS_BILL_FIELDS,
@@ -112,6 +113,11 @@ function templateMismatchDetails(actualHeaders, expectedHeaders, sheetName, stru
   });
   // 只差首尾空格等通用工具不区分的差异时，保留原逐列明细。
   return lines.some((line) => line.startsWith('第 ')) ? lines : [...fallbackLines, ...lines];
+}
+
+// ⚠️ 资金口径（v3.2.37 B382）：工作表声明的范围小于实际数据时按实际内容读取，不漏行
+function readWorkbook(filePath, options) {
+  return expandWorkbookRanges(XLSX.readFile(filePath, options));
 }
 
 // ===== 共用：把 sheet 转换成对象数组 + 严格列校验 =====
@@ -245,7 +251,7 @@ function readGatewayReconResult(wb, cfg) {
 
 // 设置 → 模板文件：按导入时的读法（第 1 行原样转字符串，不 trim）读出各 sheet 的表头；缺少的 sheet 为 null。
 function readReconIdFixSheetHeaders(filePath, sheetNames) {
-  const workbook = XLSX.readFile(filePath, { sheetRows: 1 });
+  const workbook = readWorkbook(filePath, { sheetRows: 1 });
   return sheetNames.map((name) => {
     const sheet = workbook.Sheets[name];
     if (!sheet) return null;
@@ -267,7 +273,7 @@ function readReconIdFixFile(filePath, subMode = 'business', { structure = null }
   const cfg = getSheetConfigBySubMode(subMode);
   let wb;
   if (subMode === 'gateway') {
-    const headerWorkbook = XLSX.readFile(filePath, { sheetRows: 1 });
+    const headerWorkbook = readWorkbook(filePath, { sheetRows: 1 });
     if (headerWorkbook.Sheets[PRE_FUND_DUPLICATE_GATEWAY_SHEET_NAME]) {
       validateSheetHeadersOnly(
         headerWorkbook.Sheets[PRE_FUND_DUPLICATE_GATEWAY_SHEET_NAME],
@@ -283,11 +289,11 @@ function readReconIdFixFile(filePath, subMode = 'business', { structure = null }
       cfg.oppBillSheetName,
       cfg.orderRepairSheetName
     ];
-    wb = XLSX.readFile(filePath, { sheets: businessSheetNames });
+    wb = readWorkbook(filePath, { sheets: businessSheetNames });
     // 保留完整名称列表供 missing-sheet 错误展示，但重复审计数据没有进入本次解析结果。
     wb.SheetNames = headerWorkbook.SheetNames.slice();
   } else {
-    wb = XLSX.readFile(filePath);
+    wb = readWorkbook(filePath);
   }
   // 单据模式的 4 张 sheet 结构可由模板文件替换；网关模式读的是资金对账导出不平（输出模板），结构固定。
   const templateDriven = subMode !== 'gateway';

@@ -52,6 +52,7 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+    ALL_ACCOUNTS_MAPPING_FIELD,
     PENDING_BILL_MAPPING_FIELD,
     PENDING_BILL_ENABLED_OPTION,
     BILL_SPLIT_MERGE_MAPPING_FIELD,
@@ -87,6 +88,8 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
     // 币种取自账单内容（只有勾选状态，不引用源字段）
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
+    // v3.2.37：需要生成自有及其他账户账单（只有勾选状态，不引用源字段）
+    ALL_ACCOUNTS_MAPPING_FIELD,
     // v3.2.35：存在Pending账单（只有勾选状态；识别字段与判定规则另行收集）
     PENDING_BILL_MAPPING_FIELD,
     BILL_SPLIT_MERGE_MAPPING_FIELD,

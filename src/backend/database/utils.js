@@ -43,6 +43,10 @@ function parseJsonArray(rawValue) {
 }
 
 // v3.2.18：特征值列表 [{ id, name, ...rule }]；非数组（含启动迁移前的旧单对象）读为 []。
+// v3.2.37：个性化映射设置「需要生成自有及其他账户账单」（映射行，值「是」），与 main.js、renderer.js 同名常量保持一致
+const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
+const ALL_ACCOUNTS_ENABLED_OPTION = '是';
+
 function parseFeatureFilterList(rawValue) {
   if (!normalizeText(rawValue)) {
     return [];
@@ -152,6 +156,10 @@ function buildTemplateSummaryFromRow(row) {
     channelName: row.channelId ? normalizeText(row.channelName) : '',
     // v3.2.31：「不同地区共用该模板」的地区（子模板取所属渠道的）；未勾选为 []
     sharedLocations: parseJsonArray(row.sharedLocationsJson).map((value) => normalizeText(value)).filter((value) => value !== ''),
+    // v3.2.37：是否勾选「需要生成自有及其他账户账单」——本模板自己勾选（决定账户能不能用）；自己或同渠道任一子模板勾选
+    //   （只决定账户属于哪个地区）
+    allAccountsEnabled: Number(row.allAccountsEnabled || 0) === 1,
+    scopeAllAccountsEnabled: Number(row.scopeAllAccountsEnabled || 0) === 1,
     // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
     templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（其他类型为空串）
@@ -176,6 +184,8 @@ function buildTemplateSummaryFromRow(row) {
 }
 
 module.exports = {
+  ALL_ACCOUNTS_ENABLED_OPTION,
+  ALL_ACCOUNTS_MAPPING_FIELD,
   BALANCE_TEMPLATE_FIELDS,
   FIXED_FIELD_VALUE_PREFIX,
   TEMPLATE_TYPES,

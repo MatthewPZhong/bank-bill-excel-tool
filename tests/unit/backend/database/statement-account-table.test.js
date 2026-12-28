@@ -165,6 +165,70 @@ test('大账号取账户表：按银行、地区、状态、参与对账筛选�
   assert.deepEqual(appDb.listStatementAccountBankOptions(), [{ bankName: 'ZXC', locations: ['EU', 'US'] }]);
 });
 
+// v3.2.37「需要生成自有及其他账户账单」（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3）
+const ALL_ACCOUNTS = { templateField: '需要生成自有及其他账户账单', mappedField: '是', mappedFields: [] };
+
+test('勾选「需要生成自有及其他账户账单」：正常状态的客资、自有账户全部可用，原来可用的客资排在前面，同账号合成一个候选', () => {
+  const t = template('ZXC-US');
+  replaceStatementBankAccounts(appDb, [
+    { bankName: 'ZXC', location: 'US', merchantId: 'O1', currency: 'USD', nature: '自有' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'N1', currency: 'USD', recon: '否' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'U1', currency: 'USD' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'U1', currencies: ['USD', 'EUR'], nature: '自有', recon: '否' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'CLOSED', currency: 'USD', status: '销户' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'OTHER', currency: 'USD', nature: '其他' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'E1', currency: 'EUR' }
+  ]);
+  const candidates = (rows) => rows.map((item) => [item.merchantId, item.currencies]);
+  save(t.id);
+  const before = appDb.getTemplateMappings(t.id);
+  assert.deepEqual([candidates(before.bigAccounts), before.standardBigAccounts], [[['U1', ['USD']]], undefined]);
+  assert.deepEqual([before.template.allAccountsEnabled, before.template.scopeAllAccountsEnabled], [false, false]);
+
+  save(t.id, {}, [...SELF_INPUT, ALL_ACCOUNTS]);
+  const after = appDb.getTemplateMappings(t.id);
+  assert.deepEqual(candidates(after.bigAccounts), [['U1', ['USD', 'EUR']], ['O1', ['USD']], ['N1', ['USD']]]);
+  assert.deepEqual(candidates(after.standardBigAccounts), [['U1', ['USD']]]);
+  assert.deepEqual([after.template.allAccountsEnabled, after.template.scopeAllAccountsEnabled], [true, true]);
+  assert.deepEqual(appDb.listTemplates().map((item) => [item.allAccountsEnabled, item.scopeAllAccountsEnabled]), [[true, true]]);
+  assert.deepEqual(appDb.listStatementScopeAccounts({ templateId: t.id }).sort(), ['N1', 'O1', 'U1']);
+  // 月度余额取全部账户（含停用），不参与对账的仍标 inactive，没有余额时不算缺失
+  const monthly = appDb.getTemplateBigAccounts(t.id, { includeOwn: true, includeInactive: true });
+  assert.deepEqual(monthly.filter((row) => row.inactive).map((row) => row.merchantId), ['N1', 'U1', 'U1', 'CLOSED']);
+});
+
+test('勾选「需要生成自有及其他账户账单」后账户属于哪个地区：先看原来可用的，再看其余；渠道内任一子模板勾选即按此判断', () => {
+  const t = template('ZXC-US');
+  save(t.id, { channelAssignment: { mode: 'create' } });
+  const { channelId } = appDb.getTemplate(t.id);
+  const { templateId } = appDb.createChildTemplate(channelId, { sourceFileName: 'b.xlsx', headers: ['b'] });
+  save(templateId, { sharedLocations: ['EU'] });
+  replaceStatementBankAccounts(appDb, [
+    { bankName: 'ZXC', location: 'US', merchantId: 'BOTH', currency: 'USD' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'BOTH', currency: 'USD', recon: '否' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'OWN', currency: 'USD', nature: '自有' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'OWN', currency: 'USD', recon: '否' },
+    { bankName: 'ZXC', location: 'US', merchantId: 'TWO', currency: 'USD', recon: '否' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'TWO', currency: 'USD', nature: '自有', recon: '否' },
+    { bankName: 'ZXC', location: 'EU', merchantId: 'NEW', currency: 'USD', recon: '否' }
+  ]);
+  const locate = (id, merchantId, options) => {
+    const { status, location } = appDb.resolveStatementAccountLocation(appDb.getTemplate(id), merchantId, 'USD', options);
+    return location || status;
+  };
+  assert.deepEqual(['BOTH', 'NEW'].map((id) => locate(t.id, id)), ['US', 'account-unusable']);
+
+  save(templateId, {}, [...SELF_INPUT, ALL_ACCOUNTS]);
+  const [first, second] = [appDb.getTemplate(t.id), appDb.getTemplate(templateId)];
+  assert.deepEqual([first.allAccountsEnabled, first.scopeAllAccountsEnabled, second.allAccountsEnabled], [false, true, true]);
+  // OWN：参与对账的自有账户在 EU，先于不参与对账的 US；TWO：两个地区都不参与对账，不猜
+  assert.deepEqual(['BOTH', 'OWN', 'TWO', 'NEW'].map((id) => locate(t.id, id, { clientOnly: true, allAccounts: true })), ['US', 'EU', 'ambiguous', 'EU']);
+  assert.equal(locate(t.id, 'NEW'), 'EU', '没有勾选的子模板判断地区时同样认得');
+  assert.equal(locate(t.id, 'NEW', { clientOnly: true, allAccounts: false }), 'account-unusable', '能不能用按模板自己的勾选');
+  assert.deepEqual(appDb.listStatementScopeAccounts({ channelId }).sort(), ['BOTH', 'NEW', 'OWN', 'TWO']);
+  assert.deepEqual(appDb.getTemplateMappings(t.id).bigAccounts.map((item) => item.merchantId), ['BOTH']);
+});
+
 test('月度余额：同一「银行-地区」的多个模板只列一次；已停用的账户有余额记录时照常列出，没有时不算缺失', () => {
   // 两个模板都取 ZXC-US 的账户，ZXC-US 另与 EU 共用
   save(template('ZXC-US').id, { sharedLocations: ['EU'] });

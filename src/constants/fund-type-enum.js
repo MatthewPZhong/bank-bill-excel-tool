@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const XLSX = require('xlsx');
-const { declaredRange, sheetCells } = require('./sheetjs-sparse-cells');
+const { sheetCells, usedRange } = require('./sheetjs-sparse-cells');
 
 const FUND_TYPE_ENUM_FILE_NAME = 'FundType枚举值.xlsx';
 
@@ -35,12 +35,12 @@ const enumCacheByPath = new Map();
 function parseFundTypeEnumWorkbook(workbook) {
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
-  const range = declaredRange(workbook.Sheets[firstSheetName]);
+  const range = usedRange(workbook.Sheets[firstSheetName]);
   if (!range) return [];
   const values = [];
   const seen = new Set();
-  // 声明范围的首行是表头（FundType），跳过；从下一行起取首列。
-  //   只读实际存在的单元格（口径同 sheet_to_json header:1），声明范围再大也不逐格展开。
+  // 使用范围的首行是表头（FundType），跳过；从下一行起取首列。
+  //   只读实际存在的单元格（口径同 sheet_to_json header:1），范围再大也不逐格展开。
   for (const cell of sheetCells(workbook.Sheets[firstSheetName], range)) {
     if (cell.c !== range.s.c || cell.r === range.s.r) continue;
     const value = String(cell.value).trim();

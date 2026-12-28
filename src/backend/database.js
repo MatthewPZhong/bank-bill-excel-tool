@@ -1033,10 +1033,13 @@ class AppDatabase {
 
   // v3.2.31：MerchantId 为「取清结算系统银行账户信息表」的模板，大账号取自账户管理的账户表（只取模板自己与共用地区的、
   //   正常且参与对账的账户），不读模板里原来维护的列表；各行另带所属地区（location）。其他模板不变。
-  getTemplateBigAccounts(templateId, options = {}) {
+  //   v3.2.37：勾选「需要生成自有及其他账户账单」的模板取正常状态的全部客资、自有账户；standardOnly 仍按未勾选取
+  getTemplateBigAccounts(templateId, { standardOnly = false, ...options } = {}) {
     const template = templateRepository.getTemplate(this.db, templateId);
     if (template && template.bigAccountMode === 'account-table') {
-      return statementAccountSource.listScopeAccountRows(this.getStatementAccountIndex(), this.getStatementAccountScope(template), options);
+      return statementAccountSource.listScopeAccountRows(this.getStatementAccountIndex(), this.getStatementAccountScope(template), {
+        ...options, allAccounts: template.allAccountsEnabled && !standardOnly
+      });
     }
     return templateRepository.getTemplateBigAccounts(this.db, templateId, options);
   }
@@ -1052,7 +1055,7 @@ class AppDatabase {
     const rows = this.getTemplateBigAccounts(templateId, { includeOwn: true });
     if (!template || template.bigAccountMode !== 'from-source') return rows;
     return rows.concat(statementAccountSource.listScopeAccountRows(
-      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: true }
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: true, allAccounts: template.allAccountsEnabled }
     ));
   }
 
@@ -1077,14 +1080,17 @@ class AppDatabase {
 
   describeStatementAccountAvailability(template) {
     // 账号取自账单列的模板客资、自有账户都可以出现在账单里；MerchantId 取账户表的只用客资账户
-    return statementAccountSource.describeScopeAvailability(
-      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: template.bigAccountMode !== 'account-table' }
-    );
+    return statementAccountSource.describeScopeAvailability(this.getStatementAccountIndex(), this.getStatementAccountScope(template), {
+      includeOwn: template.bigAccountMode !== 'account-table', allAccounts: template.allAccountsEnabled
+    });
   }
 
-  resolveStatementAccountLocation(template, merchantId, currency, options) {
+  // 缺省只问账户属于哪个地区：渠道内任一子模板勾选「需要生成自有及其他账户账单」即按放开后的账户判断（v3.2.37）；核对账户能不能用时
+  //   由调用方按模板自己的勾选传 allAccounts
+  resolveStatementAccountLocation(template, merchantId, currency, options = {}) {
     return statementAccountSource.resolveAccountLocation(
-      this.getStatementAccountIndex(), this.getStatementAccountScope(template), merchantId, currency, options
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), merchantId, currency,
+      { allAccounts: Boolean(template.scopeAllAccountsEnabled), ...options }
     );
   }
 
@@ -1110,8 +1116,11 @@ class AppDatabase {
   listStatementScopeAccounts(scope) {
     const owner = scope.channelId ? this.getStatementChannel(scope.channelId) : this.getTemplate(scope.templateId);
     if (!owner) return [];
+    const allAccounts = scope.channelId
+      ? this.listStatementChannelTemplates(scope.channelId).some((template) => template.allAccountsEnabled)
+      : owner.allAccountsEnabled;
     const rows = statementAccountSource.listScopeAccountRows(
-      this.getStatementAccountIndex(), this.getStatementAccountScope(owner), { includeOwn: true }
+      this.getStatementAccountIndex(), this.getStatementAccountScope(owner), { includeOwn: true, allAccounts }
     );
     return Array.from(new Set(rows.map((row) => row.merchantId)));
   }
@@ -1142,6 +1151,12 @@ class AppDatabase {
     const payload = templateRepository.getTemplateMappings(this.db, templateId);
     if (payload && payload.template.bigAccountMode === 'account-table') {
       payload.bigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId));
+      if (payload.template.allAccountsEnabled) {
+        // v3.2.37：同一账号客资、自有并存时合成一个候选。standardBigAccounts 为未勾选时的候选，供判断是否要弹确认页、供同渠道
+        //   没有勾选的子模板使用
+        payload.bigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId).map((row) => ({ ...row, accountNature: 'client' })));
+        payload.standardBigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId, { standardOnly: true }));
+      }
     }
     return payload;
   }

@@ -7,6 +7,7 @@
 const XLSX = require('xlsx');
 
 const { describeHeaderMismatch, normalizeHeaders } = require('../../backend/file-service/header-structure-diff');
+const { expandWorkbookRanges } = require('../../backend/file-service/sheet-range');
 
 const pad = (number) => String(number).padStart(2, '0');
 
@@ -55,7 +56,8 @@ function failure(message, detailLines = []) {
 function parseBankAccountWorkbook(bytes, { fileName, expectedHeaders, structureName, versionLabel = '', channelHeader }) {
   let workbook;
   try {
-    workbook = XLSX.read(bytes, { type: 'buffer', cellDates: true, raw: true });
+    // 工作表声明的范围小于实际数据时按实际内容读取，不漏账户（v3.2.37 B382）
+    workbook = expandWorkbookRanges(XLSX.read(bytes, { type: 'buffer', cellDates: true, raw: true }));
   } catch (error) {
     return failure(`无法读取 Excel：${fileName}`, [error && error.message ? error.message : String(error)]);
   }

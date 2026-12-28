@@ -11,14 +11,14 @@ const acorn = require('acorn');
 const XLSX = require('xlsx');
 
 const { FileValidationError, normalizeCell, readRowsWithMetadata } = require('../../../src/backend/file-service');
-const { variableHeaderDeps } = require('../../helpers/statement-main-defaults');
+const { allAccountsDeps, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
 const AST = acorn.parse(SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
 function load(name, deps = {}) {
   const node = AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id.name === name);
   assert.ok(node, name);
-  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, createStatementWorkbookReadGuard: () => undefined, ...variableHeaderDeps(), ...deps };
+  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, createStatementWorkbookReadGuard: () => undefined, ...variableHeaderDeps(), ...allAccountsDeps(), ...deps };
   return Function(...Object.keys(all), `return (${SOURCE.slice(node.start, node.end)});`)(...Object.values(all));
 }
 
@@ -79,6 +79,25 @@ test('只识读文件名：只维护了一个大账号时也交给选择流程�
   assert.deepEqual(identified, ['content']);
   // 只有表头的文件不需要大账号
   assert.equal(run({ fileNameOnly: true, sources: [] }, [['BillDate']]).status, 'ok');
+
+  // 同时勾选「需要生成自有及其他账户账单」：账单内容能唯一确定账号时也不采用，返回 null 交给按文件名识别
+  const recognizeOpened = load('recognizeOpenedBigAccount', {
+    resolveDirectBigAccountRecognition: resolve,
+    uniqueNormalizedValues: (values) => [...new Set(values)],
+    isHeaderOnlyDetailRows: (rows) => rows.length <= 1,
+    getEntryTemplateConfig: () => ({ template: { headers: HEADERS }, exportMappings: [] }),
+    isMultiBigAccountMapping: () => true,
+    database: { listEffectiveAccountMappings: () => [] },
+    buildAccountMappingByBankId: () => ({}),
+    identifyAccountsFromRecognitionBasis: () => ({}),
+    confirmsOpenedBigAccount: () => true
+  });
+  const opened = (nameSources) => recognizeOpened({
+    fileEntries: [{ filePath: '/in/x.xlsx', detailRows: Object.assign([['BillDate'], ['2026-12-28']], { bigAccountRecognitionBasis: { nameSources } }) }],
+    bigAccounts: [{ merchantId: 'A1' }, { merchantId: 'A2' }], templateName: 'ONE'
+  });
+  assert.equal(opened({ fileNameOnly: true, sources: [] }), null);
+  assert.deepEqual(opened({ sources: [] }), { merchantId: 'A1', currency: 'USD' });
 });
 
 test('变动列日志：逐段写实际文字；同一次导入多次读取同一文件只写一条，文字变了另写', () => {
@@ -103,7 +122,7 @@ test('模板更新的提示：没有变化时为空，去掉的字段与自动�
 
 test('模板包：有「模板表头字段不固定」的设置（含未勾选的草稿）或勾选「只识读文件名」时写 v19', () => {
   const version = load('resolveTemplateBundleVersion', {
-    isFileNameOnlyRecognitionEnabled: load('isFileNameOnlyRecognitionEnabled'), isPendingBillEnabled: () => false, normalizePendingBillConfig: () => null
+    isFileNameOnlyRecognitionEnabled: load('isFileNameOnlyRecognitionEnabled'), isAllAccountsEnabled: load('isAllAccountsEnabled'), isPendingBillEnabled: () => false, normalizePendingBillConfig: () => null
   });
   assert.equal(version([{ mappings: [], variableHeaderConfig: CONFIG }]), 19);
   assert.equal(version([{ mappings: [], variableHeaderConfig: { ...CONFIG, enabled: false } }]), 19);
