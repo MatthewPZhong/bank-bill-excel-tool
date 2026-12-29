@@ -16,6 +16,16 @@ function escapeCsvField(value) {
   return NEEDS_QUOTE.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+// 一行的文字，含行尾换行。
+function formatCsvLine(values) {
+  let line = '';
+  for (let index = 0; index < values.length; index += 1) {
+    if (index > 0) line += ',';
+    line += escapeCsvField(values[index]);
+  }
+  return `${line}\r\n`;
+}
+
 function createCsvWriter({ savePath, headers }) {
   if (!savePath) throw new Error('未提供 csv 输出路径');
   if (!Array.isArray(headers) || headers.length === 0) throw new Error('未提供 csv 表头');
@@ -46,23 +56,29 @@ function createCsvWriter({ savePath, headers }) {
     stream.write(chunk, settle);
   }
   function writeLine(values) {
-    let line = '';
-    for (let index = 0; index < values.length; index += 1) {
-      if (index > 0) line += ',';
-      line += escapeCsvField(values[index]);
-    }
-    buffered += `${line}\r\n`;
+    buffered += formatCsvLine(values);
     if (buffered.length >= CHUNK_CHARS) flush();
+  }
+  function assertWritable() {
+    if (failed) throw failed;
+    if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
   }
   writeLine(headers);
 
   return {
     // values：与表头等长的文本数组。
     emitRow(values) {
-      if (failed) throw failed;
-      if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
+      assertWritable();
       writeLine(values);
       dataRowCount += 1;
+    },
+    // 别的线程已经排好的 rowCount 行（formatCsvLine 的结果首尾相接，UTF-8 字节）。
+    emitBlock(bytes, rowCount) {
+      assertWritable();
+      flush();
+      byteSize += bytes.length;
+      stream.write(bytes, settle);
+      dataRowCount += rowCount;
     },
     get dataRowCount() { return dataRowCount; },
     get pendingOutputBytes() { return stream.writableLength; },
@@ -100,4 +116,4 @@ function createCsvWriter({ savePath, headers }) {
   };
 }
 
-module.exports = { createCsvWriter, escapeCsvField };
+module.exports = { createCsvWriter, escapeCsvField, formatCsvLine };
