@@ -91,6 +91,42 @@
         "confirmedAt": "2026-12-14",
         "note": "用户决定不再做 Windows 验收，直接启用。依据：本机（macOS）合成数据与 v3.2.28 对照一致；同额度的 v1 档位用第一轮代码在 Windows 上用真实原表跑过，结果一致。v2 档位对应的代码没有在 Windows 上运行过。"
       }
+    },
+    {
+      "profileId": "table-file-x6-v1",
+      "policyDigest": "3c69c93bb12346e106eb8959317eb207fd3379c5171e0fb74ca36d890465d736",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-table-file-v3.2.38-2026-12-29",
+        "releaseVersion": "3.2.38",
+        "confirmedAt": "2026-12-29",
+        "note": "用户 2026-12-29 批准的方案：多线程档位随测试包登记，供 Windows 实测；实测内容不一致或没有变快就不带进正式版，只保留单线程的提速。依据：本机（macOS）合成数据与 v3.2.37 的写法逐条目对照一致。登记时还没有在 Windows 上运行过。"
+      }
+    },
+    {
+      "profileId": "table-file-x4-v1",
+      "policyDigest": "bb386f4891e0dc91cbc37fe2d84d7a8f343809197b3523eed38f35f99ca9682f",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-table-file-v3.2.38-2026-12-29",
+        "releaseVersion": "3.2.38",
+        "confirmedAt": "2026-12-29",
+        "note": "用户 2026-12-29 批准的方案：多线程档位随测试包登记，供 Windows 实测；实测内容不一致或没有变快就不带进正式版，只保留单线程的提速。依据：本机（macOS）合成数据与 v3.2.37 的写法逐条目对照一致。登记时还没有在 Windows 上运行过。"
+      }
+    },
+    {
+      "profileId": "table-file-x2-v1",
+      "policyDigest": "63c034cc5b2677ae4a9380a5bc351778173df0a47e626d702f0c2ec8f41d84c8",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-table-file-v3.2.38-2026-12-29",
+        "releaseVersion": "3.2.38",
+        "confirmedAt": "2026-12-29",
+        "note": "用户 2026-12-29 批准的方案：多线程档位随测试包登记，供 Windows 实测；实测内容不一致或没有变快就不带进正式版，只保留单线程的提速。依据：本机（macOS）合成数据与 v3.2.37 的写法逐条目对照一致。登记时还没有在 Windows 上运行过。"
+      }
     }
   ]
 }
