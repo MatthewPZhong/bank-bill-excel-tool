@@ -207,3 +207,25 @@ test('写盘失败时等待落盘的一方立即收到该错误，结束时报�
   zip.append('之后加的写不出去', { name: 'b.xml' });
   assert.throws(() => zip.finalize(), { code: 'ENOENT' });
 });
+
+test('写入回调已经报错、文件流还没发出 error 时，等待落盘的一方同样收到该错误，不当成已经写好', async (t) => {
+  const file = temporaryFile(t);
+  const stream = fs.createWriteStream(file);
+  const full = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  stream._write = (_chunk, _encoding, callback) => setImmediate(() => callback(full));
+  stream._writev = (_chunks, callback) => setImmediate(() => callback(full));
+  let emitted = false;
+  stream.on('error', () => { emitted = true; });
+  // 句柄关得慢（网络盘上常见）：关好之后才发出 error。
+  const { _destroy: destroy } = stream;
+  let finishClosing = null;
+  stream._destroy = function slowDestroy(error, callback) { finishClosing = () => destroy.call(this, error, callback); };
+  const zip = new SegmentedZipWriter({ stream });
+  zip.append('x'.repeat(200000), { name: 'a.xml' });
+  await assert.rejects(zip.waitBelow(0), { code: 'ENOSPC' });
+  await assert.rejects(zip.waitBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
+  assert.equal(emitted, false, '这时还没有发出 error');
+  finishClosing();
+  await new Promise((resolve) => { stream.once('close', resolve); });
+  assert.equal(emitted, true);
+});

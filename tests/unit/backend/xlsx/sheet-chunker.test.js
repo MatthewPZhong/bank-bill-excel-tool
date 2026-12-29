@@ -158,17 +158,53 @@ test('超过 65536 个字符的属性认得出来，不论落在哪一段：开�
   }
 });
 
+test('单引号括着的属性同样认得出来：少写一个引号时，后面许多行会被并进一个属性，行数却照样对得上', async () => {
+  const random = createRandom(19);
+  // 括在里面的是别的单元格，带着双引号，按双引号查不出来。
+  const swallowed = (length) => `${'<c r="A1"/>'.repeat(length).slice(0, length - 1)} `;
+  const places = {
+    开头: (value) => worksheet(manyRows, { head: `<sheetPr codeName='${value}'/>` }),
+    行里: (value) => worksheet(manyRows.replace('<row r="30">', `<row r="30" spans='${value}'>`)),
+    等号与引号之间有空白: (value) => worksheet(manyRows.replace('<row r="30">', `<row r="30" spans = \r\n\t '${value}'>`)),
+    结尾: (value) => worksheet(manyRows, { tail: `<conditionalFormatting sqref='${value}'/>` })
+  };
+  for (const [label, build] of Object.entries(places)) {
+    for (const largestPiece of [3, 700, 200000]) {
+      const read = (length) => chunksOf(inPieces(Buffer.from(build(swallowed(length))), random, largestPiece), { targetBytes: 200 });
+      const { prefix, chunks, rest } = await read(65536);
+      assert.equal(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).toString(), build(swallowed(65536)), label);
+      await assert.rejects(read(65537), (error) => error.code === 'XLSX_SHEET_NOT_SPLITTABLE' && /特别长的内容/.test(error.message), `${label}，每段最多 ${largestPiece} 字节`);
+    }
+  }
+});
+
+test('文字与公式里的单引号不影响：不在等号后面的不算，等号后面的只要后面不远还有单引号', async () => {
+  const random = createRandom(23);
+  const long = '<c r="B1"><v>1</v></c>'.repeat(4000);
+  const samples = {
+    文字里的单引号: worksheet(`${row(1, `<c t="str"><v>l'été, it's</v></c>`)}${row(2, long)}${row(3)}`),
+    公式引用别的工作表: worksheet(`${row(1, `<c><f>A1='表 1'!B1</f><v>1</v></c>`)}${row(2, long)}${row(3)}`),
+    等号在上一个属性里: worksheet(`${row(1, `<c><f>A1=</f><v>'</v></c>`)}${row(2, long)}${row(3)}`)
+  };
+  for (const [label, xml] of Object.entries(samples)) {
+    for (const largestPiece of [90, 200000]) {
+      const { prefix, chunks, rest } = await chunksOf(inPieces(Buffer.from(xml), random, largestPiece), { targetBytes: 200 });
+      assert.equal(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).toString(), xml, label);
+      assert.equal(chunks.length, 3, label);
+    }
+  }
+});
+
 test('空白工作表的 `<sheetData/>` 没有行可取；内容没写完整的不算不能切，报普通的错误', async () => {
   const random = createRandom(13);
   const xml = worksheet('', { open: '<sheetData />', close: '', tail: '<pageMargins left="1"/>' });
   const { prefix, chunks, rest } = await chunksOf(inPieces(Buffer.from(xml), random, 40));
   assert.deepEqual([prefix.toString(), chunks, rest.toString()], [xml.slice(0, xml.indexOf('<pageMargins')), [], '<pageMargins left="1"/></worksheet>']);
-  // 报错之前先给出已经读全的行，最后读了一半的不算。
-  const cut = new SheetChunker(inPieces(Buffer.from(`<worksheet><sheetData>${manyRows.slice(0, -10)}`), random, 90), { targetBytes: 1000 });
+  // 读完才知道没写完整：已经够一块的照常给，剩下的不给，报错。
+  const cut = new SheetChunker(inPieces(Buffer.from(`<worksheet><sheetData>${manyRows}`), random, 90), { targetBytes: 1000 });
   await cut.readPrefix();
-  const taken = [await cut.nextRows(), await cut.nextRows()];
-  assert.equal(Buffer.concat(taken.map(({ bytes }) => bytes)).toString(), manyRows.slice(0, manyRows.lastIndexOf('<row')));
-  assert.equal(taken[1].firstRow, Number(/r="(\d+)"/.exec(taken[1].bytes.toString())[1]));
+  const taken = await cut.nextRows();
+  assert.ok(manyRows.startsWith(taken.bytes.toString()) && taken.bytes.length > 900);
   await assert.rejects(cut.nextRows(), (error) => error.code === undefined && /不完整/.test(error.message));
 });
 

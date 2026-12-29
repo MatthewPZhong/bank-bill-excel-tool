@@ -139,6 +139,10 @@ test('状态框一句一行：线程数、行数与速度、总进度与剩余�
   assert.deepEqual(describeRunProgress({ phase: 'reading', fileIndex: 1, fileCount: 1, fileName: '1.xlsx', rowCount: 0, share: 0 }, { threads: 1, threadReason: '数透表的行太多' }), [
     '正在用 1 个线程处理第 1/1 个文件：', '1.xlsx', '已读 0 行', '改用一个线程的原因：数透表的行太多'
   ]);
+  // 几个线程没做完、从头重做：进度重新算，要说清楚，不然看着像倒退。
+  assert.deepEqual(describeRunProgress(reading, { threads: 1, threadReason: '分给线程的内存不够', restarted: true }), [
+    '正在用 1 个线程从头处理第 2/3 个文件：', '流水_2.csv', '已读 1,234,567 行，每秒约 12,000 行', '重做进度 37%，预计还需约 18 分钟', '改用一个线程的原因：分给线程的内存不够'
+  ]);
   assert.deepEqual(describeRunProgress({ phase: 'finishing', rowCount: 2000000, outputFileCount: 2, share: 0.859, rowsPerSecond: 9000, remainingMs: 30000 }, { threads: 6 }), [
     '正在收尾并核对：已完成 2 个输出文件', '共读入 2,000,000 行', '总进度 85%，预计还需不到 1 分钟'
   ]);

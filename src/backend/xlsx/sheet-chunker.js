@@ -13,9 +13,13 @@ const DEFAULT_TARGET_BYTES = 1024 * 1024;
 const MAX_PREFIX_BYTES = 512 * 1024;
 const MAX_GAP_BYTES = 8 * 1024 * 1024;
 // 扫描器不接受超过 65536 个字符的属性（例如条件格式的 sqref），报不报错还取决于内容分几段交给它，切块之后就与顺序读取不同了。
-//   属性用双引号括着，所以连续这么多字节都没有双引号时才可能有这样的属性。很长的一段文字也会算进来，只是改用一个线程而已。
-const MAX_UNQUOTED_BYTES = 65536;
+//   少写一个引号时，后面的许多行还会被整个并进一个属性，行数却照样对得上，所以这样的属性一个都不能放过：
+//   双引号括着的，要连续这么多字节都没有双引号才可能有（很长的一段文字也会算进来，只是改用一个线程而已）；
+//   单引号括着的，从「='」起这么多字节里没有下一个单引号。
+const MAX_ATTRIBUTE_BYTES = 65536;
 const DOUBLE_QUOTE = 0x22;
+const SINGLE_QUOTE = 0x27;
+const EQUALS = 0x3d;
 const LESS_THAN = 0x3c;
 const SLASH = 0x2f;
 const GREATER_THAN = 0x3e;
@@ -30,7 +34,8 @@ class SheetSplitError extends Error {
   }
 }
 
-const isNameEnd = (byte) => byte === GREATER_THAN || byte === SLASH || byte === 0x20 || byte === 0x0a || byte === 0x0d || byte === 0x09;
+const isBlank = (byte) => byte === 0x20 || byte === 0x0a || byte === 0x0d || byte === 0x09;
+const isNameEnd = (byte) => byte === GREATER_THAN || byte === SLASH || isBlank(byte);
 
 // bytes 里从 from 起有没有「<」紧跟着指定字符。只找那个少见的字符，再看它前面是不是「<」。
 function hasMarkup(bytes, character, from) {
@@ -50,6 +55,8 @@ class SheetChunker {
     this.length = 0;
     this.inspected = 0;
     this.unquoted = 0; // 读到的内容末尾已有多少字节没有双引号
+    this.singleQuoted = -1; // 末尾有还没关上的「='」时，它之后已有多少字节；没有时为 -1
+    this.lastCharacter = 0; // 读到的最后一个不是空白的字节
     this.sourceEnded = false;
     this.rowsEnded = false;
   }
@@ -95,11 +102,7 @@ class SheetChunker {
       }
       if (this.length > this.maxGapBytes) throw new SheetSplitError('工作表里有特别长的一行');
       // eslint-disable-next-line no-await-in-loop
-      if (await this._fill()) continue;
-      // 内容没写完整。已经读全的行先给出去，下一次再报错：这些行里也有错的话，那一处更靠前。
-      const complete = this._bytes().lastIndexOf('</row>');
-      if (complete < 0) throw new Error('工作表内容不完整');
-      return this._take(complete + 6);
+      if (!(await this._fill())) throw new Error('工作表内容不完整');
     }
   }
 
@@ -139,16 +142,46 @@ class SheetChunker {
     return true;
   }
 
-  // bytes 是紧接着读到的内容。从上一个双引号跳到它后面 MAX_UNQUOTED_BYTES 之内最远的一个，跳不过去就是太长了。
+  // bytes 是紧接着读到的内容。
   _assertShortAttributes(bytes) {
+    // 从上一个双引号跳到它后面 MAX_ATTRIBUTE_BYTES 之内最远的一个，跳不过去就是太长了。
     let last = -1 - this.unquoted;
-    while (last + MAX_UNQUOTED_BYTES + 1 < bytes.length) {
-      const next = bytes.lastIndexOf(DOUBLE_QUOTE, last + MAX_UNQUOTED_BYTES + 1);
+    while (last + MAX_ATTRIBUTE_BYTES + 1 < bytes.length) {
+      const next = bytes.lastIndexOf(DOUBLE_QUOTE, last + MAX_ATTRIBUTE_BYTES + 1);
       if (next < 0 || next <= last) throw new SheetSplitError('工作表里有特别长的内容');
       last = next;
     }
     const final = bytes.lastIndexOf(DOUBLE_QUOTE);
     this.unquoted = final < 0 ? this.unquoted + bytes.length : bytes.length - 1 - final;
+    this._assertShortSingleQuoted(bytes);
+    this.lastCharacter = this._characterBefore(bytes, bytes.length);
+  }
+
+  // 每个「='」（中间可以隔着空白）都当作属性的开头，不管它是不是文字、公式里碰巧写的：后面不远有单引号就没有影响。
+  _assertShortSingleQuoted(bytes) {
+    const assertShort = (length) => { if (length > MAX_ATTRIBUTE_BYTES) throw new SheetSplitError('工作表里有特别长的内容'); };
+    let at = bytes.indexOf(SINGLE_QUOTE);
+    if (this.singleQuoted >= 0) {
+      this.singleQuoted += at < 0 ? bytes.length : at;
+      assertShort(this.singleQuoted);
+      if (at >= 0) this.singleQuoted = -1;
+    }
+    while (at >= 0) {
+      const next = bytes.indexOf(SINGLE_QUOTE, at + 1);
+      if (this._characterBefore(bytes, at) === EQUALS) {
+        const length = (next < 0 ? bytes.length : next) - at - 1;
+        assertShort(length);
+        if (next < 0) this.singleQuoted = length;
+      }
+      at = next;
+    }
+  }
+
+  // bytes 里 at 之前最近的一个不是空白的字节，可能在更早读到的内容里。
+  _characterBefore(bytes, at) {
+    let before = at - 1;
+    while (before >= 0 && isBlank(bytes[before])) before -= 1;
+    return before >= 0 ? bytes[before] : this.lastCharacter;
   }
 
   // 去掉前 count 个字节，剩下的留在原来的内存里往前挪。

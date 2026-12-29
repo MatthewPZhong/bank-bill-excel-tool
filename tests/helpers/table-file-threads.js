@@ -2,6 +2,7 @@
 
 // 多线程引擎的测试夹具：处理线程可以在同一个线程里跑（消息照样经 MessagePort 拷贝与转交），也可以开真的线程。
 
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { MessageChannel, Worker } = require('node:worker_threads');
@@ -46,6 +47,7 @@ async function runOnThreads(threads, { outputDir, runStamp, ...options }) {
   try {
     return await publishRun(await runParallelFlow({ ...options, directory, pool: threads.pool, tempRoot }), directory);
   } catch (error) {
+    assert.ok(fs.existsSync(directory.pendingDir), '输出文件夹由调用方删除，引擎自己不能删');
     await removeRunDirectory(directory.pendingDir);
     throw error;
   } finally {

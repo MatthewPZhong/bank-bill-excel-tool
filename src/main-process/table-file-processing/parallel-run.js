@@ -1,7 +1,7 @@
 'use strict';
 
 // 用几个线程执行一次流程，主进程这一侧：建好输出文件夹，建线程、接上端口、转达取消与进度；全部线程退出之后删掉临时文件夹，
-//   收到完整结果时把输出文件夹改成正式名称，否则确认它已经删掉。
+//   收到完整结果时把输出文件夹改成正式名称，否则删掉它。
 //   协调线程（worker.js 的 run-parallel）与每个处理线程（chunks）之间各有一对端口，数据不经过主进程。
 
 const path = require('node:path');
@@ -55,6 +55,8 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
   }
 
   function describeFailure() {
+    // 已经全部做完，但还没改成正式名称：这时取消也算数，读到的行数照样记下。
+    if (outcome && outcome.result) return Object.assign(cancelledError(), { runContext: { inputs: outcome.result.inputs } });
     if (!outcome) return cancelRequested ? cancelledError() : fallbackError(problem || '协调线程没有给出结果');
     const { error } = outcome;
     // 处理线程为什么退出只有这里知道，协调线程只看到它退出了。
@@ -64,7 +66,7 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
   async function finish() {
     clearTimeout(graceTimer);
     if (!temporaryFiles.remove()) onLeftover(temporaryFiles.directory);
-    if (outcome && outcome.result) resolvePromise(await publishRun(outcome.result, directory));
+    if (outcome && outcome.result && !cancelRequested) resolvePromise(await publishRun(outcome.result, directory));
     else {
       const error = describeFailure();
       const leftover = directory ? await removeRunDirectory(directory.pendingDir) : '';

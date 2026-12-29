@@ -7,6 +7,7 @@
 // 另外两件不分块的事也在这里做：把一份 csv 从头到尾核对一遍（shape），写完后扫描一张生成的工作表（verify）。
 
 const { Readable } = require('node:stream');
+const zlib = require('node:zlib');
 const { openToolboxXlsxPass } = require('../../backend/toolbox-format/xlsx-pass');
 const { ToolboxExcelTextError } = require('../../backend/xlsx/excel-text');
 const { TOOLBOX_PROJECTION_PROFILES, createScannedToolboxCell, createScannedToolboxRow, toMatchValue } = require('../../backend/xlsx/model');
@@ -28,6 +29,7 @@ const {
   compileFlow,
   createRowAccess,
   createUnmatchedCounter,
+  csvHeaderText,
   hasContentBeyondMatchText,
   projectDetailCell
 } = require('./run-common');
@@ -450,7 +452,8 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
   // ---- 不分块的事 ----
 
   // 把一份 csv 按原来的读法从头读到尾，核对列数（csv-shape.js 的判定依赖行的先后）。编码、引号、列错位、文件中途变化都以这里为准。
-  //   返回 { accepted, shape } 或 { accepted, misaligned | failure }；accepted 为通过核对的数据行数。
+  //   返回 { accepted, shape, checksum, header } 或 { accepted, misaligned | failure }：accepted 为通过核对的数据行数；
+  //   checksum、header 为读到的全部原文的 CRC-32 与表头，协调线程据此核对自己读到的是同一份内容。
   async function checkShape({ shapeId, filePath }) {
     // 只有这一件事要用到整份读取的代码（会带进 SheetJS），用到时才加载。
     const { streamMergeInputFile } = require('../toolbox-merge-io');
@@ -460,14 +463,17 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     let check = null;
     let accepted = 0;
     let misaligned = null;
+    let checksum = 0;
+    let header = '';
     const enough = { get cancelled() { return token.cancelled || misaligned !== null || accepted >= progress.stopAfter; } };
     try {
       await streamMergeInputFile(filePath, {
         cancelToken: enough,
         afterBatch: () => {}, // 只为与单线程引擎用同样的分段：同一段里有几处错时，报哪一处取决于分段
-        readerOptions: READER_OPTIONS,
+        readerOptions: { ...READER_OPTIONS, csvOnSourceBytes: (bytes) => { checksum = zlib.crc32(bytes, checksum); } },
         isExtraMeaningfulRow: hasContentBeyondMatchText,
         onSheetHeader: (info) => {
+          header = csvHeaderText(info);
           check = createCsvShapeCheck({
             headerWidth: info.rawHeaderCells.length, amountColumns: compiled.amountColumns, keyColumns: compiled.keyColumns
           });
@@ -477,7 +483,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
           if (!misaligned) accepted += 1;
         }
       });
-      return { result: { accepted, shape: check.finish() } };
+      return { result: { accepted, shape: check.finish(), checksum, header } };
     } catch (error) {
       if (misaligned) return { result: { accepted, misaligned } };
       if (accepted >= progress.stopAfter) return { result: { accepted } };

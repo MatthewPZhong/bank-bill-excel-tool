@@ -18,6 +18,7 @@ const { createResourceGovernor } = require('../../../src/main-process/background
 const { createExperimentalMemoryPolicy } = require('../../../src/main-process/execution-descriptors/memory-profiles');
 const { inventoryForGovernor, memoryActivitySnapshot, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity,
   sealMemoryActivityInventory } = require('../../../src/main-process/memory-activity');
+const { createWorkerTempDirectory } = require('../../../src/main-process/vcc-financial-op-worker-temp');
 const { startParallelRun } = require('../../../src/main-process/table-file-processing/parallel-run');
 const { createTableFileRunAdmission } = require('../../../src/main-process/table-file-processing/run-admission');
 const { createTableFileProcessingService } = require('../../../src/main-process/table-file-processing/service');
@@ -48,9 +49,11 @@ function occupy() {
 }
 
 /**
- * createWorker(文件, 选项)：可以换掉某个线程。返回的 run(文件清单, 选项) 导入并运行一次，给出结果、执行记录与启动过的线程。
+ * createWorker(文件, 选项)：可以换掉某个线程；onLog(日志)：写活动日志时调用。返回的 run(文件清单, 选项) 导入并运行一次，给出结果、执行记录与启动过的线程。
  */
-function setup(t, { availableBytes = 8 * 1024 * MIB, timing = {}, createWorker = (filename, options) => new Worker(filename, options), flow = parityFlow(), ...options } = {}) {
+function setup(t, {
+  availableBytes = 8 * 1024 * MIB, timing = {}, createWorker = (filename, options) => new Worker(filename, options), onLog = () => {}, flow = parityFlow(), ...options
+} = {}) {
   sealMemoryActivityInventory();
   const dir = temporary(t);
   const db = new DatabaseSync(':memory:');
@@ -67,7 +70,7 @@ function setup(t, { availableBytes = 8 * 1024 * MIB, timing = {}, createWorker =
   const launched = [];
   const service = createTableFileProcessingService({
     catalog: createTableFileProcessingRepository(db),
-    log: (entry) => logs.push(entry),
+    log: (entry) => { logs.push(entry); onLog(entry); },
     freeBytes: async () => Number.MAX_SAFE_INTEGER,
     // 与正式运行一致：线程登记为“增长未知”的载体，直到真正退出。
     workerFactory: (filename, workerOptions) => observeMemoryCarrier(() => {
@@ -232,6 +235,38 @@ test('等内存时取消：没有启动任何线程，也没有留下文件夹',
   assert.deepEqual([tasks, fs.readdirSync(f.out), f.messages(/改用一个线程/)], [[], [], []]);
 });
 
+test('全部写完、还没改成正式名称时取消：照样算取消，不留输出；执行记录里有线程数与读到的行数', async (t) => {
+  let f = null;
+  const createWorker = (filename, options) => {
+    const worker = new Worker(filename, options);
+    // 协调线程交出完整结果的那一刻点了取消。
+    if (options.workerData.task === 'run-parallel') worker.on('message', ({ type }) => { if (type === 'done') f.service.cancel(); });
+    return worker;
+  };
+  f = setup(t, { createWorker });
+  const { result, record, performance, tasks } = await f.run(shared.inputs);
+  assert.deepEqual([result.status, result.message], ['cancelled', '已取消运行，没有输出任何文件']);
+  assert.deepEqual([tasks.at(-1), performance.threads, fs.readdirSync(f.out)], ['run-parallel', 6, []]);
+  assert.deepEqual(record.inputs, shared.single.record.inputs);
+});
+
+test('还没启动线程就结束的，执行记录里不算用过几个线程：输出文件夹建不了、正在建的时候取消', async (t) => {
+  for (const cancel of [false, true]) {
+    const f = setup(t);
+    const { mkdir } = fs.promises;
+    const mocked = t.mock.method(fs.promises, 'mkdir', async (target, ...rest) => {
+      if (!String(target).endsWith('.处理中')) return mkdir(target, ...rest);
+      if (!cancel) throw Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
+      f.service.cancel();
+      return mkdir(target, ...rest);
+    });
+    const { result, performance, tasks } = await f.run(shared.inputs);
+    mocked.mock.restore();
+    assert.equal(result.status, cancel ? 'cancelled' : 'error', result.message);
+    assert.deepEqual([tasks, performance.threads, performance.reason, fs.readdirSync(f.out)], [[], 0, '', []]);
+  }
+});
+
 test('几个线程正在处理时取消、应用退出：线程全部退出后才返回，没有留下文件夹', async (t) => {
   const inputs = await writeInputs(temporary(t), 20000);
   for (const [name, stop] of Object.entries({
@@ -249,10 +284,17 @@ test('几个线程正在处理时取消、应用退出：线程全部退出后�
   }
 });
 
-test('数据本身的问题照原来的说明报出，不再用一个线程重跑', async (t) => {
+test('数据本身的问题照原来的说明报出，不再用一个线程重跑；没写完的输出文件夹只删一次', async (t) => {
   const inputs = await writeInputs(temporary(t));
   fs.appendFileSync(inputs[1], '\r\nUSD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注\r\n');
   const failures = [];
+  // 主进程每次删输出文件夹时它还在不在：几台电脑共用一个输出目录时，删掉之后同样的名字可能马上被别人用上，不能再删第二次。
+  const removals = [];
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (target, options) => {
+    if (String(target).endsWith('.处理中')) removals.push(fs.existsSync(target));
+    return rm(target, options);
+  });
   for (const options of [{}, { admissionProvider: null }]) {
     const { result, record, tasks } = await setup(t, options).run(inputs);
     failures.push([result.status, result.message, result.detailLines, record.inputs]);
@@ -261,6 +303,43 @@ test('数据本身的问题照原来的说明报出，不再用一个线程重�
   assert.equal(failures[0][0], 'error');
   assert.match(failures[0][1], /比表头多出/);
   assert.deepEqual(failures[0], failures[1]);
+  assert.deepEqual(removals, [true]);
+});
+
+// 第二份文件读到后面才发现不能切块：第一份已经处理完，状态框给出过行数。
+async function writeUnsplittableInputs(t) {
+  const [first] = shared.inputs;
+  const second = await writeRandomWorkbook(path.join(temporary(t), '2.xlsx'), createRandom(98), [{ name: 'S', rows: 2500 }]); // 不止一块
+  const zip = await JSZip.loadAsync(fs.readFileSync(second));
+  zip.file('xl/worksheets/sheet1.xml', (await zip.file('xl/worksheets/sheet1.xml').async('string')).replace('</sheetData>', '<!-- x --></sheetData>'));
+  fs.writeFileSync(second, await zip.generateAsync({ type: 'nodebuffer' }));
+  return [first, second];
+}
+
+test('处理了一部分才改用一个线程：状态里注明是从头重做；这时取消，执行记录照记几个线程读到的行数', async (t) => {
+  const inputs = await writeUnsplittableInputs(t);
+  const single = await runOnOneThread(t, inputs);
+  for (const cancel of [false, true]) {
+    let restarted = null;
+    const createWorker = (filename, options) => {
+      if (options.workerData.task === 'run') restarted = [f.active().restarted, f.active().progress];
+      return new Worker(filename, options);
+    };
+    const f = setup(t, { createWorker, onLog: ({ message }) => { if (cancel && /改用一个线程/.test(message)) f.service.cancel(); } });
+    const outcome = await f.run(inputs);
+    if (!cancel) {
+      assert.deepEqual(restarted, [true, null], '进度从头算');
+      assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [1, '工作表里有注释或特殊标记（2.xlsx）']);
+      await assertSameOutcome(outcome, single);
+      continue;
+    }
+    const { result, record, performance, tasks } = outcome;
+    assert.deepEqual([result.status, result.message, tasks.includes('run'), fs.readdirSync(f.out)], ['cancelled', '已取消运行，没有输出任何文件', false, []]);
+    assert.equal(performance.threads, 6);
+    const [first, second] = record.inputs;
+    assert.deepEqual(first, single.record.inputs[0]);
+    assert.ok(second.rowCount > 0 && second.rowCount < single.record.inputs[1].rowCount, `第二份读到 ${second.rowCount} 行`);
+  }
 });
 
 test('几个线程做不了时改用一个线程从头做完：结果相同，执行记录注明原因，活动日志不写文件名和系统报错', async (t) => {
@@ -289,12 +368,12 @@ test('几个线程做不了时改用一个线程从头做完：结果相同，�
     let shown = null;
     const f = setup(t, {
       createWorker: (filename, options) => {
-        if (options.workerData.task === 'run') shown = [f.active().threads, f.active().threadReason];
+        if (options.workerData.task === 'run') shown = [f.active().threads, f.active().threadReason, f.active().restarted];
         return createWorker(filename, options);
       }
     });
     const outcome = await f.run(filePaths);
-    assert.deepEqual(shown, [1, reason], `${name}：改用一个线程后，状态框不能还写原来的线程数`);
+    assert.deepEqual(shown, [1, reason, false], `${name}：改用一个线程后，状态框不能还写原来的线程数；还没处理过数据，不算重做`);
     assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [1, reason], name);
     assert.equal(outcome.tasks.at(-1), 'run', name);
     assert.equal(fs.readdirSync(f.out).length, 1, name);
@@ -376,6 +455,21 @@ test('输出文件夹改不了名时留在临时名称下并说明；建不了�
   await missing.run.closed;
 });
 
+test('线程用的临时文件夹没删掉、又查不了还在不在时，不能当成已经删掉；明确已经不在才算', (t) => {
+  const [locked, gone] = [createWorkerTempDirectory('table-file-temp-'), createWorkerTempDirectory('table-file-temp-')];
+  const failWith = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  const removing = t.mock.method(fs, 'rmSync', failWith('EPERM'));
+  const looking = t.mock.method(fs, 'lstatSync', failWith('EACCES'));
+  assert.equal(locked.remove(), false);
+  looking.mock.restore();
+  assert.equal(locked.remove(), false, '还在');
+  fs.rmdirSync(gone.directory);
+  assert.equal(gone.remove(), true, '被别的程序删掉了');
+  removing.mock.restore();
+  assert.equal(locked.remove(), true);
+  assert.equal(fs.existsSync(locked.directory), false);
+});
+
 test('没能删掉的东西都要说明：没写完的输出文件夹；处理时用的临时文件夹，里面有原表的文字', async (t) => {
   // 模拟被别的程序占用：在主进程里删不掉，测试结束后再删。
   const locked = new Set();
@@ -428,8 +522,8 @@ test('没能删掉的东西都要说明：没写完的输出文件夹；处理�
   }
 });
 
-test('改用一个线程时遇到低内存的独占任务：等它结束再开始，等的时候可以取消', async (t) => {
-  for (const cancel of [false, true]) {
+test('改用一个线程时遇到低内存的独占任务：等它结束再开始，等的时候可以取消，取消后它马上结束也不再开始', async (t) => {
+  for (const [cancel, releaseFirst] of [[false], [true, false], [true, true]]) {
     const f = setup(t, { availableBytes: 512 * MIB, timing: { maxWaitMs: 20 } });
     let lease = null;
     const running = f.start(shared.inputs, async () => {
@@ -440,11 +534,12 @@ test('改用一个线程时遇到低内存的独占任务：等它结束再开�
     await until(() => f.progress() && f.progress().phase === 'waiting' && f.progress().maxWaitMs === undefined);
     assert.deepEqual(f.launched, []);
     assert.deepEqual([f.active().threads, f.active().threadReason], [1, '等了 1 分钟，可用内存仍不够，或一直有其他任务在运行'], '状态框据此说明为什么改用一个线程');
-    if (cancel) f.service.cancel(); else lease.release();
+    if (cancel) f.service.cancel();
+    if (!cancel || releaseFirst) lease.release();
     const result = await running;
-    if (cancel) lease.release();
+    if (cancel && !releaseFirst) lease.release();
     assert.equal(result.status, cancel ? 'cancelled' : 'success', result.message);
-    assert.equal(f.launched.length, cancel ? 0 : 1);
+    assert.deepEqual([f.launched.length, fs.readdirSync(f.out).length], cancel ? [0, 0] : [1, 1]);
   }
 });
 

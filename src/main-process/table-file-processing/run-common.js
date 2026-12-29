@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
-const { createToolboxOutputWriter, defaultProjectCell } = require('../toolbox-output-writer');
+const { createRowProjector, createToolboxOutputWriter, defaultProjectCell } = require('../toolbox-output-writer');
 const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 const {
   CHAINS,
@@ -20,6 +20,7 @@ const {
 const { detachString } = require('../../backend/file-service/common');
 const { cellText, compositeKey, convertTextToNumber, isCalendarDateNumber, isTimeNumber } = require('../../backend/table-file-processing/cell-text');
 const { classifyExcelNumberFormat, classifyNumericLexical } = require('../../backend/xlsx/number-date');
+const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
@@ -32,6 +33,7 @@ const SUMMARY_SUFFIX = '_汇总';
 const MAX_UNMATCHED_COMBOS_TRACKED = 10000;
 const UNMATCHED_COMBOS_REPORTED = 20;
 const PROGRESS_INTERVAL_MS = 500;
+const FAILURE_SUFFIX = '，本次没有输出任何文件';
 // 读取时的严格选项，共享读取层默认都关闭（工具箱行为不变），只有本模块打开：
 //   csvRejectInvalidUtf8：csv 必须是 UTF-8，遇到不是 UTF-8 的字节（如 GBK）直接报错，不把读不出的文字替换成乱码后继续处理。
 //   csvRejectAmbiguousQuotes：引号没关闭、或写在文字中间又夹着逗号与换行时报错；宽松读法会把后面的列、整行并进一格，行数核对查不出来。
@@ -365,6 +367,53 @@ function applyFieldFormats(row, access, formats, nonNumeric) {
   return cells ? { ...row, cells } : row;
 }
 
+/**
+ * 输入在处理之前的检查，先后固定：每张表的表头、每一行的列数（只有 csv）、公式的计算结果。通过的行计入 run.inputRowCount。
+ */
+function createInputCheck(run) {
+  const { amountColumns, keyColumns } = run.compiled;
+  let csvShape = null; // 正在读的是 csv 时，逐行核对列数
+  return {
+    // isCsv：xlsx、xls 的单元格自带坐标，不会因为逗号错位，只核对 csv。
+    sheetHeader(info, isCsv) {
+      run.checkSheetHeader(info);
+      csvShape = isCsv ? createCsvShapeCheck({ headerWidth: info.rawHeaderCells.length, amountColumns, keyColumns }) : null;
+    },
+    dataRow(row) {
+      const misaligned = csvShape && csvShape.addRow(row.cells, row.rowIndex, row.quotedColumns);
+      if (misaligned) throw csvMisalignedError(run.activeFileName, misaligned);
+      assertFormulasComputed(row.cells, run.activeFileName, FAILURE_SUFFIX);
+      run.inputRowCount += 1;
+    },
+    // 一份文件的行都看完之后调用。
+    endInput() {
+      const shape = csvShape && csvShape.finish();
+      csvShape = null;
+      if (shape) run.addCsvShape(shape);
+    }
+  };
+}
+
+/**
+ * 数据行写出之前的换算，只检查、不写出：内容写不进单元格（如文字太长）时报的错与写出时相同。
+ */
+function createRowCheck({ format, formats, wantsMerged, fieldMode, matchGroup }) {
+  const access = createRowAccess();
+  const projector = format === 'xlsx' ? createRowProjector({ projectCell: projectDetailCell }) : null;
+  return (sourceRow) => {
+    access.reset(sourceRow);
+    // 不会写进任何输出文件的行不做换算（同 engine.js 的 onDataRow）。
+    if (!wantsMerged && fieldMode && matchGroup(access) < 0) return;
+    const row = formats.length > 0 ? applyFieldFormats(sourceRow, access, formats, new Map()) : sourceRow;
+    if (projector) projector.project(row);
+  };
+}
+
+// csv 表头所在的行与各列原文，用来核对几次读到的是不是同一份表头。
+function csvHeaderText({ headerRow, rawHeaderCells }) {
+  return JSON.stringify([headerRow.rowIndex, ...rawHeaderCells.map((cell) => cell.rawLexicalValue)]);
+}
+
 function compileGroupMatcher(groups, columnOf) {
   const compiled = groups.map((group) => ({
     conditions: group.conditions.map((condition) => ({ column: columnOf(condition.field), values: new Set(condition.values) }))
@@ -473,6 +522,7 @@ function createUnmatchedCounter(columns, limit = MAX_UNMATCHED_COMBOS_TRACKED) {
  * 开始一次运行：核对输入、编译流程、建好临时文件夹。读取与写出由各引擎负责，其余都在这里。
  * 参数同 engine.js 的 runFlow；directory 为调用方已经建好的文件夹（createRunDirectory 的结果），不传时在这里建。
  * complete() 给出运行结果，还要由 publishRun 改成正式名称；fail(error, sinks) 清理后返回要抛出的错误（带 runContext）。
+ * 文件夹由谁建就由谁删，只删一次：删掉之后这个名字可能马上被别人用上（几台电脑共用一个输出目录），再删就会删掉别人的文件。
  */
 async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: givenDirectory, cancelToken, onProgress }) {
   const sources = sortFilePathsNaturally(Array.isArray(filePaths) ? filePaths.filter(Boolean) : []);
@@ -564,6 +614,11 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       activeRowsBefore = run.inputRowCount;
       run.activeShare = 0;
     },
+    // 当前文件要从头再看一遍：读到的行数、工作表数重新计。
+    restartInput() {
+      run.inputRowCount = activeRowsBefore;
+      activeInput.sheetCount = 0;
+    },
     endInput(sheetCount) {
       activeInput.sheetCount = Number(sheetCount) || 0;
       activeInput.rowCount = run.inputRowCount - activeRowsBefore;
@@ -573,7 +628,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
 
     checkSheetHeader(info) {
       // 表头行里的未计算公式同样读不到（那一列的列名会变成空的），先于表头核对拦住。
-      assertFormulasComputed(info.rawHeaderCells, info.sourceFile, '，本次没有输出任何文件');
+      assertFormulasComputed(info.rawHeaderCells, info.sourceFile, FAILURE_SUFFIX);
       if (!headersMatch(headers, info.headers)) {
         throw new TableFileRunError(
           `文件「${info.sourceFile}」的 sheet「${info.sheetName}」表头与流程要求的不一致，本次没有输出任何文件`,
@@ -651,7 +706,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       };
     },
 
-    // 整批清理，返回要抛出的错误。sinks：还没收尾的输出文件。
+    // 整批清理，返回要抛出的错误。sinks：还没收尾的输出文件。文件夹是调用方建的时，由调用方删除并补上没清干净的说明。
     async fail(error, sinks) {
       // 读到一半的文件记下已读的行数（不完整）。
       if (activeInput) activeInput.rowCount = run.inputRowCount - activeRowsBefore;
@@ -665,7 +720,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
         }
       }
       // 中途某个文件一时删不掉、随后整个文件夹删掉了，不算没清理干净。
-      const leftover = await removeRunDirectory(pendingDir);
+      const leftover = givenDirectory ? '' : await removeRunDirectory(pendingDir);
       if (leftover) cleanupErrors.push(leftover);
       else cleanupErrors.length = 0;
       const finalError = cancelToken.cancelled && !(error instanceof TableFileRunError && error.code === 'TABLE_FILE_CANCELLED')
@@ -679,6 +734,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
 }
 
 module.exports = {
+  FAILURE_SUFFIX,
   OUTPUT_KINDS,
   PENDING_SUFFIX,
   READER_OPTIONS,
@@ -688,9 +744,12 @@ module.exports = {
   assertFormulasComputed,
   cancelledError,
   compileFlow,
+  createInputCheck,
   createRowAccess,
+  createRowCheck,
   createSink,
   createUnmatchedCounter,
+  csvHeaderText,
   csvMisalignedError,
   describeReadError,
   hasContentBeyondMatchText,

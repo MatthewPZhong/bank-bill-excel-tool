@@ -627,6 +627,37 @@ test('afterBatch 在一块之内按小段调用：短行密集的文件不会整
   pass.close();
 });
 
+test('afterBatch 得到的比例只算到已经交付的地方：不到一块的小文件也一点点推进，读完正好到 1', async () => {
+  const body = '甲,乙,1\n'.repeat(12000); // 按字符分小段交付，按字节算比例：两者的长度不同
+  for (const [name, content, chunkBytes] of [['small.csv', `H\n${body}`], ['bom.csv', `\ufeffH\n${body}`], ['chunks.csv', `H\n${body}`, 50000]]) {
+    const pass = await openToolboxCsvPass(createCsv(name, content), chunkBytes ? { csvStreamChunkBytes: chunkBytes } : {});
+    const shares = [];
+    const rowsAt = [];
+    let rows = 0;
+    await pass.scanSheet(0, { onRow: () => { rows += 1; }, afterBatch: (share) => { shares.push(share); rowsAt.push(rows); } });
+    pass.close();
+    assert.ok(shares.length >= 4, name);
+    assert.deepEqual(shares, shares.toSorted((left, right) => left - right), name);
+    assert.equal(shares.at(-1), 1, name);
+    // 每行长短相同，读到的行数就是真实的进度。
+    shares.forEach((share, index) => assert.ok(Math.abs(share - rowsAt[index] / rows) < 0.01, `${name} 第 ${index + 1} 次：报 ${share}，实际 ${rowsAt[index] / rows}`));
+  }
+});
+
+test('csvOnSourceBytes：按先后给出文件的全部原文字节，含 BOM；不传时与原来相同', async () => {
+  const content = Buffer.from(`\ufeffH1,H2\r\n${'文字,"引号,换行\n"\r\n'.repeat(3000)}`);
+  const filePath = createCsv('source-bytes.csv', content);
+  const parts = [];
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 1000, csvOnSourceBytes: (bytes) => parts.push(Buffer.from(bytes)) });
+  const scanned = await scanValues(pass);
+  pass.close();
+  assert.ok(parts.length > 10);
+  assert.deepEqual(Buffer.concat(parts), content);
+  const plain = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 1000 });
+  assert.deepEqual(await scanValues(plain), scanned);
+  plain.close();
+});
+
 test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {
   const filePath = createCsv('after-batch.csv', 'H\n' + 'a,1\n'.repeat(100));
   const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });

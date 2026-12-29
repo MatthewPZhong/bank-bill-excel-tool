@@ -265,7 +265,7 @@ class SegmentedZipWriter extends EventEmitter {
     this.waiters = new Set();
     // 已收到、还没交给文件流的字节数（在等前面的片段，或还没攒够一段）。
     this.heldBytes = 0;
-    stream.on('error', (error) => { this.failure = this.failure || error; this._settle(); });
+    stream.on('error', (error) => this._fail(error));
   }
 
   openEntry(name) {
@@ -353,9 +353,19 @@ class SegmentedZipWriter extends EventEmitter {
 
   _hold(bytes) { this.heldBytes += bytes; }
 
+  // 以第一处失败为准。
+  _fail(error) {
+    this.failure = this.failure || error;
+    this._settle();
+  }
+
   _write(buffer) {
     this.offset += buffer.length;
-    this.stream.write(buffer, () => { if (this.waiters.size > 0) this._settle(); });
+    // 写盘失败时先回调，文件流关闭之后才发出 'error'；中间这段时间也不能当成已经写好。
+    this.stream.write(buffer, (error) => {
+      if (error) this._fail(error);
+      else if (this.waiters.size > 0) this._settle();
+    });
   }
 
   _pump() {

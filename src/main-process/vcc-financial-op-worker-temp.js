@@ -9,7 +9,7 @@ const path = require('node:path');
 //   返回 { directory, env, remove }：env 作为 Worker 的环境变量，使线程内的 os.tmpdir() 指向该目录；SQLite 的临时文件不受影响。
 //   建不了专用目录时 directory 为 null。
 //   remove 同步删除、可重复调用：在线程的 exit 回调里调用时，等待 worker.terminate() 的一方（如应用退出）继续执行前已经删完。
-//     返回 false 表示没能删掉（例如被安全软件占用），不影响业务结果，要不要告诉使用者由调用方定。
+//     返回 false 表示没能删掉（例如被安全软件占用），查不了是否还在时也算没删掉；不影响业务结果，要不要告诉使用者由调用方定。
 function createWorkerTempDirectory(prefix = 'vcc-financial-op-') {
   let directory;
   try {
@@ -26,7 +26,7 @@ function createWorkerTempDirectory(prefix = 'vcc-financial-op-') {
         fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
         return true;
       } catch (_error) {
-        return !fs.existsSync(directory);
+        try { fs.lstatSync(directory); return false; } catch (error) { return error.code === 'ENOENT'; }
       }
     }
   });

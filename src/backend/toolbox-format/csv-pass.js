@@ -182,7 +182,7 @@ function yieldToEventLoop() {
 class ToolboxCsvPass {
   // rows 为数组：已整文件读入（低内存档、开关关闭或回退）；rows 为 null：扫描时分块读取。
   constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES, rejectInvalidUtf8 = false,
-    rejectAmbiguousQuotes = false }) {
+    rejectAmbiguousQuotes = false, onSourceBytes = null }) {
     this.filePath = filePath;
     this.sourceFile = path.basename(filePath);
     this.format = 'csv';
@@ -196,6 +196,8 @@ class ToolboxCsvPass {
     this.rejectInvalidUtf8 = rejectInvalidUtf8 === true;
     // 调用方要求时，会把后面的列或行并进一格的引号（没关闭、写在文字中间）即报错；默认仍宽松处理（工具箱原有行为）。
     this.rejectAmbiguousQuotes = rejectAmbiguousQuotes === true;
+    // 分块读取时每读到一段原文就交给调用方看一眼（只在回调期间有效）：同一份文件要读几遍时，据此核对各遍读到的是不是同样的内容。
+    this.onSourceBytes = onSourceBytes;
     this.sourceRegistry = sourceRegistry;
     this.sourceRegistryId = sourceRegistry.sourceRegistryId;
     this.closed = false;
@@ -376,7 +378,8 @@ class ToolboxCsvPass {
         }
       };
       // 把解码出的文本交给解析器。有批边界钩子时分小段交付，段间调用钩子，返回 Promise 时等它完成。
-      const feed = async (text) => {
+      //   text 是文件里从 from 到 position 的那一段；钩子得到的比例只算到已经交付的地方，小文件一次就全部读进来了，不能算作处理完。
+      const feed = async (text, from) => {
         if (text.length === 0) return;
         if (!afterBatch) {
           parser.push(text);
@@ -384,7 +387,8 @@ class ToolboxCsvPass {
         }
         for (let offset = 0; offset < text.length; offset += CSV_AFTER_BATCH_SLICE_CHARS) {
           parser.push(text.slice(offset, offset + CSV_AFTER_BATCH_SLICE_CHARS));
-          const waiting = afterBatch(position / opened.size);
+          const delivered = Math.min(1, (offset + CSV_AFTER_BATCH_SLICE_CHARS) / text.length);
+          const waiting = afterBatch((from + (position - from) * delivered) / opened.size);
           // eslint-disable-next-line no-await-in-loop
           if (waiting) await waiting;
           assertNotCancelled(options.cancelToken);
@@ -404,9 +408,11 @@ class ToolboxCsvPass {
           throw readFailure(error);
         }
         if (read === 0) break;
+        const from = position;
         position += read;
         remaining -= read;
         let chunk = buffer.subarray(0, read);
+        if (this.onSourceBytes) this.onSourceBytes(chunk);
         if (atStart) {
           // 文件开头的 UTF-8 BOM 只去一次。
           head = head ? Buffer.concat([head, chunk]) : chunk;
@@ -419,7 +425,7 @@ class ToolboxCsvPass {
           atStart = false;
         }
         // eslint-disable-next-line no-await-in-loop
-        await feed(decode(chunk));
+        await feed(decode(chunk), from);
         assertNotCancelled(options.cancelToken);
         // 每块之后让出事件循环：取消消息、内存监控的定时器与写出端的落盘才有机会执行。
         // eslint-disable-next-line no-await-in-loop
@@ -436,7 +442,7 @@ class ToolboxCsvPass {
         throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
       }
       // 文件末尾不完整的字节序列在这里解码成替换字符（与整段解码相同）；严格模式下报错。
-      await feed(decode());
+      await feed(decode(), position);
       parser.end();
     } finally {
       try { fs.closeSync(fd); } catch (_closeError) { /* 只读句柄，关闭失败不覆盖扫描结果或原始错误 */ }
@@ -512,7 +518,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
     ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
       ? { chunkBytes: options.csvStreamChunkBytes } : {}),
     rejectInvalidUtf8: options.csvRejectInvalidUtf8 === true,
-    rejectAmbiguousQuotes: options.csvRejectAmbiguousQuotes === true
+    rejectAmbiguousQuotes: options.csvRejectAmbiguousQuotes === true,
+    ...(typeof options.csvOnSourceBytes === 'function' ? { onSourceBytes: options.csvOnSourceBytes } : {})
   });
 }
 

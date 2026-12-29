@@ -42,8 +42,9 @@
     if (minutes < 60) return `约 ${minutes} 分钟`;
     return `约 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
   }
-  // 运行中的状态，一句一行；文件名单独一行，状态框窄，接在后面会从中间折断。progress 由后台上报；threads 是正在用的线程数，threadReason 是原本要用几个线程、改成一个的原因。
-  function describeRunProgress(progress, { threads = 1, threadReason = '' } = {}) {
+  // 运行中的状态，一句一行；文件名单独一行，状态框窄，接在后面会从中间折断。progress 由后台上报；threads 是正在用的线程数，threadReason 是原本要用几个线程、改成一个的原因；
+  //   restarted：几个线程没做完，正在从头重做，进度从 0 重新算。
+  function describeRunProgress(progress, { threads = 1, threadReason = '', restarted = false } = {}) {
     if (progress.phase === 'waiting') {
       return progress.maxWaitMs
         ? ['正在等待可用内存，或等其他任务结束', `已等 ${Math.round(progress.waitedMs / 1000)} 秒，满 ${Math.round(progress.maxWaitMs / 1000)} 秒就改用一个线程`]
@@ -51,10 +52,10 @@
     }
     const lines = progress.phase === 'finishing'
       ? [`正在收尾并核对：已完成 ${progress.outputFileCount} 个输出文件`, `共读入 ${formatCount(progress.rowCount)} 行`]
-      : [`正在用 ${threads} 个线程处理第 ${progress.fileIndex}/${progress.fileCount} 个文件：`,
+      : [`正在用 ${threads} 个线程${restarted ? '从头' : ''}处理第 ${progress.fileIndex}/${progress.fileCount} 个文件：`,
         progress.fileName,
         `已读 ${formatCount(progress.rowCount)} 行${progress.rowsPerSecond > 0 ? `，每秒约 ${roughCount(progress.rowsPerSecond)} 行` : ''}`];
-    if (progress.remainingMs >= 0) lines.push(`总进度 ${Math.floor(progress.share * 100)}%，预计还需${remainingText(progress.remainingMs)}`);
+    if (progress.remainingMs >= 0) lines.push(`${restarted ? '重做进度' : '总进度'} ${Math.floor(progress.share * 100)}%，预计还需${remainingText(progress.remainingMs)}`);
     if (threadReason) lines.push(`改用一个线程的原因：${threadReason}`);
     return lines;
   }

@@ -222,7 +222,8 @@ function createTableFileProcessingService({
   async function exclusive(kind, work) {
     if (active) return { status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` };
     // threads：正在用几个线程；threadReason：原本要用几个线程、改成一个的原因。
-    active = { kind, cancel: null, cancelRequested: false, progress: null, threads: 1, threadReason: '', startedAt: now().toISOString() };
+    //   restarted：几个线程已经处理了一部分，没做完，正在用一个线程从头做。
+    active = { kind, cancel: null, cancelRequested: false, progress: null, threads: 1, threadReason: '', restarted: false, startedAt: now().toISOString() };
     try {
       return await work();
     } catch (error) {
@@ -269,14 +270,21 @@ function createTableFileProcessingService({
   }
 
   // 本次运行的登记已经撤下，用一个线程运行时要重新登记。低内存档的拆分是独占的，正在运行时先等它结束，等待时可以取消。
-  async function runOnOneThread(request, usage) {
+  //   assertNotCancelled：已经取消时抛错。
+  async function runOnOneThread(request, usage, assertNotCancelled) {
     const owner = active;
     for (;;) {
-      if (owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
+      assertNotCancelled();
       let launched = false;
       try {
         // eslint-disable-next-line no-await-in-loop
-        return await runMemoryActivity(() => { launched = true; usage.threads = 1; owner.progress = null; return runWorker('run', request); }, { timeoutMs: 1000 });
+        return await runMemoryActivity(() => {
+          assertNotCancelled(); // 可能是在等的时候取消的
+          launched = true;
+          usage.threads = 1;
+          owner.progress = null;
+          return runWorker('run', request);
+        }, { timeoutMs: 1000 });
       } catch (error) {
         if (launched || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
         owner.progress = { phase: 'waiting' };
@@ -286,7 +294,7 @@ function createTableFileProcessingService({
 
   /**
    * 执行一次流程：合适时按可用内存用几个线程，否则（或几个线程做不了时）用一个线程从头做，两种方式的输出相同。
-   * usage 记下实际怎么做的：threads 线程数（多线程时为处理线程数，还没开始处理时为 0）；reason 为什么只用一个线程；
+   * usage 记下实际怎么做的：threads 线程数（多线程时为处理线程数，一个线程都没启动过时为 0）；reason 为什么只用一个线程；
    *   leftover 换成一个线程之前没能删掉的输出文件夹；tempLeftover 没能删掉的临时文件夹，里面有原表的文字。
    */
   async function execute(request, totalBytes, usage) {
@@ -302,19 +310,24 @@ function createTableFileProcessingService({
     // 本次 IPC 已登记为“增长未知”的活动，不先撤下会挡住自己的申请。
     releaseCurrentMemoryActivity();
     let outcome;
+    let attempted = null; // 用几个线程没做完时，各输入文件读到了哪里
     try {
       outcome = await admission.run({
         actionKey: plan.actionKey,
         signal: controller.signal,
         onWaiting: ({ waitedMs, maxWaitMs }) => { owner.progress = { phase: 'waiting', waitedMs, maxWaitMs }; },
         start: ({ budget }) => {
-          usage.threads = budget.threads;
           owner.threads = budget.threads;
           owner.progress = null; // 不再是等待
           return startParallelRun({
             payload: request,
             budget,
-            createWorker: workerFactory,
+            // 线程真的建起来了才算用了几个：输出文件夹建不了、建文件夹时取消的都不算。
+            createWorker: (...args) => {
+              const worker = workerFactory(...args);
+              usage.threads = budget.threads;
+              return worker;
+            },
             onProgress: (value) => { owner.progress = value; },
             onLeftover: (directory) => { usage.tempLeftover = directory; }
           });
@@ -323,16 +336,21 @@ function createTableFileProcessingService({
     } catch (error) {
       if (error.code !== PARALLEL_FALLBACK) throw error;
       outcome = { status: 'fallback', reason: error.reason, code: PARALLEL_FALLBACK };
-      if (error.runContext && error.runContext.pendingDir) usage.leftover = error.runContext.pendingDir;
+      attempted = { inputs: error.runContext.inputs };
+      if (error.runContext.pendingDir) usage.leftover = error.runContext.pendingDir;
     }
     if (outcome.status === 'completed') return outcome.value;
-    usage.threads = 0;
-    owner.threads = 1;
-    if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
+    // 用一个线程的那一次开始之前就取消了：执行记录里的线程数与行数照用几个线程时的记。
+    const assertNotCancelled = () => {
+      if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED', runContext: attempted });
+    };
+    assertNotCancelled();
     usage.reason = outcome.code === PARALLEL_FALLBACK ? outcome.reason : (ADMISSION_REASONS[outcome.reason] || ADMISSION_REASONS['admission-failed']);
+    owner.threads = 1;
     owner.threadReason = usage.reason;
+    owner.restarted = Boolean(owner.progress && owner.progress.rowCount > 0);
     safeLog('warning', '表格文件数据处理：改用一个线程处理', { flowName: request.flow.name, reason: reasonForLog(usage.reason) });
-    return runOnOneThread(request, usage);
+    return runOnOneThread(request, usage, assertNotCancelled);
   }
 
   function flowSummary(flow) {
@@ -401,7 +419,7 @@ function createTableFileProcessingService({
       selection: evaluateSelection(flow),
       active: active ? {
         kind: active.kind, label: TASK_LABELS[active.kind], progress: active.progress, cancelRequested: active.cancelRequested,
-        threads: active.threads, threadReason: active.threadReason
+        threads: active.threads, threadReason: active.threadReason, restarted: active.restarted
       } : null,
       // 上一次的运行结果只在它所属的流程下显示，换到别的流程不拿来当这个流程的结果。
       lastOutcome: lastOutcome && flow && lastOutcome.flowId != null && lastOutcome.flowId !== flow.id ? null : lastOutcome

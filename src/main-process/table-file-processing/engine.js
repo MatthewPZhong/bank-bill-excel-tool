@@ -10,8 +10,8 @@ const path = require('node:path');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
 const { createOutputBackpressureHook, createRowProjector } = require('../toolbox-output-writer');
-const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const {
+  FAILURE_SUFFIX,
   OUTPUT_KINDS,
   PENDING_SUFFIX,
   READER_OPTIONS,
@@ -20,9 +20,9 @@ const {
   applyFieldFormats,
   assertFormulasComputed,
   cancelledError,
+  createInputCheck,
   createRowAccess,
   createSink,
-  csvMisalignedError,
   describeReadError,
   hasContentBeyondMatchText,
   openFlowRun,
@@ -49,7 +49,7 @@ async function runFlow({
   const access = createRowAccess();
   // 所有输出共用一个：同一行写进合并文件和分组文件时，取值与文字只算一次。
   const rowProjector = format === 'xlsx' && directRows ? createRowProjector({ projectCell: projectDetailCell }) : null;
-  let csvShape = null; // 正在读的是 csv 时，逐行核对列数
+  const inputCheck = createInputCheck(run);
   const openSinks = new Set();
   const closing = [];
   let mergedSink = null;
@@ -79,11 +79,7 @@ async function runFlow({
   };
 
   const onSheetHeader = (info) => {
-    run.checkSheetHeader(info);
-    // xlsx、xls 的单元格自带坐标，不会因为逗号错位，只核对 csv。
-    csvShape = detectToolboxInputKind(info.sourceFilePath) === 'csv'
-      ? createCsvShapeCheck({ headerWidth: info.rawHeaderCells.length, amountColumns: compiled.amountColumns, keyColumns: compiled.keyColumns })
-      : null;
+    inputCheck.sheetHeader(info, detectToolboxInputKind(info.sourceFilePath) === 'csv');
     if (run.headerInfo) return;
     run.headerInfo = info;
     if (wantsMerged) mergedSink = newSink(OUTPUT_KINDS.MERGED, flow.name);
@@ -91,10 +87,7 @@ async function runFlow({
   };
 
   const onDataRow = (sourceRow) => {
-    const misaligned = csvShape && csvShape.addRow(sourceRow.cells, sourceRow.rowIndex, sourceRow.quotedColumns);
-    if (misaligned) throw csvMisalignedError(run.activeFileName, misaligned);
-    assertFormulasComputed(sourceRow.cells, run.activeFileName, '，本次没有输出任何文件');
-    run.inputRowCount += 1;
+    inputCheck.dataRow(sourceRow);
     if (needsAccess) access.reset(sourceRow);
     const index = fieldMode ? matchGroup(access) : -1;
     // 不会写进任何输出文件的行（未命中分组、又不输出合并文件）不做字段格式转换，也不计入「未转成数字」。
@@ -145,12 +138,8 @@ async function runFlow({
         afterBatch,
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText
-      }).catch((readError) => { throw describeReadError(readError, run.activeFileName, '，本次没有输出任何文件'); });
-      if (csvShape) {
-        const shape = csvShape.finish();
-        csvShape = null;
-        run.addCsvShape(shape);
-      }
+      }).catch((readError) => { throw describeReadError(readError, run.activeFileName, FAILURE_SUFFIX); });
+      inputCheck.endInput();
       run.endInput(summary.nonEmptySheetCount);
     }
     run.assertNotCancelled();

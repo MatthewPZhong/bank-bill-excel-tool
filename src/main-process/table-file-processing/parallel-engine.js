@@ -4,11 +4,12 @@
 //   输入切成块，分给几个处理线程（chunk-worker.js）解析、检查、分组；凡是取决于先后的事都在这里按块的先后做：
 //   核对表头、累计行数与数透、给样式编号、定下每块在各输出文件里占哪几行。定好之后处理线程才生成并压缩行文字，这里按次序拼进文件。
 //   全部写完后，各张工作表分给处理线程同时回读核对。
-//   切不开的文件、处理线程意外退出、写出的内容核对不上：清理后抛 ParallelFallbackError，由调用方改用一个线程从头处理。
+//   切不开的文件、处理线程意外退出、写出的内容核对不上：抛 ParallelFallbackError，由调用方清理后改用一个线程从头处理。
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { PassThrough, Readable } = require('node:stream');
+const zlib = require('node:zlib');
 const { FileValidationError } = require('../../backend/file-service/common');
 const { CSV_FILE_CHANGED_MESSAGE, willStreamToolboxCsv } = require('../../backend/toolbox-format/csv-pass');
 const { openToolboxXlsxPass } = require('../../backend/toolbox-format/xlsx-pass');
@@ -27,10 +28,14 @@ const { ToolboxOutputValidationError } = require('../toolbox-output-writer');
 const { NUMBERED } = require('./chunk-worker');
 const { PARALLEL_FALLBACK, THREAD_FAILED, createThreadScheduler } = require('./thread-pool');
 const {
+  FAILURE_SUFFIX,
   OUTPUT_KINDS,
   READER_OPTIONS,
   TableFileRunError,
+  createInputCheck,
+  createRowCheck,
   createSink,
+  csvHeaderText,
   csvMisalignedError,
   describeReadError,
   hasContentBeyondMatchText,
@@ -56,7 +61,6 @@ const MAX_STYLES_BYTES = 4 * 1024 * 1024;
 //   超出就改用一个线程。真的把堆用完时线程会被强行结束，极少数时候整个程序会跟着中止，所以不等到那一步。
 const PIVOT_MEMORY_BYTES = 160 * 1024 * 1024;
 const SUMMARY_CELL_BYTES = 450;
-const FAILURE_SUFFIX = '，本次没有输出任何文件';
 
 // 这批文件不能用多线程处理完，改用一个线程从头做。reason 给使用者看，写进执行记录；文件名、系统的报错放在末尾的括号里，活动日志不写这一段。
 class ParallelFallbackError extends Error {
@@ -131,9 +135,9 @@ async function probeWorksheets(filePath) {
 
 /**
  * flow、filePaths、cancelToken、onProgress 同 engine.js 的 runFlow。directory：调用方建好的输出文件夹（run-directory.js 的 createRunDirectory），
- * 成功返回之后由调用方改成正式名称（publishRun），失败时由调用方确认已经删掉；pool：thread-pool.js 的 createPortPool，由调用方关闭；
+ * 由调用方在成功之后改成正式名称（publishRun）、在失败之后删除；pool：thread-pool.js 的 createPortPool，由调用方关闭；
  * tempRoot：本次运行专用的临时文件夹，由调用方删除。
- * 不支持按行数拆分。成功返回运行结果；失败抛错，错误上带 runContext；要改用一个线程时抛 ParallelFallbackError，此时已清理干净。
+ * 不支持按行数拆分。成功返回运行结果；失败抛错，错误上带 runContext，要改用一个线程时抛 ParallelFallbackError，这时输出文件都已关上。
  * chunkBytes：{ xlsx, csv } 每块的目标大小，不传时用各切块器的默认值；maxRowsPerSheet：每张工作表的行数上限；pivotMemoryLimit：数透表最多占多少内存；
  * sharedStringsMemory：共享字符串超过多大就写到临时文件；maxPendingBytes、maxHeldBytes 见上。这几项只供测试调小。
  */
@@ -191,19 +195,26 @@ async function runParallelFlow({
     }
   }
 
-  // 一份文件读不下去时，用原来的读法把它单独读一遍：读不了就照它的说明报；读得了，说明只是不能分块，才整批改用一个线程。
-  async function explainReadFailure({ filePath, rowsBefore }, error) {
-    let rowCount = 0;
+  // 一份文件读不下去时，用原来的读法把它从头读一遍：读不了就照它的说明报；读得了，说明只是不能分块，才整批改用一个线程。
+  //   顺序读取可能比分块处理读得更远，多出来的行没有检查过，更靠前的错也许就在里面，所以各项检查也照单线程引擎重做。
+  async function explainReadFailure({ filePath }, error) {
+    const settledRowCount = run.inputRowCount;
+    const inputCheck = createInputCheck(run);
+    const checkRow = createRowCheck(compiled);
+    run.restartInput();
     try {
       await streamMergeInputFile(filePath, {
         cancelToken,
         afterBatch: async () => {}, // 读取的分段与节奏要同单线程引擎：有几处错时，先报哪一处取决于此
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText,
-        onDataRow: () => { rowCount += 1; }
+        onSheetHeader: (info) => inputCheck.sheetHeader(info, detectToolboxInputKind(info.sourceFilePath) === 'csv'),
+        onDataRow: (row) => {
+          inputCheck.dataRow(row);
+          if (run.inputRowCount > settledRowCount) checkRow(row); // 前面的行分块处理时已经查过
+        }
       });
     } catch (readError) {
-      run.inputRowCount = rowsBefore + rowCount;
       return describeReadError(readError, run.activeFileName, FAILURE_SUFFIX);
     }
     return new ParallelFallbackError(`有的文件不能分成几块同时读（${run.activeFileName}）`, error);
@@ -340,6 +351,7 @@ async function runParallelFlow({
       date1904: pass.date1904,
       sharedStrings: pass.sharedStrings,
       cancelToken,
+      afterBatch: () => {}, // 只为与单线程引擎用同样的分段：特别长的注释算不算超长取决于分段
       onRow: () => { throw new Error('工作表的行不在预期的位置'); }
     });
   }
@@ -356,6 +368,7 @@ async function runParallelFlow({
     const chunker = new CsvChunker({ targetBytes: chunkBytes.csv });
     const rowBaseOf = (first) => (first ? 0 : table.headerRowIndex);
     let first = true;
+    let checksum = 0;
     const handle = await fs.promises.open(filePath, 'r');
     try {
       const block = Buffer.allocUnsafeSlow(CSV_BLOCK_BYTES);
@@ -366,6 +379,7 @@ async function runParallelFlow({
         if (length === 0) break;
         const start = position === 0 && length >= 3 && block[0] === 0xef && block[1] === 0xbb && block[2] === 0xbf ? 3 : 0;
         position += length;
+        checksum = zlib.crc32(block.subarray(0, length), checksum);
         for (const bytes of chunker.push(block.subarray(start, length))) {
           // eslint-disable-next-line no-await-in-loop
           await dispatch(table, bytes, { rowBase: rowBaseOf(first), readShare: position / opened.size });
@@ -385,9 +399,12 @@ async function runParallelFlow({
     inOrder(async () => {
       const result = await table.shape;
       assertCsvShape(table, result, Infinity);
-      // 核对列数与切块各读一遍文件：从开始到两边都读完，文件没有变过才作数。
+      // 找表头、核对列数、切块各自打开文件读一遍，三遍读到的是同一份内容才作数。只看大小与修改时间不够：中途可能被另一份大小、
+      //   时间都相同的文件换掉，旧表头配上新数据，金额会归到别的列上。
       const closed = await fs.promises.stat(filePath);
-      if (closed.size !== opened.size || closed.mtimeMs !== opened.mtimeMs) throw new FileValidationError('FILE_READ', CSV_FILE_CHANGED_MESSAGE);
+      const unchanged = closed.size === opened.size && closed.mtimeMs === opened.mtimeMs
+        && result.checksum === checksum && result.header === csvHeaderText(headerInfo);
+      if (!unchanged) throw new FileValidationError('FILE_READ', CSV_FILE_CHANGED_MESSAGE);
       if (result.accepted !== table.dataRowCount) throw new ParallelFallbackError('csv 分块读到的行数与整份读到的不一致');
       run.addCsvShape(result.shape);
       endInput(source, 1);

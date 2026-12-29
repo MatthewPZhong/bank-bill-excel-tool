@@ -45,7 +45,9 @@ function createCsvWriter({ savePath, headers }) {
       if (failed || stream.writableLength <= waiter.limit) { waiters.delete(waiter); waiter.resolve(); }
     }
   };
-  stream.on('error', (error) => { failed = failed || error; settle(); });
+  // 写盘失败时先回调，文件流关闭之后才发出 'error'；中间这段时间也不能当成已经写好。
+  const onWritten = (error) => { if (error) failed = failed || error; settle(); };
+  stream.on('error', onWritten);
   stream.on('drain', settle);
 
   function flush() {
@@ -53,7 +55,7 @@ function createCsvWriter({ savePath, headers }) {
     const chunk = Buffer.from(buffered, 'utf8');
     buffered = '';
     byteSize += chunk.length;
-    stream.write(chunk, settle);
+    stream.write(chunk, onWritten);
   }
   function writeLine(values) {
     buffered += formatCsvLine(values);
@@ -77,15 +79,16 @@ function createCsvWriter({ savePath, headers }) {
       assertWritable();
       flush();
       byteSize += bytes.length;
-      stream.write(bytes, settle);
+      stream.write(bytes, onWritten);
       dataRowCount += rowCount;
     },
     get dataRowCount() { return dataRowCount; },
     get pendingOutputBytes() { return stream.writableLength; },
-    waitOutputBelow(limit) {
+    // 写盘失败时抛出该错误。
+    async waitOutputBelow(limit) {
       flush();
-      if (failed || stream.writableLength <= limit) return Promise.resolve();
-      return new Promise((resolve) => waiters.add({ limit, resolve }));
+      if (!failed && stream.writableLength > limit) await new Promise((resolve) => { waiters.add({ limit, resolve }); });
+      if (failed) throw failed;
     },
     async commit() {
       if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);

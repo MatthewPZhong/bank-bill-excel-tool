@@ -170,6 +170,37 @@ test('csv 写出：带 BOM 的 UTF-8、CRLF 换行；含逗号、引号、换行
   assert.equal(fs.existsSync(abortedPath), false);
 });
 
+test('csv 写出：写入回调已经报错、文件流还没发出 error 时，等待落盘的一方同样收到该错误，不当成已经写好', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-csv-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const full = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  const { createWriteStream } = fs;
+  let emitted = false;
+  let finishClosing = null;
+  t.mock.method(fs, 'createWriteStream', (...args) => {
+    const stream = createWriteStream(...args);
+    stream._write = (_chunk, _encoding, callback) => setImmediate(() => callback(full));
+    stream._writev = (_chunks, callback) => setImmediate(() => callback(full));
+    stream.on('error', () => { emitted = true; });
+    // 句柄关得慢（网络盘上常见）：关好之后才发出 error。
+    const { _destroy: destroy } = stream;
+    stream._destroy = function slowDestroy(error, callback) { finishClosing = () => destroy.call(this, error, callback); };
+    return stream;
+  });
+  const savePath = path.join(dir, 'out.csv');
+  const writer = createCsvWriter({ savePath, headers: ['a'] });
+  writer.emitRow(['1']);
+  await assert.rejects(writer.waitOutputBelow(0), { code: 'ENOSPC' });
+  await assert.rejects(writer.waitOutputBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
+  assert.throws(() => writer.emitRow(['2']), { code: 'ENOSPC' });
+  assert.throws(() => writer.emitBlock(Buffer.from('3\r\n'), 1), { code: 'ENOSPC' });
+  assert.equal(emitted, false, '这时还没有发出 error');
+  const aborted = writer.abort();
+  finishClosing();
+  await aborted;
+  assert.deepEqual([emitted, fs.readdirSync(dir)], [true, []]);
+});
+
 // 多线程时每块各自累计再合并：与逐行累加的结果相同，触发上限时停在同一行、停的是同一张表、退还的额度也相同。
 test('数透表按块合并：随机数据、随机切块、几张表共用很小的上限，与逐行累加的结果完全相同', () => {
   const pivots = [

@@ -154,7 +154,11 @@ test('合并 → 拆分：随机输入、不同线程数与切块大小、回复
 
 test('用真的线程运行，默认切块大小：输出相同', async (t) => {
   const dir = temporary(t);
-  await assertParity(dir, { flow: parityFlow(), filePaths: await randomInputs(dir, 21), chunkBytes: {} }, [openWorkerThreads(2)]);
+  const filePaths = await randomInputs(dir, 21);
+  // 比一次读取的 1 MB 大，要分几段读完。
+  filePaths.push(writeRandomCsv(inputDir(dir)('large.csv'), createRandom(22), 18000));
+  assert.ok(fs.statSync(filePaths.at(-1)).size > 1.2 * 1024 * 1024);
+  await assertParity(dir, { flow: parityFlow(), filePaths, chunkBytes: {} }, [openWorkerThreads(2)]);
 });
 
 test('只合并、只拆分、输出 csv、不带字段格式、多条件分组：输出相同', async (t) => {
@@ -245,8 +249,9 @@ test('数透表触发上限（同一块里有的表超限、有的没有，csv �
 
 test('xlsx 里各种出错：与单线程报同样的错', async (t) => {
   const inline = (reference, text) => `<c r="${reference}" t="inlineStr"><is><t>${text}</t></is></c>`;
+  const withoutResult = (index) => editRow(index, (_row, number) => plainRow(number, `<c r="B${number}"><f>SUM(B1:B2)</f></c>`));
   const cases = {
-    公式没有结果: [SHEET, editRow(70, (_row, number) => plainRow(number, `<c r="A${number}"><f>SUM(B1:B2)</f></c>`)), /公式没有保存计算结果/],
+    公式没有结果: [SHEET, withoutResult(70), /公式没有保存计算结果/],
     大写转义: [SHEET, editRow(70, (_row, number) => plainRow(number, inline(`B${number}`, 'AC_X0041_01'))), /_X0041_/],
     共享字符串里的大写转义: ['xl/sharedStrings.xml', (xml) => xml.replace('</sst>', '<si><t>AC_X0041_01</t></si></sst>'), /_X0041_/],
     文字太长: [SHEET, editRow(70, (_row, number) => plainRow(number, inline(`B${number}`, 'x'.repeat(40000)))), /./],
@@ -258,9 +263,14 @@ test('xlsx 里各种出错：与单线程报同样的错', async (t) => {
     样式序号不存在: [SHEET, editRow(70, (_row, number) => plainRow(number, `<c r="A${number}" s="900"><v>1</v></c>`)), /./],
     结尾没有配对: [SHEET, (xml) => xml.replace('</sheetData>', '</sheetData><mergeCells><mergeCell ref="A1:B2"></mergeCells>'), /./],
     行写在第二个区域里: [SHEET, (xml) => xml.replace('</sheetData>', '</sheetData><sheetData><row r="900"/></sheetData>'), /./],
+    // 扫描器对注释与文件声明也有长度限制，算不算超长取决于内容分几段交给它。
+    行的后面有特别长的注释: [SHEET, (xml) => xml.replace('</sheetData>', `</sheetData><!--${'"注释" '.repeat(14000)}-->`), /./],
+    文件声明特别长: [SHEET, (xml) => xml.replace('<?xml ', `<?xml ${'a="1" '.repeat(12000)}`), /./],
     文件没写完: [SHEET, (xml) => xml.slice(0, xml.indexOf('</sheetData>') - 30), /./],
     // 出错的行在已经读全、还没凑够一块的那一截里。
-    文件没写完而前面的公式没有结果: [SHEET, (xml) => editRow(103, (_row, number) => plainRow(number, `<c r="B${number}"><f>SUM(B1:B2)</f></c>`))(xml).replace(/.{10}<\/sheetData>.*/s, ''), /公式没有保存计算结果/]
+    文件没写完而前面的公式没有结果: [SHEET, (xml) => withoutResult(103)(xml).replace(/.{10}<\/sheetData>.*/s, ''), /公式没有保存计算结果/],
+    '文件没写完而前面的公式没有结果，行的结尾标签里有空白': [SHEET, (xml) => withoutResult(103)(xml).replace(/.{10}<\/sheetData>.*/s, '').replaceAll('</row>', '</row >'), /公式没有保存计算结果/],
+    文件没写完而前面有一行的行高写错: [SHEET, (xml) => editRow(103, (_row, number) => `<row r="${number}" ht="x"><c r="A${number}"><v>1</v></c></row>`)(xml).replace(/.{10}<\/sheetData>.*/s, ''), /./]
   };
   for (const [name, [entryName, edit, pattern]] of Object.entries(cases)) {
     await t.test(name, async (inner) => {
@@ -388,6 +398,112 @@ test('csv 里各种出错，两处都错时以靠前的为准：与单线程报�
   }
 });
 
+test('单独重读一份文件找原因时，各项检查都照单线程的先后做：报最靠前的那一处，行数与工作表数也相同', async (t) => {
+  const dir = temporary(t);
+  const at = inputDir(dir);
+  const random = createRandom(79);
+  const first = await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 30 }]);
+  // 第二张表的表头不同，第三张表写坏了。
+  const sheets = await writeRandomWorkbook(at('2.xlsx'), random, [{ name: 'A', rows: 90 }, { name: 'B', rows: 20 }, { name: 'C', rows: 20 }]);
+  await editEntry(sheets, 'xl/worksheets/sheet2.xml', editRow(0, (_row, number) => plainRow(number, `<c r="A${number}" t="str"><v>Other</v></c>`)));
+  await editEntry(sheets, 'xl/worksheets/sheet3.xml', (xml) => xml.replace('</sheetData>', '</sheetDatas>'));
+  // 第 61 个数据行有问题，末尾还有一个没关闭的引号。
+  const good = 'USD,HK,A1,1,2026-01-05,,,,OK,3.00,1,x\r\n';
+  const writeCsv = (name, bad) => { fs.writeFileSync(at(name), `${HEADERS.join(',')}\r\n${good.repeat(60)}${bad}\r\n${good.repeat(60)}USD,"HK`); return at(name); };
+  const cases = [
+    [sheets, /sheet「B」表头与流程要求的不一致/, 1],
+    [writeCsv('misaligned.csv', 'USD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注'), /第 62 行比表头多出/, 1, 60],
+    [writeCsv('too-long.csv', good.trim().replace('x', 'x'.repeat(40000))), /超出 Excel 可保真范围/, 1, 61]
+  ];
+  for (const [second, pattern, sheetCount, rowCount] of cases) {
+    const name = path.basename(second);
+    const request = { flow: parityFlow(), filePaths: [first, second] };
+    const expected = await failureOf(runSingle(dir, `single-${name}`, request));
+    assert.match(expected.message, pattern);
+    const [, input] = expected.runContext.inputs;
+    assert.equal(input.sheetCount, sheetCount, name);
+    if (rowCount) assert.equal(input.rowCount, rowCount, name);
+    // 分块处理第二份文件时出了意外，要单独重读：xlsx 是第一块的内容传坏了（只有一个处理线程，块按先后到），csv 是这一次没打开。
+    let reached = false;
+    let failed = false;
+    const wrap = (port) => ({
+      on: (event, listener) => port.on(event, (received) => {
+        const { type, sourceId, bytes } = received.message;
+        if (type === 'source' && sourceId === 1) reached = true;
+        if (type === 'chunk' && reached && !failed && name.endsWith('.xlsx')) { failed = true; bytes.fill(0x3c, 40, 44); }
+        listener(received);
+      }),
+      postMessage: (message, transfer) => port.postMessage(message, transfer)
+    });
+    const open = t.mock.method(fs.promises, 'open', async () => { failed = true; throw Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' }); });
+    assert.deepEqual(await failureOf(runParallel(dir, `parallel-${name}`, request, openLocalThreads(1, { wrap }))), expected, name);
+    open.mock.restore();
+    assert.ok(failed, name);
+  }
+});
+
+test('csv 在读取途中被换成另一份大小、修改时间都相同的文件：几遍读到的内容不同就报错，不会拼在一起输出', async (t) => {
+  const [amount, balance, count] = ['Amount', 'Balance', 'Count'].map((name) => HEADERS.indexOf(name));
+  const rows = [HEADERS, ...Array.from({ length: 300 }, (_item, index) => ['USD', 'HK', `A${1000 + index}`, `${1000 + index}.50`, '2026-01-05', '12:30', '说明', 'TRUE', 'OK', `${2000 + index}.75`, '12', '备注'])];
+  const build = (editCells = (cells) => cells) => rows.map((cells, index) => editCells([...cells], index).join(',')).join('\r\n');
+  const good = build();
+  const cases = {
+    // 旧表头配上新数据，金额就归到别的列上了。
+    列序不同: {
+      before: good,
+      after: build((cells) => { [cells[amount], cells[balance]] = [cells[balance], cells[amount]]; return cells; }),
+      codes: ['FILE_READ', 'TABLE_FILE_HEADER_MISMATCH']
+    },
+    // 列数核对看的是改好的那一份，写出的却是有一行错位的。
+    一行的金额多了没加引号的逗号: {
+      before: build((cells, index) => { if (index === 200) { cells[amount] = `1,${cells[amount].slice(1)}`; cells[count] = '1'; } return cells; }),
+      after: good,
+      codes: ['FILE_READ']
+    }
+  };
+  for (const [name, { before, after, codes }] of Object.entries(cases)) {
+    await t.test(name, async (inner) => {
+      const dir = temporary(inner);
+      const at = inputDir(dir);
+      const filePath = at('1.csv');
+      const when = new Date(Date.UTC(2026, 0, 5));
+      const write = (content) => {
+        fs.writeFileSync(at('next'), content);
+        fs.utimesSync(at('next'), when, when);
+        fs.renameSync(at('next'), filePath);
+      };
+      assert.equal(Buffer.byteLength(before), Buffer.byteLength(after));
+      const request = { flow: parityFlow(), filePaths: [filePath] };
+      write(good);
+      const single = await runSingle(dir, 'single', request);
+
+      // 读一份 csv 要打开它好几次（认格式、找表头、整份核对、切块）：每一次打开之前各换一次。
+      let swapAt = 0;
+      let opened = 0;
+      const { openSync } = fs;
+      const { open } = fs.promises;
+      const beforeOpen = (target) => {
+        if (path.resolve(String(target)) !== path.resolve(filePath)) return;
+        opened += 1;
+        if (opened === swapAt) write(after);
+      };
+      inner.mock.method(fs, 'openSync', (target, ...rest) => { beforeOpen(target); return openSync(target, ...rest); });
+      inner.mock.method(fs.promises, 'open', (target, ...rest) => { beforeOpen(target); return open(target, ...rest); });
+      const seen = [];
+      for (swapAt = 1; ; swapAt += 1) {
+        write(before);
+        opened = 0;
+        const outcome = await runParallel(dir, `parallel-${swapAt}`, request, openLocalThreads(2)).catch((error) => error);
+        // 要么报错，要么输出的就是没有问题的那一份。
+        if (outcome instanceof Error) seen.push(outcome.code);
+        else await assertSameOutputs(outcome.outputDir, single.outputDir, `第 ${swapAt} 次打开之前换掉`);
+        if (opened < swapAt) break; // 这一次没有轮到换：每一次打开都试过了
+      }
+      for (const code of codes) assert.ok(seen.includes(code), `${code} 没有出现：${seen.join('、')}`);
+    });
+  }
+});
+
 test('csv 里一行特别长：引号没有关闭的不再往下积攒，与单线程报同样的错；真有这么长的一行改用一个线程', { timeout: 120000 }, async (t) => {
   const HEADER = `${HEADERS.join(',')}\r\n`;
   const good = 'USD,HK,A1,1,2026-01-05,,,,OK,3.00,1,x\r\n';
@@ -422,13 +538,21 @@ test('csv 里一行特别长：引号没有关闭的不再往下积攒，与单�
 });
 
 test('xlsx 里有超过 65536 个字符的属性：单线程不接受，多线程也不能当成没事', async (t) => {
-  const dir = temporary(t);
   const sqref = Array.from({ length: 10500 }, (_item, index) => `B${(index + 1) * 2}`).join(' ');
-  const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(73), [{ name: 'S', rows: 2 }]), SHEET,
-    (xml) => xml.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`));
-  const request = { flow: parityFlow(), filePaths: [filePath] };
-  assert.equal((await failureOf(runSingle(dir, 'single', request))).code, 'TOOLBOX_XLSX_FORMAT_INVALID');
-  await assertFallback(dir, request, openLocalThreads(2), /^工作表里有特别长的内容（1\.xlsx）$/);
+  const cases = {
+    条件格式的范围很长: [2, (xml) => xml.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`)],
+    // 引号少写一个，后面的行都并进一个属性：只剩一行，进出的行数却对得上。
+    几百行被并进一个单引号属性: [400, (xml) => editRow(1, (row) => row.replace('<row ', "<row x='"))(xml.replaceAll("'", '')).replace('</sheetData>', "<row r=\"9999\"' ht=\"15\"/></sheetData>")]
+  };
+  for (const [name, [rows, edit]] of Object.entries(cases)) {
+    await t.test(name, async (inner) => {
+      const dir = temporary(inner);
+      const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(73), [{ name: 'S', rows }]), SHEET, edit);
+      const request = { flow: parityFlow(), filePaths: [filePath] };
+      assert.equal((await failureOf(runSingle(dir, 'single', request))).code, 'TOOLBOX_XLSX_FORMAT_INVALID');
+      await assertFallback(dir, { ...request, chunkBytes: {} }, openLocalThreads(2), /^工作表里有特别长的内容（1\.xlsx）$/);
+    });
+  }
 });
 
 // 在 filePath 第一张表末尾加 count 行，每行有两格引用同一段 length 个字的共享字符串：文件里很短，展开后很长。
@@ -444,6 +568,25 @@ async function withRepeatedText(filePath, count, length) {
     return xml.replace('</sheetData>', `${Array.from({ length: count }, (_item, at) => plainRow(last + 1 + at, `${cell(`G${last + 1 + at}`)}${cell(`L${last + 1 + at}`)}`)).join('')}</sheetData>`);
   });
 }
+
+test('csv 表头里有空白列、引号与换行，表头前有空行：照样分块处理，输出相同', async (t) => {
+  const rows = (tail) => Array.from({ length: 300 }, (_item, index) => `${['USD', 'HKD', 'NONE'][index % 3]},HK,${index}.5${tail}`);
+  const cases = {
+    行尾多逗号: ['Currency,Region,Amount,,', ',,', ['Currency', 'Region', 'Amount']],
+    中间有空白列: ['Currency,,Amount', '', ['Currency', '', 'Amount']],
+    表头前有空行: ['\r\n,,\r\nCurrency,Region,Amount', '', ['Currency', 'Region', 'Amount']],
+    '带 BOM、引号与换行': ['\ufeff"Currency","Reg\nion",Amount', '', ['Currency', 'Reg\nion', 'Amount']]
+  };
+  for (const [name, [header, tail, expectedHeaders]] of Object.entries(cases)) {
+    await t.test(name, async (inner) => {
+      const dir = temporary(inner);
+      const filePath = inputDir(dir)('1.csv');
+      fs.writeFileSync(filePath, [header, ...rows(tail)].join('\r\n'));
+      const output = { format: 'xlsx', fieldFormats: [{ field: 'Amount', type: 'number' }] };
+      await assertParity(dir, { flow: parityFlow({}, { expectedHeaders, output, pivots: [] }), filePaths: [filePath] });
+    });
+  }
+});
 
 test('一块展开后有好几兆文字：分几次压缩，输出相同', async (t) => {
   const dir = temporary(t);
