@@ -13,7 +13,7 @@ const path = require('node:path');
 const test = require('node:test');
 const XLSX = require('xlsx');
 
-const { buildExpectedHeaderCandidates, FileValidationError } = require('../../../../src/backend/file-service/common');
+const { buildExpectedHeaderCandidates, FileValidationError, VARIABLE_HEADER_TOKEN_PREFIX } = require('../../../../src/backend/file-service/common');
 const { readRowsWithMetadata } = require('../../../../src/backend/file-service/readers');
 
 const MERGED_HEADER = [
@@ -55,6 +55,9 @@ test('buildExpectedHeaderCandidates：裁首尾空项、保留中间空项，并
   assert.deepEqual(buildExpectedHeaderCandidates([]), []);
   assert.deepEqual(buildExpectedHeaderCandidates(['', '  ', null]), []);
   assert.deepEqual(buildExpectedHeaderCandidates(null), []);
+  // 有变动列的只按原来的位置找：去掉空列以后，变动列会认到别的列上。
+  const [plain, open] = [['A', '', 'B', 'C'], ['A', '', `${VARIABLE_HEADER_TOKEN_PREFIX}B`, 'C']];
+  assert.deepEqual([buildExpectedHeaderCandidates(plain), buildExpectedHeaderCandidates(open)], [[plain, ['A', 'B', 'C']], [open]]);
 });
 
 test('表头含中间空列且不在首行首列：按完整结构定位，取值列与物理列一致', (t) => {

@@ -34,6 +34,8 @@ const AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD = '按字段区分发生额';
 const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
 // v3.2.25：个性化映射设置「优先识读文件名/sheet名」，与 main.js 同名常量保持一致
 const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
+// v3.2.37：个性化映射设置「只识读文件名」，与 main.js 同名常量保持一致
+const FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD = '只识读文件名';
 // v3.2.28：个性化映射设置「发生额存在负数」，与 main.js 同名常量保持一致
 const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
 // v3.2.30：个性化映射设置「采用双向子串识别账户号」，与 main.js 同名常量保持一致
@@ -42,6 +44,8 @@ const BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD = '采用双向子串识别账�
 const ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD = '币种取自账单内容';
 // v3.2.35：个性化映射设置「存在Pending账单」，与 main.js 同名常量保持一致
 const PENDING_BILL_MAPPING_FIELD = '存在Pending账单';
+// v3.2.37：个性化映射设置「需要生成自有及其他账户账单」，与 main.js 同名常量保持一致
+const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
 // v3.2.28：映射关系管理里这一组按名称字数排序（configuration.js orderPersonalizedMappingFields），数组顺序不决定界面顺序
 const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
@@ -49,10 +53,12 @@ const ADVANCED_MAPPING_FIELDS = [
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
-  PENDING_BILL_MAPPING_FIELD
+  PENDING_BILL_MAPPING_FIELD,
+  ALL_ACCOUNTS_MAPPING_FIELD
 ];
 const CONCAT_FIELDS_MAPPING_FIELD = '需要拼接字段';
 // v3.2.16：映射值「字段筛选特征值」，与 main.js 同名常量保持一致

@@ -151,6 +151,11 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     reason: 'amazon-inbounds-data'
   }),
   Object.freeze({
+    channel: 'amazonInbounds:data:delete',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
     channel: 'amazonInbounds:data:link-import:commit',
     kind: 'support-action',
     reason: 'amazon-inbounds-data'
@@ -228,6 +233,11 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   Object.freeze({
     channel: 'offlineAllocation:data:delete-file',
+    kind: 'support-action',
+    reason: 'offline-allocation-data'
+  }),
+  Object.freeze({
+    channel: 'offlineAllocation:data:delete',
     kind: 'support-action',
     reason: 'offline-allocation-data'
   }),

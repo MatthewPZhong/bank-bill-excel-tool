@@ -7,6 +7,7 @@
 //         从 v3.2.33 的库升级：补建调拨策略表，原有模板、映射与调拨单不变；一侧账户取调拨策略表时，导出文件的两侧账户与策略表逐行一致，
 //         查不到的留空并提示，行数与金额不变；策略表随模板配置带到另一台电脑；
 //         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
+//         账单末尾只有文字的打印说明行不生成调拨单并列在提示里，金额列写了文字的仍整批不入库；数据管理【删除】按日期与查询条件整批删除；
 //         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
 //
 // 调拨单、模板、账户映射存主库 offline_allocation_* 表，原始账单整份存 {userData}/offline-allocation/source-files；数据全部合成。
@@ -423,10 +424,55 @@ async function run() {
       }
       assert.deepEqual([countRows(main), main.stored().length, remaining().length], [0, 0, 0]);
     }],
+    ['账单末尾的打印说明（只有文字、落在日期列）：xlsx 与 csv 都照常生成，行数与金额不变，提示里列出行号；金额列也写着文字的整批不入库', async () => {
+      const notes = [['You may have to adjust the print settings.'], ['Page 1 of 1', '', '', 'Printed on 22/12/2026 at 08:33:11']];
+      const withNotes = xlsx('SCB-SG notes.xlsx', [...SCB, ...notes]);
+      const csvNotes = csv('BNP-FR notes.csv', [...BNP_CSV, ...notes.map((row) => row.join(','))]);
+      const { prepared, committed } = await importFiles(main, [withNotes, csvNotes]);
+      assert.equal(committed.rowCount, 5);
+      prepared.files.forEach((file) => assert.match(file.notices.join('\n'), /只有文字/, file.fileName));
+      ok(await main.service.exportResult({ targetPath: output('notes.xlsx') }));
+      const { rows } = await readSheet(output('notes.xlsx'));
+      assert.deepEqual([rows.length, sumCents(rows, PAYMENT_AMOUNT), sumCents(rows, RECEIPT_AMOUNT)], [5, expectedCents, expectedCents]);
+
+      const amountIndex = SCB[0].indexOf(SCB_MAPPINGS.find((item) => item.field === 'payment_amount').sources[0]);
+      const textAmount = SCB[0].map((_header, index) => (index === 0 ? 'Date' : index === amountIndex ? 'Amount' : ''));
+      const refused = await main.service.prepareImport({ filePaths: [xlsx('SCB-SG text.xlsx', [...SCB, textAmount])] });
+      assert.equal(refused.status, 'failed');
+      assert.equal(countRows(main), 5);
+    }],
+    ['数据管理【删除】：按日期与查询条件整批删除调拨单，原始账单保留、行数随之减少；条数或修订号对不上、缺条件时一行都不删；原始账单整批删除后存档清空，重启后仍是空的', async () => {
+      const list = (method, options = {}) => ok(main.service[method]({ date: '', query: '', limit: 10, offset: 0, ...options }));
+      const remove = (section, options = {}) => main.service.deleteData({ section, date: '', query: '', ...options });
+      clock = new Date(2026, 11, 23, 9, 0, 0);
+      await importFiles(main, [xlsx('SCB-SG 20261223.xlsx', [SCB[0], SCB[1]])]);
+      const today = list('listRows', { date: '2026-12-23' });
+      assert.deepEqual([today.total, countRows(main)], [1, 6]);
+      for (const wrong of [{ expectedCount: 2, revision: today.revision }, { expectedCount: 1, revision: today.revision - 1 }, { expectedCount: 1, revision: today.revision, date: undefined }]) {
+        assert.equal((await remove('rows', { date: '2026-12-23', ...wrong })).status, 'failed');
+      }
+      assert.equal(countRows(main), 6);
+
+      const searched = list('listRows', { query: 'BNP-FR notes' });
+      assert.equal(searched.total, 2);
+      assert.equal(ok(await remove('rows', { query: 'BNP-FR notes', expectedCount: 2, revision: searched.revision })).rowCount, 2);
+      assert.deepEqual(list('listSourceFiles').files.map((file) => [file.fileName, file.rowCount]).sort(),
+        [['BNP-FR notes.csv', 0], ['SCB-SG 20261223.xlsx', 1], ['SCB-SG notes.xlsx', 3]]);
+      const dated = list('listRows', { date: '2026-12-23' });
+      assert.equal(ok(await remove('rows', { date: '2026-12-23', expectedCount: 1, revision: dated.revision })).rowCount, 1);
+      assert.deepEqual([countRows(main), main.stored().length], [3, 3]);
+
+      const files = list('listSourceFiles');
+      assert.equal(files.rowTotal, 3);
+      const removed = ok(await remove('files', { expectedCount: 3, revision: files.revision }));
+      assert.deepEqual([removed.fileCount, removed.rowCount, removed.remainingFiles], [3, 3, 0]);
+      main.restart();
+      assert.deepEqual([countRows(main), main.stored().length, list('listSourceFiles').total], [0, 0, 0]);
+    }],
     ['活动日志只记文件数与行数，不出现账号、金额与流水号', async () => {
       const text = JSON.stringify(logs);
       assert.ok(logs.length >= 6, `日志条数 ${logs.length}`);
-      for (const secret of ['0012345678', '400515999001', 'MO-0007', 'MO-0001', '0055000003', '0077000000000000001', '1250000', '98000.55', 'BNP0001', '000000000000000101']) {
+      for (const secret of ['0012345678', '400515999001', 'MO-0007', 'MO-0001', '0055000003', '0077000000000000001', '1250000', '98000.55', 'BNP0001', '000000000000000101', 'BNP-FR notes']) {
         assert.equal(text.includes(secret), false, `日志不应包含 ${secret}`);
       }
     }]

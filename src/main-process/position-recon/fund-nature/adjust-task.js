@@ -7,12 +7,14 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { B, INPUT_KINDS, INPUT_LABELS, PENDING_SHEETS, DETAIL_LEAD_HEADERS, DETAIL_HEADERS, OUTCOME, OUTCOME_LABELS } = require('../../../backend/position-recon/fund-nature/definitions');
 const { FORMAT, COLUMNS, DDL, assertInput } = require('../../../backend/position-recon/fund-nature/files');
+const { sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { DIRECTION, typeKey, classifyType, transferDirection } = require('../../../backend/position-recon/fund-nature/fund-types');
 const { buildChannelIndex } = require('../../../backend/position-recon/fund-nature/channels');
 const { normalizeConfig, compileConfig } = require('../../../backend/position-recon/fund-nature/config');
 const { REASON_LABELS, isUnjudged } = require('../../../backend/position-recon/fund-nature/decide');
 const { KEPT, parseAdjustments } = require('../../../backend/position-recon/fund-nature/adjustments');
-const { settleReceipts, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
+const { namedOrders } = require('../../../backend/position-recon/fund-nature/transfers');
+const { prepareLinks, settleReceipts, summarizeResults } = require('../../../backend/position-recon/fund-nature/result-tables');
 const { attachInputs, openResult } = require('../../../backend/position-recon/fund-nature/result-rows');
 const { textOf } = require('../../../backend/position-recon/cells');
 const { LOST_RUN, lostInput, attach, attachScratch, copyForRewrite, assertMeta, writeMeta, fsyncFile } = require('../../../backend/position-recon/files');
@@ -126,24 +128,44 @@ function shareBillClaims(db) {
 
 // 流水归属（claims）供以后的批次核对（spec I16）。自动对上调拨单的，运行时已经登记，这里按最后的去向改：
 //   没处理的待确认流水、待确认而人工定为保持原值的，都不算归过属；人工改成别的资金性质的，不再归那张单；
-//   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，按它的单号登记这个方向上可能归的全部调拨单；
-//   原来对上的收款从一张单换到另一张单的（spec I42），改登记到换到的那一张；原来就填好、定为保持原值的一样（待确认的除外，上面已经去掉）
+//   人工改成调拨的，原来就对上这个方向的不变；原来没有对上、或对上的是另一个方向的，登记这个方向上单号对得上的调拨单：几张合计正好等于这一笔的全部登记（带给第③步的也是这几张，见 match-rows.js pick）；
+//   不等的，填的换汇渠道说得清是其中哪几张的，只登记那几张，说不清的全部登记；
+//   收款从一张单换到另一张单的、几张单各自都对得上而填的换汇渠道是其中哪几张的（moved_claims，spec I42），登记那几张；原来就填好、定为保持原值的一样（待确认的除外，上面已经去掉）
 function settleClaims(db) {
   db.prepare(`DELETE FROM claims WHERE biz_id IN (SELECT biz_id FROM final_rows WHERE outcome = ?
     UNION SELECT a.biz_id FROM adjustments a JOIN results r ON r.src = a.src AND r.seq = a.seq WHERE a.outcome = ? AND r.outcome = ?)`).run(OUTCOME.PENDING, KEPT, OUTCOME.PENDING);
   const removeOthers = db.prepare('DELETE FROM claims WHERE biz_id = ? AND dir <> ?');
   const isClaimed = db.prepare('SELECT 1 FROM claims WHERE biz_id = ? LIMIT 1');
-  const insert = db.prepare('INSERT INTO claims (biz_id, order_no, dir) SELECT DISTINCT ?, order_no, dir FROM open_numbers WHERE no = ? AND dir = ?');
+  const insert = db.prepare('INSERT INTO claims (biz_id, order_no, dir) VALUES (?, ?, ?)');
+  const linksOf = prepareLinks(db);
+  const sidesOf = db.prepare('SELECT out_cur AS outCur, out_amt AS outAmt, in_cur AS inCur, in_amt AS inAmt FROM order_sides WHERE order_no = ?');
+  // 几张单这一边合计多少；币种不同，或有的单本身有问题、没有金额的，没有合计。
+  const totalOf = (links, direction) => {
+    const sides = links.map(({ orderNo }) => { const { outCur, outAmt, inCur, inAmt } = sidesOf.get(orderNo); return direction === DIRECTION.DEBIT ? { cur: outCur, amt: outAmt } : { cur: inCur, amt: inAmt }; });
+    return sides.every(({ cur, amt }) => amt !== null && cur === sides[0].cur) ? { cur: sides[0].cur, amt: sumAmounts(sides.map(({ amt }) => amt)) } : null;
+  };
+  const known = new Map(); // 单号、方向、币种 → { links 对得上的各张, total, named: 填的换汇渠道 → 登记哪几张 }
+  const ordersOf = ({ no, newFx, cur, amt }, direction) => {
+    const key = JSON.stringify([no, direction, cur]);
+    if (!known.has(key)) { const links = linksOf(no, direction, cur); known.set(key, { links, total: links.length > 1 ? totalOf(links, direction) : null, named: new Map() }); }
+    const { links, total, named } = known.get(key);
+    if (total && total.cur === cur && total.amt === amt) return links;
+    if (!named.has(newFx)) { const list = newFx ? namedOrders(links, newFx) : []; named.set(newFx, list.length ? list : links); }
+    return named.get(newFx);
+  };
   const isMoved = db.prepare('SELECT 1 FROM moved_claims WHERE biz_id = ? LIMIT 1');
   const clear = db.prepare('DELETE FROM claims WHERE biz_id = ?');
   const insertMoved = db.prepare('INSERT INTO claims (biz_id, order_no, dir) SELECT biz_id, order_no, ? FROM moved_claims WHERE biz_id = ?');
   const move = (bizId, direction) => { clear.run(bizId); insertMoved.run(direction, bizId); };
-  for (const { bizId, newType, no } of db.prepare(`SELECT a.biz_id AS bizId, a.new_type AS newType, o.no FROM adjustments a LEFT JOIN open_flows o ON o.src = a.src AND o.seq = a.seq
-    WHERE a.outcome = ? ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED)) {
-    const direction = transferDirection(classifyType(newType).family); // 不是调拨的为 0：原来的归属全部去掉
+  // amt：这一笔加上手续费之后的金额，已合并的按整笔；手续费不能用的为空文本，与哪个合计都不等。
+  for (const row of db.prepare(`SELECT a.biz_id AS bizId, a.new_type AS newType, a.new_fx AS newFx, o.no, o.cur, CASE WHEN b.grp IS NULL THEN COALESCE(o.amt_fee, o.amt) ELSE COALESCE(b.amt_fee, b.amt) END AS amt
+    FROM adjustments a LEFT JOIN open_flows o ON o.src = a.src AND o.seq = a.seq LEFT JOIN open_bills b ON b.grp = o.grp WHERE a.outcome = ? ORDER BY a.src, a.seq`).all(OUTCOME.CHANGED)) {
+    const { bizId, no } = row;
+    const direction = transferDirection(classifyType(row.newType).family); // 不是调拨的为 0：原来的归属全部去掉
     removeOthers.run(bizId, direction);
     if (!direction || no === null) continue;
-    if (!isClaimed.get(bizId)) insert.run(bizId, no, direction); else if (isMoved.get(bizId)) move(bizId, direction);
+    if (isMoved.get(bizId)) move(bizId, direction);
+    else if (!isClaimed.get(bizId)) for (const { orderNo } of ordersOf(row, direction)) insert.run(bizId, orderNo, direction);
   }
   for (const { bizId } of db.prepare('SELECT a.biz_id AS bizId FROM adjustments a WHERE a.outcome = ? AND EXISTS (SELECT 1 FROM moved_claims m WHERE m.biz_id = a.biz_id) ORDER BY a.biz_id').all(KEPT)) {
     if (isClaimed.get(bizId)) move(bizId, DIRECTION.CREDIT);

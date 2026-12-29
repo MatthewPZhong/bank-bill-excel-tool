@@ -15,9 +15,9 @@ v3.2.26 新增。把 Amazon Inbounds 原始表（`PS-xxxxxx.csv` / `.xlsx`）加
 | `src/backend/amazon-inbounds/import-plan.js` | 原始表与库内数据的比对结论：全新 / 新旧混合 / 批内重复 / 已导入未制单 / 可重新制单 |
 | `src/backend/amazon-inbounds/link-import.js` | 回导关联表按（制单日期, 当天序号）的差异：新增 / 修改 / 删除 / 不变、USD 与公式结果不一致的行数，以及每一行的来源认定与认不清时的冲突 |
 | `src/backend/database/amazon-inbounds-repository.js` | 主库 `amazon_inbounds_*` 六张表的读写；每个写操作一个事务并核对修订号 |
-| `service.js` | 编排导入、制单、重新制单、导出、数据管理、回导关联表、删除原始表；持有预检令牌与本次会话最近一次制单 |
+| `service.js` | 编排导入、制单、重新制单、导出、数据管理、回导关联表、删除原始表与整批删除；持有预检令牌与本次会话最近一次制单 |
 | `workbook-writer.js` | 按三份模板的列宽、字体、数字格式与公式写出 xlsx（ExcelJS） |
-| `src/main.js` `registerAmazonInboundsHandlers` | 17 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/main.js` `registerAmazonInboundsHandlers` | 18 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
 | `src/renderer-amazon-inbounds.js` | 主面板四个按钮、两步汇率弹窗、数据管理三栏；弹窗用通用弹窗骨架（`.modal-card` / `.dialog-header` / `.data-table` / `.dialog-actions`，观感与资金对账数据处理的「链接表管理」一致），本模块新增的样式在 `src/styles-amazon-inbounds.css` |
 
 ## 存储
@@ -31,7 +31,7 @@ v3.2.26 新增。把 Amazon Inbounds 原始表（`PS-xxxxxx.csv` / `.xlsx`）加
 | `amazon_inbounds_raw_rows` | 所属文件、行序、8 列原值、解析后的时间、指纹（唯一） |
 | `amazon_inbounds_runs` | 类型（`run` / `remake`）、汇率、制单日期（`ref` 列，v3.2.32 起存制单日期）、行数、payment_id 起止（v3.2.32 起写成 `20261217-0001`）、时间 |
 | `amazon_inbounds_link_rows` | 关联表 13 列（金额、汇率、USD 为十进制文本）加制单日期 `batch_date`（8 位 `YYYYMMDD`）；`batch_no` 存当天序号（不是「Batch #」列显示的值），（制单日期, 当天序号）唯一；内部带来源行、来源文件、运行 id |
-| `amazon_inbounds_link_history` | 被覆盖或删除的关联表行快照（重新制单、回导关联表、删除原始表），没有界面；`raw_row_id` 记着快照那一行当时挂的原始行，用来把删掉的行认回去 |
+| `amazon_inbounds_link_history` | 被覆盖或删除的关联表行快照（重新制单、回导关联表、删除原始表、数据管理整批删除），没有界面；`raw_row_id` 记着快照那一行当时挂的原始行，用来把删掉的行认回去 |
 
 结果表不单独存，由关联表查询得到：`payment_id = 制单日期-当天序号`、`seller_id = Seller ID`、`amount = USD`、`currency = USD`。
 
@@ -77,6 +77,7 @@ v3.2.26 新增。把 Amazon Inbounds 原始表（`PS-xxxxxx.csv` / `.xlsx`）加
   其余的行没有来源（手工新增）；改了当天序号和业务列、标识列也看不出是哪一笔的行按内容、按号码都认不出来，而同一天、同一文件（Ref 后 6 位或 File Name 相同）原来有一行的来源没有被任何一行接走时，说不清是同一笔改了号还是删掉一笔另加一笔，整份拒绝（`lineage-renumbered`，`link-import.js` `renumberedCorrections`，v3.2.33），提示分两次导入——序号只在 Ref 里有一份，改错了 Batch # 列核对不出来。原位置上的手工行改业务列不算；但业务列相同的几个手工行只挪走一个、留在原位的又改了业务列时，说不清挪走的是哪一个，同一天同一文件里正好有来源丢了就从严拒绝。确实是删掉一笔、另加一笔的，先加上新的一行导入，再删掉原来那一行导入；先删的话，替换范围里只有一行时文件会变成空表、导入不了。同时改了制单日期（Ref 里的日期）和业务列、而原来同一序号那一行有来源且没被别的行接走时，说不清是同一笔改了日期还是删掉一笔另加一笔，整份拒绝（`lineage-redated`，`link-import.js` `redatedCorrections`），提示分两次导入——照收会让原来那一笔的原始行脱离关联表，之后重新制单再编一个号（v3.2.32 release 审查）。原来那一行的号码删掉了、还是仍在文件里换成了别的内容都算（两天的同号行互换 Ref 里的日期、同时改其中一行的业务列时，两行都是修改、没有新增和删除；PR #280 审查）；没改动的行不参与。第 2 层整层做完才做第 3 层：序号会被复用（同一天删掉末尾的行之后再制单），恢复回来的旧行、挪过来的手工行都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它；第 2 层认不出来的旧写法同样会落到按号码兜底，所以留过痕的写法要认全。这样之后重新制单不会给同一笔再编一个号，删除原始表带走的也是它自己的行。
 - **数据管理导出**：导出当前栏所选日期的数据，日期清空时导全量。关联表、结果表超过 999,999 行（关联表回导的上限）时不出文件，提示按天导出——每天最多 9999 行，只有全量会超过（不计升级前保留的 6 位旧号码，极端数据量下按天也可能超过，见 backlog B324）。原始表合计超过单个原始表 10 万行的上限时不出文件；超过 9999 行的原始表导出文件能读，但不能整份作为全新数据入库（超过一天能编的号），见 backlog B320。
 - **删除原始表**：连同由它制单生成的关联表行一起删除，被删的行写历史表。
+- **整批删除**（v3.2.37，[spec](../../../changes/v3.2.37/feat/template-config-data-delete/spec.md) §3）：`deleteData` 删当前栏在所选日期与查询条件下的全部数据，范围由主进程按列表的同一套条件重新取，修订号与条数（`expectedCount`）对不上时整体拒绝；日期、查询词缺失按请求无效拒绝，不当成全部。结果表与关联表删的是同一批关联表行，历史表记 `link-delete`，原始表保留、仍为已制单；原始表整批在一个事务里删除。同一天删掉末尾的号之后再制单会复用号码（backlog B318 第 1 条）。
 - **升级未完成**：v3.2.32 关联表加制单日期的迁移在启动时备份或重建失败（下次启动重试，见 `migrations.js` `rebuildAmazonInboundsLinkRows`，换表与重建索引在同一个事务里）时，概览与每个写操作都拒绝（`migration-pending`，仓储 `assertLinkRowsMigrated`），提示重启，不会先把原始表写进去。
 - **并发**：预检只读；提交时带预检时的修订号，期间数据变过就整体拒绝（`state-changed`），不做部分写入。
 - **写文件**：先写同目录临时文件再改名（临时文件名不带目标文件名，目标文件名接近长度上限时也写得出来）。临时文件从创建起只有本人可读写，覆盖已有文件时沿用它原来的权限，新文件用系统默认权限。三种工作簿都带统一的修改者元数据（`workbook-watermark.js`）。关联表按模板带公式（`USD`、`Seller ID`），某行存量值与公式结果不一致时该格写静态值，避免打开文件后被公式改回。数据管理【导出】导出页面上所选日期的数据（结果表、关联表按制单日期，原始表按导入时间的本机日期），日期清空时导出全量，默认文件名带日期（`…_20261217.xlsx`）或 `…_全量_<今天>.xlsx`；查询词不影响导出。原始表的另存为与导出都按模板重新生成 xlsx；写出的文件再导入时与库内是同一批数据。写数值前逐格核对能否精确写成 Excel 数值，写不准就报错、不出文件；Ref 新写法写成文本，旧写法的 8 位日期写数值（以 0 开头的写成文本）。文本单元格按 OOXML 的 ST_Xstring 规则转义（`src/backend/xlsx/excel-text.js`），字面的 `_x0041_`、回车符读回来不变。导出的原始表、关联表要能再导入：导出的原始表合计超过单个原始表的行数上限时不出文件（按文件记录的行数预检，不读明细）；生成的文件超过导入时的体积上限（原始表 20 MB、关联表 200 MB）时不保存；写出器按读取端的口径边写边累计单元格内容总量（`createContentBudget`），超过导入时的内容上限（原始表 64 MB、关联表 256 MB）同样不出文件。弹另存为之前只查行数；原始表【查看】只取前 2,000 行。
@@ -92,7 +93,7 @@ channel 前缀 `amazonInbounds:`，preload 命名空间 `window.desktopApi.amazo
 | exclude · read-only-query | `state`、`data:list-results`、`data:list-links`、`data:list-raw-files`、`data:get-raw-file` |
 | exclude · staging-preflight-only | `import:prepare`、`import:discard`、`data:link-import:prepare`、`data:link-import:discard` |
 | exclude · preview-only | `run:preflight` |
-| support-action · amazon-inbounds-data | `import:commit`、`run`、`data:delete-raw-file`、`data:link-import:commit` |
+| support-action · amazon-inbounds-data | `import:commit`、`run`、`data:delete-raw-file`、`data:delete`、`data:link-import:commit` |
 | support-action · user-document-export | `export:result`、`data:save-raw-file`、`data:export` |
 
 support-action 经 `supportIpcHandle` 登记为进行中的业务操作（`business-operation-registry.js`）。登记器只追踪活动的操作，不让它们互斥：两个操作可以同时在跑，只有安装 / 退出过渡期间新来的操作才返回 `{ status: 'busy' }`。本模块写入的一致性靠事务和修订号校验（`expectedRevision`，对不上返回 `state-changed`），不靠登记器。`import:prepare` 与 `data:link-import:prepare` 选完文件之后的读取同样登记为进行中的业务（`runRegisteredBusinessOperation`）：退出应用时等它读完并关掉读取器，安装 / 退出过渡期间返回忙碌。选择框的目录记忆 scope 为 `amazon-inbounds`。

@@ -20,6 +20,7 @@ const {
   describeHeaderMismatch,
   projectObjectToCanonical
 } = require('../backend/file-service/header-structure-diff');
+const { expandWorkbookRanges } = require('../backend/file-service/sheet-range');
 const { BANK_STATEMENT_FIELDS } = require('../constants/bank-statement-fields');
 const { GATEWAY_RECON_FIELDS } = require('../constants/gateway-recon-fields');
 const {
@@ -30,6 +31,11 @@ const {
 
 const BANK_STATEMENT_SHEET_NAME = '渠道对账单';
 const GATEWAY_RECON_SHEET_NAME = '网关账单';
+
+// ⚠️ 资金口径（v3.2.37 B382）：工作表声明的范围小于实际数据时按实际内容读取，不漏行
+function readWorkbook(filePath) {
+  return expandWorkbookRanges(XLSX.readFile(filePath));
+}
 
 // 把 sheet 转换成对象数组（用 header 数组当 key）
 function sheetToObjects(sheet, expectedHeaders) {
@@ -84,7 +90,7 @@ function readBankStatement(filePath, { sourceHeaders = null } = {}) {
   if (!filePath || !fs.existsSync(filePath)) {
     throw new FileValidationError('file-not-found', `文件不存在：${filePath}`);
   }
-  const wb = XLSX.readFile(filePath);
+  const wb = readWorkbook(filePath);
   const sheet = wb.Sheets[BANK_STATEMENT_SHEET_NAME];
   if (!sheet) {
     throw new FileValidationError(
@@ -142,7 +148,7 @@ function readBankStatement(filePath, { sourceHeaders = null } = {}) {
 
 // 设置 → 模板文件导入预检：与 readBankStatement 相同的读法读出「渠道对账单」表头行（核对模板表头读取口径）。
 function readBankStatementHeaderRow(filePath) {
-  const sheet = XLSX.readFile(filePath).Sheets[BANK_STATEMENT_SHEET_NAME];
+  const sheet = readWorkbook(filePath).Sheets[BANK_STATEMENT_SHEET_NAME];
   if (!sheet) return [];
   const headers = (XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true })[0] || [])
     .map((value) => (value === undefined || value === null ? '' : String(value)));
@@ -155,7 +161,7 @@ function readGatewayRecon(filePath) {
   if (!filePath || !fs.existsSync(filePath)) {
     throw new FileValidationError('file-not-found', `文件不存在：${filePath}`);
   }
-  const wb = XLSX.readFile(filePath);
+  const wb = readWorkbook(filePath);
   const sheet = wb.Sheets[GATEWAY_RECON_SHEET_NAME];
   if (!sheet) {
     throw new FileValidationError(

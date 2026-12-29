@@ -144,6 +144,35 @@ test('单号是占位的值（被许多张单、许多行流水共用）时运�
   const fromRepair = { transfer: rows(3, (index) => transferRow({ no: `S${index}`, main: index ? '' : '-' })), repair: rows(2, (index) => repairRow({ no: `S${index + 1}`, side: 'in', ref: '-', type: '多对1' })) };
   await assert.rejects(run({ bank: flows('FundTransfer-in'), ...fromRepair, maxSharedRows: 3 }), shared(/^单号「-」被「网关原始调拨订单」「账单修复表」里的 3 张单与 4 行流水共用/));
   await assert.rejects(run({ bank: flows('FundTransfer-in'), transfer: fromRepair.transfer.slice(1), repair: fromRepair.repair, maxSharedRows: 3 }), shared(/^单号「-」被「账单修复表」里的 2 张单与 4 行流水共用/));
+  // 1对多 按拆成几笔算，收付两边取多的：每一笔都要拿主对账Id 的流水比一遍，各留一份候选，只数单会撑满内存。
+  const split = { transfer: rows(2, (index) => transferRow({ no: `S${index}`, main: '-' })), skipMissingBuyers: true, bank: flows('FundTransfer-in'),
+    repair: rows(2, (index) => [['out', [400, 600]], ['in', [800, 3000, 4000]]].flatMap(([side, parts]) => parts.map((amount, part) => repairRow({ no: `S${index}`, side, ref: `${side}-${index}-${part}`, type: '1对多', amount })))).flat() };
+  await assert.rejects(run({ ...split, maxSharedPairs: 23 }), shared(/^单号「-」被「网关原始调拨订单」里的 2 张单（1对多 拆开算共 6 笔）与 4 行流水共用，多半是占位的值/));
+  assert.equal((await run({ ...split, maxSharedPairs: 24 })).outcome.status, 'success');
+  // 几笔都用同一个 Reference 的也一样；各用各的 Reference，每个只算一笔。
+  const renamed = (ref) => ({ ...split, transfer: [transferRow({ no: 'S0' })], repair: [800, 3000, 4000].map((amount, part) => repairRow({ no: 'S0', side: 'in', ref: ref(part), type: '1对多', amount })) });
+  await assert.rejects(run({ ...renamed(() => '-'), maxSharedPairs: 11 }), shared(/^单号「-」被「账单修复表」里的 1 张单（1对多 拆开算共 3 笔）与 4 行流水共用/));
+  assert.equal((await run({ ...renamed((part) => (part ? `R${part}` : '-')), maxSharedPairs: 4 })).outcome.status, 'success');
+});
+
+test('几个单号由同一批单连在一起的，对数合起来算：各自没有超过上限、合计超过的也停下，点名占得最多的几个', async (t) => {
+  const run = setup(t);
+  const rows = (count, make) => Array.from({ length: count }, (_, index) => make(index));
+  const shared = (message) => (error) => { assert.equal(error.code, 'POSITION_RECON_SHARED_NUMBER'); assert.match(error.message, message); return true; };
+  // 主对账Id「-」与 Reference「+」都被 3 张单、4 行流水共用：各 12 对，合计 24 对。
+  const flows = (no, count = 4) => rows(count, (index) => bankRow({ biz: `F${no}${index}`, type: 'FundTransfer-in', credit: 5, recon: no }));
+  const transfer = rows(3, (index) => transferRow({ no: `S${index}`, main: '-' }));
+  const refs = (...list) => rows(3, (index) => list.map((ref, at) => repairRow({ no: `S${index}`, side: 'in', ref, type: list.length > 1 ? '1对多' : '多对1', amount: list.length > 1 ? (at ? 1 : 7801 - list.length) : 7800 }))).flat();
+  const two = { transfer, repair: refs('+'), skipMissingBuyers: true };
+  await assert.rejects(run({ ...two, bank: [...flows('-'), ...flows('+')], maxBatchPairs: 23 }), shared(/^单号「\+」被「账单修复表」里的同一批单共用，这一批与流水合计要核对 24 对，多半是占位的值，没法逐一核对。请在这张表里清空它后重新导入$/));
+  assert.equal((await run({ ...two, bank: [...flows('-'), ...flows('+')], maxBatchPairs: 24 })).outcome.status, 'success');
+  // 多的在前，清空哪几个就够了只点哪几个。
+  await assert.rejects(run({ ...two, bank: [...flows('-', 5), ...flows('+')], maxBatchPairs: 15 }), shared(/^单号「-」被「网关原始调拨订单」里的同一批单共用，这一批与流水合计要核对 27 对/));
+  const many = { transfer, repair: refs('a', 'b', 'c', 'd', 'e'), skipMissingBuyers: true, bank: ['a', 'b', 'c', 'd', 'e'].flatMap((no) => flows(no)) };
+  await assert.rejects(run({ ...many, maxBatchPairs: 12 }), shared(/^单号「a」「b」「c」「d」被「账单修复表」里的同一批单共用，这一批与流水合计要核对 60 对，.*请在这张表里清空它们后重新导入$/));
+  // 没有单把它们连在一起的，各算各的。
+  const apart = { ...two, transfer: [...transfer, ...rows(3, (index) => transferRow({ no: `X${index}` }))], repair: rows(3, (index) => repairRow({ no: `X${index}`, side: 'in', ref: '+', type: '多对1' })) };
+  assert.equal((await run({ ...apart, bank: [...flows('-'), ...flows('+')], maxBatchPairs: 12 })).outcome.status, 'success');
 });
 
 test('占位的主对账Id 在对账单里没有流水时不影响运行：各单仍按自己的 Reference 分开核对', async (t) => {

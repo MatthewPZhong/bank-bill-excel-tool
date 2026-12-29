@@ -159,6 +159,31 @@ test('换过账户表：未确认的结果不能再调整、确认、导出，�
   assert.match(fund.resolveExport().message, /^批次 2026-12v1 确认之后输入或设置变过。要导出这个批次，请到【配置\/数据管理】的「校验结果」；要按现在的输入核对，请重新点击【开始运行】$/);
 });
 
+test('软件升级改了核对口径：升级以前跑出来、还没有确认的结果不能再用，重新运行后可以；已确认的批次不受影响', async (t) => {
+  const context = setupFeatures(t);
+  const { db, file, ok, make } = context;
+  const { fund } = make();
+  await prepareFund(context, fund, { bank: [OUT, IN], transfer: T1.transfer, repair: T1.repair });
+  // 以前版本的统计里没有口径的版本（v3.2.36），或是另一版。
+  const age = (table, ruleset) => db.prepare(`UPDATE ${table} SET stats_json = json_${ruleset ? 'set' : 'remove'}(stats_json, '$.ruleset'${ruleset ? `, ${ruleset}` : ''})`).run();
+  for (const ruleset of [0, 99]) {
+    const ran = ok(await fund.run());
+    age('position_fund_runs', ruleset);
+    const state = fund.getState();
+    assert.deepEqual([state.stage, state.run, state.staleRun, fund.listData().pending], [STAGES.READY, null, true, null]);
+    for (const result of [await fund.confirm({ revision: ran.run.revision, force: true }), await fund.importAdjustments({ filePath: '不用读到' }), fund.resolveExport()]) {
+      assert.deepEqual([result.status, /或软件升级改了核对口径，之前的结果不能再用，请重新运行$/.test(result.message)], ['error', true], result.message);
+    }
+  }
+  // 重新运行以后照常；回导过的仍是这一版的结果。
+  ok(await fund.run());
+  ok(await fund.importAdjustments({ filePath: await writeAdjustments(file('a.xlsx'), []) }));
+  ok(await fund.confirm({ revision: fund.getState().run.revision }));
+  age('position_fund_batches', 0);
+  assert.deepEqual([fund.getState().stage, fund.resolveExport().mode], [STAGES.CONFIRMED, 'result']);
+  ok(await fund.exportFile({ targetPath: file('r.xlsx'), mode: 'result', source: 'batch', batchId: fund.getState().latestBatch.id }));
+});
+
 test('确认期间换了账户表：不生成批次，也不留文件；重新运行后可以确认', async (t) => {
   const context = setupFeatures(t);
   const { ok, make, useAccounts, list } = context;
@@ -463,7 +488,7 @@ test('一条流水在以前的批次里归了另一张调拨单：这张单两�
   ok(await fund.deleteData({ target: 'batch', batchId: fund.getState().latestBatch.id }));
   const state = fund.getState();
   assert.deepEqual([state.stage, state.run, state.staleRun], [STAGES.READY, null, true]);
-  assert.match((await fund.confirm({ revision: again.run.revision, force: true })).message, /或删除了核对过归属的批次），之前的结果不能再用，请重新运行$/);
+  assert.match((await fund.confirm({ revision: again.run.revision, force: true })).message, /或删除了核对过归属的批次），或软件升级改了核对口径，之前的结果不能再用，请重新运行$/);
   assert.equal(ok(await fund.run()).run.stats.counts.verified, 1);
   ok(await fund.confirm({ revision: fund.getState().run.revision }));
   // 与这次的流水无关的批次，删了不影响。

@@ -22,7 +22,7 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 
 const { GATEWAY_RECON_FIELDS } = require('./gateway-recon-fields');
-const { declaredRange, sheetCells } = require('./sheetjs-sparse-cells');
+const { sheetCells, usedRange } = require('./sheetjs-sparse-cells');
 
 const GATEWAY_RECON_HEADERS_FILE_NAME = '网关对账单.xlsx';
 
@@ -45,11 +45,11 @@ function parseGatewayReconHeadersWorkbook(workbook) {
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];
   const sheet = workbook.Sheets[firstSheetName];
-  const range = declaredRange(sheet);
+  const range = usedRange(sheet);
   if (!range) return [];
   const values = [];
   const seen = new Set();
-  // 声明范围的首行即表头，按列序取值；只读实际存在的单元格（口径同 sheet_to_json header:1），声明范围再大也不逐格展开。
+  // 使用范围的首行即表头，按列序取值；只读实际存在的单元格（口径同 sheet_to_json header:1），范围再大也不逐格展开。
   for (const cell of sheetCells(sheet, { s: range.s, e: { r: range.s.r, c: range.e.c } })) {
     const value = String(cell.value).trim();
     if (value === '') continue; // 去空列

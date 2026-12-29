@@ -184,10 +184,10 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
     }
 
     // 确认弹窗：右下角【确认】【取消】，确认得到 true。
-    function confirmDialog({ title, message, detailLines = [], warning = '', confirmText = '确认', danger = false }) {
+    function confirmDialog({ title, message, detailLines = [], warning = '', confirmText = '确认', danger = false, initialAction = 'confirm' }) {
       return openValueDialog({
         title,
-        initialFocusSelector: '[data-action="confirm"]',
+        initialFocusSelector: `[data-action="${initialAction}"]`,
         contentHtml: `
         <div class="offline-allocation-dialog-body">
           <p class="offline-allocation-message">${escapeHtml(message)}</p>
@@ -355,7 +355,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         busy: false
       };
       // 当前栏已加载的内容；revision 是读取时的修订号，删除时带回去核对。
-      const emptyView = () => ({ section: '', items: [], total: 0, headers: [], revision: null, loadingMore: false });
+      const emptyView = () => ({ section: '', items: [], total: 0, rowTotal: 0, headers: [], revision: null, loadingMore: false });
       let view = emptyView();
       let renderVersion = 0;
       let searchTimer = null;
@@ -392,6 +392,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           </section>
         </div>
         <div class="dialog-actions right">
+          <button class="danger-btn small" type="button" data-action="delete-listed" disabled>删除</button>
           <button class="primary-btn small" type="button" data-action="export" disabled>导出</button>
           <button class="secondary-btn small" type="button" data-action="return">返回</button>
         </div>
@@ -404,13 +405,21 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       const search = modal.dialog.querySelector('[data-field="search"]');
       const dateInput = modal.dialog.querySelector('[data-field="date"]');
       const clearDateButton = modal.dialog.querySelector('[data-action="clear-date"]');
+      const deleteButton = modal.dialog.querySelector('[data-action="delete-listed"]');
       const exportButton = modal.dialog.querySelector('[data-action="export"]');
       const returnButton = modal.dialog.querySelector('[data-action="return"]');
       const current = (generation, version) => live(generation) && modal.handle.isOpen() && version === renderVersion;
 
+      // 日期框、查询框里的内容都已生效，列表就是按它们取的：没生效时整批删除，删的会与看到的不同。
+      const filtersApplied = () => !(dateInput.validity && dateInput.validity.badInput)
+        && dateInput.value === managerState.dates[managerState.section]
+        && search.value.trim() === managerState.queries[managerState.section];
+
       function updateButtons() {
         const { section, dates, busy } = managerState;
         const rowsLoaded = view.section === 'rows' && section === 'rows';
+        deleteButton.disabled = busy || view.section !== section || view.loadingMore || !view.total || !filtersApplied();
+        deleteButton.title = '删除所选日期、查询条件下的全部数据';
         exportButton.disabled = busy || !rowsLoaded;
         exportButton.title = section === 'files'
           ? '原始账单请用每行的【另存为】'
@@ -471,6 +480,8 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           headers: section === 'rows' ? ['生成时间', '来源文件', ...page.headers] : [],
           items: section === 'rows' ? page.rows : page.files,
           total: Number(page.total) || 0,
+          // 原始账单：全部符合条件的账单生成的调拨单行数，不只这一页。
+          rowTotal: Number(page.rowTotal) || 0,
           revision: page.revision
         };
       }
@@ -482,6 +493,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const generation = renderGeneration;
         const version = renderVersion;
         view.loadingMore = true;
+        updateButtons();
         try {
           const page = await readPage(section, view.items.length);
           if (!current(generation, version)) return;
@@ -496,11 +508,13 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           view.items = view.items.concat(page.items);
           view.total = page.items.length ? page.total : view.items.length;
           setCount();
-          updateButtons();
         } catch (error) {
           if (current(generation, version)) count.textContent = `续载失败：${error.message || error}`;
         } finally {
-          if (current(generation, version)) view.loadingMore = false;
+          if (current(generation, version)) {
+            view.loadingMore = false;
+            updateButtons();
+          }
         }
       }
 
@@ -610,6 +624,47 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         await render();
       });
 
+      // 【删除】：整批删除当前栏列出的全部数据（所选日期、查询条件下的，含还没滚动加载出来的）。
+      //   条数与修订号一起带回去，主进程按同样的条件重新取一遍，对不上就整体拒绝。
+      function deleteListed() {
+        if (deleteButton.disabled) return null;
+        const { section } = managerState;
+        const date = managerState.dates[section];
+        const query = managerState.queries[section];
+        const { total, rowTotal, revision } = view;
+        const isFiles = section === 'files';
+        return runManagerAction(async (generation) => {
+          const agreed = await confirmDialog({
+            title: `删除${SECTION_TITLES[section]}`,
+            message: isFiles ? `确认删除列出的 ${total} 份原始账单？` : `确认删除列出的 ${total} 行调拨单？`,
+            detailLines: [
+              `${isFiles ? '导入日期' : '生成日期'}：${date || '全部日期'}`,
+              ...(query ? [`查询条件：${query}`] : []),
+              isFiles
+                ? (rowTotal ? `由它们生成的 ${rowTotal} 行调拨单会一并删除。` : '它们没有对应的调拨单。')
+                : '原始账单保留，「调拨单行数」随之减少；重新导入同一份账单可以再次生成。'
+            ],
+            warning: '删除后不可恢复。',
+            confirmText: '删除',
+            danger: true,
+            initialAction: 'cancel'
+          });
+          if (!live(generation) || !agreed) return;
+          const result = await track(api.deleteData({ section, date, query, expectedCount: total, revision }));
+          if (!live(generation)) return;
+          if (!succeeded(result)) showMessage('删除失败', failureText(result, '删除未完成'), 'error');
+          else {
+            applyState(result.state);
+            const summary = isFiles
+              ? `已删除 ${result.fileCount} 份原始账单，一并删除调拨单 ${result.rowCount} 行。`
+              : `已删除调拨单 ${result.rowCount} 行。`;
+            if (result.remainingFiles) showMessage('删除完成', `${summary}\n软件里存的 ${result.remainingFiles} 个账单文件暂时删不掉（可能正被其他程序打开），下次打开软件进入本模块时会再清理。`, 'warning');
+            else showMessage('删除完成', summary, 'success');
+          }
+          await render();
+        });
+      }
+
       // 日期框只删掉年、月、日中的一段时，值也是空串，但这不是【清空】：不能按全部日期去导出。
       function exportRows() {
         if (dateInput.validity && dateInput.validity.badInput) {
@@ -657,6 +712,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       search.addEventListener('input', () => {
         if (searchTimer !== null) clearTimeout(searchTimer);
         searchTimer = setTimeout(applyFilters, SEARCH_DELAY_MS);
+        updateButtons();
       });
       search.addEventListener('keydown', (event) => { if (event.key === 'Enter') applyFilters(); });
       // 填了一半的日期不生效（列表仍是上一个日期），等填完整或点【清空】。
@@ -671,6 +727,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       });
       // 填了一半时值不变、可能不触发 change：键盘编辑与离开时也刷新【清空】是否可用。
       ['input', 'keyup', 'blur'].forEach((type) => dateInput.addEventListener(type, updateButtons));
+      deleteButton.addEventListener('click', deleteListed);
       exportButton.addEventListener('click', exportRows);
       returnButton.addEventListener('click', () => modal.close());
       render();

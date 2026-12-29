@@ -6,6 +6,8 @@ const {
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const {
+  ALL_ACCOUNTS_ENABLED_OPTION,
+  ALL_ACCOUNTS_MAPPING_FIELD,
   TEMPLATE_TYPES,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,
@@ -19,11 +21,23 @@ const { normalizeFeeFieldMappings } = require('../file-service/bill-split-fee-fi
 const { normalizeBillSplitRowFilterRules } = require('../file-service/bill-split-row-filter');
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizePendingBillConfig } = require('../file-service/pending-bill');
+const { normalizeVariableHeaderConfig, reconcileVariableHeaderConfig } = require('../file-service/variable-headers');
 const { writePendingBillIdentities } = require('./statement-pending-bill-repository');
 const {
   hasCrossSheetBackfillSettings,
   normalizeCrossSheetBackfillRule
 } = require('../file-service/cross-sheet-backfill');
+
+// v3.2.37：「需要生成自有及其他账户账单」的勾选（t 为 templates 的别名），见 utils.js buildTemplateSummaryFromRow
+const ALL_ACCOUNTS_ENABLED_CONDITION = `am.template_field = '${ALL_ACCOUNTS_MAPPING_FIELD}' AND am.mapped_field = '${ALL_ACCOUNTS_ENABLED_OPTION}'`;
+const ALL_ACCOUNTS_COLUMNS = `
+      EXISTS (
+        SELECT 1 FROM template_mappings am WHERE am.template_id = t.id AND ${ALL_ACCOUNTS_ENABLED_CONDITION}
+      ) AS allAccountsEnabled,
+      EXISTS (
+        SELECT 1 FROM templates st JOIN template_mappings am ON am.template_id = st.id
+        WHERE (st.id = t.id OR st.channel_id = t.channel_id) AND ${ALL_ACCOUNTS_ENABLED_CONDITION}
+      ) AS scopeAllAccountsEnabled,`;
 
 // v3.2.31：显示名带上共用的地区（如 ZXC-US/EU/AU），只用于界面；子模板的地区由所属渠道行显示
 function buildTemplateSummary(row) {
@@ -58,6 +72,7 @@ function listTemplates(db) {
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
       t.preprocess_single_date_filter AS preprocessSingleDateFilter,
       t.pending_bill_config_json AS pendingBillConfigJson,
+      t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -107,6 +122,7 @@ function getTemplate(db, templateId) {
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
         t.preprocess_single_date_filter AS preprocessSingleDateFilter,
         t.pending_bill_config_json AS pendingBillConfigJson,
+        t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}
         (
           SELECT COUNT(1)
           FROM template_mappings m
@@ -219,6 +235,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare('UPDATE templates SET preprocess_single_date_filter = 0 WHERE id = ?').run(existing.id);
       // v3.2.35：「存在Pending账单」的设置同样引用旧表头，一并清空（已有记录保留）
       db.prepare("UPDATE templates SET pending_bill_config_json = '' WHERE id = ?").run(existing.id);
+      // v3.2.37：「模板表头字段不固定」的变动字段同样引用旧表头，一并清空
+      db.prepare("UPDATE templates SET variable_header_config_json = '' WHERE id = ?").run(existing.id);
       // v3.2.27：「Balance（余额校验）」取的列同样引用旧表头，一并清空
       db.prepare("UPDATE templates SET balance_check_field = '' WHERE id = ?").run(existing.id);
       db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(existing.id);
@@ -273,7 +291,9 @@ function renameTemplate(db, templateId, nextName) {
 // 全部保留（区别于 upsertTemplate 的覆盖导入）。expectedHeaders 为用户确认变更时看到的旧表头，
 // 不一致说明期间模板已被修改，拒绝写入；UPDATE 再以读到的原串为条件，防止并发覆盖。
 function updateTemplateHeaders(db, templateId, { expectedHeaders, headers, sourceFileName }) {
-  const row = db.prepare('SELECT headers_json AS headersJson FROM templates WHERE id = ?').get(templateId);
+  const row = db.prepare(`
+    SELECT headers_json AS headersJson, variable_header_config_json AS variableHeaderConfigJson FROM templates WHERE id = ?
+  `).get(templateId);
   if (!row) {
     const error = new Error('模板不存在');
     error.code = 'TEMPLATE_NOT_FOUND';
@@ -285,13 +305,17 @@ function updateTemplateHeaders(db, templateId, { expectedHeaders, headers, sourc
     throw error;
   }
   const now = new Date().toISOString();
+  // v3.2.37：「模板表头字段不固定」里列名已不在新表头的变动字段随之去掉（同一条 UPDATE）
+  const { config: variableHeaderConfig } = reconcileVariableHeaderConfig(row.variableHeaderConfigJson, headers);
   const result = db
     .prepare(`
       UPDATE templates
-      SET headers_json = ?, source_file_name = ?, updated_at = ?
+      SET headers_json = ?, source_file_name = ?, variable_header_config_json = ?, updated_at = ?
       WHERE id = ? AND headers_json = ?
     `)
-    .run(JSON.stringify(headers), sourceFileName, now, templateId, row.headersJson);
+    .run(
+      JSON.stringify(headers), sourceFileName, variableHeaderConfig ? JSON.stringify(variableHeaderConfig) : '', now, templateId, row.headersJson
+    );
   if (Number(result.changes) !== 1) {
     const error = new Error('模板表头已变化');
     error.code = 'TEMPLATE_HEADERS_CHANGED';
@@ -526,6 +550,15 @@ function writeTemplatePendingBillConfig(db, templateId, config) {
   db.prepare('UPDATE templates SET pending_bill_config_json = ? WHERE id = ?').run(normalized ? JSON.stringify(normalized) : '', templateId);
 }
 
+// v3.2.37：写入「模板表头字段不固定」的设置；调用方须在事务内调用。对象时整体替换（没有任何设置时清空），null / undefined 不动。
+function writeTemplateVariableHeaderConfig(db, templateId, config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return;
+  }
+  const normalized = normalizeVariableHeaderConfig(config);
+  db.prepare('UPDATE templates SET variable_header_config_json = ? WHERE id = ?').run(normalized ? JSON.stringify(normalized) : '', templateId);
+}
+
 // v3.2.18：已保存的主映射与拆分映射中选「字段筛选特征值」的行及其所选特征值 id（ref 未选为 ''）。
 // v3.2.21：传入 logicValueMappingValue 与 parseCandidateRef 时，「逻辑取值」候补里的特征值也返回（role: 'logic-value'）；
 //   parseCandidateRef(候补) 返回特征值 id，不是特征值候补时返回 null。
@@ -596,6 +629,8 @@ function saveMappings(
     // v3.2.35：「存在Pending账单」的设置，以及改识别字段后各记录的新识别值（同一事务写入）
     pendingBillConfig = null,
     pendingBillIdentityUpdates = [],
+    // v3.2.37：「模板表头字段不固定」的设置
+    variableHeaderConfig = null,
     templateType = undefined,
     // v3.2.31：「不同地区共用该模板」的地区（写到归属变更后的输出归属）；未传（undefined）时保持原值
     sharedLocations = undefined,
@@ -764,6 +799,8 @@ function saveMappings(
     // v3.2.35：「存在Pending账单」的设置同样随映射【保存】落库；未传（null）时保持原值。
     writeTemplatePendingBillConfig(db, templateId, pendingBillConfig);
     writePendingBillIdentities(db, pendingBillIdentityUpdates);
+    // v3.2.37：「模板表头字段不固定」同样随映射【保存】落库；未传（null）时保持原值。
+    writeTemplateVariableHeaderConfig(db, templateId, variableHeaderConfig);
 
     if (dateFormat) {
       db.prepare('UPDATE templates SET updated_at = ?, date_format = ? WHERE id = ?').run(now, dateFormat, templateId);
@@ -1414,6 +1451,8 @@ function listTemplateBundleEntries(db) {
       ...(template.preprocessSingleDateFilter ? { preprocessSingleDateFilter: true } : {}),
       // v3.2.35（bundle v18）：「存在Pending账单」的设置；没有设置时不带，包内容与旧版一致。记录不随包导出
       ...(template.pendingBillConfig ? { pendingBillConfig: template.pendingBillConfig } : {}),
+      // v3.2.37（bundle v19）：「模板表头字段不固定」的设置；没有设置时不带
+      ...(template.variableHeaderConfig ? { variableHeaderConfig: template.variableHeaderConfig } : {}),
       // 跨 Sheet 回填（bundle v10）：原始账单预处理「跨 Sheet 回填」规则；开关是映射行，已在 mappings 中
       crossSheetBackfillRule: hasCrossSheetBackfillSettings(template.crossSheetBackfillRule)
         ? normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)

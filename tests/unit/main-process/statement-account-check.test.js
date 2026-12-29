@@ -3,16 +3,19 @@
 // 生成前逐行核对账号、账户表可用性提示、按地区拆分（spec changes/v3.2.31/feat/statement-account-table/spec.md §3.2–§3.4）
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
+const acorn = require('acorn');
 const { buildStatementAccountIndex, describeScopeAvailability, listAccountLocations, resolveAccountLocation } = require('../../../src/backend/database/statement-account-source');
 const { createStatementAccountCheck } = require('../../../src/main-process/statement-account-check');
 const { restoreSplitEntries, splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
 
 const HEADERS = ['银行/通道简称', '开户地', '账户性质', '银行账号', '币种', '账户状态', '是否参与对账'];
-// [银行, 地区, 账号, 币种, 账户状态, 账户性质]
+// [银行, 地区, 账号, 币种, 账户状态, 账户性质, 是否参与对账]
 function accountIndex(accounts) {
-  return buildStatementAccountIndex({ headers: HEADERS }, accounts.map(([bank, location, account, currency, status = '正常', nature = '客资'], i) => ({
-    excelRowNumber: i + 2, values: [bank, location, nature, account, currency, status, '是']
+  return buildStatementAccountIndex({ headers: HEADERS }, accounts.map(([bank, location, account, currency, status = '正常', nature = '客资', recon = '是'], i) => ({
+    excelRowNumber: i + 2, values: [bank, location, nature, account, currency, status, recon]
   })));
 }
 
@@ -28,7 +31,9 @@ function load({ templates, accounts, values = {} }) {
     getTemplate: (id) => templates.find((item) => item.id === id) || null,
     getStatementAccountIndex: () => index,
     resolveStatementAccountLocation: (template, merchantId, currency, options) => resolveAccountLocation(index, scopeOf(template), merchantId, currency, options),
-    describeStatementAccountAvailability: (template) => describeScopeAvailability(index, scopeOf(template), { includeOwn: template.bigAccountMode !== 'account-table' })
+    describeStatementAccountAvailability: (template) => describeScopeAvailability(index, scopeOf(template), {
+      includeOwn: template.bigAccountMode !== 'account-table', allAccounts: template.allAccountsEnabled
+    })
   };
   return {
     database,
@@ -71,7 +76,7 @@ test('生成前核对：一次列全各种原因与行号，收支都为 0 的�
     '文件「A123.xlsx」账号「C1」在银行账户信息表里没有币种「GBP」：第 7 行',
     '文件「A123.xlsx」账号「C9」不在清结算系统银行账户信息表里：第 8 行',
     '文件「A123.xlsx」账号「C5」币种「USD」的账户状态不是“正常”，或不参与对账：第 9 行',
-    '文件「A123.xlsx」账号「C6」币种「USD」在银行账户信息表里不是客资账户：第 10 行',
+    '文件「A123.xlsx」账号「C6」币种「USD」在银行账户信息表里不是客资账户；要制作这类账户的账单，请在映射关系管理的「个性化映射设置」勾选「需要生成自有及其他账户账单」：第 10 行',
     '文件「A123.xlsx」账号「C1」的交易币种为空：第 11 行',
     '文件「A123.xlsx」没有分配大账号：第 12 行'
   ]);
@@ -204,7 +209,7 @@ test('明细+余额账单模板核对：重读银行文件时币种的认法与�
   const { readDualTemplateBankRows } = loadMain(['readDualTemplateBankRows'], {
     normalizeCell: (value) => String(value ?? '').trim(), DUAL_TEMPLATE_BANK_BALANCE_FIELD: 'BankBalance', FIXED_FIELD_VALUE_PREFIX: '__FIXED__:', path: require('node:path'), fs: { existsSync: () => true },
     buildStatementGenerationConfig: () => ({ exportTargetFields: [], mappingByTargetField: {} }), normalizeCrossSheetBackfillRule: () => null,
-    createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
+    buildExpectedSourceHeaders: (template) => template.headers, createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
   });
   [['EU'], undefined].forEach((sharedLocations) => readDualTemplateBankRows({
     template: { name: 'ZXC-US', headers: ['Closing'], balanceCheckField: 'Closing', sharedLocations }, exportMappings: [], exportTargetFields: []
@@ -289,4 +294,61 @@ test('按地区分组：各地区取自己文件命中的子模板的配置；�
     return [['C1', 'USD'], ['C2', 'EUR'], ['C3', 'AUD'], ['C9', 'USD']].filter(([id, currency]) => !excluded(id, currency)).map(([id]) => id);
   });
   assert.deepEqual(reported, [['C1', 'C3', 'C9'], ['C2']]);
+});
+
+// v3.2.37「需要生成自有及其他账户账单」（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3）
+test('勾选「需要生成自有及其他账户账单」：自有、不参与对账的账户通过，状态不是正常、性质不明、别的地区的仍拦下', () => {
+  const opened = { ...TABLE_TEMPLATE, allAccountsEnabled: true };
+  const accounts = [
+    ...ACCOUNTS, ['ZXC', 'US', 'C7', 'USD', '正常', '客资', '否'], ['ZXC', 'US', 'C8', 'USD', '正常', '自有', '否'],
+    ['ZXC', 'US', 'C9', 'USD', '正常', '其他', '否'], ['ZXC', 'EU', 'C10', 'USD', '正常', '自有', '否']
+  ];
+  const rows = (ids) => [entry('/in/a.xlsx', ids.map((id) => [id, 'USD', '1', '']))];
+  const check = load({ templates: [opened], accounts });
+  check.assertRowAccounts({ config: { template: opened }, fileEntries: rows(['C1', 'C6', 'C7', 'C8']) });
+  assert.deepEqual(linesOf(() => check.assertRowAccounts({ config: { template: opened }, fileEntries: rows(['C5', 'C9', 'C10']) })).detailLines, [
+    '文件「a.xlsx」账号「C5」币种「USD」的账户状态不是“正常”：第 5 行',
+    '文件「a.xlsx」账号「C9」币种「USD」在银行账户信息表里的账户性质不是客资或自有：第 6 行',
+    '文件「a.xlsx」账号「C10」币种「USD」属于 ZXC-EU，不属于本模板或已勾选的共用地区：第 7 行'
+  ]);
+  // 渠道里别的子模板勾选了、命中的模板没有勾选：照旧拦下，提示可以勾选；冻结的账户勾选了也不能用，不提示
+  const sibling = { ...TABLE_TEMPLATE, scopeAllAccountsEnabled: true };
+  const blocked = linesOf(() => load({ templates: [sibling], accounts })
+    .assertRowAccounts({ config: { template: sibling }, fileEntries: rows(['C5', 'C7']) })).detailLines;
+  assert.deepEqual(blocked.map((line) => [line.includes('不参与对账'), line.includes('勾选「需要生成自有及其他账户账单」')]), [[true, false], [true, true]]);
+});
+
+test('勾选「需要生成自有及其他账户账单」后只有自有账户的渠道可以制作；没有勾选时提示可以勾选', () => {
+  const accounts = [['ZXC', 'US', 'C6', 'USD', '正常', '自有', '否']];
+  const describe = (template) => load({ templates: [template], accounts }).describeUnavailableAccounts([template]);
+  assert.match(describe(TABLE_TEMPLATE)[0], /没有可用账户.*勾选「需要生成自有及其他账户账单」/);
+  assert.equal(describe({ ...TABLE_TEMPLATE, allAccountsEnabled: true }), null);
+  const inactive = [['ZXC', 'US', 'C6', 'USD', '冻结', '自有']];
+  const opened = { ...TABLE_TEMPLATE, allAccountsEnabled: true };
+  const line = load({ templates: [opened], accounts: inactive }).describeUnavailableAccounts([opened])[0];
+  assert.match(line, /没有可用账户/);
+  assert.doesNotMatch(line, /参与对账/);
+});
+
+test('Billflow 任务开始前的账户核对：同渠道有一个子模板有账户可用就不拦；都没有时拦下，同一渠道只提示一次', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
+  const node = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' }).body
+    .find((item) => item.type === 'FunctionDeclaration' && item.id.name === 'getAutomationAccountTableBlockingMessage');
+  const own = [['ZXC', 'US', 'C6', 'USD', '正常', '自有', '否']];
+  const plain = { ...TABLE_TEMPLATE, channelId: 3, channelName: 'ZXC-US', name: 'ZXC-US-1' };
+  const opened = { ...plain, id: 8, name: 'ZXC-US-2', allAccountsEnabled: true };
+  const blocking = (templates, accounts) => {
+    const { database, describeUnavailableAccounts } = load({ templates, accounts });
+    return Function('database', 'normalizeTemplateType', 'TEMPLATE_TYPES', 'statementAccountCheck', `return (${source.slice(node.start, node.end)});`)(
+      { ...database, listStatementChannelTemplates: () => templates }, (type) => type || 'detail', { balance: 'balance' }, () => ({ describeUnavailableAccounts })
+    )([{ kind: 'channel', id: 3 }]);
+  };
+  assert.equal(blocking([plain, opened], own), '');
+  assert.equal(blocking([opened, plain], own), '');
+  assert.match(blocking([plain], own), /没有可用账户.*勾选「需要生成自有及其他账户账单」/);
+  const frozen = blocking([opened, plain], [['ZXC', 'US', 'C6', 'USD', '冻结', '自有']]);
+  assert.equal(frozen.match(/没有可用账户/g).length, 1, frozen);
+  // 余额账单模板不算；有子模板的账号取自账单列时照旧不在这里拦
+  assert.match(blocking([plain, { ...opened, templateType: 'balance' }], own), /没有可用账户/);
+  assert.equal(blocking([plain, { ...plain, id: 9, bigAccountMode: 'from-source' }], own), '');
 });

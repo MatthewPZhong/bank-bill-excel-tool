@@ -39,6 +39,7 @@ function compareBizIds({ bizIds: left }, { bizIds: right }) {
   for (let index = 0; index < Math.min(left.length, right.length); index += 1) { const order = compareText(left[index], right[index]); if (order) return order; }
   return left.length - right.length;
 }
+const moneyKeyOf = ({ cur, amt }) => `${cur} ${amt ?? ''}`;
 const valueOf = (money) => (money && money.amt !== null ? `${money.cur} ${money.amt}` : null);
 const fourOf = ({ sell, buy }) => { const [left, right] = [valueOf(sell), valueOf(buy)]; return left === null || right === null ? null : `${left}|${right}`; };
 const addTo = (map, key, item) => { const list = map.get(key); if (list) list.push(item); else map.set(key, [item]); };
@@ -114,10 +115,10 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
     }).sort(byId);
     state.isPointed = state.tickets.some((ticket) => ticket.isPointed);
     state.origins = [...new Set(state.tickets.flatMap(({ units }) => SIDES.flatMap((side) => (units[side] ? units[side].pieces.map(({ origin }) => origin) : []))))].filter((origin) => origin !== '' && origin !== MIXED).sort(compareText);
-    // 能拆开配：每一笔共用的流水都等于它那几张单之和，每张单的四个值都有平盘单、张数也够（以前的批次定了是哪张的，只看那一张）。
+    // 能拆开配：每张单的四个值都有平盘单、张数也够（以前的批次定了是哪张的，只看那一张）。
     const wanted = new Map();
     for (const { keys: [key], bound } of state.tickets) if (key && bound === null) wanted.set(key.at, (wanted.get(key.at) || 0) + 1);
-    state.canSplit = block.split && state.tickets.every(({ keys }) => keys.length > 0) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
+    state.canSplit = state.tickets.every(({ keys }) => keys.length > 0) && [...wanted].every(([four, count]) => ordersByFour.get(four).length >= count);
     if (block.total && !block.isCrowded) state.total = Object.assign(ticketState({ ...block.total, id: block.id, bound: null }, stateOfUnits(block.total), state), { owner: ownerOf(block.total, true) });
     state.bounds = [...new Set(state.tickets.map(({ bound }) => bound).filter((bound) => bound !== null))];
     return state;
@@ -329,7 +330,8 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
         for (const r of rights) {
           const found = part.filter((edge) => edge.r === r).flatMap(({ l }) => orderClasses[l].members.slice(0, MAX_CHOICES).map(({ id }) => id)).sort((left, right) => left - right).slice(0, MAX_CHOICES);
           const total = part.filter((edge) => edge.r === r).reduce((sum, { l }) => sum + orderClasses[l].members.length, 0);
-          for (const { id } of ticketClasses[r].members) blockedBy.set(id, { orders: found, total });
+          const isMixed = new Set(part.filter((edge) => edge.r === r).map(({ l }) => moneyKeyOf(orderClasses[l].first.order[otherSide(entry.pass)]))).size > 1;
+          for (const { id } of ticketClasses[r].members) blockedBy.set(id, { orders: found, total, isMixed });
         }
         continue;
       }
@@ -342,7 +344,7 @@ function matchGroup({ profile, orders: orderList, tickets: ticketList, blocks: b
   }
   // 候选平盘单的另一边各不相同、流水又不够每张都配上：分不出是哪张。
   function isAmbiguous(side, classes, edges, sizes) {
-    if (new Set(classes.map(({ first }) => { const { cur, amt } = first.order[otherSide(side)]; return `${cur} ${amt ?? ''}`; })).size < 2) return false;
+    if (new Set(classes.map(({ first }) => moneyKeyOf(first.order[otherSide(side)]))).size < 2) return false;
     const wanted = sizes.left.reduce((sum, count) => sum + count, 0);
     if (sizes.right.reduce((sum, count) => sum + count, 0) < wanted) return true;
     return solve({ ...sizes, edges: edges.map(({ l, r }) => ({ l, r, exact: 0, count: 1, days: 0, raw: 0 })) }).reduce((sum, [, count]) => sum + count, 0) < wanted;

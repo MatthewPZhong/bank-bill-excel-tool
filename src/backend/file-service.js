@@ -71,6 +71,16 @@ const {
 } = require('./file-service/pending-bill');
 const { hasPendingBill } = require('./file-service/pending-bill-plan');
 const {
+  VARIABLE_HEADER_LABEL,
+  alignVariableHeadersToTemplate,
+  buildExpectedSourceHeaders,
+  matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig,
+  pickMostPreciseTemplates,
+  reconcileVariableHeaderConfig,
+  validateVariableHeaderConfig
+} = require('./file-service/variable-headers');
+const {
   CROSS_SHEET_BACKFILL_LABEL,
   applyCrossSheetBackfill,
   collectCrossSheetBackfillMainFields,
@@ -367,12 +377,16 @@ function buildMappedRows({
     headerBreaks = [],
     summaryBreak: sourceSummaryBreak = null,
     beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
+    // v3.2.37（B161）：工作表声明的范围小于实际数据、已按内容扩展时为 { declared, actual }
+    rangeExpansion: sourceRangeExpansion = null,
     // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
     suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
     // v3.2.24 余额校验：与模板表头不完全相同、却含多个模板列名的行（见 readers.js headerLayoutRowNumbers）
     headerLayoutRowNumbers: sourceHeaderLayoutRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
+    // v3.2.37「模板表头字段不固定」：各段表头里变动列的实际文字（未按变动列匹配时没有），供调用方写日志
+    variableHeaderSegments: sourceVariableHeaderSegments = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
     longIntegerReadValues: sourceLongIntegerReadValues = null,
     columnOffset: sourceColumnOffset = 0,
@@ -3628,7 +3642,8 @@ function buildMappedRows({
   Object.defineProperty(mappedRows, 'summaryBreak', {
     value: sourceSummaryBreak || null, enumerable: false, writable: true, configurable: true
   });
-  // v3.2.24 余额校验：工作表声明范围之后仍有内容的行号（读不到），主进程据此整份拒绝
+  if (sourceRangeExpansion) Object.defineProperty(mappedRows, 'rangeExpansion', { value: sourceRangeExpansion, enumerable: false });
+  // v3.2.24 余额校验：工作表有效范围之后只有无缓存公式的行号（读不到），主进程据此整份拒绝
   Object.defineProperty(mappedRows, 'beyondRangeRowNumbers', {
     value: Array.isArray(sourceBeyondRangeRowNumbers) ? sourceBeyondRangeRowNumbers.slice() : [], enumerable: false, writable: true, configurable: true
   });
@@ -3691,6 +3706,10 @@ function buildMappedRows({
     mappedRows.preprocessRowFilterStats.droppedAmountRowNumbers = preprocessed.droppedRows
       .filter(({ row }) => rowHasMappedAmount(row))
       .map(({ rowNumber }) => rowNumber);
+  }
+
+  if (sourceVariableHeaderSegments) {
+    Object.defineProperty(mappedRows, 'variableHeaderSegments', { value: sourceVariableHeaderSegments, enumerable: false });
   }
 
   if (crossSheetBackfill.enabled) {
@@ -3983,6 +4002,14 @@ module.exports = {
   collectPendingBillSourceFields,
   normalizePendingBillConfig,
   validatePendingBillConfig,
+  VARIABLE_HEADER_LABEL,
+  alignVariableHeadersToTemplate,
+  buildExpectedSourceHeaders,
+  matchesExpectedHeadersAt,
+  normalizeVariableHeaderConfig,
+  pickMostPreciseTemplates,
+  reconcileVariableHeaderConfig,
+  validateVariableHeaderConfig,
   hasSingleDateFilter,
   scanSingleDateRows,
   buildFeatureFilterToken,

@@ -13,6 +13,9 @@ const { FORMAT: FUND_FORMAT } = require('../fund-nature/files');
 const { REASON } = require('./definitions');
 
 const FORMAT = 'match-1';
+// 匹配口径的版本，变了就加一，记在统计的 ruleset 里：软件升级以前跑出来、还没有确认的结果不再用，要重新运行；已确认的批次不受影响。
+// 2：与网关单比金额只认加手续费之后的（v3.2.36 的没有这一项）。
+const RULESET = 2;
 
 // 挂接第①、②步的批次 { path, batchNo }，挂接名 wo、fund。两步的批次各编各的号，丢了要说清是哪一步的。
 const lostStep = (name, batchNo) => `「${name}」批次 ${batchNo} 的数据文件已丢失，请到那个功能重新运行、确认，再重新运行本功能`;
@@ -87,4 +90,4 @@ const FINAL_INDEXES = `CREATE INDEX orders_final ON orders (ch, final_id, grp) W
 const CELLS = `CREATE TABLE order_cells (seq INTEGER PRIMARY KEY, cells TEXT NOT NULL);
   CREATE TABLE flow_cells (flow INTEGER PRIMARY KEY, cells TEXT NOT NULL)`;
 
-module.exports = { FORMAT, lostStep, attachSteps, flowIdOf, locateFlow, FLOW_SRC_STRIDE, DDL: Object.freeze({ RESULTS, INDEXES, PAIR_INDEXES, FINAL_INDEXES, CELLS }) };
+module.exports = { FORMAT, RULESET, lostStep, attachSteps, flowIdOf, locateFlow, FLOW_SRC_STRIDE, DDL: Object.freeze({ RESULTS, INDEXES, PAIR_INDEXES, FINAL_INDEXES, CELLS }) };

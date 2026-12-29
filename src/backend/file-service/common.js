@@ -80,11 +80,20 @@ function trimTrailingEmptyCells(row) {
   return row.slice(0, lastMeaningfulIndex + 1);
 }
 
+// 期望表头里的变动列（v3.2.37，见 variable-headers.js）：前缀 + 模板列名
+const VARIABLE_HEADER_TOKEN_PREFIX = '\u0000__VARIABLE_HEADER__:';
+
+function isVariableHeaderToken(expected) {
+  return typeof expected === 'string' && expected.startsWith(VARIABLE_HEADER_TOKEN_PREFIX);
+}
+
 // 模板表头定位用的候选口径，按顺序尝试：
 //   1) 完整结构：只裁首尾空项，保留中间空项（多为合并单元格占位，如 KBANK-VN 的「Số tiền ghi nợ」占 G:I），
 //      与原始账单逐列对齐；首尾空项不参与，表头前后有无空列都能靠起始列偏移命中。
 //   2) 旧口径：去掉全部空项，兼容「模板有中间空项、实际账单没有这些空列」的已有模板。
 // 两种口径相同（无中间空项）时只返回一个；全空或非数组返回 []（调用方按「无表头约束」处理）。
+// 有变动列时（v3.2.37「模板表头字段不固定」，见 variable-headers.js）只用第 1 种：变动列不核对文字，去掉空项后后面的列整体
+//   前移，收入会读成支出（⚠️ 资金口径）。
 // readRowsWithMetadata 与账号识别的表头定位共用本函数，二者必须同口径。
 function buildExpectedHeaderCandidates(expectedHeaders) {
   if (!Array.isArray(expectedHeaders)) {
@@ -101,7 +110,7 @@ function buildExpectedHeaderCandidates(expectedHeaders) {
   const positionalHeaders = normalizedHeaders.slice(firstMeaningfulIndex);
   const compactHeaders = positionalHeaders.filter((header) => header !== '');
 
-  return compactHeaders.length === positionalHeaders.length
+  return compactHeaders.length === positionalHeaders.length || positionalHeaders.some(isVariableHeaderToken)
     ? [positionalHeaders]
     : [positionalHeaders, compactHeaders];
 }
@@ -174,8 +183,10 @@ module.exports = {
   isRowMeaningful,
   isStandaloneSummaryLabel,
   isUnverifiedLongNumber,
+  isVariableHeaderToken,
   isWorksheetWritableText,
   UNWRITABLE_TEXT_DETAIL_LIMIT,
+  VARIABLE_HEADER_TOKEN_PREFIX,
   assertNoUnwritableRowText,
   collectUnwritableRowText,
   markPositionsOnly,

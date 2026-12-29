@@ -215,6 +215,25 @@ test.describe('平盘对账数据处理：前端主面板（平盘订单销账�
     assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
   });
 
+  test('已确认、另有一份没有确认的结果用不了了：照常写已确认的批次，另写要重新运行', async () => {
+    const counts = { changed: 2, pending: 0 };
+    const cases = {
+      'position-fund-nature-check': [{ counts, outside: counts, missing: { count: 0 } }, '批次 2026-12v1 已确认，改动 4 行。可点击【导出文件】导出改动的行，导回清结算系统。'],
+      'position-data-matching': [{ matched: { full: 3, half: 1, none: 0 } }, '批次 2026-12v1 已确认，平盘单全部对上 3 张，只对上一边 1 张，没有对上 0 张。可点击【导出文件】导出不平表、银行流水、平盘对账单匹配表、平盘订单修复表。']
+    };
+    for (const [functionId, [stats, hint]] of Object.entries(cases)) {
+      for (const staleRun of [false, true]) {
+        const harness = createHarness({ functionId, state: { status: 'success', stage: 'confirmed', inputs: [], run: null, staleRun, latestBatch: { batchNo: '2026-12v1', stats } } });
+        await harness.ui.enter();
+        const { textContent: text } = harness.statusText;
+        assert.ok(text.startsWith(hint), text);
+        assert.equal(text.slice(hint.length), staleRun ? '另有一份还没确认的运行结果，因为运行后输入或设置变过、用到的以前批次已删除，或软件升级改了口径，已经不能再用，需要时请重新点击【开始运行】。' : '', functionId);
+        // 已确认的照样能导出，没有可以确认的。
+        assert.deepEqual(['positionReconciliationLinkedTableManagerBtn', 'positionReconciliationExportBtn'].map((id) => harness.controls.get(id).disabled), [false, true]);
+      }
+    }
+  });
+
   test('读状态的时候又换了功能：先回来的旧状态不会盖到新功能上', async () => {
     const pending = [];
     const harness = createHarness({ getState: (payload) => new Promise((resolve) => { pending.push({ feature: payload ? payload.feature : '', resolve }); }) });

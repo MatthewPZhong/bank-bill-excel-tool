@@ -99,7 +99,14 @@ function classifyInputFiles({ files, scope, identifyInputFile, institutionCode, 
   const detailFiles = [];
   const balanceFiles = [];
   (Array.isArray(files) ? files : []).forEach((file) => {
-    const matches = identifyInputFile(file.filePath);
+    let matches;
+    try {
+      matches = identifyInputFile(file.filePath);
+    } catch (error) {
+      // v3.2.37「模板表头字段不固定」：固定字段都对得上、只是列数或变动列对不上，回执写明原因，不归为系统异常
+      if (!error || error.code !== 'VARIABLE_HEADER_LAYOUT_MISMATCH') throw error;
+      throw new AutomationTaskError(error.code, mask(error.message), { detailLines: error.detailLines });
+    }
     const fileLabel = mask(file.name);
     if (!matches.length) {
       throw new AutomationTaskError(
@@ -1000,7 +1007,7 @@ function createStatementPipeline({
       if (preview.status === 'needs-big-account-selection') {
         throw new AutomationTaskError(
           'AUTOMATION_BIG_ACCOUNT_SELECTION_REQUIRED',
-          '账单需要手动选择大账号，自动化无法处理；请在界面导入该账单，或调整模板的 MerchantId 设置'
+          '账单需要手动选择大账号，自动化无法处理；请在界面导入该账单，或在模板勾选「优先识读文件名/sheet名」并让文件名带上账号与币种'
         );
       }
       if (preview.status !== 'ready') {

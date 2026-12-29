@@ -32,7 +32,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       ai.page = (headers, make, payload) => {
         const total = payload.query ? 2 : ai.state.linkRowCount;
         const size = Math.max(0, Math.min(payload.limit, total - payload.offset));
-        return { status: 'success', headers, total, offset: payload.offset, rows: Array.from({ length: size }, (_item, index) => make(payload.offset + index + 1)) };
+        return { status: 'success', revision: ai.state.revision, headers, total, offset: payload.offset, rows: Array.from({ length: size }, (_item, index) => make(payload.offset + index + 1)) };
       };
       ai.respond = async (name, payload, fallback) => {
         ai.calls.push([name, payload]);
@@ -71,6 +71,12 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
           ai.files = ai.files.filter((file) => file.id !== payload.fileId);
           ai.state = { ...ai.state, revision: ai.state.revision + 1 };
           return { status: 'success', fileName: 'PS-000001.csv', deletedRawRows: 21, deletedLinkRows: 21, state: ai.state };
+        }),
+        deleteData: (payload) => ai.respond('deleteData', payload, () => {
+          const raw = payload.section === 'raw';
+          if (raw) ai.files = [];
+          ai.state = { ...ai.state, revision: ai.state.revision + 1, linkRowCount: raw ? ai.state.linkRowCount : ai.state.linkRowCount - payload.expectedCount };
+          return { status: 'success', deletedFiles: raw ? payload.expectedCount : 0, deletedRawRows: raw ? 24 : 0, deletedLinkRows: raw ? 21 : payload.expectedCount, state: ai.state };
         }),
         exportData: (payload) => ai.respond('exportData', payload, { status: 'success', fileName: 'export.xlsx', rowCount: 1200 }),
         prepareLinkImport: (payload) => ai.respond('prepareLinkImport', payload, () => ({ status: 'success', changed: true, importToken: 'link-1', fileName: '关联表.xlsx',
@@ -486,7 +492,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       return out;
     })()`);
     assert.deepEqual(result.nav, ['结果表', '原始表', '关联表']);
-    assert.deepEqual(result.footer, ['导入', '导出', '返回']);
+    assert.deepEqual(result.footer, ['删除', '导入', '导出', '返回']);
     assert.equal(result.footerLeft, 0);
     const today = result.today;
     assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
@@ -726,6 +732,102 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
     assert.match(result.invalid.text, /第 2 行：StoreName 为空/);
     assert.equal(result.invalid.committed, 1);
     assert.deepEqual(result.pickCancelled, { top: '数据管理', importDisabled: false });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds 数据管理【删除】：删当前栏列出的全部数据；列表空、读取中、日期没填完整、查询词还没生效时不可用；先确认（默认停在取消），数据变过时刷新', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = { today: ai.today };
+      ai.controller.commands.openDataManager();
+      ai.hold.listResults = ai.defer();
+      const manager = ai.top();
+      const q = (selector) => manager.querySelector(selector);
+      const disabled = () => q('[data-action="delete-listed"]').disabled;
+      out.loading = disabled();
+      ai.hold.listResults.resolve(); delete ai.hold.listResults;
+      await ai.settle();
+      out.loaded = [disabled(), q('[data-action="delete-listed"]').title, q('[data-action="delete-listed"]').className];
+
+      // 滚动续载期间不可用，读完、失败后都恢复。
+      const scroller = q('[data-role="scroller"]');
+      scroller.style.height = '200px'; scroller.style.overflow = 'auto';
+      const loadMore = async (reply) => {
+        const gate = ai.hold.listResults = ai.defer();
+        if (reply) ai.results.listResults = [reply];
+        const before = ai.count('listResults');
+        scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); await ai.settle();
+        const during = disabled();
+        delete ai.hold.listResults; gate.resolve(); await ai.settle();
+        return [ai.count('listResults') - before, during, disabled()];
+      };
+      out.loadingMore = [await loadMore({ status: 'failed', message: '读取失败' }), q('[data-role="count"]').textContent, await loadMore()];
+
+      // 查询词输入后、生效前不可用；回车生效后按它的结果删。
+      const search = q('[data-field="search"]');
+      search.value = 'SELLER-1';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      out.typing = disabled();
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await ai.settle();
+      out.searched = disabled();
+      // 日期只删掉一段时不可用。
+      const dateInput = q('[data-field="date"]');
+      Object.defineProperty(dateInput, 'validity', { get: () => ({ badInput: true }), configurable: true });
+      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+      out.partialDate = disabled();
+      delete dateInput.validity;
+      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+      q('[data-action="delete-listed"]').click(); await ai.settle();
+      out.ask = { title: ai.title(), text: ai.text(), focus: document.activeElement?.dataset.action, buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent) };
+      ai.click('cancel'); await ai.settle();
+      out.cancelled = [ai.count('deleteData'), disabled()];
+      q('[data-action="delete-listed"]').click(); await ai.settle();
+      ai.click('confirm'); await ai.settle();
+      out.done = { request: ai.last('deleteData'), title: ai.title(), text: ai.text() };
+      ai.click('confirm'); await ai.settle();
+
+      // 清空日期与查询词：写明全部日期，条数是全部行，不是已经加载的那一页。
+      q('[data-section="links"]').click(); await ai.settle();
+      q('[data-action="clear-date"]').click(); await ai.settle();
+      out.linksShown = q('[data-role="count"]').textContent;
+      ai.results.deleteData = [{ status: 'failed', message: '数据已发生变化，请刷新列表后重试', code: 'state-changed' }];
+      const lists = ai.count('listLinks');
+      q('[data-action="delete-listed"]').click(); await ai.settle();
+      out.askAll = ai.text();
+      ai.click('confirm'); await ai.settle();
+      out.stale = { request: ai.last('deleteData'), title: ai.title(), text: ai.text(), reloaded: ai.count('listLinks') - lists };
+      ai.click('confirm'); await ai.settle();
+
+      q('[data-section="raw"]').click(); await ai.settle();
+      q('[data-action="delete-listed"]').click(); await ai.settle();
+      out.askRaw = ai.text();
+      ai.click('confirm'); await ai.settle();
+      out.raw = { request: ai.last('deleteData'), text: ai.text() };
+      ai.click('confirm'); await ai.settle();
+      out.empty = [q('.amazon-inbounds-empty').textContent, disabled()];
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.loaded, [false, '删除所选日期、查询条件下的全部数据', 'danger-btn small']);
+    assert.deepEqual(result.loadingMore, [[1, true, false], '续载失败：读取失败', [1, true, false]]);
+    assert.deepEqual([result.loading, result.typing, result.searched, result.partialDate], [true, true, false, true]);
+    assert.equal(result.ask.title, '删除结果表');
+    assert.ok(result.ask.text.includes(`确认删除列出的 2 行结果表数据？ 制单日期：${result.today} 查询条件：SELLER-1 结果表与关联表是同一批数据，两栏都减少 2 行。`), result.ask.text);
+    assert.match(result.ask.text, /原始表保留，处理状态仍为「已制单」；重新导入同一份原始表可以重新制单。 删除当天的数据后再制单，会接着剩下的最大序号编号，删掉的 payment_id 可能再次使用。 删除后不可恢复。/);
+    assert.deepEqual([result.ask.focus, result.ask.buttons], ['cancel', ['删除', '取消']]);
+    assert.deepEqual(result.cancelled, [0, false]);
+    assert.deepEqual(result.done.request, { section: 'results', date: result.today, query: 'SELLER-1', expectedCount: 2, expectedRevision: 3 });
+    assert.deepEqual([result.done.title, /已删除 2 行，结果表与关联表已同步/.test(result.done.text)], ['删除完成', true]);
+    assert.equal(result.linksShown, '共 1198 行，已显示 500 行');
+    assert.match(result.askAll, /确认删除列出的 1198 行关联表数据？ 制单日期：全部日期 结果表与关联表/);
+    assert.deepEqual(result.stale.request, { section: 'links', date: '', query: '', expectedCount: 1198, expectedRevision: 4 });
+    assert.deepEqual([result.stale.title, result.stale.reloaded], ['删除失败', 1]);
+    assert.ok(result.askRaw.includes(`确认删除列出的 2 个原始表文件（共 24 行）？ 导入日期：${result.today} 由它们制单生成的 21 行关联表数据会一并删除，结果表随之减少 21 行。`), result.askRaw);
+    assert.deepEqual(result.raw.request, { section: 'raw', date: result.today, query: '', expectedCount: 2, expectedRevision: 4 });
+    assert.match(result.raw.text, /已删除 2 个原始表文件共 24 行，一并删除关联表 21 行/);
+    assert.deepEqual(result.empty, [`${result.today} 没有导入的原始表`, true]);
     assert.deepEqual(result.errors, []);
   });
 

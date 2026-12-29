@@ -15,6 +15,7 @@ const path = require('node:path');
 const JSZip = require('jszip');
 const XLSX = require('xlsx');
 const { FileValidationError } = require('./common');
+const { expandSheetRangeToContent } = require('./sheet-range');
 const { decodeExcelStXstring, encodeExcelStXstring } = require('../xlsx/excel-text');
 const {
   decodeXmlAttributeValue, loadOdsContent, maskXmlMarkup, normalizeXlmlWorkbookBuffer, normalizeXlsxSharedStringsBuffer, odsWorkbookBuffer, parseXlsxRelationships, sharedStringItemSources, xmlCharacterData, restoreOdsSelfClosingCells, xlsxWorkbookDate1904, xlsxWorkbookRootInfo,
@@ -916,6 +917,8 @@ function buildOutputWorkbook(workbook, date1904, { decodeNames = false } = {}) {
       if (cell.z !== undefined) rebuilt.z = cell.z;
       rebuiltSheet[address] = rebuilt;
     });
+    // v3.2.37（B161）：声明的范围小于实际数据时按内容扩展，写出时不漏范围外的单元格
+    expandSheetRangeToContent(rebuiltSheet);
     const outputName = decodeNames ? decodeXmlAttributeValue(name) : name;
     if (Object.prototype.hasOwnProperty.call(output.Sheets, outputName)) {
       throw writeError(`原始账单中有两张工作表的实际表名都是「${outputName}」，无法转换`);

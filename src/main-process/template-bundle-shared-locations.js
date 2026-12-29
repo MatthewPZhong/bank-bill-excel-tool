@@ -63,7 +63,7 @@ function createBundleSharedLocationPlan({
       && current.find((owner) => owner.ownerType === 'channel' && owner.name === template.channelName);
     // 共用地区记在渠道上，包里却是不属于渠道的模板、又没有共用地区：照单覆盖会丢掉地区、全部按模板名出账
     if (channel && channel.sharedLocations.length) {
-      return [`本机的该模板属于共用了其他地区的渠道「${channel.name}」，模板文件里不属于渠道，也没有共用地区`];
+      return [`本机的该模板属于共用了其他地区的渠道「${channel.name}」，模板配置里不属于渠道，也没有共用地区`];
     }
     const resolved = resolveOwner(channelName, entry, options);
     // 本机是共用了其他地区的普通模板、或属于另一个共用了其他地区的渠道，包里归入某个渠道、又没有写明渠道共用哪些地区：归入后
@@ -76,7 +76,7 @@ function createBundleSharedLocationPlan({
         : owners.find((owner) => isTemplate(owner, localIdOf(entry)));
       const dropped = local ? local.sharedLocations.filter((location) => !resolved.owner.sharedLocations.includes(location)) : [];
       if (dropped.length) {
-        return [`本机的${local.ownerType === 'channel' ? '渠道' : '模板'}「${local.name}」共用了 ${dropped.join('、')}，模板文件把它归入渠道「${channelName}」，渠道没有共用这些地区`];
+        return [`本机的${local.ownerType === 'channel' ? '渠道' : '模板'}「${local.name}」共用了 ${dropped.join('、')}，模板配置把它归入渠道「${channelName}」，渠道没有共用这些地区`];
       }
     }
     return conflictLines(resolved);

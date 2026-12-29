@@ -192,6 +192,104 @@ test('过滤账单只留命中的行', (t) => {
   assert.equal(built.sourceRowCount, 2);
 });
 
+// 银行网页导出的账单：表头前有查询说明，末尾有两行打印说明，都从第一列（日期列）写起。
+const PRINT_NOTES = [
+  ['You may have to adjust the number of columns selected in order to print the report on a single page.'],
+  ['Page  1 of 1', '', '', 'Printed on 29/12/2026 at 08:33:11 (GMT+08:00)']
+];
+
+test('只有文字的行：末尾的打印说明不生成调拨单，列出行号与文字样例，照常生成其余的行', (t) => {
+  const row = ['18/12/2026', 'R1', '001', '002', '5', '', 'USD', 'A'];
+  const above = [['Manage Payments'], ['Customer', 'ACME LTD'], []];
+  ['bill.xlsx', 'bill.xls', 'bill.csv'].forEach((name) => {
+    const built = build(workFile(t, [...above, HEADERS, row, row, ...PRINT_NOTES], name), template(BASE));
+    assert.deepEqual([built.problemCount, built.rows.map((item) => item.sourceRowNumber), built.sourceRowCount], [0, [5, 6], 4], name);
+    assert.deepEqual(built.notices, [{
+      kind: 'text-only', label: '', count: 2, rowNumbers: [7, 8], samples: ['You may have to adjust the number of col…', 'Page  1 of 1 Printed on 29/12/2026 at 08…']
+    }], name);
+  });
+  // 日期取自别的列时，以前会多出空白的调拨单。
+  const other = template({ ...BASE, trade_time: 'Details', business_date: 'Details', remark: undefined });
+  const built = build(workFile(t, [HEADERS, ['', 'R1', '001', '002', '5', '', 'USD', '18/12/2026'], ...PRINT_NOTES]), other);
+  assert.deepEqual([built.problemCount, built.rows.length, built.notices.map(({ kind }) => kind)], [0, 1, ['text-only']]);
+  // 整份只有说明、没有交易。
+  const empty = build(workFile(t, [HEADERS, ...PRINT_NOTES]), template(BASE));
+  assert.deepEqual([empty.problemCount, empty.rows.length, empty.sourceRowCount], [0, 0, 2]);
+});
+
+test('只有文字的行：夹在交易中间、写在模板范围外的列、csv 里比表头多一列的同样过滤', (t) => {
+  const row = ['2026-12-18', 'R1', '001', '002', '5', '', 'USD', 'A'];
+  const built = build(workFile(t, [HEADERS, row, ['', '', '', '', '', '', '', 'continued: invoice settlement'], row]), template(BASE));
+  assert.deepEqual([built.problemCount, built.rows.map((item) => item.sourceRowNumber)], [0, [2, 4]]);
+  const wide = build(workFile(t, [HEADERS, row, row, ['Note', '', '', '', '', '', '', 'see', 'back page']], 'bill.csv'), template(BASE));
+  assert.deepEqual([wide.problemCount, wide.rows.length, wide.notices.map(({ kind }) => kind)], [0, 2, ['text-only']]);
+});
+
+test('只有文字的行：带数字、日期或金额的，以及要取金额的列里写着文字的，都不过滤', (t) => {
+  const row = ['2026-12-18', 'R1', '001', '002', '5', '', 'USD', 'A'];
+  const kinds = (extra, tpl = template(BASE)) => {
+    const built = build(workFile(t, [HEADERS, row, extra]), tpl);
+    return [built.rows.length, built.problemCount, built.notices.some(({ kind }) => kind === 'text-only')];
+  };
+  assert.deepEqual(kinds(['Total', '', '', '', '5', '', '', '']), [0, 2, false], '合计行带金额');
+  assert.deepEqual(kinds(['', 'Total', '', '', '', '', '', '12']), [2, 0, false], '带数字');
+  assert.deepEqual(kinds(['', 'Balance as of', '', '', '', '', '', '2026-12-18']), [2, 0, false], '带日期');
+  // 金额按特征值从说明里取：说明有文字，可能就是一笔金额写法认不出的交易。
+  const featureFilters = [{ id: '1', name: '金额', sourceField: 'Details', separator: 'space', length: 4, letterPrefixCount: 0, digitsOnly: true }];
+  const feature = template({ ...BASE, remark: undefined, payment_amount: { mode: 'logic', sources: ['Debit', FEATURE_REF] } }, { featureFilters });
+  assert.equal(kinds(['', '', '', '', '', '', '', 'AMOUNT pending'], feature)[2], false, '金额取自说明');
+  assert.equal(kinds(['', 'see note', '', '', '', '', '', ''], feature)[2], true, '说明空着');
+  // 金额不取自账单列：看不出这一行有没有金额。
+  const fixed = template({ ...BASE, payment_amount: { mode: 'fixed', value: '5' }, receipt_amount: undefined });
+  assert.equal(kinds(['', 'see note', '', '', '', '', '', ''], fixed)[2], false, '金额是固定值');
+});
+
+test('只有文字的行：日期、金额列空着，但文字填满半行以上的像另一段表头，整批不生成；「过滤账单」去掉的不算', (t) => {
+  const row = (date, ref, payer, payee, amount) => [date, ref, payer, payee, amount, '', 'USD', 'A'];
+  // 收款、付款两列对调的第二段表头，没写日期、金额的列名
+  const second = ['', '流水号', '收款账户', '付款账户', '', '', '交易币种', '备注'];
+  const rows = [HEADERS, row('2026-12-27', 'R1', '001', '002', '5'), second, row('2026-12-28', 'R2', '003', '004', '80')];
+  ['bill.xlsx', 'bill.csv'].forEach((name) => {
+    const built = build(workFile(t, rows, name), template(BASE));
+    assert.deepEqual([built.rows.length, built.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '表头']]], name);
+    assert.match(built.problems[0].reason, /像是另一段表头/);
+  });
+  // csv 里多一列时照旧按列数拦下
+  const wide = build(workFile(t, [HEADERS, rows[1], [...second, '分行'], rows[3]], 'bill.csv'), template(BASE));
+  assert.deepEqual([wide.rows.length, wide.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '列数']]]);
+  const rowFilter = { enabled: true, rules: [{ seq: 1, conditions: [{ field: 'Currency', op: '等于', value: 'USD' }] }] };
+  const filtered = build(workFile(t, rows), template(BASE, { rowFilter }));
+  assert.deepEqual([filtered.problemCount, filtered.rows.map((item) => item.sourceRowNumber)], [0, [2, 4]]);
+  // 金额另从说明里取：说明列写着文字、取不出金额时同样是表头；取得出的是交易行，照旧生成
+  const featureFilters = [{ id: '1', name: '金额', sourceField: 'Details', separator: 'space', length: 4, letterPrefixCount: 0, digitsOnly: true }];
+  const feature = template({ ...BASE, remark: undefined, payment_amount: { mode: 'logic', sources: ['Debit', FEATURE_REF] } }, { featureFilters });
+  const fromDetails = build(workFile(t, rows), feature);
+  assert.deepEqual([fromDetails.rows.length, fromDetails.problems.map((problem) => [problem.rowNumber, problem.label])], [0, [[3, '表头']]]);
+  const trade = ['', '转账', '甲公司', '乙公司', '', '', '美元', 'AMOUNT 1234 pending'];
+  const kept = build(workFile(t, [HEADERS, rows[1], trade, rows[3]]), feature);
+  assert.deepEqual([kept.problemCount, kept.rows.map((item) => item.sourceRowNumber)], [0, [2, 3, 4]]);
+  // 差一格不到半行的仍按说明过滤
+  const note = build(workFile(t, [HEADERS, rows[1], ['', '说明一', '说明二', '说明三', '', '', '', ''], rows[3]]), template(BASE));
+  assert.deepEqual([note.problemCount, note.rows.length, note.notices.map(({ kind }) => kind)], [0, 2, ['text-only']]);
+});
+
+test('只有文字的行：像表头的不过滤，有错误值、没有结果的公式的不过滤', (t) => {
+  const row = ['2026-12-18', 'R1', '001', '002', '5', '', 'USD', 'A'];
+  const swapped = ['Date', 'Ref', 'Credit Account', 'Debit Account', 'Credit', 'Debit', 'Currency', 'Details'];
+  assert.throws(() => build(workFile(t, [HEADERS, row, swapped, row, ...PRINT_NOTES]), template(BASE)), /第 3 行像是另一段表头/);
+  const amountText = ['', '', 'Payee', 'Payer', 'Amount', '', '', ''];
+  assert.throws(() => build(workFile(t, [HEADERS, row, amountText, row]), template(BASE)), /第 3 行像是另一段表头/);
+  // 只填了几格的表头：日期、金额列都空着，但写着两个模板列名。
+  const partial = build(workFile(t, [HEADERS, row, ['', '', 'Credit Account', 'Debit Account', '', '', '', '']]), template(BASE));
+  assert.deepEqual([partial.rows.length, partial.notices.some(({ kind }) => kind === 'text-only')], [2, false]);
+  const note = ['Note', '', '', '', '', '', '', ''];
+  [{ t: 'e', v: 42, w: '#N/A' }, { t: 'z', f: 'A1' }].forEach((cell) => {
+    const built = build(workFile(t, [HEADERS, row, note], 'bill.xlsx', (sheet) => { sheet.C3 = cell; }), template(BASE));
+    assert.equal(built.notices.some(({ kind }) => kind === 'text-only'), false, cell.t);
+    assert.deepEqual([built.rows.length, built.problems[0].rowNumber], [0, 3], cell.t);
+  });
+});
+
 test('整批不生成：日期认不出、金额不是数字、一格两个金额、错误值，逐条给出行号与列名', (t) => {
   const filePath = workFile(t, [
     HEADERS,

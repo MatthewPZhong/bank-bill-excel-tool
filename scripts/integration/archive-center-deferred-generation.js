@@ -63,7 +63,7 @@ function mainSection(startText, endText) {
   return MAIN_SOURCE.slice(start, end);
 }
 const MAIN_FRAGMENT = [
-  mainSection('function sanitizeFileName(', '\n// v2.1.9 N7 (Phase 7 T29)'),
+  mainSection('function sanitizeFileName(', '\n// v2.1.9 N7 (Phase 7 T30)'),
   mainSection('function buildOutputFilePath(', 'function buildStatementOutputFilePath('),
   mainSection('function createDetailedErrorResult(', 'function createStatementChannelErrorResult('),
   mainSection("trackedIpcHandle('monthly-balance:assemble'", '// v1.5.3 R1 (T1.4)：月度余额另存为'),

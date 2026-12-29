@@ -389,7 +389,8 @@
   overflow: hidden;
 }
 
-/* 底栏底色与禁用按钮的底色接近：【导出】不可用时仍保留胶囊外形。 */
+/* 底栏底色与禁用按钮的底色接近：【删除】【导出】不可用时仍保留胶囊外形。 */
+.offline-allocation-manager-card .dialog-actions .danger-btn:disabled,
 .offline-allocation-manager-card .dialog-actions .primary-btn:disabled {
   border-color: var(--line-soft, #ececec);
   background: var(--panel, #fff);

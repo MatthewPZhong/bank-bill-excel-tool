@@ -81,33 +81,31 @@ test('一张单对几行流水：合计相等的合成一笔；单行就相等�
   }
 });
 
-test('先看整组的含费合计、发生额合计；都不等的先用含费金额归，对不上的那几堆再用发生额归；归成以后的金额一律是含费的', () => {
+test('与网关单比金额只看含手续费的：只有发生额相等的不归，手续费不能用的与哪张都不等', () => {
   const [a, b] = [pay('a', '60', [], { fee: '61' }), pay('b', '40')];
-  for (const amt of ['101', '100']) {
-    const order = gateway('outbound:O9', USD(amt), HKD('780'));
-    assert.deepEqual(settle([a, b].map((row) => ({ ...row, orders: [order.key] })), [order]), [['outbound:O9 USD 101 [a+b]'], {}], `网关单 ${amt}`);
-  }
-  // 含费时已经认出 a，就不再看发生额（发生额等于 100 的是 b）。
+  const byTotal = (amt) => { const order = gateway('outbound:O9', USD(amt), HKD('780')); return settle([a, b].map((row) => ({ ...row, orders: [order.key] })), [order]); };
+  assert.deepEqual([byTotal('101'), byTotal('100')], [[['outbound:O9 USD 101 [a+b]'], {}], [[], { a: 'gateway-mismatch', b: 'gateway-mismatch' }]]);
+  // 发生额等于 100 的是 b，加上手续费等于 100 的是 a。
   assert.deepEqual(settle([pay('a', '99', [O1], { fee: '100' }), pay('b', '100', [O1], { fee: '101' })], [O1]), [['outbound:O1 USD 100 [a]'], { b: 'repeat' }]);
-  // 含费时已经判为分不出是哪张的，不再用发生额另找（发生额 90 只等于 T4）。
+  // 一行对几张单：合计、恰好一张、分不出，都是含费的。发生额只等于其中一张的，也不照它归。
   const [T3, T4] = [gateway('transfer:T3', USD('100'), HKD('790')), gateway('transfer:T4', USD('90'), HKD('700'))];
-  assert.deepEqual(settle([pay('a', '90', [T1, T3, T4], { fee: '100' })], [T1, T3, T4]), [[], { a: 'gateway-ambiguous' }]);
-  // 有一行没有含费金额，不影响别的行：等于 101 的那张按含费认 a，等于 100 的按发生额认 a。
-  const rows = (order) => [pay('a', '100', [order], { fee: '101' }), pay('b', '50', [order], { fee: '', bad: 'fee-invalid' })];
-  const order = gateway('outbound:O9', USD('101'), HKD('780'));
-  assert.deepEqual(settle(rows(order), [order]), [['outbound:O9 USD 101 [a]'], { b: 'fee-invalid' }]);
-  assert.deepEqual(settle(rows(O1), [O1]), [['outbound:O1 USD 101 [a]'], { b: 'fee-invalid' }]);
-
-  // 几张单对几行，手续费只收在一行上：发生额合计等于各单合计的，整组按发生额拆开。
+  const one = (amt, fee, orders) => settle([pay('a', amt, orders, { fee })], orders);
+  assert.deepEqual([one('299', '300', [T1, T2]), one('300', '301', [T1, T2])], [[['共用 T1、T2 USD 300 [a]'], {}], [[], { a: 'gateway-mismatch' }]]);
+  assert.deepEqual([one('200', '100', [T1, T2]), one('100', '101', [T1, T2])], [[['transfer:T1 USD 100 [a]'], {}], [[], { a: 'gateway-mismatch' }]]);
+  assert.deepEqual(one('90', '100', [T1, T3, T4]), [[], { a: 'gateway-ambiguous' }]);
+  // 几张单对几行，手续费只收在一行上：没有一张等于它的那一行对不上，别的照归；整组的合计也只看含费的。
   const few = [pay('a', '100', [O1, O4], { fee: '101' }), pay('b', '200', [O1, O4])];
-  assert.deepEqual(settle(few, [O1, O4]), [['outbound:O1 USD 101 [a]', 'outbound:O4 USD 200 [b]'], {}]);
-  // 先看的是整组：按含费一行一行认的话，a 会先占住 101 的那张，b 就没有着落了。
-  assert.deepEqual(settle([pay('a', '100', [O1, order], { fee: '101' }), pay('b', '101', [O1, order], { fee: '102' })], [O1, order]), [['outbound:O1 USD 101 [a]', 'outbound:O9 USD 102 [b]'], {}]);
-  // 还差一张单的流水、两种合计都不等：含费认得出 b，剩下的 a 与它对着的单再用发生额比。
-  assert.deepEqual(settle(few.map((row) => ({ ...row, orders: [...row.orders, O5.key] })), [O1, O4, O5]), [['outbound:O1 USD 101 [a]', 'outbound:O4 USD 200 [b]'], {}]);
-  // 发生额也对不上的，写第一遍的差额。
-  const { blocked: [{ reason, note }] } = bundle({ rows: [pay('a', '90', [O1, O4], { fee: '91' }), few[1]], orders: [O1, O4] });
-  assert.deepEqual([reason, note], ['gateway-mismatch', '网关单 O1 USD 100，1 行流水合计 USD 91，差 9']);
+  assert.deepEqual(settle(few, [O1, O4]), [['outbound:O4 USD 200 [b]'], { a: 'gateway-mismatch' }]);
+  const O9 = gateway('outbound:O9', USD('101'), HKD('780'));
+  assert.deepEqual(settle(few.map((row) => ({ ...row, orders: [O9.key, O4.key] })), [O9, O4]), [['outbound:O4 USD 200 [b]', 'outbound:O9 USD 101 [a]'], {}]);
+  assert.deepEqual(settle([pay('a', '150', [O1, O4], { fee: '151' }), pay('b', '150', [O1, O4])], [O1, O4]), [[], { a: 'gateway-mismatch', b: 'gateway-mismatch' }]);
+  assert.deepEqual(settle([pay('a', '149', [O1, O4], { fee: '150' }), pay('b', '150', [O1, O4])], [O1, O4]), [['共用 O1、O4 USD 300 [a+b]'], {}]);
+  // 有一行的手续费不能用：别的行照样看；连它一起的合计不算。
+  const withBad = (order, fee) => settle([pay('a', '100', [order], { fee }), pay('b', '50', [order], { fee: '', bad: 'fee-invalid' })], [order]);
+  assert.deepEqual([withBad(O9, '101'), withBad(O1, '101')], [[['outbound:O9 USD 101 [a]'], { b: 'fee-invalid' }], [[], { a: 'gateway-mismatch', b: 'fee-invalid' }]]);
+  assert.deepEqual(settle([pay('a', '60', [O1]), pay('b', '40', [O1], { fee: '', bad: 'fee-invalid' })], [O1]), [[], { a: 'gateway-mismatch', b: 'fee-invalid' }]);
+  // 一张单对一行的不比金额。
+  assert.deepEqual(one('100', '101', [O1]), [['outbound:O1 USD 101 [a]'], {}]);
 });
 
 test('几张单对几行、合计正好相等：大单拆成几行、每行恰好又等于小单的，都归得出去，不算重复', () => {
@@ -117,16 +115,25 @@ test('几张单对几行、合计正好相等：大单拆成几行、每行恰�
   assert.deepEqual(settle([...rows, pay('d', '100', [O1, O4], { bill: 103 })], [O1, O4]), [['outbound:O1 USD 100 [a | b | c | d]'], {}]);
 });
 
-test('与网关单对不上时写明几行流水的合计与差额：币种不同的不写合计，按发生额比的写发生额', () => {
+test('与网关单对不上时写明几行流水的合计与差额：合计是含手续费的，发生额不同的另写，差的正好是手续费的写明', () => {
   const noteOf = (rows, orders) => { const { blocked } = bundle({ rows, orders }); return blocked.find(({ reason }) => reason === 'gateway-mismatch').note; };
-  assert.equal(noteOf([pay('a', '60', [O1], { fee: '61' }), pay('b', '30', [O1], { fee: '30' })], [O1]), '网关单 O1 USD 100，2 行流水合计 USD 91，差 9');
-  assert.equal(noteOf([pay('a', '60', [O1], { fee: '61' }), pay('b', '30', [O1], { fee: '', bad: 'fee-invalid' })], [O1]), '网关单 O1 USD 100，2 行流水的发生额合计 USD 90，差 10', '有一行的手续费认不出');
-  assert.equal(noteOf([pay('a', '60', [O1]), pay('b', '40', [O1], { cur: 'EUR' })], [O1]), '网关单 O1 USD 100，2 行流水');
-  // 含费 101、120、80 都对不上，改用发生额：a 归 O1，剩下 119 + 79 与 O4 的 200 差 2（含费合计正好 200，不能写成差 0）。
-  assert.equal(noteOf([pay('a', '100', [O1, O4], { fee: '101' }), pay('b', '119', [O4], { fee: '120' }), pay('c', '79', [O4], { fee: '80' })], [O1, O4]), '网关单 O4 USD 200，2 行流水的发生额合计 USD 198，差 2');
+  assert.equal(noteOf([pay('a', '60', [O1]), pay('b', '30', [O1])], [O1]), '网关单 O1 USD 100，2 行流水合计 USD 90，差 10');
+  assert.equal(noteOf([pay('a', '60', [O1], { fee: '61' }), pay('b', '30', [O1])], [O1]), '网关单 O1 USD 100，2 行流水合计 USD 91（已加手续费，发生额 90），差 9');
+  assert.equal(noteOf([pay('a', '60', [O1], { fee: '61' }), pay('b', '40', [O1])], [O1]), '网关单 O1 USD 100，2 行流水合计 USD 101（已加手续费，发生额 100），差 -1，差的是手续费');
+  assert.equal(noteOf([pay('a', '300', [O1, O4], { fee: '301' })], [O1, O4]), '网关单 O1、O4 共 2 张，合计 USD 300，1 行流水合计 USD 301（已加手续费，发生额 300），差 -1，差的是手续费');
+  const invalid = (amt) => noteOf([pay('a', '60', [O1], { fee: '61' }), pay('b', amt, [O1], { fee: '', bad: 'fee-invalid' })], [O1]);
+  assert.equal(invalid('30'), '网关单 O1 USD 100，2 行流水发生额合计 USD 90，其中 1 行的 Extra Fee 认不出，或加上后为负，合计不了');
+  assert.equal(invalid('40'), '网关单 O1 USD 100，2 行流水发生额合计 USD 100，其中 1 行的 Extra Fee 认不出，或加上后为负，合计不了，差的是手续费');
+  assert.equal(noteOf([pay('a', '60', [O1]), pay('b', '40', [O1], { cur: 'EUR' })], [O1]), '网关单 O1 USD 100，2 行流水', '币种不同的不写合计');
+  // a 归了 O1，剩下 120 + 79 与 O4 的 200 差 1。
+  assert.equal(noteOf([pay('a', '99', [O1, O4], { fee: '100' }), pay('b', '119', [O4], { fee: '120' }), pay('c', '79', [O4])], [O1, O4]), '网关单 O4 USD 200，2 行流水合计 USD 199（已加手续费，发生额 198），差 1');
   const other = gateway('outbound:O1', null, HKD('780'));
   assert.equal(noteOf([pay('a', '60', [other]), pay('b', '30', [other])], [other]), '网关单 O1 没有卖出金额，2 行流水合计 USD 90，核对不了');
   assert.equal(noteOf([pay('a', '60', [other, O4]), pay('b', '30', [other, O4])], [other, O4]), '网关单 O1、O4 有的没有卖出金额，或币种不同，2 行流水合计 USD 90，核对不了');
+  // 合计比不了，其中一笔与它对着的那一张只差手续费的，照样点名；手续费为 0 的、币种不同的不是。
+  const lacks = '网关单 O1、O4 有的没有卖出金额，或币种不同，2 行流水合计 USD';
+  assert.equal(noteOf([pay('a', '200', [other, O4], { fee: '201' }), pay('b', '50', [other, O4])], [other, O4]), `${lacks} 251（已加手续费，发生额 250），核对不了；流水 a 的发生额等于网关单 O4，差的是手续费`);
+  assert.equal(noteOf([pay('a', '199', [other, O4], { fee: '201' }), pay('b', '50', [other, O4])], [other, O4]), `${lacks} 251（已加手续费，发生额 249），核对不了`);
 });
 
 test('一行流水对几张单：合计相等的是多对1；恰好一张相等的认那张；几张都相等的看另一边', () => {
@@ -234,23 +241,16 @@ test('对着的关系很长的一串也对得上：对上的要最多，前面�
   assert.equal(new Set(chain(4000)).size, 4000);
 });
 
-test('只认一行的几行手续费不同：分不出是哪一行，都留着，要找的值每种含费金额各给一项', () => {
-  // 含费 102、101 都不等于 100，按发生额才认出来；b 早到。
-  const [a, b] = [pay('a', '100', [O1], { fee: '102' }), pay('b', '100', [O1], { fee: '101', bill: 99 })];
-  assert.deepEqual(settle([a, b], [O1]), [['outbound:O1 USD 101 [b | a]'], {}]);
-  assert.deepEqual(wanted([a, b], [O1]).keys, ['USD 101 / HKD 780 sell', 'USD 102 / HKD 780 sell']);
-  assert.deepEqual(wanted([a, b, pay('c', '100', [O1], { fee: '102', bill: 98 })], [O1]).keys, ['USD 102 / HKD 780 sell', 'USD 101 / HKD 780 sell'], '含费相同的合成一项');
-  const same = { reconId: 'R1', orders: [] };
-  assert.deepEqual(settle([{ ...a, ...same }, { ...b, ...same }], []), [['没有网关单 USD 101 [b | a]'], {}]);
-  assert.deepEqual(wanted([{ ...a, ...same }, { ...b, ...same }], []).keys, ['USD 101 / ? sell', 'USD 102 / ? sell']);
-  const half = gateway('outbound:O9', USD('100'), HKD(null));
-  assert.deepEqual(wanted([a, b].map((row) => ({ ...row, orders: [half.key] })), [half]), { keys: ['USD 101 / ? sell', 'USD 102 / ? sell'], choices: [], otherCur: 'HKD' });
-  // 调拨单两边都有几种：先两边都用流水的，逐个组合，再各用一边。
-  const [c, d] = [collect('c', '780', [T1], { fee: '778' }), collect('d', '780', [T1], { fee: '779' })];
-  assert.deepEqual(wanted([...[a, b].map((row) => ({ ...row, orders: [T1.key] })), c, d], [T1]).keys, ['USD 101 / HKD 778 sell+buy', 'USD 101 / HKD 779 sell+buy', 'USD 102 / HKD 778 sell+buy', 'USD 102 / HKD 779 sell+buy',
-    'USD 101 / HKD 780 sell', 'USD 102 / HKD 780 sell', 'USD 100 / HKD 778 buy', 'USD 100 / HKD 779 buy']);
+test('没有网关单、只认一行的几行手续费不同：分不出是哪一行，都留着，要找的值每种含费金额各给一项', () => {
+  const same = { reconId: 'R1' };
+  const [a, b] = [pay('a', '100', [], { fee: '102', ...same }), pay('b', '100', [], { fee: '101', bill: 99, ...same })]; // b 早到
+  assert.deepEqual(settle([a, b], []), [['没有网关单 USD 101 [b | a]'], {}]);
+  assert.deepEqual(wanted([a, b], []).keys, ['USD 101 / ? sell', 'USD 102 / ? sell']);
+  assert.deepEqual(wanted([a, b, pay('c', '100', [], { fee: '102', bill: 98, ...same })], []).keys, ['USD 102 / ? sell', 'USD 101 / ? sell'], '含费相同的合成一项');
   // 有一行不能自动配的，只去掉那一行，剩下的照它自己的含费金额找。
-  assert.deepEqual(settle([a, { ...b, bad: 'merged-incomplete' }], [O1]), [['outbound:O1 USD 102 [a]'], { b: 'merged-incomplete' }]);
+  assert.deepEqual(settle([a, { ...b, bad: 'merged-incomplete' }], []), [['没有网关单 USD 102 [a]'], { b: 'merged-incomplete' }]);
+  // 有网关单的，金额等于它的只会是一种：不等的那一行多出来。
+  assert.deepEqual(settle([a, b].map((row) => ({ ...row, fee: row === a ? '100' : '101', orders: [O1.key] })), [O1]), [['outbound:O1 USD 100 [a]'], { b: 'repeat' }]);
 });
 
 test('有一行不能自动配的：几行合成的一笔整个不用，它写自己的原因，其余的写同一笔凑不齐；几行里只认一行的，只去掉那一行', () => {
@@ -314,14 +314,17 @@ test('要找的四个值：流水一边用含费金额，另一边用网关单�
   assert.deepEqual(wanted([collect('b', '775', [])], []), { keys: ['? / HKD 775 buy'], choices: [], otherCur: '' });
 });
 
-test('网关单没有另一边的金额：只比自己这一边，另看币种；自己这一边的含费金额或发生额要与网关单相等', () => {
+test('网关单没有另一边的金额：只比自己这一边，另看币种；自己这一边的含费金额要与网关单相等', () => {
   const order = (sell, buy) => gateway('outbound:O9', sell, buy);
+  const row = pay('a', '100', [order()], { fee: '101' });
   const one = { keys: ['USD 101 / ? sell'], choices: [], otherCur: 'HKD' };
-  for (const amt of ['101', '100']) assert.deepEqual(wanted([pay('a', '100', [order()], { fee: '101' })], [order(USD(amt), HKD(null))]), one, `网关单 ${amt}`);
-  assert.deepEqual(wanted([pay('a', '100', [order()], { fee: '101' })], [order(USD('100'), null)]), { ...one, otherCur: '' });
-  for (const sell of [USD('102'), USD(null), null, { cur: 'EUR', amt: '100' }]) {
-    assert.deepEqual(settle([pay('a', '100', [order()], { fee: '101' })], [order(sell, HKD(null))]), [[], { a: 'gateway-mismatch' }], text(sell));
-  }
+  assert.deepEqual([wanted([row], [order(USD('101'), HKD(null))]), wanted([row], [order(USD('101'), null)])], [one, { ...one, otherCur: '' }]);
+  for (const sell of [USD('102'), USD('100'), USD(null), null, { cur: 'EUR', amt: '101' }]) assert.deepEqual(settle([row], [order(sell, HKD(null))]), [[], { a: 'gateway-mismatch' }], text(sell));
+  const noteOf = (sell, item = row) => bundle({ rows: [item], orders: [order(sell, HKD(null))] }).blocked[0].note;
+  assert.equal(noteOf(USD('102')), '网关单 O9 没有买入金额，卖出金额 USD 102 又与流水合计 USD 101（已加手续费，发生额 100）不等');
+  assert.equal(noteOf(USD('100')), '网关单 O9 没有买入金额，卖出金额 USD 100 又与流水合计 USD 101（已加手续费，发生额 100）不等，差的是手续费');
+  assert.equal(noteOf(USD('100'), pay('a', '90', [order()])), '网关单 O9 没有买入金额，卖出金额 USD 100 又与流水合计 USD 90 不等');
+  assert.equal(noteOf({ cur: 'EUR', amt: '100' }), '网关单 O9 没有买入金额，卖出金额 EUR 100 又与流水合计 USD 101（已加手续费，发生额 100）不等', '币种不同，差的不只是手续费');
 });
 
 test('分不出是哪张网关单的：不定标识，每个不同的另一边各给一项；没有金额的不给', () => {
@@ -347,9 +350,8 @@ test('金额相同的几行对着几张单，归法不止一种的另外记下�
   // 分不出的那几张不在里面。
   const O6 = gateway('outbound:O6', USD('100'), HKD('770'));
   assert.deepEqual(poolsOf([pay('a', '100', [O1]), pay('c', '100', [O1, O3, O6])], [O1, O3, O6]), []);
-  // 按发生额归成、含费金额不同的不换：谁归给谁，要找的金额就不同。
-  assert.deepEqual(poolsOf([{ ...both[0], fee: '101' }, { ...both[1], fee: '102' }], [O1, O3]), []);
-  assert.deepEqual(poolsOf([{ ...both[0], fee: '101' }, { ...both[1], fee: '101' }], [O1, O3]), ['sell O1、O3：a → O1、O3；b → O1、O3']);
+  // 归得给哪张只看含费金额，发生额不同的也换。
+  assert.deepEqual(poolsOf([{ ...both[0], amt: '99' }, both[1]], [O1, O3]), ['sell O1、O3：a → O1、O3；b → O1、O3']);
   // 有一行不能用的，去掉它以后换；与别的单共用流水的几张单里的不换。
   assert.deepEqual(poolsOf([both[0], { ...both[1], bad: 'type-direction' }], [O1, O3]), ['sell O1、O3：a → O1、O3']);
   const T3 = gateway('transfer:T3', USD('100'), HKD('790'));
@@ -391,24 +393,24 @@ test('一小组里“对着”超过 5000 处的：对上的仍最多，不再�
 const blockOf = (rows, orders) => {
   const { tickets, blocks, blocked } = bundle({ rows, orders });
   assert.deepEqual([tickets.length, blocks.length, blocked.length], [0, 1, 0]);
-  const [{ tickets: inside, shared, split, total }] = blocks;
+  const [{ tickets: inside, shared, total }] = blocks;
   const ticketText = ({ identity, units, keys }) => [identity, units.sell && unitText(units.sell), units.buy && unitText(units.buy), ...keys.map(keyText)];
-  return { tickets: inside.map(ticketText), shared: shared.map(({ side, unit, members }) => [side, unitText(unit), members]).sort(), split, total: total && ticketText(total) };
+  return { tickets: inside.map(ticketText), shared: shared.map(({ side, unit, members }) => [side, unitText(unit), members]).sort(), total: total && ticketText(total) };
 };
 
 test('多对1：各单自己的一边放在自己的票上，共用的另放；合计用的票只有每张单都有流水的那几边', () => {
   const [a, c, d] = [pay('a', '300', [T1, T2]), collect('c', '780', [T1]), collect('d', '1555', [T2])];
   assert.deepEqual(blockOf([a, c, d], [T2, T1]), {
     tickets: [['transfer:T1', null, 'HKD 780 [c]', 'USD 100 / HKD 780 sell+buy'], ['transfer:T2', null, 'HKD 1555 [d]', 'USD 200 / HKD 1555 sell+buy']],
-    shared: [['sell', 'USD 300 [a]', [0, 1]]], split: true, total: ['sum:["transfer:T1","transfer:T2"]', 'USD 300 [a]', 'HKD 2335 [c+d]', 'USD 300 / HKD 2335 sell+buy'] });
+    shared: [['sell', 'USD 300 [a]', [0, 1]]], total: ['sum:["transfer:T1","transfer:T2"]', 'USD 300 [a]', 'HKD 2335 [c+d]', 'USD 300 / HKD 2335 sell+buy'] });
   // 只有 T1 的收款到了：合计只比卖出，买入用两张网关单的合计。
   assert.deepEqual(blockOf([a, c], [T1, T2]), {
     tickets: [['transfer:T1', null, 'HKD 780 [c]', 'USD 100 / HKD 780 sell+buy'], ['transfer:T2', null, null, 'USD 200 / HKD 1560 sell']],
-    shared: [['sell', 'USD 300 [a]', [0, 1]]], split: true, total: [sumIdentity([T1.key, T2.key]), 'USD 300 [a]', null, 'USD 300 / HKD 2340 sell'] });
+    shared: [['sell', 'USD 300 [a]', [0, 1]]], total: [sumIdentity([T1.key, T2.key]), 'USD 300 [a]', null, 'USD 300 / HKD 2340 sell'] });
   // 收款那一边也是一行抵两张。
   assert.deepEqual(blockOf([a, collect('e', '2340', [T1, T2])], [T1, T2]), {
     tickets: [['transfer:T1', null, null, 'USD 100 / HKD 780 sell+buy'], ['transfer:T2', null, null, 'USD 200 / HKD 1560 sell+buy']],
-    shared: [['buy', 'HKD 2340 [e]', [0, 1]], ['sell', 'USD 300 [a]', [0, 1]]], split: true, total: [sumIdentity([T1.key, T2.key]), 'USD 300 [a]', 'HKD 2340 [e]', 'USD 300 / HKD 2340 sell+buy'] });
+    shared: [['buy', 'HKD 2340 [e]', [0, 1]], ['sell', 'USD 300 [a]', [0, 1]]], total: [sumIdentity([T1.key, T2.key]), 'USD 300 [a]', 'HKD 2340 [e]', 'USD 300 / HKD 2340 sell+buy'] });
   // 出账单、混着的也可以：标识里是各张单自己的 key，单号里有加号、与别的单拼起来一样也分得开。只认一行的，合计里各种搭配都可以选。
   assert.deepEqual(blockOf([pay('a', '300', [O1, O4])], [O4, O1]).total, [sumIdentity([O1.key, O4.key]), 'USD 300 [a]', null, 'USD 300 / HKD 2340 sell']);
   assert.equal(blockOf([pay('a', '300', [O1, T2])], [O1, T2]).total[0], sumIdentity([O1.key, T2.key]));
@@ -423,37 +425,22 @@ test('多对1：各单自己的一边放在自己的票上，共用的另放；�
   assert.deepEqual([restOf([a, c]), restOf([a, c, d]), restOf([a])], [['HKD 780 [c]'], [], []]);
 });
 
-test('多对1 能不能拆开：每一笔共用的流水，含费金额都要等于它那几张单的合计', () => {
-  // 发生额 300 正好，手续费 1：归成一组，但拆不开，只能按 301 找一张。
-  const block = blockOf([pay('a', '300', [T1, T2], { fee: '301' }), collect('e', '2340', [T1, T2])], [T1, T2]);
-  assert.deepEqual([block.split, block.total.at(-1)], [false, 'USD 301 / HKD 2340 sell+buy']);
-  assert.equal(blockOf([pay('a', '299', [T1, T2], { fee: '300' })], [T1, T2]).split, true);
-});
-
 test('多对1：两边的共用关系接在一起；没有一边每张单都有流水的、合计不同币种的，没有按合计找的票', () => {
   // T1、T2 共用付款，T2、T3 共用收款：三张单一组，卖出缺 T3，买入缺 T1。
   const T3 = gateway('transfer:T3', USD('50'), HKD('390'));
   assert.deepEqual(blockOf([pay('a', '300', [T1, T2]), collect('e', '1950', [T2, T3])], [T1, T2, T3]), {
     tickets: [['transfer:T1', null, null, 'USD 100 / HKD 780 sell'], ['transfer:T2', null, null, 'USD 200 / HKD 1560 sell+buy'], ['transfer:T3', null, null, 'USD 50 / HKD 390 buy']],
-    shared: [['buy', 'HKD 1950 [e]', [1, 2]], ['sell', 'USD 300 [a]', [0, 1]]], split: true, total: null });
+    shared: [['buy', 'HKD 1950 [e]', [1, 2]], ['sell', 'USD 300 [a]', [0, 1]]], total: null });
   const euro = gateway('transfer:T3', USD('200'), { cur: 'EUR', amt: '180' });
-  const { split, total } = blockOf([pay('a', '300', [T1, euro])], [T1, euro]);
-  assert.deepEqual([split, total], [true, null], 'HKD 与 EUR 不能相加');
+  assert.equal(blockOf([pay('a', '300', [T1, euro])], [T1, euro]).total, null, 'HKD 与 EUR 不能相加');
   // 收款到了的按流水的币种看：网关单都是 HKD，有一笔到账是 EUR。
   assert.equal(blockOf([pay('a', '300', [T1, T2]), collect('c', '780', [T1]), collect('d', '180', [T2], { cur: 'EUR' })], [T1, T2]).total, null);
 });
 
-test('多对1 里有一张单自己那一边的几行手续费不同：分不出是哪一行，这几行不配，其余照常', () => {
-  const rows = [pay('a', '300', [T1, T2]), collect('c', '780', [T1], { fee: '778' }), collect('d', '780', [T1], { fee: '779' }), collect('e', '1560', [T2])];
-  assert.deepEqual(settle(rows, [T1, T2]), [['共用 T1、T2 USD 300 [a]'], { c: 'gateway-ambiguous', d: 'gateway-ambiguous' }]);
-  const { blocks: [{ tickets, total }] } = bundle({ rows, orders: [T1, T2] });
-  assert.deepEqual([...tickets, total].map(({ keys }) => keys.map(keyText)), [['USD 100 / HKD 780 sell'], ['USD 200 / HKD 1560 sell+buy'], ['USD 300 / HKD 2340 sell']]);
-});
-
-test('多对1 的单数乘行数超过 100 万：标出来，不按合计配；各张单的票照旧，还能拆开配', () => {
+test('多对1 的单数乘行数超过 100 万：标出来，不按合计配；各张单的票照旧', () => {
   const many = Array.from({ length: 1000 }, (_, index) => gateway(`transfer:T${1000 + index}`, USD('1'), HKD('8')));
-  const made = (count) => bundle({ rows: [pay('a', '1000', many), ...many.slice(0, count).map((one, index) => collect(`c${index}`, '8', [one]))], orders: many }).blocks.map(({ tickets, split, isCrowded, total }) => [tickets.length, split, isCrowded, keyText(total.keys[0])]);
-  assert.deepEqual([made(999), made(1000)], [[[1000, true, false, 'USD 1000 / HKD 8000 sell']], [[1000, true, true, 'USD 1000 / HKD 8000 sell+buy']]]);
+  const made = (count) => bundle({ rows: [pay('a', '1000', many), ...many.slice(0, count).map((one, index) => collect(`c${index}`, '8', [one]))], orders: many }).blocks.map(({ tickets, isCrowded, total }) => [tickets.length, isCrowded, keyText(total.keys[0])]);
+  assert.deepEqual([made(999), made(1000)], [[[1000, false, 'USD 1000 / HKD 8000 sell']], [[1000, true, 'USD 1000 / HKD 8000 sell+buy']]]);
 });
 
 test('多对1 的行数按行数最多的那种认法算：几笔里只认一笔、行数不同时，不看排在前面的是哪一笔', () => {
@@ -477,6 +464,9 @@ test('没有归成的写明原因：差多少、已经有哪一行', () => {
   assert.deepEqual(noteOf([pay('a', '60', [O1]), pay('b', '30', [O1])], [O1]), ['网关单 O1 USD 100，2 行流水合计 USD 90，差 10']);
   assert.deepEqual(noteOf([pay('a', '290', [O1, O4])], [O1, O4]), ['网关单 O1、O4 共 2 张，合计 USD 300，1 行流水合计 USD 290，差 10']);
   assert.deepEqual(noteOf([pay('a', '100', [O1]), pay('b', '30', [O1])], [O1]), ['网关单 O1 已有金额相等的流水 a，这一行多出来']);
+  // 几行合起来才相等的，写明是几行，免得看着像点名的那一行自己相等。
+  const bill = { merged: true, reconId: 'R-1' };
+  assert.deepEqual(noteOf([pay('a', '60', [O1], bill), pay('b', '40', [O1], bill), pay('c', '30', [O1])], [O1]), ['网关单 O1 已有金额相等的流水 a 等 2 行，这一行多出来']);
 });
 
 test('编号：票按最早的 BillDate、最小的 BizId 排，共用的流水也算；一组取里面最小的', () => {

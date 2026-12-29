@@ -13,6 +13,7 @@ const XLSX = require('xlsx');
 
 const { buildExpectedHeaderCandidates, normalizeCell } = require('../../../src/backend/file-service/common');
 const { readRowsWithMetadata } = require('../../../src/backend/file-service/readers');
+const { variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 
 function loadRecognition() {
   const source = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -25,6 +26,7 @@ function loadRecognition() {
   const scope = new Map([
     ['buildExpectedHeaderCandidates', buildExpectedHeaderCandidates],
     ['normalizeCell', normalizeCell],
+    ...Object.entries(variableHeaderDeps()),
     ['matchMerchantIds', () => 'none']
   ]);
   const proxy = new Proxy({}, {

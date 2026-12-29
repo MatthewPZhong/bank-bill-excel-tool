@@ -529,12 +529,13 @@ test('buildMappedRows：不传预期表头时同样按带标记的整行算指�
   assert.deepEqual(scanDuplicateSourceRows([{ filePath, detailRows: mapped }]).dropPlan, [[]]);
 });
 
-test('buildMappedRows：工作表声明的有效范围小于实际数据时，范围外仍有值的行无法证明相同，不参与查重', (t) => {
+// v3.2.37（B161）：有效范围先按实际内容扩展，范围外的列也读得到，整行照常比较（此前这些行一律不参与查重）
+test('buildMappedRows：工作表声明的有效范围小于实际数据时，按实际内容比较整行', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duplicate-source-rows-ref-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, 'ref.xlsx');
   const sheet = XLSX.utils.aoa_to_sheet([
-    // 表头行在声明范围外没有值（同实测样例）；表头也有范围外的值时整份文件都不参与查重
+    // 表头行在声明范围外没有值（同实测样例）
     ['日期', '收入', '支出', '摘要', ''],
     ['2026-11-01', '100', '', '货款', 'TX1'],
     ['2026-11-01', '100', '', '货款', 'TX2'],
@@ -558,8 +559,8 @@ test('buildMappedRows：工作表声明的有效范围小于实际数据时，�
     expectedSourceHeaders: ['日期', '收入', '支出', '摘要'],
     duplicateRowKeys: true
   });
-  assert.deepEqual(mapped.rowMetas.map((meta) => Boolean(meta.sourceRowKey)), [false, false, true, true]);
-  assert.deepEqual(scanDuplicateSourceRows([{ filePath, detailRows: mapped }]).dropPlan, [[5]], '只有范围内完整的第 4、5 行判为重复');
+  assert.deepEqual(mapped.rowMetas.map((meta) => Boolean(meta.sourceRowKey)), [true, true, true, true]);
+  assert.deepEqual(scanDuplicateSourceRows([{ filePath, detailRows: mapped }]).dropPlan, [[5]], '第 2、3 行只有声明范围外的流水号不同，不算重复；第 4、5 行整行相同');
 });
 
 test('buildMappedRows：CSV 有不能按 UTF-8 解码的字节时，含替换字符的行不参与查重（café、cafè 都会解成 caf�）', (t) => {

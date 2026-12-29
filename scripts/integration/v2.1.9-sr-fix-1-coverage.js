@@ -500,7 +500,7 @@ async function run() {
       assertThrows(
         () => parseScenarioBundle('not-a-json-{{'),
         'CaseC.3.1 非 JSON 抛错',
-        /场景模板文件格式错误/
+        /场景模板配置格式错误/
       );
       // 3.2 缺 scenarioBundleVersion
       assertThrows(

@@ -1,7 +1,7 @@
 // 平盘资金性质校验 集成验证（真实 AppDatabase 完整启动迁移 + 真实账户管理服务 + 真实 xlsx 读写 + 真实后台线程）
 //   覆盖：只有销账目录表的旧库升级后补建 position_fund_* 五张表、原有数据不变，重启可重复迁移；随包模板的表头可直接作为导入表头；
 //         共用的分工表、账单修复表在销账里导入后这边直接可用；缺订单表、缺账户表、缺买入方流水依次说明，补导两次后运行；
-//         待确认表八张工作表用另一套读取器回读；回导调整后还有待确认的行，提醒后仍然确认；
+//         待确认表八张工作表用另一套读取器回读；调拨只有发生额相等、加上手续费就不等的列入待确认，写明差的是手续费；回导调整后还有待确认的行，提醒后仍然确认；
 //         结果只含最后有改动的行，46 列除 FundType、换汇渠道外与原表逐格相同，命中明细与实际改动逐行一致；调拨平盘对账单与独立写定的期望一致；
 //         重启后批次仍在、未登记的数据文件被清理；换掉共用的表后两个功能未确认的结果一起作废，旧批次仍能逐字节导出那张表的原始文件；
 //         上一批次登记过归属的流水，这次归到另一张调拨单时列入待确认；主库只有目录行、不含流水数据；活动日志不含单号、账号与金额。
@@ -55,20 +55,22 @@ const HSBC = { Channel: 'HSBC', 地区: 'SG' };
 const UBS = { Channel: 'UBS', 地区: 'LU' };
 const bank = (biz, type, values) => ({ BizId: biz, BillDate: '2026-12-01', MerchantId: 'NET001', Currency: 'USD', FundType: type, ...HSBC, ...values });
 // T1：HSBC-SG 付 1000 USD、UBS-LU 收 7800 HKD（我是发起方）。T2：UBS-LU 付 50 EUR、HSBC-SG 收 55 USD（我是买入方）。
-// T3、T4：两张单合成银行一行付款 1200 USD（多对1），各自在 SCB-GB 收 EUR。T5：币种相同的普通调拨。T6：1对多，付款拆成两行。
+// T3、T4：两张单合成银行一行付款 1200 USD（多对1），各自在 SCB-GB 收 EUR。T5：币种相同的普通调拨。T6：1对多，付款拆成两行。T8：付款只有发生额等于调拨单。
 const transfer = (no, [pay, payRegion, outCurrency, out], [recv, recvRegion, inCurrency, into], main = '') => ({ 账期日期: '2026-12-01', 付款银行: pay, 付款账户名: `主体-${payRegion}-${pay}-1001-${outCurrency}`,
   收款银行: recv, 收款账户名: `主体-${recvRegion}-${recv}-2002-${inCurrency}`, 主对账Id: main, 订单号: no, 付款币种: outCurrency, 付款金额: out, 收款币种: inCurrency, 收款金额: into });
 const TRANSFER_ROWS = [
   transfer('ORD-T1', ['HSBC', 'SG', 'USD', 1000], ['UBS', 'LU', 'HKD', 7800]), transfer('ORD-T2', ['UBS', 'LU', 'EUR', 50], ['HSBC', 'SG', 'USD', 55]),
   transfer('ORD-T3', ['HSBC', 'SG', 'USD', 500], ['SCB', 'GB', 'EUR', 450]), transfer('ORD-T4', ['HSBC', 'SG', 'USD', 700.5], ['SCB', 'GB', 'EUR', 630]),
-  transfer('ORD-T5', ['HSBC', 'SG', 'USD', 20], ['SCB', 'GB', 'USD', 20], 'MAIN-T5'), transfer('ORD-T6', ['SCB', 'GB', 'EUR', 90], ['HSBC', 'SG', 'USD', 100])
+  transfer('ORD-T5', ['HSBC', 'SG', 'USD', 20], ['SCB', 'GB', 'USD', 20], 'MAIN-T5'), transfer('ORD-T6', ['SCB', 'GB', 'EUR', 90], ['HSBC', 'SG', 'USD', 100]),
+  transfer('ORD-T8', ['HSBC', 'SG', 'USD', 300], ['SCB', 'GB', 'SGD', 402])
 ];
 const repair = (no, side, type, reference, currency, amount, id = `${no}-${side}`) => ({ 本地订单号: no, OriginBillSource: `gateway_fundTransfer-${side}`, Type: type, Reference: reference, Currency: currency, Amount: amount,
   处理结果: '修复成功', OriginBillBizId: `O-${no}-${side}`, ReconBillBizId: `R-${id}` });
 const REPAIR_ROWS = [
   repair('ORD-T1', 'out', '1对1', 'REF-1O', 'USD', 1000), repair('ORD-T1', 'in', '1对1', 'REF-1I', 'HKD', 7800), repair('ORD-T2', 'out', '1对1', 'REF-2O', 'EUR', 50), repair('ORD-T2', 'in', '1对1', 'REF-2I', 'USD', 55),
   repair('ORD-T3', 'out', '多对1', 'REF-34', 'USD', 500, 'M34'), repair('ORD-T4', 'out', '多对1', 'REF-34', 'USD', 700.5, 'M34'), repair('ORD-T3', 'in', '1对1', 'REF-3I', 'EUR', 450), repair('ORD-T4', 'in', '1对1', 'REF-4I', 'EUR', 630),
-  repair('ORD-T6', 'out', '1对多', 'REF-6A', 'EUR', 40, 'M6A'), repair('ORD-T6', 'out', '1对多', 'REF-6B', 'EUR', 50, 'M6B'), repair('ORD-T6', 'in', '1对1', 'REF-6I', 'USD', 100)
+  repair('ORD-T6', 'out', '1对多', 'REF-6A', 'EUR', 40, 'M6A'), repair('ORD-T6', 'out', '1对多', 'REF-6B', 'EUR', 50, 'M6B'), repair('ORD-T6', 'in', '1对1', 'REF-6I', 'USD', 100),
+  repair('ORD-T8', 'out', '1对1', 'REF-8O', 'USD', 300), repair('ORD-T8', 'in', '1对1', 'REF-8I', 'SGD', 402)
 ];
 const BANK_ROWS = [
   bank('B01', 'FundTransfer-out', { 'Debit Amount': 1000, ReconciliationId: 'REF-1O', 'Payee CardNo': '000123', 'Payment Detail': '首行\n次行' }),
@@ -83,13 +85,15 @@ const BANK_ROWS = [
   bank('B10', 'Inbound', { 'Credit Amount': 5, ReconciliationId: 'IN-FX' }), bank('B11', 'Inbound', { 'Credit Amount': 6, ReconciliationId: 'IN-NONE' }),
   bank('B12', 'Others', { 'Credit Amount': 7, 'Payee CardNo': '900100200', 'Drawee CardNo': 'X900300400X' }),
   bank('B13', 'Fundtransfer-in&FX', { 'Credit Amount': 8, ReconciliationId: 'NOWHERE' }), bank('B14', 'HX-in', { 'Credit Amount': 9 }), bank('B15', 'FX-sell', { 'Debit Amount': 10, Channel: 'SCB', 地区: 'GB' }),
-  bank('B16', 'Inbound', { 'Credit Amount': 11, ReconciliationId: 'IN-FX', ...UBS })                                                          // 别人的渠道
+  bank('B16', 'Inbound', { 'Credit Amount': 11, ReconciliationId: 'IN-FX', ...UBS }),                                                         // 别人的渠道
+  bank('B17', 'FundTransfer-out', { 'Debit Amount': 300, 'Extra Fee': 2, ReconciliationId: 'REF-8O' }),                                       // 只有发生额相等：不算对上
+  bank('B18', 'FundTransfer-in', { 'Credit Amount': 402, Currency: 'SGD', ReconciliationId: 'REF-8I', Channel: 'SCB', 地区: 'GB' })
 ];
 const BUYER_ROW = bank('U01', 'FundTransfer-in', { 'Credit Amount': 7800, Currency: 'HKD', ReconciliationId: 'REF-1I', 'Account Reference': '00012', ...UBS });
 // 最后有改动的行：[BizId, FundType, 换汇渠道]，B11 由人工调整。
 const EXPECTED = [['B01', 'Fundtransfer-out&FX', 'FX-HSBC'], ['B03', 'Fundtransfer-out&FX', 'FX-HSBC'], ['B04', 'Fundtransfer-in&FX', 'FX-HSBC'], ['B05', 'Fundtransfer-in&FX', 'FX-HSBC'], ['B06', 'FundTransfer-out', null],
   ['B07', 'Fundtransfer-out&FX', 'FX-SCB'], ['B08', 'Fundtransfer-out&FX', 'FX-SCB'], ['B09', 'Fundtransfer-in&FX', 'FX-SCB'], ['B10', 'Inbound&FX', 'FX-HSBC'], ['B11', 'Inbound&FX', 'FX-HSBC'], ['B12', 'Others&FX', 'FX-HSBC'],
-  ['B15', 'FX-sell', 'FX-SCB'], ['U01', 'Fundtransfer-in&FX', 'FX-HSBC']];
+  ['B15', 'FX-sell', 'FX-SCB'], ['B18', 'Fundtransfer-in&FX', 'FX-HSBC'], ['U01', 'Fundtransfer-in&FX', 'FX-HSBC']];
 
 async function run() {
   console.log('==== 平盘资金性质校验 导入、运行、调整、确认与导出 集成验证 ====');
@@ -162,7 +166,7 @@ async function run() {
       ok(await fund.savePeriod({ period: '2026-12' }));
       const state = fund.getState();
       assert.deepEqual([state.stage, state.channels, state.period, writeoff.getState().period], ['ready', ['FX-HSBC', 'FX-SCB'], '2026-12', '2026-12']);
-      assert.deepEqual(state.inputs.filter((item) => item.imported).map((item) => [item.kind, item.rowCount]), [['assignment', 3], ['repair', 11], ['mapping', 5], ['bank', 16], ['transfer', 6]]);
+      assert.deepEqual(state.inputs.filter((item) => item.imported).map((item) => [item.kind, item.rowCount]), [['assignment', 3], ['repair', 13], ['mapping', 5], ['bank', 18], ['transfer', 7]]);
       // 只有表头的订单表也能导入（当期没有这类订单）。
       ok(await fund.importFile({ kind: 'payout', filePath: await writeSheet(file('中台.xlsx'), 'Sheet1', headers.payout, []) }));
     }],
@@ -178,8 +182,8 @@ async function run() {
       assert.equal((await fund.run()).status, 'missing-buyers');
       ok(await fund.importFile({ kind: 'buyer', filePath: await writeSheet(file('买入方B.xlsx'), 'Sheet1', headers.bank, [BUYER_ROW]) }));
       const { run: { stats } } = ok(await fund.run());
-      assert.deepEqual(stats.counts, { verified: 0, changed: 11, initiator: 1, pending: 1, missed: 1, none: 1, kept: 0 });
-      assert.deepEqual([stats.total, Object.values(stats.counts).reduce((sum, n) => sum + n, 0), stats.outside.changed, stats.missing.count], [15, 15, 1, 0]);
+      assert.deepEqual(stats.counts, { verified: 0, changed: 12, initiator: 1, pending: 2, missed: 1, none: 1, kept: 0 });
+      assert.deepEqual([stats.total, Object.values(stats.counts).reduce((sum, n) => sum + n, 0), stats.outside.changed, stats.missing.count], [17, 17, 1, 0]);
     }],
     ['待确认表八张工作表：去向、原因与建议值，调拨平盘对账单与渠道映射', async () => {
       const target = fund.resolveExport();
@@ -187,21 +191,23 @@ async function run() {
       ok(await fund.exportFile({ targetPath: file('待确认表.xlsx'), mode: 'pending' }));
       const book = readBack(file('待确认表.xlsx'));
       assert.deepEqual(Object.keys(book), ['待确认', '改动明细', '未命中', '由发起方回填', '缺买入方流水', '调拨平盘对账单', '渠道映射', '调整资金性质']);
-      assert.deepEqual(pick(book.待确认, 'BizId', '原因', '建议FundType', '建议换汇渠道'), [['B13', '没找到调拨单，不知道发起方', 'Fundtransfer-in&FX', null]]);
+      assert.deepEqual(pick(book.待确认, 'BizId', '原因', '建议FundType', '建议换汇渠道'), [['B13', '没找到调拨单，不知道发起方', 'Fundtransfer-in&FX', null], ['B17', '调拨单号对得上，差的是手续费', null, null]]);
+      assert.match(pick(book.待确认, 'BizId', '判定依据')[1][1], /^Reference REF-8O：调拨单 ORD-T8 合计 300，流水 1 行合计 302（已加手续费，发生额 300），差 2，差的是手续费$/);
       assert.deepEqual(pick(book.由发起方回填, 'BizId', '建议FundType', '建议换汇渠道'), [['B02', 'Fundtransfer-in&FX', 'FX-UBS']]);
       assert.deepEqual(pick(book.未命中, 'BizId', 'FundType'), [['B11', 'Inbound']]);
       assert.equal(book.缺买入方流水.length, 1);
       assert.deepEqual(book.调拨平盘对账单[0], [...headers.transfer, '出-Reference', '入-Reference', '清结算付款银行', '清结算收款银行', '说明']);
       // T5 币种相同，不进这张表；T6 的出订单 1对多，两个 Reference 用“/”隔开。
       assert.deepEqual(pick(book.调拨平盘对账单, '订单号', '出-Reference', '入-Reference', '清结算付款银行', '清结算收款银行'), [['ORD-T1', 'REF-1O', 'REF-1I', 'HSBC-SG', 'UBS-LU'], ['ORD-T2', 'REF-2O', 'REF-2I', 'UBS-LU', 'HSBC-SG'],
-        ['ORD-T3', 'REF-34', 'REF-3I', 'HSBC-SG', 'SCB-GB'], ['ORD-T4', 'REF-34', 'REF-4I', 'HSBC-SG', 'SCB-GB'], ['ORD-T6', 'REF-6A/REF-6B', 'REF-6I', 'SCB-GB', 'HSBC-SG']]);
-      assert.deepEqual(pick(book.渠道映射, '清结算渠道', '换汇渠道', '归属', '银行对账单行数'), [['HSBC-SG', 'FX-HSBC', '我的分工', 10], ['SCB-GB', 'FX-SCB', '我的分工', 5], ['UBS-LU', 'FX-UBS', '其他分工', 1]]);
+        ['ORD-T3', 'REF-34', 'REF-3I', 'HSBC-SG', 'SCB-GB'], ['ORD-T4', 'REF-34', 'REF-4I', 'HSBC-SG', 'SCB-GB'], ['ORD-T6', 'REF-6A/REF-6B', 'REF-6I', 'SCB-GB', 'HSBC-SG'],
+        ['ORD-T8', 'REF-8O', 'REF-8I', 'HSBC-SG', 'SCB-GB']]);
+      assert.deepEqual(pick(book.渠道映射, '清结算渠道', '换汇渠道', '归属', '银行对账单行数'), [['HSBC-SG', 'FX-HSBC', '我的分工', 11], ['SCB-GB', 'FX-SCB', '我的分工', 6], ['UBS-LU', 'FX-UBS', '其他分工', 1]]);
       assert.equal(book.调整资金性质.length, 1);
     }],
     ['回导调整后还有待确认的行：先提醒，仍然确认后生成批次；结果 46 列只改两格，命中明细与实际改动一致', async () => {
       const lead = ['处理方式', '原因', '判定依据', '建议FundType', '建议换汇渠道'];
       const adjusted = ok(await fund.importAdjustments({ filePath: await writeSheet(file('调整.xlsx'), '调整资金性质', [...lead, ...headers.bank], [{ BizId: 'B11', FundType: 'inbound&fx', fxChannel: 'FX-HSBC' }]) }));
-      assert.match(adjusted.message, /改值 1 行.*还有 1 行待确认；文件里没有运行标识/);
+      assert.match(adjusted.message, /改值 1 行.*还有 2 行待确认；文件里没有运行标识/);
       const { revision } = fund.getState().run;
       assert.deepEqual([(await fund.confirm({ revision })).status, fund.getState().stage], ['unresolved', 'pending-confirm']);
       firstBatch = ok(await fund.confirm({ revision, force: true })).batch;
@@ -226,7 +232,7 @@ async function run() {
         assert.ok(row[1], '判定依据不能为空');
       }
       const unresolved = fund.listRows({ source: 'batch', batchId: firstBatch.id, section: 'unresolved' });
-      assert.deepEqual([unresolved.total, unresolved.rows[0][unresolved.headers.indexOf('BizId')]], [1, 'B13']);
+      assert.deepEqual(pick([unresolved.headers, ...unresolved.rows], 'BizId'), [['B13'], ['B17']]);
     }],
     ['重启后批次与阶段仍在；未登记的数据文件被清理，不是本模块生成的文件保留', async () => {
       const orphan = path.join(dataRoot, 'runs', '11111111-1111-4111-8111-111111111111.sqlite');
@@ -254,7 +260,7 @@ async function run() {
     ['上一批次归给 ORD-T1 的两行流水，这次的修复表归给了 ORD-T7：两边都列入待确认', async () => {
       ok(await fund.importFile({ kind: 'transfer', filePath: await writeSheet(file('调拨-新.xlsx'), 'Sheet1', headers.transfer, TRANSFER_ROWS.map((row) => (row.订单号 === 'ORD-T1' ? { ...row, 订单号: 'ORD-T7' } : row))) }));
       const { run: { stats } } = ok(await fund.run());
-      assert.deepEqual([stats.counts.pending, stats.outside.pending, stats.reasons.find((item) => /以前的批次/.test(item.label)).count], [2, 1, 2]);
+      assert.deepEqual([stats.counts.pending, stats.outside.pending, stats.reasons.find((item) => /以前的批次/.test(item.label)).count], [3, 1, 2]);
       const page = fund.listRows({ source: 'run', section: 'unresolved' });
       assert.deepEqual(page.rows.filter((row) => /以前的批次/.test(row[0])).map((row) => row[page.headers.indexOf('BizId')]), ['B01', 'U01']);
       ok(await fund.deleteData({ target: 'run', revision: fund.getState().run.revision }));

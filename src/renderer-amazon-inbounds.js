@@ -208,10 +208,10 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
     }
 
     // 确认弹窗：右下角【确认】【取消】，确认得到 true。
-    function confirmDialog({ title, message, detailLines = [], warning = '', confirmText = '确认', danger = false }) {
+    function confirmDialog({ title, message, detailLines = [], warning = '', confirmText = '确认', danger = false, initialAction = 'confirm' }) {
       return openValueDialog({
         title,
-        initialFocusSelector: '[data-action="confirm"]',
+        initialFocusSelector: `[data-action="${initialAction}"]`,
         contentHtml: `
         <div class="amazon-inbounds-dialog-body">
           <p class="amazon-inbounds-message">${escapeHtml(message)}</p>
@@ -547,6 +547,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         </div>
         <div class="dialog-actions amazon-inbounds-manager-footer">
           <div class="amazon-inbounds-footer-spacer"></div>
+          <button class="danger-btn small" type="button" data-action="delete-listed" disabled>删除</button>
           <button class="primary-btn small" type="button" data-action="import-links" disabled>导入</button>
           <button class="secondary-btn small" type="button" data-action="export" disabled>导出</button>
           <button class="secondary-btn small" type="button" data-action="return">返回</button>
@@ -560,13 +561,22 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       const search = modal.dialog.querySelector('[data-field="search"]');
       const dateInput = modal.dialog.querySelector('[data-field="date"]');
       const clearDateButton = modal.dialog.querySelector('[data-action="clear-date"]');
+      const deleteButton = modal.dialog.querySelector('[data-action="delete-listed"]');
       const importButton = modal.dialog.querySelector('[data-action="import-links"]');
       const exportButton = modal.dialog.querySelector('[data-action="export"]');
       const returnButton = modal.dialog.querySelector('[data-action="return"]');
       const current = (generation, version) => live(generation) && modal.handle.isOpen() && version === renderVersion;
 
+      const listedCount = () => (view.section === 'raw' ? view.files.length : view.total);
+      // 日期框、查询框里的内容都已生效，列表就是按它们取的：没生效时整批删除，删的会与看到的不同。
+      const filtersApplied = () => !(dateInput.validity && dateInput.validity.badInput)
+        && dateInput.value === managerState.dates[managerState.section]
+        && search.value.trim() === managerState.queries[managerState.section];
+
       function updateButtons() {
         const loaded = view.section === managerState.section;
+        deleteButton.disabled = managerState.busy || !loaded || view.loadingMore || !listedCount() || !filtersApplied();
+        deleteButton.title = '删除所选日期、查询条件下的全部数据';
         importButton.disabled = managerState.busy || managerState.section !== 'links';
         importButton.title = managerState.section === 'links'
           ? '导入修改后的关联表，确认后同步修改结果表；选了日期时只替换这一天的行'
@@ -608,12 +618,18 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const generation = renderGeneration;
         const version = renderVersion;
         view.loadingMore = true;
+        updateButtons();
         try {
           const page = await listPage(section, {
             query: managerState.queries[section], date: managerState.dates[section], offset: view.rows.length, limit: PAGE_SIZE
           });
           if (!current(generation, version)) return;
           if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
+          // 翻页途中数据有变化时重新读取，不把两个版本拼在一起。
+          if (page.revision !== view.revision) {
+            render();
+            return;
+          }
           const body = content.querySelector('tbody');
           if (body && page.rows.length) body.insertAdjacentHTML('beforeend', rowsHtml(view.headers, page.rows));
           view.rows = view.rows.concat(page.rows);
@@ -622,7 +638,10 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         } catch (error) {
           if (current(generation, version)) count.textContent = `续载失败：${error.message || error}`;
         } finally {
-          if (current(generation, version)) view.loadingMore = false;
+          if (current(generation, version)) {
+            view.loadingMore = false;
+            updateButtons();
+          }
         }
       }
 
@@ -699,7 +718,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
             const page = await listPage(section, { query, date, offset: 0, limit: PAGE_SIZE });
             if (!current(generation, version)) return;
             if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
-            view = { ...view, section, headers: page.headers || [], rows: page.rows || [], total: Number(page.total) || 0 };
+            view = { ...view, section, headers: page.headers || [], rows: page.rows || [], total: Number(page.total) || 0, revision: page.revision };
             content.innerHTML = tableHtml(view.headers, view.rows, {
               emptyText: query
                 ? '没有符合条件的数据'
@@ -795,6 +814,55 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         });
       }
 
+      // 【删除】：整批删除当前栏列出的全部数据（所选日期、查询条件下的，含还没滚动加载出来的行）。
+      //   行数与修订号一起带回去，主进程按同样的条件重新取一遍，对不上就整体拒绝。
+      function deleteListed() {
+        if (deleteButton.disabled) return null;
+        const section = managerState.section;
+        const date = managerState.dates[section];
+        const query = managerState.queries[section];
+        const total = listedCount();
+        const { files, revision } = view;
+        const isRaw = section === 'raw';
+        const sum = (key) => files.reduce((value, file) => value + (Number(file[key]) || 0), 0);
+        const linked = sum('linkRowCount');
+        return runManagerAction(async (generation) => {
+          const agreed = await confirmDialog({
+            title: `删除${SECTION_TITLES[section]}`,
+            message: isRaw
+              ? `确认删除列出的 ${total} 个原始表文件（共 ${sum('rowCount')} 行）？`
+              : `确认删除列出的 ${total} 行${SECTION_TITLES[section]}数据？`,
+            detailLines: [
+              `${isRaw ? '导入日期' : '制单日期'}：${date || '全部日期'}`,
+              ...(query ? [`查询条件：${query}`] : []),
+              ...(isRaw ? [linked
+                ? `由它们制单生成的 ${linked} 行关联表数据会一并删除，结果表随之减少 ${linked} 行。`
+                : '这些文件没有对应的关联表数据，只删除原始表。'] : [
+                `结果表与关联表是同一批数据，两栏都减少 ${total} 行。`,
+                '原始表保留，处理状态仍为「已制单」；重新导入同一份原始表可以重新制单。',
+                '删除当天的数据后再制单，会接着剩下的最大序号编号，删掉的 payment_id 可能再次使用。'
+              ])
+            ],
+            warning: '删除后不可恢复。',
+            confirmText: '删除',
+            danger: true,
+            initialAction: 'cancel'
+          });
+          if (!live(generation) || !agreed) return;
+          const result = await track(api.deleteData({ section, date, query, expectedCount: total, expectedRevision: revision }));
+          if (!live(generation)) return;
+          if (!succeeded(result)) {
+            showMessage('删除失败', failureText(result, '删除未完成'), 'error');
+          } else {
+            applyState(result.state);
+            showMessage('删除完成', isRaw
+              ? `已删除 ${result.deletedFiles} 个原始表文件共 ${result.deletedRawRows} 行，一并删除关联表 ${result.deletedLinkRows} 行。`
+              : `已删除 ${result.deletedLinkRows} 行，结果表与关联表已同步。`, 'success');
+          }
+          await render();
+        });
+      }
+
       // 日期框只删掉年、月、日中的一段时，值也是空串，但这不是【清空】：不能按全部日期去导出、整表替换。
       function dateIncomplete() {
         if (!(dateInput.validity && dateInput.validity.badInput)) return false;
@@ -884,6 +952,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       search.addEventListener('input', () => {
         if (searchTimer !== null) clearTimeout(searchTimer);
         searchTimer = setTimeout(applySearch, SEARCH_DELAY_MS);
+        updateButtons();
       });
       search.addEventListener('keydown', (event) => { if (event.key === 'Enter') applySearch(); });
       // 改日期时把查询框里还没生效的词一起带上（输入后防抖还没到就改了日期）。
@@ -911,6 +980,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       });
       // 填了一半时值不变、可能不触发 input：键盘编辑与离开时也刷新【清空】是否可用。
       ['input', 'keyup', 'blur'].forEach((type) => dateInput.addEventListener(type, updateButtons));
+      deleteButton.addEventListener('click', deleteListed);
       importButton.addEventListener('click', importLinks);
       exportButton.addEventListener('click', exportSection);
       returnButton.addEventListener('click', () => modal.close());

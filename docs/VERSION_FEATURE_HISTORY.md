@@ -1,5 +1,20 @@
 # 版本功能变更清单
 
+## v3.2.37（2026-12-28）
+
+本轮包含 4 个分支，均以 `v3.2.36` 标签（`ec87c1bd`）为基线。release 先合入 `origin/main` 的 `4d524758`（v3.2.36 发布记录与界面用例修正，`057a713a`），再依次 `--no-ff` 合入：`feat/position-fee-inclusive-amount`（`4573648c` → `d630314f`）、`feat/template-config-data-delete`（`eb5b0b64` → `78e5ee3a`）、`feat/statement-variable-header-filename-only`（`aeef6883` → `f5457666`）、`feat/statement-range-all-accounts`（`921c7e57` → `9d9e28cf`）。集成后由 Codex 审查三轮，5 条 P1 都已修复，经过见 `changes/v3.2.37/release.md`「审查」。spec 与 TechDoc 见 `changes/v3.2.37/feat/<分支>/`。
+
+- **按实际内容读取声明范围偏小的工作表**（[spec](../changes/v3.2.37/feat/statement-range-all-accounts/spec.md) §2，B161、B382）：取行之前把声明的范围扩展到有内容的单元格，实现在 `src/backend/file-service/sheet-range.js`；资金对账、对账ID回改、账户管理等自己读工作表的入口一并接入。网银账单重新导入这类文件时记一条日志。
+- **需要生成自有及其他账户账单**（[spec](../changes/v3.2.37/feat/statement-range-all-accounts/spec.md) §3、§4）：开关存为映射行。候选只因勾选才变多时，由 `src/main-process/opened-big-account-recognition.js` 判断账单内容能否唯一确定账号。
+- **模板表头字段不固定、只识读文件名**（[spec](../changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md)，[TechDoc](../changes/v3.2.37/feat/statement-variable-header-filename-only/techdoc.md)）：变动列的设置存在 `templates.variable_header_config_json`，匹配在 `src/backend/file-service/variable-headers.js`；「只识读文件名」存为映射行，与「需要生成自有及其他账户账单」同时勾选时以文件名为准。
+- **平盘与调拨单、网关单比金额只认带手续费的**（[spec](../changes/v3.2.37/feat/position-fee-inclusive-amount/spec.md)，[TechDoc](../changes/v3.2.37/feat/position-fee-inclusive-amount/techdoc.md)）：第二、三步的判定、付款与收款分配、不平说明一并改写；没有手续费的数据，结论与 `v3.2.36` 相同，差异见 spec §3.1、§4.1。
+- **数据管理整批删除、调拨单过滤纯文字行、模板配置改名**（[spec](../changes/v3.2.37/feat/template-config-data-delete/spec.md)，[TechDoc](../changes/v3.2.37/feat/template-config-data-delete/techdoc.md)）：删除在一个事务里完成，条数与确认框不一致时整体拒绝。
+- **模板包 v19**：网银账单的三个新开关共用。
+- **数据**：主库 `templates` 表新增 `variable_header_config_json` 一列，启动时幂等添加；其他表结构不变。Inbounds单关联表的历史记录多一种操作类型 `link-delete`。
+- **测试**：新增集成脚本 `statement-variable-header`、`statement-all-accounts` 与界面夹具 `variable-header-dialog`；平盘另写了按真值造数与逐张比对的对照用例。
+
+已知限制与顺延：见 `changes/v3.2.37/release.md`「遗留项处置」。
+
 ## v3.2.36（2026-12-26）
 
 本轮包含 3 个分支，逐个叠加：`feat/position-writeoff-feedback`（`ef9d70c6`，以 `v3.2.35` 标签 `c186400c` 为基线）→ `feat/position-fund-nature-check`（`7d8c3c56`）→ `feat/position-data-matching`（`a84c6dea`）。release 先合入 `origin/main` 的 `4a8ef177`（v3.2.35 发布记录，`6689158c`），再 `--no-ff` 合入最末分支（`c4ce9f6c`），三个分支的提交都在内。后两个分支开发时暂定 v3.2.37、v3.2.38，一起随本版发布，spec 与代码注释里的版本号已统一为 v3.2.36。

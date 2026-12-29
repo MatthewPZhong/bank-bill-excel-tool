@@ -722,18 +722,28 @@ function createAmazonInboundsService({
       searchCache = null;
       page = store.amazonInboundsListLinkRows({ offset, limit, batchDate: filter.batchDate });
     }
-    return { status: 'success', headers: [...headers], total: page.total, offset: page.offset, rows: page.rows.map(displayRow) };
+    return {
+      status: 'success',
+      revision: store.amazonInboundsOverview().revision,
+      headers: [...headers],
+      total: page.total,
+      offset: page.offset,
+      rows: page.rows.map(displayRow)
+    };
   }
+
+  // 两栏查询时各按自己显示的内容匹配；整批删除用同一份，删的就是列表里列出的行。
+  const SECTION_SEARCH_TEXTS = Object.freeze({ [SECTION.RESULTS]: resultDisplayRow, [SECTION.LINKS]: linkSearchTexts });
 
   function listResults(options = {}) {
     return listSection(options || {}, {
-      section: SECTION.RESULTS, headers: RESULT_HEADERS, displayRow: resultDisplayRow, searchTexts: resultDisplayRow
+      section: SECTION.RESULTS, headers: RESULT_HEADERS, displayRow: resultDisplayRow, searchTexts: SECTION_SEARCH_TEXTS[SECTION.RESULTS]
     });
   }
 
   function listLinks(options = {}) {
     return listSection(options || {}, {
-      section: SECTION.LINKS, headers: LINK_HEADERS, displayRow: linkDisplayRow, searchTexts: linkSearchTexts
+      section: SECTION.LINKS, headers: LINK_HEADERS, displayRow: linkDisplayRow, searchTexts: SECTION_SEARCH_TEXTS[SECTION.LINKS]
     });
   }
 
@@ -815,6 +825,56 @@ function createAmazonInboundsService({
     return {
       status: 'success',
       fileName: removed.fileName,
+      deletedRawRows: removed.deletedRawRows,
+      deletedLinkRows: removed.deletedLinkRows,
+      state: readState()
+    };
+  }
+
+  // 数据管理【删除】（v3.2.37）：整批删除当前栏在所选日期、查询条件下的全部数据，不只是已经滚动加载出来的行。
+  //   结果表、关联表是同一批行，原始表保留、仍为已制单；原始表连同由它制单生成的关联表行一起删除。被删的关联表行都留痕。
+  //   expectedCount 是确认框里写的行数（原始表为文件数）、expectedRevision 是读取列表时的修订号，有一个对不上就整体拒绝。
+  //   日期、查询词缺失按请求无效拒绝：不能当成“全部日期”“没有查询条件”去删更多。
+  function deleteData({ section, date, query, expectedCount, expectedRevision } = {}) {
+    if (!Object.values(SECTION).includes(section)) return failed('请选择要删除的数据');
+    if (typeof date !== 'string' || typeof query !== 'string' || !Number.isInteger(expectedCount) || expectedCount < 1
+      || !Number.isInteger(expectedRevision)) return failed('请刷新列表后重试');
+    const filter = readDateFilter(date);
+    if (!filter.ok) return failed(INVALID_DATE_MESSAGE, [], 'invalid-date');
+    const isRaw = section === SECTION.RAW;
+    const changed = () => failed('数据已发生变化，请刷新列表后重试', [], STATE_CHANGED_CODE);
+    const options = { expectedRevision, recordedAt: localDateTime(now()) };
+    let removed;
+    try {
+      if (store.amazonInboundsOverview().revision !== expectedRevision) return changed();
+      const ids = isRaw
+        ? store.amazonInboundsListRawFiles({ query, importedDate: filter.date }).map((file) => file.id)
+        : matchedLinkRowIds(section, query, filter.batchDate, SECTION_SEARCH_TEXTS[section]);
+      if (ids.length !== expectedCount) return changed();
+      removed = isRaw
+        ? store.amazonInboundsDeleteRawFiles({ ...options, fileIds: ids, historyOperation: HISTORY_OPERATION.RAW_FILE_DELETE })
+        : {
+          deletedFiles: 0,
+          deletedRawRows: 0,
+          deletedLinkRows: store.amazonInboundsReplaceLinkRows({ ...options, removedIds: ids, deleteOperation: HISTORY_OPERATION.LINK_DELETE }).removed
+        };
+    } catch (error) {
+      if (isStateChanged(error)) return changed();
+      log({ level: 'error', message: 'Amazon Inbounds单管理：删除数据失败', details: [errorText(error)] });
+      return failed(`删除失败，数据未改变：${errorText(error)}`);
+    }
+    log({
+      level: 'info',
+      message: `Amazon Inbounds单管理：整批删除${isRaw ? '原始表' : '结果表与关联表'}`,
+      details: [
+        `范围：${filter.date || '全部日期'}${query.trim() ? '，按查询条件' : ''}`,
+        ...(isRaw ? [`文件数：${removed.deletedFiles}`, `原始行数：${removed.deletedRawRows}`] : []),
+        `关联表行数：${removed.deletedLinkRows}`
+      ]
+    });
+    return {
+      status: 'success',
+      deletedFiles: removed.deletedFiles,
       deletedRawRows: removed.deletedRawRows,
       deletedLinkRows: removed.deletedLinkRows,
       state: readState()
@@ -1074,6 +1134,7 @@ function createAmazonInboundsService({
     resolveRawFileSave,
     saveRawFile,
     deleteRawFile,
+    deleteData,
     resolveDataExport,
     exportData,
     prepareLinkImport,

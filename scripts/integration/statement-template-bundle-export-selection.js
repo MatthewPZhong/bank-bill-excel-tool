@@ -123,8 +123,8 @@ const CONSTANTS = loadMainConstants([
   'BILL_SPLIT_MERGE_MAPPING_FIELD', 'BILL_SPLIT_MERGE_ENABLED_OPTION', 'REUSE_MODULE_MAPPING_FIELD', 'REUSE_MODULE_DEFAULT_OPTION',
   'BILL_SPLIT_ROW_FILTER_MAPPING_FIELD', 'BILL_SPLIT_ROW_FILTER_ENABLED_OPTION',
   'PREPROCESS_ROW_FILTER_MAPPING_FIELD', 'PREPROCESS_ROW_FILTER_ENABLED_OPTION', 'DUPLICATE_ROW_FILTER_MAPPING_FIELD',
-  'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION',
-  'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION', 'PENDING_BILL_MAPPING_FIELD', 'PENDING_BILL_ENABLED_OPTION', 'BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD', 'BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION',
+  'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION', 'FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD',
+  'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION', 'PENDING_BILL_MAPPING_FIELD', 'PENDING_BILL_ENABLED_OPTION', 'ALL_ACCOUNTS_MAPPING_FIELD', 'ALL_ACCOUNTS_ENABLED_OPTION', 'BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD', 'BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION',
   'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
   'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS', 'FILENAME_MAPPING_TEMPLATE_ID', 'MISSING_ENUM_MESSAGE',
   'LEGACY_ORIENTED_MAPPINGS_MESSAGE',
@@ -152,7 +152,7 @@ function createMain(database, overrides = {}) {
     'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes',
     'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings',
     'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig',
-    // 本功能：导出范围规范化与按范围组包（模板库文件同步与【导出模板文件】共用）
+    // 本功能：导出范围规范化与按范围组包（模板库文件同步与【导出模板配置】共用）
     'normalizeTemplateBundleExportSelection', 'isEmptyTemplateBundleExportSelection', 'isTemplateLibraryFilePath',
     'isWholeTemplateLibrarySelection', 'createTemplateLibraryManagedPathError',
     'writeTemplateBundleFile', 'buildTemplateLibraryPayload', 'toBundleAccountMapping', 'normalizeBundleAccountMappings',
@@ -213,7 +213,7 @@ function createMain(database, overrides = {}) {
   });
 }
 
-// main.js 中真实的处理器片段（registerTemplateHandlers 内：【导出模板文件】与【导入模板文件】相邻）
+// main.js 中真实的处理器片段（registerTemplateHandlers 内：【导出模板配置】与【导入模板配置】相邻）
 function mainSection(startText, endText) {
   const start = MAIN_SOURCE.indexOf(startText);
   const end = MAIN_SOURCE.indexOf(endText, start);
@@ -239,6 +239,7 @@ function loadTemplateHandlers(database, main) {
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
     ...main,
+    ...require('../../src/main-process/template-config-file-name'),
     createBundleSharedLocationPlan: require('../../src/main-process/template-bundle-shared-locations').createBundleSharedLocationPlan,
     database,
     normalizeCell,
@@ -402,7 +403,8 @@ async function verifyExport(dir, database, main, seed) {
     templates: [['DB-SG', '', ['RAW003']], ['SCB-GB-一', 'SCB-GB', []], ['SCB-GB-二', 'SCB-GB', []]],
     channels: [['CITI-空', ['RAW009→M009']], ['SCB-GB', ['RAW001→M001']]]
   }, '① 不传范围：全部模板与渠道（含空渠道），渠道子模板的账户映射在渠道层');
-  assertEq(handlers.activity.pop().details.slice(0, 4), ['导出范围：全部', '模板数：3', '渠道数：2', '模板文件版本：15'], '① 日志记为全部');
+  assertEq(handlers.activity.pop().details.slice(0, 4), ['导出范围：全部', '模板数：3', '渠道数：2', '模板配置版本：15'], '① 日志记为全部');
+  assertTrue(/^\d{4}-\d{2}-\d{2}_网银账单生成-template\.json$/.test(handlers.dialogCalls[0]), '① 保存窗口的默认文件名带日期与模块名（v3.2.37）');
   const viaFunction = main.buildTemplateLibraryPayload();
   assertEq([viaFunction.templates.length, viaFunction.channels.length], [3, 2], '① 模板库文件同步（不带范围）仍为整库');
 
@@ -468,7 +470,7 @@ async function verifyExport(dir, database, main, seed) {
     channels: [['SCB-GB', ['RAW001→M001']]]
   }, '③ 整组勾选渠道（重复 id 去重）：所选模板中有勾选「发生额存在负数」的写 v15');
   assertEq(handlers.activity.pop().details, [
-    '导出范围：所选渠道与模板', '模板数：2', '渠道数：1', '模板文件版本：15', `导出路径：${wholeChannel.filePath}`
+    '导出范围：所选渠道与模板', '模板数：2', '渠道数：1', '模板配置版本：15', `导出路径：${wholeChannel.filePath}`
   ], '⑤ 日志只记范围、个数、包版本与路径');
   assertTrue(!JSON.stringify(handlers.activity.concat(handlers.errorResults.map((item) => item.message)))
     .match(/SCB-GB|DB-SG|CITI-空|BNP-LU|RAW0|M00/), '⑤ 日志与报错都不写模板名、渠道名与账号');
@@ -651,8 +653,13 @@ async function verifySharedLocations(dir) {
   // 导入到空库：显示名、映射、已存的大账号都一致
   const fresh = openTarget('shared-fresh');
   const freshResult = await fresh.handlers.importBundle(whole);
-  assertEq([freshResult.status, freshResult.message], ['success', '模板文件导入成功：新增3，更新0，跳过0'], '⑧ 导入到空库');
+  assertEq([freshResult.status, freshResult.message], ['success', '模板配置导入成功：新增3，更新0，跳过0'], '⑧ 导入到空库');
   assertEq(shownNames(fresh.database), ['QWE-US/HK', 'RTY-SG', 'ZXC-US/EU/AU'], '⑧ 导入后显示同样的共用地区（普通模板与渠道）');
+  // v3.2.37 前的默认文件名是 template-library.json：导入只看内容，照常导入
+  const oldNamePath = path.join(dir, 'old-name', 'template-library.json');
+  fs.mkdirSync(path.dirname(oldNamePath), { recursive: true });
+  fs.copyFileSync(whole, oldNamePath);
+  assertEq((await openTarget('shared-old-name').handlers.importBundle(oldNamePath)).message, freshResult.message, '⑧ 旧文件名的模板配置照常导入');
   const freshZxc = fresh.database.getTemplateByName('ZXC-US');
   assertEq([mappingsOf(fresh.database, { templateId: freshZxc.id }), fresh.database.getStoredTemplateBigAccounts(freshZxc.id).map((item) => item.merchantId)],
     [[['88001', 'USD', '7001'], ['88001', 'EUR', '7002']], ['7001']], '⑧ 按币种的账户映射与原来维护的大账号原样带过去');
@@ -766,7 +773,7 @@ async function verifySharedLocations(dir) {
   // MerchantId 取银行账户信息表的模板可以没有原来维护的大账号
   const withoutBigAccounts = openTarget('shared-without-big-accounts');
   assertEq((await withoutBigAccounts.handlers.importBundle(rewrite(ordinary, 'shared-no-big-accounts', (bundle) => { bundle.templates[0].bigAccounts = []; }))).message,
-    '模板文件导入成功：新增1，更新0，跳过0', '⑧ 取银行账户信息表的模板没有维护过大账号：照常导入');
+    '模板配置导入成功：新增1，更新0，跳过0', '⑧ 取银行账户信息表的模板没有维护过大账号：照常导入');
   // 一个归属让出 EU、同包里另有独立的 ZXC-EU：不论谁在前都导入，不留下一半
   for (const [order, reversed] of [['让出的在前', false], ['独立的在前', true]]) {
     const released = openTarget(`shared-released-${reversed}`);
@@ -778,13 +785,13 @@ async function verifySharedLocations(dir) {
       delete separate.sharedLocations;
       bundle.templates = reversed ? [separate, entry] : [entry, separate];
     }));
-    assertEq([result.message, shownNames(released.database)], ['模板文件导入成功：新增1，更新1，跳过0', ['ZXC-EU', 'ZXC-US/AU']], `⑧ 让出的地区由同包的独立模板接手（${order}）`);
+    assertEq([result.message, shownNames(released.database)], ['模板配置导入成功：新增1，更新1，跳过0', ['ZXC-EU', 'ZXC-US/AU']], `⑧ 让出的地区由同包的独立模板接手（${order}）`);
   }
   const legacy = rewrite(whole, 'shared-legacy', (bundle) => {
     bundle.bundleVersion = 15;
     [...bundle.templates, ...bundle.channels].forEach((item) => { delete item.sharedLocations; item.accountMappings = []; });
   });
-  assertEq((await fresh.handlers.importBundle(legacy)).message, '模板文件导入成功：新增0，更新3，跳过0', '⑧ 旧版本的包覆盖导入');
+  assertEq((await fresh.handlers.importBundle(legacy)).message, '模板配置导入成功：新增0，更新3，跳过0', '⑧ 旧版本的包覆盖导入');
   assertEq(shownNames(fresh.database), ['QWE-US/HK', 'RTY-SG', 'ZXC-US/EU/AU'], '⑧ 旧版本的包没有共用地区：保留本机已勾选的');
   const changed = rewrite(whole, 'shared-changed', (bundle) => {
     bundle.templates.find((item) => item.name === 'ZXC-US').sharedLocations = ['AU'];
@@ -798,7 +805,7 @@ async function verifySharedLocations(dir) {
   const localEu = defineTemplate(occupied.database, occupied.main, 'ZXC-EU', '附言丁');
   defineTemplate(occupied.database, occupied.main, 'QWE-HK', '附言戊', { channelAssignment: { mode: 'create' } });
   const conflict = await occupied.handlers.importBundle(whole);
-  assertTrue(conflict.status === 'success' && conflict.message.startsWith('模板文件导入成功：新增1，更新0，跳过2')
+  assertTrue(conflict.status === 'success' && conflict.message.startsWith('模板配置导入成功：新增1，更新0，跳过2')
     && conflict.message.includes('模板「ZXC-US」未导入：「ZXC-EU」已有独立的模板「ZXC-EU」')
     && conflict.message.includes('渠道「QWE-US」未导入：「QWE-HK」已有独立的渠道「QWE-HK」'), `⑧ 冲突的跳过并说明原因：${conflict.message}`);
   assertEq(shownNames(occupied.database), ['QWE-HK', 'RTY-SG', 'ZXC-EU'], '⑧ 跳过的模板与渠道不写入，其余照常导入');
@@ -826,7 +833,7 @@ async function verifySharedLocations(dir) {
     Object.assign(entry, { channelName: 'ZXC-US', accountMappings: [] });
     delete entry.sharedLocations;
   });
-  assertEq((await regrouped.handlers.importBundle(asChannel)).message, '模板文件导入成功：新增0，更新1，跳过0', '⑧ 普通模板改为归入渠道：照常导入');
+  assertEq((await regrouped.handlers.importBundle(asChannel)).message, '模板配置导入成功：新增0，更新1，跳过0', '⑧ 普通模板改为归入渠道：照常导入');
   const regroupedChannel = regrouped.database.getStatementChannelByName('ZXC-US');
   assertEq([shownNames(regrouped.database), mappingsOf(regrouped.database, { channelId: regroupedChannel.id })],
     [['ZXC-US/EU/AU'], [['88001', 'USD', '7001'], ['88001', 'EUR', '7002']]], '⑧ 共用地区与账户映射随渠道');

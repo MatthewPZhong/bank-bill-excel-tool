@@ -4,18 +4,15 @@
 // 同金额的可能很多，每次最多看 LIMIT 个（还空着的在前）；都按业务订单号、BizId 排，不随各行的先后变。
 const { SIDES, otherSide, HIT, KIND, REASON } = require('../../../backend/position-recon/data-matching/definitions');
 const { createGaps, combineGaps } = require('../../../backend/position-recon/data-matching/dates');
-const { NAMES, listNames } = require('../../../backend/position-recon/data-matching/reasons');
+const { NAMES, listNames, totalName } = require('../../../backend/position-recon/data-matching/reasons');
 const { sumAmounts } = require('../../../backend/position-recon/fund-nature/values');
 const { subtractCanonicalDecimals } = require('../../financial-decimal');
-const { groupRows } = require('../fund-nature/scan');
+const { IDLE, IS_DONE, MIXED, SCRATCH_DDL: IDLE_DDL, fillIdle } = require('./idle-money');
 
 const LIMIT = 8;
+const WIDE = 200; // 去重、滤掉以后不够 LIMIT 笔的，最多再看这么多条
 const CACHED = 1000;
-const IDLE = Object.freeze({ PRIOR: 0, BLOCKED: 1, PENDING: 2, TAKEN: 3, DONE: 4 });
 const DONE_KINDS = [KIND.WRITTEN_OFF, KIND.PROCESSED, KIND.SAME_CURRENCY];
-const IS_DONE = `kind IN ('${KIND.WRITTEN_OFF}', '${KIND.PROCESSED}')`;
-// 合并账单按合计记的（idle_money.is_bill）：同一个渠道里情况相同的几行；整笔。
-const [SAME_KIND, WHOLE] = [1, 2];
 
 // order_money、unit_money：平盘单的一边、没有配上的一笔流水，按这一边与另一边的币种金额查（不知道的写空；共用流水的，写它那几张网关单各自的，与按合计找的）。
 // unit_others、order_others 反过来，先按另一边查，再按这一边的金额（size）找差得最少的；order_others 只有 unit_others 问得到的那些。
@@ -23,11 +20,8 @@ const [SAME_KIND, WHOLE] = [1, 2];
 // state：平盘单的这一边 0 空着，1 配给了只比一边的流水，2 配上了，3 配上了、流水自己的金额却不一定与它相同（odd_flows），4 不能自动配或以前配过。
 // odd_flows、odd_sides：几张平盘单共用的、人工归组的流水，与它们配给的平盘单的一边。
 // unit_targets：这一笔的另一边已经配给了哪张平盘单；unit_flows：流水在哪一笔里，amt 是那一笔的金额。
-// idle_money：不参加配对的流水。kind 见 IDLE：以前的批次已配、前几步已经写了不平原因的其他流水、第②步待确认、配给了别人而与那张平盘单不一定相同的、第①步已经处理掉的；只留还空着的平盘单问得到的。自己的币种金额一条（手续费认不出的用发生额），它对着的网关单上的另一条（via 是单号）。
-// idle_links：其中有网关单的，对着几张，有没有一张的金额就等于它。
-// 合并账单同一笔的几行另按合计写（is_bill 是 SAME_KIND 或 WHOLE），id 是其中一行，各行在 idle_bills 里；合计就是网关单上那个金额的不用写，按网关单已经查得到。
 // done_orders：不参加匹配的平盘单，第①步已经处理掉的与买卖同币种的，只留没有配上的流水问得到的。
-const SCRATCH_DDL = `
+const SCRATCH_DDL = `${IDLE_DDL};
   CREATE TABLE scratch.order_money (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, state INTEGER NOT NULL, other_cur TEXT NOT NULL, other_amt TEXT NOT NULL,
     n INTEGER NOT NULL, PRIMARY KEY (ch, side, cur, amt, state, other_cur, other_amt, n)) WITHOUT ROWID;
   CREATE TABLE scratch.unit_money (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, other_cur TEXT NOT NULL, other_amt TEXT NOT NULL, biz_id TEXT NOT NULL, id INTEGER NOT NULL,
@@ -38,11 +32,6 @@ const SCRATCH_DDL = `
     PRIMARY KEY (ch, side, other_cur, other_amt, cur, is_open, size, n)) WITHOUT ROWID;
   CREATE TABLE scratch.unit_targets (n INTEGER NOT NULL, side TEXT NOT NULL, biz_id TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (n, side, biz_id, id)) WITHOUT ROWID;
   CREATE TABLE scratch.unit_flows (flow INTEGER PRIMARY KEY, id INTEGER NOT NULL, amt TEXT NOT NULL);
-  CREATE TABLE scratch.idle_money (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, other_cur TEXT NOT NULL, other_amt TEXT NOT NULL, kind INTEGER NOT NULL, via TEXT NOT NULL,
-    biz_id TEXT NOT NULL, id INTEGER NOT NULL, is_bill INTEGER NOT NULL, PRIMARY KEY (ch, side, cur, amt, other_cur, other_amt, kind, via, biz_id, id, is_bill)) WITHOUT ROWID;
-  CREATE TABLE scratch.idle (flow INTEGER PRIMARY KEY, kind INTEGER NOT NULL);
-  CREATE TABLE scratch.idle_links (flow INTEGER PRIMARY KEY, n INTEGER NOT NULL, hit INTEGER NOT NULL);
-  CREATE TABLE scratch.idle_bills (id INTEGER NOT NULL, is_bill INTEGER NOT NULL, flow INTEGER NOT NULL, PRIMARY KEY (id, is_bill, flow)) WITHOUT ROWID;
   CREATE TABLE scratch.done_orders (ch INTEGER NOT NULL, side TEXT NOT NULL, cur TEXT NOT NULL, amt TEXT NOT NULL, other_cur TEXT NOT NULL, other_amt TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL,
     PRIMARY KEY (ch, side, cur, amt, other_cur, other_amt, kind, name, seq)) WITHOUT ROWID;
   CREATE TABLE scratch.odd_flows (flow INTEGER PRIMARY KEY);
@@ -61,7 +50,25 @@ function cached(read) {
     return kept.get(key);
   };
 }
-const createBlockReader = (db) => { const read = db.prepare('SELECT ch, data FROM scratch.open_blocks WHERE id = ?'); return cached((id) => { const { ch, data } = read.get(id); return { ch, ...JSON.parse(data) }; }); };
+// 几张单共用流水的，其中一笔在这一边可以看成哪几样，与平盘单比的就是它们的四个值：它对着的每张单；按合计找的整组（isTotal）；它对着几张、又不是整组按合计找的，那几张合起来（isSome，只写说明，配对不会这样配），另一边币种不同的合不成。
+// 一笔按它的头一行认。一组里可能有几千张单、几千笔流水，又被几千张平盘单问到，所以每一笔只算一次，记在 faces 里。
+function facesOf(block, side, flow) {
+  const { parts, total, faces } = block;
+  const key = `${side} ${flow}`;
+  if (!block.partsOf) {
+    const partsOf = (at) => Map.groupBy(parts.filter(({ rows }) => rows[at].length), ({ rows }) => rows[at][0]);
+    Object.assign(block, { partsOf: { sell: partsOf('sell'), buy: partsOf('buy') }, totalRows: { sell: new Set(total?.rows.sell), buy: new Set(total?.rows.buy) } });
+  }
+  if (!faces.has(key)) {
+    const own = block.partsOf[side].get(flow) || [];
+    const all = block.totalRows[side].has(flow) ? [{ no: totalName(parts.map(({ no }) => no)), identity: total.identity, isTotal: true, sell: total.sell, buy: total.buy }] : [];
+    const isSome = own.length > 1 && !(all.length && own.length === parts.length); // 有一张没有金额的，整组都没有归成（bundles.js），不会到这里
+    const sumOf = (at) => (own.some((part) => part[at].cur !== own[0][at].cur) ? { cur: MIXED, amt: MIXED } : { cur: own[0][at].cur, amt: sumAmounts(own.map((part) => part[at].amt)) });
+    faces.set(key, [...own, ...(isSome ? [{ no: totalName(own.map(({ no }) => no)), identity: '', isSome, sell: sumOf('sell'), buy: sumOf('buy') }] : []), ...all]);
+  }
+  return faces.get(key);
+}
+const createBlockReader = (db) => { const read = db.prepare('SELECT ch, data FROM scratch.open_blocks WHERE id = ?'); return cached((id) => { const { ch, data } = read.get(id); return { ch, ...JSON.parse(data), faces: new Map() }; }); };
 
 // scratch.open_orders 须已写好。
 function fillTables(db) {
@@ -70,64 +77,8 @@ function fillTables(db) {
   const isIn = (table, side) => `EXISTS (SELECT 1 FROM scratch.${table} x WHERE x.n = r.n AND x.side = '${side}')`;
   const orderMoney = (side) => { const other = otherSide(side); return `SELECT r.ch, '${side}', o.${side}_cur, COALESCE(o.${side}_amt, ''), CASE WHEN ${isIn('open_orders', side)} THEN 0 WHEN ${isIn('odd_sides', side)} THEN 3
     ELSE COALESCE((SELECT 1 + MAX(p.four) FROM pairs p WHERE p.oseq = o.seq AND p.side = '${side}' AND p.active = 1), 4) END, o.${other}_cur, COALESCE(o.${other}_amt, ''), r.n FROM scratch.order_ranks r CROSS JOIN orders o ON o.seq = r.seq`; };
-  // 一行流水对着几张网关单的，有金额等于它的只认那几张；都不等的，自己的金额对另一边的合计，各张网关单的也都算。取不到自己这边金额的，算不等。
-  const ownAmt = "CASE f.fee WHEN '' THEN f.amt ELSE f.fee END";
-  const isOf = (link, side) => `${link}.${side}_cur = f.cur AND ${link}.${side}_amt IN (f.fee, f.amt)`;
-  const idleFlows = (side) => `FROM scratch.idle x CROSS JOIN flows f ON f.id = x.flow AND f.side = '${side}' AND f.cur <> '' AND f.amt IS NOT NULL`;
-  const idleMoney = (side) => {
-    const other = otherSide(side);
-    const [own, linked] = [`f.cur, ${ownAmt}`, `${idleFlows(side)} CROSS JOIN scratch.idle_links k ON k.flow = f.id CROSS JOIN links l ON l.link = f.link WHERE f.link <> ''`];
-    return [`SELECT f.ch AS ch, f.side AS side, f.cur AS cur, ${ownAmt} AS amt, '', '', x.kind, '', f.biz_id, f.id, 0 ${idleFlows(side)} WHERE f.link = ''`,
-      `SELECT f.ch, f.side, ${own}, l.${other}_cur, COALESCE(l.${other}_amt, ''), x.kind, '', f.biz_id, f.id, 0 ${linked} AND ((${isOf('l', side)}) OR k.n = 1)`,
-      `SELECT f.ch, f.side, l.${side}_cur, l.${side}_amt, l.${other}_cur, COALESCE(l.${other}_amt, ''), x.kind, l.order_no, f.biz_id, f.id, 0 ${linked} AND l.${side}_amt IS NOT NULL AND ((${isOf('l', side)}) OR k.hit = 0)`].join(' UNION ALL ');
-  };
-  // 配给了别人、那张平盘单上查不到它的：几张单共用的、人工归组的，对着的网关单里有一张的金额与那张平盘单不同的（几张单按合计配的都是）。
-  const TAKEN_FLOWS = `SELECT flow FROM scratch.odd_flows UNION SELECT p.flow FROM pairs p CROSS JOIN flows f ON f.id = p.flow AND f.link <> '' CROSS JOIN orders o ON o.seq = p.oseq
-        WHERE p.active = 1 AND EXISTS (SELECT 1 FROM links l WHERE l.link = f.link AND (l.sell_amt IS NOT o.sell_amt OR l.buy_amt IS NOT o.buy_amt))`;
-  const insertIdle = 'INSERT OR IGNORE INTO scratch.idle_money (ch, side, cur, amt, other_cur, other_amt, kind, via, biz_id, id, is_bill)';
-  db.exec(`INSERT INTO scratch.order_money (ch, side, cur, amt, state, other_cur, other_amt, n) ${SIDES.map(orderMoney).join(' UNION ALL ')} ORDER BY 1, 2, 3, 4, 5, 6, 7, 8;
-    INSERT INTO scratch.idle (flow, kind) SELECT flow, CASE reason WHEN '${REASON.PRIOR}' THEN ${IDLE.PRIOR} ELSE ${IDLE.BLOCKED} END FROM flow_gaps UNION ALL SELECT id, ${IDLE.PENDING} FROM flows WHERE kind = '${KIND.PENDING}'
-      UNION ALL SELECT flow, ${IDLE.TAKEN} FROM (${TAKEN_FLOWS}) UNION ALL SELECT id, ${IDLE.DONE} FROM flows WHERE ${IS_DONE} AND ch <> 0 ORDER BY 1;
-    ${SIDES.map((side) => `INSERT INTO scratch.idle_links (flow, n, hit) SELECT f.id, COUNT(*), COALESCE(MAX(${isOf('l', side)}), 0) ${idleFlows(side)} CROSS JOIN links l ON l.link = f.link WHERE f.link <> '' GROUP BY f.id;`).join(' ')}
-    ${insertIdle} SELECT * FROM (${SIDES.map(idleMoney).join(' UNION ALL ')}) t WHERE EXISTS (SELECT 1 FROM scratch.order_money m WHERE m.ch = t.ch AND m.side = t.side AND m.cur = t.cur AND m.amt = t.amt AND m.state = 0)
-      ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10`);
-  const addIdle = db.prepare(`${insertIdle} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const totalOf = (list) => (list.some(({ amt }) => amt === null) ? '' : sumAmounts(list.map(({ amt }) => amt)));
-  const gatewaysOf = db.prepare('SELECT sell_cur, sell_amt, buy_cur, buy_amt FROM links WHERE link = ?');
-  const moneyOn = (side) => (gateway) => ({ cur: gateway[`${side}_cur`], amt: gateway[`${side}_amt`] });
-  // 合并账单的合计对另一边的哪几个币种金额：没有网关单的不知道；发生额的合计等于哪张的就是哪张；都不等的，只有一张就是它，几张的不写。
-  function othersOf(side, cur, total, rows) {
-    const links = [...new Set(rows.map(({ link }) => link))].filter((link) => link !== '');
-    const gateways = links.flatMap((link) => gatewaysOf.all(link));
-    if (!gateways.length) return [{ cur: '', amt: '' }];
-    const isOwn = (amt) => (gateway) => gateway[`${side}_cur`] === cur && gateway[`${side}_amt`] === amt;
-    if (gateways.some(isOwn(total))) return [];
-    const hits = gateways.filter(isOwn(totalOf(rows.map(({ gross }) => ({ amt: gross })))));
-    return (hits.length ? hits : gateways.length === 1 ? gateways : []).map(moneyOn(otherSide(side)));
-  }
-  for (const side of SIDES) {
-    // 对着几张网关单、哪张的金额都不等于它的。
-    for (const row of db.prepare(`SELECT f.id, f.ch, f.biz_id AS bizId, f.cur, ${ownAmt} AS amt, f.link, x.kind ${idleFlows(side)} CROSS JOIN scratch.idle_links k ON k.flow = f.id WHERE f.ch <> 0 AND k.n > 1 AND k.hit = 0`).iterate()) {
-      const others = gatewaysOf.all(row.link).map(moneyOn(otherSide(side)));
-      const [{ cur }] = others;
-      addIdle.run(row.ch, side, row.cur, row.amt, ...(others.every((item) => item.cur === cur) ? [cur, totalOf(others)] : ['', '']), row.kind, '', row.bizId, row.id, 0);
-    }
-    // 合并账单。几行情况不同、或分在几个渠道的，另按整笔的合计，在每个渠道里用写了不平原因的（没有就用待确认的）那一行记一条。
-    const insertBill = db.prepare('INSERT INTO scratch.idle_bills (id, is_bill, flow) VALUES (?, ?, ?)');
-    function addBill({ id, ch, cur, kind, bizId }, isBill, rows) {
-      const total = totalOf(rows);
-      for (const other of othersOf(side, cur, total, rows)) addIdle.run(ch, side, cur, total, other.cur, other.amt ?? '', kind, '', bizId, id, isBill);
-      for (const row of rows) insertBill.run(id, isBill, row.id);
-    }
-    const rank = `CASE x.kind WHEN ${IDLE.BLOCKED} THEN 0 WHEN ${IDLE.PENDING} THEN 1 ELSE 2 + x.kind END`;
-    const bills = db.prepare(`SELECT f.id, f.ch, f.biz_id AS bizId, f.cur, ${ownAmt} AS amt, f.amt AS gross, f.link, f.recon_id AS reconId, f.bank_key AS bank, x.kind ${idleFlows(side)} WHERE f.merged = 1 AND f.recon_id <> ''
-      ORDER BY f.cur, f.recon_id, f.bank_key, f.ch, ${rank}, f.biz_id, f.id`).iterate();
-    for (const [, rows] of groupRows(bills, ({ cur, reconId, bank }) => JSON.stringify([cur, reconId, bank]))) {
-      const lists = [...Map.groupBy(rows, ({ ch, kind }) => `${ch} ${kind}`).values()];
-      for (const list of lists) if (list.length > 1 && list[0].ch !== 0) addBill(list[0], SAME_KIND, list);
-      if (lists.length > 1) for (const [first] of Map.groupBy(rows, ({ ch }) => ch).values()) if (first.ch !== 0 && [IDLE.BLOCKED, IDLE.PENDING].includes(first.kind)) addBill(first, WHOLE, rows);
-    }
-  }
+  db.exec(`INSERT INTO scratch.order_money (ch, side, cur, amt, state, other_cur, other_amt, n) ${SIDES.map(orderMoney).join(' UNION ALL ')} ORDER BY 1, 2, 3, 4, 5, 6, 7, 8`);
+  fillIdle(db);
   const insertUnit = db.prepare('INSERT OR IGNORE INTO scratch.unit_money (ch, side, cur, amt, other_cur, other_amt, biz_id, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertOther = db.prepare('INSERT OR IGNORE INTO scratch.unit_others (ch, side, other_cur, other_amt, cur, size, biz_id, id, amt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const insertTarget = db.prepare('INSERT OR IGNORE INTO scratch.unit_targets (n, side, biz_id, id) VALUES (?, ?, ?, ?)');
@@ -144,10 +95,9 @@ function fillTables(db) {
     };
     const target = (n) => { if (n !== null && n > 0) insertTarget.run(n, side, bizId, id); };
     if (block !== null) {
-      const { parts, total, order } = blockAt(block);
-      const own = parts.filter(({ rows }) => rows[side].includes(unit.rows[0]));
-      for (const part of total && total.rows[side].includes(unit.rows[0]) ? [...own, total] : own) add(part[side], part[otherSide(side)]);
-      for (const n of [order, ...own.map(({ bound }) => bound)]) target(n);
+      const shared = blockAt(block);
+      for (const face of facesOf(shared, side, unit.rows[0])) add(face[side], face[otherSide(side)]);
+      for (const n of [shared.order, ...shared.parts.filter(({ rows }) => rows[side].includes(unit.rows[0])).map(({ bound }) => bound)]) target(n);
       continue;
     }
     const others = [...unit.others, ...unit.choices];
@@ -171,15 +121,17 @@ function createReader(db, channels) {
     takenOrder: db.prepare(`SELECT '流水 ' || f.biz_id AS name, COUNT(*) OVER () AS total FROM pairs p CROSS JOIN flows f ON f.id = p.flow WHERE p.oseq = ? AND p.side = ? AND p.active = 1 ORDER BY f.biz_id LIMIT ${NAMES}`),
     takenFlow: db.prepare(`SELECT name, COUNT(*) OVER () AS total FROM (SELECT DISTINCT o.seq, '平盘单 ' || CASE WHEN o.order_no <> '' THEN o.order_no ELSE o.biz_id END AS name
       FROM (SELECT ? AS flow UNION SELECT flow FROM scratch.idle_bills WHERE id = ? AND is_bill = ?) x CROSS JOIN pairs p ON p.flow = x.flow AND p.active = 1 CROSS JOIN orders o ON o.seq = p.oseq) ORDER BY name LIMIT ${NAMES}`),
-    billFlows: db.prepare('SELECT flow FROM scratch.idle_bills WHERE id = ? AND is_bill = ? ORDER BY flow'),
+    billDays: db.prepare('SELECT f.bill, f.value, COUNT(*) AS n FROM scratch.idle_bills b CROSS JOIN flows f ON f.id = b.flow WHERE b.id = ? AND b.is_bill = ? GROUP BY f.bill, f.value ORDER BY f.bill, f.value'),
     closed: db.prepare(`SELECT 1 FROM order_gaps WHERE oseq = ? AND side = ? AND reason = '${REASON.PRIOR}'`),
     prior: db.prepare('SELECT holders FROM scratch.order_prior WHERE seq = ? AND side = ?'), holders: db.prepare("SELECT DISTINCT identity FROM pairs WHERE oseq = ? AND side = ? AND active = 1 AND identity <> '' ORDER BY identity"),
     couldBe: Object.fromEntries(SIDES.map((side) => [side, db.prepare(`SELECT 1 FROM pairs p CROSS JOIN flows f ON f.id = p.flow WHERE p.oseq = ? AND p.side = ? AND p.active = 1
       AND (f.link = '' OR EXISTS (SELECT 1 FROM links l WHERE l.link = f.link AND l.${otherSide(side)}_cur IN ('', ?))) LIMIT 1`)])),
     gapOf: db.prepare('SELECT reason, note FROM flow_gaps WHERE flow = ?'), vetoed: db.prepare('SELECT 1 FROM scratch.run_vetoes WHERE n = ? AND flow = ?'), pointed: db.prepare('SELECT 1 FROM scratch.pointed WHERE seq = ? AND side = ?'),
-    fees: db.prepare("SELECT DISTINCT f.amt, f.fee FROM links l CROSS JOIN links m ON m.key = l.key CROSS JOIN flows f ON f.link = m.link WHERE l.link = ? AND f.link <> '' AND f.amt IS NOT NULL AND f.fee <> '' AND f.fee <> f.amt ORDER BY f.fee, f.amt LIMIT 50")
+    fees: db.prepare("SELECT DISTINCT f.amt, f.fee FROM links l CROSS JOIN links m ON m.key = l.key CROSS JOIN flows f ON f.link = m.link WHERE l.link = ? AND f.side = ? AND f.cur = ? AND f.link <> '' AND f.amt IS NOT NULL AND f.fee <> '' AND f.fee <> f.amt ORDER BY f.fee, f.amt LIMIT 50")
   };
-  const linkFees = cached((link) => statements.fees.all(link).map(({ amt, fee }) => subtractCanonicalDecimals(fee, amt)));
+  const linkFees = cached((_key, link, side, cur) => statements.fees.all(link, side, cur).map(({ amt, fee }) => subtractCanonicalDecimals(fee, amt)));
+  // 几行合起来的一笔：几行、各行的日期（相同的只留一个）、配给了谁。一笔可能有几千行，又被几千张平盘单问到，只读一次。
+  const billAt = cached((_key, id, isBill) => { const days = statements.billDays.all(id, isBill); return { days, count: days.reduce((sum, { n }) => sum + n, 0), orders: namesOf(statements.takenFlow.all(id, id, isBill)) }; });
   const daysOf = (row) => ({ settle: row.settle, bill: row.bill, trade: row.trade, create: row.created, sellValue: row.sell_value, buyValue: row.buy_value });
   const reader = {
     blockAt: createBlockReader(db),
@@ -195,15 +147,15 @@ function createReader(db, channels) {
     },
     unitOf: (flow) => statements.unitOf.get(flow)?.id ?? null,
     flowAt: (id) => statements.flow.get(id),
-    // 不参加配对的一笔流水，连同已经写下的原因（还在第②步待确认的没有）。isBill：合并账单按合计找到的，flows 是同一笔的几行。
+    // 不参加配对的一笔流水，连同已经写下的原因（还在第②步待确认的没有）。isBill：几行合起来找到的；days：各行的 BillDate、ValueDate，相同的只留一个。
     idleAt({ id, isBill = 0 }) {
       const flow = statements.flow.get(id);
-      const flows = isBill ? statements.billFlows.all(id, isBill).map((row) => statements.flow.get(row.flow)) : [flow];
-      return { flow, flows, name: `${flow.bizId}${flows.length > 1 ? ` 等 ${flows.length} 行` : ''}`, ...statements.gapOf.get(id) };
+      const { days, count } = isBill ? billAt(`${id} ${isBill}`, id, isBill) : { days: [flow], count: 1 };
+      return { flow, days, name: `${flow.bizId}${count > 1 ? ` 等 ${count} 行` : ''}`, ...statements.gapOf.get(id) };
     },
     // 配给了谁，写成名字；没有的为空文本。
     flowsOn: (seq, side) => namesOf(statements.takenOrder.all(seq, side)),
-    ordersOn: (id, isBill = 0) => namesOf(statements.takenFlow.all(id, id, isBill)),
+    ordersOn: (id, isBill = 0) => (isBill ? billAt(`${id} ${isBill}`, id, isBill).orders : namesOf(statements.takenFlow.all(id, id, 0))),
     // 配给这张平盘单的流水，另一边的币种可能是 cur（没有网关单、或网关单上没写的算可能）。
     couldBe: (seq, side, cur) => Boolean(statements.couldBe[side].get(seq, side, cur)),
     // 平盘单的这一边由哪几张网关单占着：以前的批次定下的，或这次配上的。
@@ -221,7 +173,7 @@ function createReader(db, channels) {
       return { gap, inRange: !outside.length, out: outside.length && outside[0].gap !== gap ? outside[0] : null };
     },
     // 这一笔的手续费，与同一张网关单里别的流水的手续费。
-    feesOf: (unit) => [subtractCanonicalDecimals(unit.amt, unit.gross), ...[...new Set(unit.flows.map(({ link }) => link))].flatMap((link) => (link === '' ? [] : linkFees(link)))]
+    feesOf: (unit) => [subtractCanonicalDecimals(unit.amt, unit.gross), ...[...new Set(unit.flows.map(({ link }) => link))].flatMap((link) => (link === '' ? [] : linkFees(`${unit.side} ${unit.cur} ${link}`, link, unit.side, unit.cur)))]
   };
   return reader;
 }
@@ -246,10 +198,11 @@ function createLookups(db) {
   const nearOrders = around('n', 'order_others', 'n', ' AND is_open = ?');
   const targets = by('SELECT id FROM scratch.unit_targets WHERE n = ? AND side = ? ORDER BY biz_id, id LIMIT ?', 'id');
   const idle = db.prepare(`SELECT id, via, is_bill AS isBill FROM scratch.idle_money ${money} AND other_cur = ? AND other_amt = ? AND kind = ? ORDER BY via, biz_id, id, is_bill LIMIT ?`);
-  // 不参加配对的，只有这一边相同的（另一边是网关单上的金额）。配给了别人的、对着几张网关单而哪张的金额都不等于它的不要。
-  const idleByOwn = db.prepare(`SELECT id, via, is_bill AS isBill, kind, other_cur AS otherCur, other_amt AS otherAmt, via = '' AND EXISTS (SELECT 1 FROM scratch.idle_links k WHERE k.flow = id AND k.n > 1 AND k.hit = 0) AS isSum FROM scratch.idle_money ${money} ORDER BY other_cur, other_amt, kind, via, biz_id, id, is_bill LIMIT ?`);
-  // 一张网关单的这一边有哪些流水：不限换汇渠道，ch 里的在前。
-  const linked = by("SELECT DISTINCT f.id, f.ch <> ? AS away, f.biz_id FROM links l CROSS JOIN flows f ON f.link = l.link WHERE l.key = ? AND f.link <> '' AND f.side IN (?, '') ORDER BY f.side = '', away, f.biz_id, f.id LIMIT ?", 'id');
+  // 不参加配对的，只有这一边相同的（另一边是网关单上的金额）。配给了别人的不要；按种类分开查，哪一种都不会被别的占满。
+  const idleByOwn = db.prepare(`SELECT id, via, is_bill AS isBill, kind, other_cur AS otherCur, other_amt AS otherAmt, is_sum AS isSum FROM scratch.idle_money ${money} AND kind = ? ORDER BY other_cur, other_amt, via, biz_id, id, is_bill LIMIT ?`);
+  // 一张网关单的这一边有哪些流水：不限换汇渠道，ch 里的在前。多取一行好知道有没有取全。
+  const linked = byMore("SELECT DISTINCT f.id AS n, f.ch <> ? AS away, f.biz_id FROM links l CROSS JOIN flows f ON f.link = l.link WHERE l.key = ? AND f.link <> '' AND f.side IN (?, '') ORDER BY f.side = '', away, f.biz_id, f.id LIMIT ?");
+  const linkKeys = db.prepare('SELECT key FROM links WHERE link = ?');
   // 同金额、这一边已经配上的平盘单：四个值都相同的，或流水只比了一边的。流水自己的金额不一定相同的（state 3），另在 idle_money 里按流水查。
   const takenFour = by(`SELECT n FROM scratch.order_money ${money} AND state = 2 AND other_cur = ? AND other_amt = ? ORDER BY n LIMIT ?`);
   const takenOne = by(`SELECT n FROM scratch.order_money ${money} AND state = 1 ORDER BY other_cur, other_amt, n LIMIT ?`);
@@ -276,21 +229,30 @@ function createLookups(db) {
     // 还空着的优先，没有空着的才看已经配上的。
     nearOrders(ch, side, own, other) { const open = nearOrders(ch, side, own, other, 1); return (open.length ? open : nearOrders(ch, side, own, other, 0)).map(({ n }) => n); },
     // isFour：另一边也要知道而且相同。items：[{ id, isBill, via }]，via 为空是自己的金额就相同，否则是金额相同的那张网关单；isCut：太多，没有取全。
-    idle(kind, ch, side, own, other, isFour = false) {
+    // accept：只要哪几行（先滤再取）。按流水去重以后再看有没有取全：同一行可以有自己的金额、经网关单的好几条。
+    idle(kind, ch, side, own, other, { isFour = false, accept = null } = {}) {
+      const distinct = (rows) => { const kept = new Map(); for (const row of rows) { const key = `${row.id} ${row.isBill}`; if (!kept.has(key) && (!accept || accept(row))) kept.set(key, row); } return [...kept.values()]; };
       const found = new Map();
       let isCut = false;
       for (const [cur, amount] of isFour ? [[other.cur, amt(other)]] : kindsOf(other)) {
-        const rows = idle.all(ch, side, own.cur, amt(own), cur, amount, kind, LIMIT + 1);
+        const read = (count) => idle.all(ch, side, own.cur, amt(own), cur, amount, kind, count);
+        let all = read(LIMIT + 1);
+        let rows = distinct(all);
+        if (all.length > LIMIT && rows.length <= LIMIT) { all = read(WIDE + 1); rows = distinct(all); if (all.length > WIDE) isCut = true; }
         if (rows.length > LIMIT) isCut = true;
         for (const row of rows.slice(0, LIMIT)) { const key = `${row.id} ${row.isBill}`; if (!found.has(key) || row.via === '') found.set(key, row); }
       }
       return { items: [...found.values()], isCut };
     },
-    idleByOwn: (ch, side, own) => idleByOwn.all(ch, side, own.cur, amt(own), LIMIT).filter(({ kind, isSum }) => kind !== IDLE.TAKEN && !isSum),
+    // 除了 known 里的那几笔，取排在最前的一笔：不能自动配的最先，其次待确认的；没有的为 undefined。
+    idleByOwn(ch, side, own, known) {
+      for (const kind of [IDLE.BLOCKED, IDLE.PENDING, IDLE.PRIOR, IDLE.DONE]) { const found = idleByOwn.all(ch, side, own.cur, amt(own), kind, LIMIT).find(({ id }) => !known.has(id)); if (found) return found; }
+      return undefined;
+    },
     // 不参加匹配的平盘单，与这笔流水的这一边相同，另一边知道的也相同：[{ kind, names, isCut }]，isCut 是还有没写出来的。
-    doneOrders, linked: (key, side, ch) => linked(ch, key, side), takenAlike: (ch, side, own, other) => [...takenFour(ch, side, own.cur, amt(own), other.cur, amt(other)), ...takenOne(ch, side, own.cur, amt(own))],
+    doneOrders, linked: (key, side, ch) => { const ids = linked(1, ch, key, side); return { ids: ids.slice(0, LIMIT), isCut: ids.length > LIMIT }; }, isLinked: (link, keys) => linkKeys.all(link).some(({ key }) => keys.includes(key)), takenAlike: (ch, side, own, other) => [...takenFour(ch, side, own.cur, amt(own), other.cur, amt(other)), ...takenOne(ch, side, own.cur, amt(own))],
     isShadowed: (key, side) => Boolean(shadow.get(key, side))
   };
 }
 
-module.exports = { IDLE, LIMIT, SCRATCH_DDL, isSame, cached, fillTables, createReader, createLookups };
+module.exports = { IDLE, LIMIT, SCRATCH_DDL, isSame, facesOf, cached, fillTables, createReader, createLookups };

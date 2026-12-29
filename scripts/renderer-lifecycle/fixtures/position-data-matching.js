@@ -178,7 +178,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.blocked, [`${SCOPE}${problem}`, [false, false, true, false, true]]);
     assert.deepEqual(result.asked, ['无法运行', problem, 1]);
     assert.equal(result.period, '平盘渠道分工表里没有「平盘对账方式」。');
-    assert.deepEqual(result.stale, [`${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，之前的结果不能再用，请重新点击【开始运行】。`, [false, false, true, false, true]]);
+    assert.deepEqual(result.stale, [`${SCOPE}依据「平盘订单销账处理」批次 2026-12v3、「平盘资金性质校验」批次 2026-12v1。运行之后依据的批次、分工、账期或配置变过，或结果用到的以前批次已删除，或软件升级改了匹配口径，之前的结果不能再用，请重新点击【开始运行】。`, [false, false, true, false, true]]);
     assert.deepEqual(result.errors, []);
   });
 

@@ -21,6 +21,7 @@ const acorn = require('acorn');
 const {
   buildDetailExportRows,
   buildMappedRows,
+  matchesExpectedHeadersAt,
   readRows,
   writeWorkbookRows
 } = require('../../src/backend/file-service');
@@ -232,7 +233,7 @@ async function verifyBigAccountRecognitionRead(dir) {
   const templateHeaders = [...HEADER, String(Number(SERIAL))];
   assertEq(readRows(filePath, { blankrows: true })[2][5], Number(SERIAL), '⑤ 表头单元格的读取值即模板中的表头');
 
-  const findHeaderRowNumbersInRawRows = loadMainFunction('findHeaderRowNumbersInRawRows', { buildExpectedHeaderCandidates, normalizeCell });
+  const findHeaderRowNumbersInRawRows = loadMainFunction('findHeaderRowNumbersInRawRows', { buildExpectedHeaderCandidates, matchesExpectedHeadersAt, normalizeCell });
   const applyBigAccountRecognitionSourceText = loadMainFunction('applyBigAccountRecognitionSourceText');
   const readRowsForBigAccountRecognition = loadMainFunction('readRowsForBigAccountRecognition', {
     readRows,

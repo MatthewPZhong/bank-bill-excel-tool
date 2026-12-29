@@ -8,9 +8,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const D = require('../../../src/backend/position-recon/fund-nature/definitions');
+const { REPAIR_HEADERS } = require('../../../src/backend/position-recon/definitions');
 const { CHANNELS, UBS, num, bankRow, transferRow, repairRow, inboundRow, outboundRow, payoutRow } = require('../../helpers/position-fund-nature');
 const { runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
-const { randomTables, denseTables, randomizer, splitIntoBills } = require('../../helpers/position-fund-random');
+const { randomTables, denseTables, pooledTables, randomizer, splitIntoBills } = require('../../helpers/position-fund-random');
 
 const MERGED = { 合并状态: '已合并' };
 const money = (cur, amt) => `${cur || '-'} ${amt ?? '-'}`;
@@ -182,11 +183,98 @@ test('人工填成调拨的：单号只对得上一张的认那张；几张的�
   };
   const pay = (biz, amount, more = {}) => bankRow({ biz, type: 'outbound', debit: amount, recon: 'M1', ...more });
   assert.deepEqual(await linksOf(orders(1000), [pay('A', 999)]), { A: ['transfer T1 USD 1000 / HKD 8000'] }, '只对得上一张的，金额不同也认');
-  assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 990, { fee: 10 })]), { A: ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 400 / HKD 3200'] }, '合计相等，手续费加不加都算');
+  assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 990, { fee: 10 })]), { A: ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 400 / HKD 3200'] }, '合计相等，手续费也加上');
+  assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 600, { fee: -200 })]), { A: ['transfer T2 USD 400 / HKD 3200'] }, '发生额等于 T1，加上手续费等于 T2');
+  for (const fee of [5, 'N/A']) assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 1000, { 'Extra Fee': typeof fee === 'number' ? num(fee) : fee }), pay('B', 600, { 'Extra Fee': typeof fee === 'number' ? num(fee) : fee })]), { A: 'unsure', B: 'unsure' }, `只有发生额相等的说不准：${fee}`);
   assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 600)]), { A: ['transfer T1 USD 600 / HKD 4800'] });
   assert.deepEqual(await linksOf(orders(600, 600), [pay('A', 600)]), { A: ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 600 / HKD 4800'] }, '运行时就登记了两张的照登记的带，第③步再分');
   assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 500)]), { A: 'unsure' });
   assert.deepEqual(await linksOf(orders(600, 400), [pay('A', 700, MERGED), pay('B', 300, MERGED)]), Object.fromEntries(['A', 'B'].map((biz) => [biz, ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 400 / HKD 3200']])));
+});
+
+test('人工填成调拨、单号对得上几张单的：抵掉哪一张的缺口就带哪一张；几张单各自都对得上的，填谁的换汇渠道就只带谁', async (t) => {
+  const { confirm } = setup(t);
+  // T1 由 SCB-GB 付、收款 4000 没到；T2 由 HSBC-SG 付，收款 4006 已经用 Reference 对上。X 加上手续费是 4006，填的是 T1 的换汇渠道。
+  const at = { type: 'FundTransfer-in', currency: 'HKD', ...UBS };
+  const orders = [transferRow({ no: 'T1', main: 'M1', pay: 'SCB-GB', out: ['USD', 500], into: ['HKD', 4000] }), transferRow({ no: 'T2', main: 'M1', out: ['USD', 510], into: ['HKD', 4006] })];
+  const paid = [bankRow({ biz: 'P1', type: 'FundTransfer-out', debit: 500, recon: 'RO1', channel: 'SCB', region: 'GB' }), bankRow({ biz: 'P2', type: 'FundTransfer-out', debit: 510, recon: 'RO2' })];
+  const repair = [repairRow({ no: 'T1', side: 'out', ref: 'RO1', amount: 500 }), repairRow({ no: 'T2', side: 'out', ref: 'RO2', amount: 510 }), repairRow({ no: 'T2', side: 'in', ref: 'RI2', amount: 4006 })];
+  const fill = (fx) => [{ biz: 'X', type: 'Fundtransfer-in&FX', fx }];
+  const batch = await confirm({ transfer: orders, repair, bank: [...paid, bankRow({ biz: 'IN2', credit: 4006, recon: 'RI2', ...at }), bankRow({ biz: 'X', credit: 4000, fee: 6, recon: 'M1', ...at })] }, fill('FX-SCB'));
+  assert.deepEqual([flowsOf(batch).X.links, batch.query('SELECT COUNT(*) AS n FROM missing_buyers WHERE filled = 0')[0].n], [['transfer T1 USD 500 / HKD 4000'], 0]);
+  // 一行付款正好是两张单的合计：付款渠道不同，填的是其中一张的换汇渠道，两张也都带。
+  const joint = [transferRow({ no: 'T1', main: 'M1', pay: 'SCB-GB', out: ['USD', 600], into: ['HKD', 4800] }), transferRow({ no: 'T2', main: 'M1', out: ['USD', 400], into: ['HKD', 3200] })];
+  const total = await confirm({ transfer: joint, bank: [bankRow({ biz: 'X', type: 'FundTransfer-out', debit: 995, fee: 5, recon: 'M1' })] }, [{ biz: 'X', type: 'Fundtransfer-out&FX', fx: 'FX-SCB' }]);
+  assert.deepEqual(flowsOf(total).X.links, ['transfer T1 USD 600 / HKD 4800', 'transfer T2 USD 400 / HKD 3200']);
+  // 两张单收款相同、都对得上 X 这一行。
+  const same = [transferRow({ no: 'T1', main: 'M1', pay: 'SCB-GB', out: ['USD', 500], into: ['HKD', 4000] }), transferRow({ no: 'T2', main: 'M1', out: ['USD', 510], into: ['HKD', 4000] })];
+  const linked = async (fx) => flowsOf(await confirm({ transfer: same, repair: repair.slice(0, 2), bank: [...paid, bankRow({ biz: 'X', credit: 4000, recon: 'M1', ...at })] }, fill(fx))).X.links;
+  assert.deepEqual([await linked('FX-SCB'), await linked('FX-HSBC')], [['transfer T1 USD 500 / HKD 4000'], ['transfer T2 USD 510 / HKD 4000']]);
+});
+
+test('多对1 几张单合用一行收款、合计却不等：几张都带；正好等于其中一张的只带那张，填的是谁的换汇渠道不论', async (t) => {
+  const { confirm } = setup(t);
+  // T1 由 HSBC-SG 付、收 7800，T2 由 SCB-GB 付、收 2000，收款合成 UBS-LU 的一行，Reference 是 G。
+  const transfer = [transferRow({ no: 'T1' }), transferRow({ no: 'T2', pay: 'SCB-GB', out: ['USD', 256], into: ['HKD', 2000] })];
+  const repair = [repairRow({ no: 'T1', side: 'out', ref: 'RO1' }), repairRow({ no: 'T2', side: 'out', ref: 'RO2', amount: 256 }), ...[['T1', 7800], ['T2', 2000]].map(([no, amount]) => repairRow({ no, side: 'in', ref: 'G', type: '多对1', amount }))];
+  const paid = [bankRow({ biz: 'P1', debit: 1000, recon: 'RO1' }), bankRow({ biz: 'P2', debit: 256, recon: 'RO2', channel: 'SCB', region: 'GB' })];
+  const other = { mapping: [...CHANNELS.mapping, { bank: 'DB', region: 'US', fxChannel: 'FX-DB' }], assigned: [...CHANNELS.assigned, 'FX-DB'], mine: [...CHANNELS.mine, 'FX-DB'] }; // FX-DB 也归我，T1、T2 都不是它的
+  const linked = async (credit, fx, more = {}, extra = {}) => flowsOf(await confirm({ ...other, transfer, repair, ...extra, bank: [...paid, bankRow({ biz: 'X', type: 'FundTransfer-in', credit, currency: 'HKD', recon: 'G', ...UBS, ...more })] }, [{ biz: 'X', type: 'Fundtransfer-in&FX', fx }])).X.links.map((text) => text.split(' ')[1]);
+  for (const fx of ['FX-HSBC', 'FX-SCB', 'FX-DB']) {
+    for (const [credit, more] of [[9790], [9800, { fee: 5 }], [7800, { fee: 5 }], [9000, { 'Extra Fee': 'N/A' }]]) assert.deepEqual(await linked(credit, fx, more), ['T1', 'T2'], `${fx} ${credit}`);
+    assert.deepEqual([await linked(2000, fx), await linked(7795, fx, { fee: 5 })], [['T2'], ['T1']], fx);
+  }
+  // T3 的主对账Id 也是 G：填的是它的换汇渠道，说的是它；填 T1、T2 里哪一张的，都是它们两张。
+  const third = { transfer: [...transfer, transferRow({ no: 'T3', main: 'G', pay: 'DB-US', out: ['USD', 700], into: ['HKD', 5000] })], mapping: [...other.mapping, { bank: 'JPM', region: 'GB', fxChannel: 'FX-JPM' }], assigned: [...other.assigned, 'FX-JPM'], mine: [...other.mine, 'FX-JPM'] };
+  assert.deepEqual([await linked(9790, 'FX-DB', {}, third), await linked(9790, 'FX-SCB', {}, third), await linked(9790, 'FX-HSBC', {}, third)], [['T3'], ['T1', 'T2'], ['T1', 'T2']]);
+  // 哪张的都不是的：三张都看，两份（T1、T2 一份，T3 一份）里正好相等的一份才认。
+  assert.deepEqual([await linked(9790, 'FX-JPM', {}, third), await linked(5000, 'FX-JPM', {}, third)], [[], ['T3']]);
+});
+
+test('多对1 的几张单收款币种不同：合不成一行，填的是哪一张的换汇渠道就只带、只登记、只抵那一张', async (t) => {
+  const { confirm } = setup(t);
+  // T1 由 HSBC-SG 付、收 900 EUR，T2 由 SCB-GB 付、收 15600 HKD，两张的收款修复记录都写多对1、Reference G。
+  const transfer = [transferRow({ no: 'T1', main: 'M1', into: ['EUR', 900] }), transferRow({ no: 'T2', main: 'M1', pay: 'SCB-GB', out: ['USD', 2000], into: ['HKD', 15600] })];
+  const repair = [['T1', 'EUR', 900], ['T2', 'HKD', 15600]].map(([no, currency, amount]) => repairRow({ no, side: 'in', ref: 'G', type: '多对1', currency, amount }));
+  const paid = [bankRow({ biz: 'P1', type: 'FundTransfer-out', debit: 1000, recon: 'M1' }), bankRow({ biz: 'P2', type: 'FundTransfer-out', debit: 2000, recon: 'M1', channel: 'SCB', region: 'GB' })];
+  const settled = async (credit, currency, fx, more = {}) => {
+    const batch = await confirm({ transfer, repair, bank: [...paid, bankRow({ biz: 'X', type: 'FundTransfer-in', credit, currency, recon: 'G', ...UBS, ...more })] }, [{ biz: 'X', type: 'Fundtransfer-in&FX', fx }]);
+    const flows = flowsOf(batch);
+    assert.deepEqual(['P1', 'P2'].map((biz) => flows[biz].links.length), [1, 1]);
+    return [flows.X.links.map((text) => text.split(' ')[1]), batch.query("SELECT order_no FROM claims WHERE biz_id = 'X' ORDER BY order_no").map((row) => row.order_no), batch.query('SELECT order_no FROM missing_buyers WHERE filled = 0 ORDER BY id').map((row) => row.order_no)];
+  };
+  assert.deepEqual(await settled(899, 'EUR', 'FX-HSBC'), [['T1'], ['T1'], ['T2']]);
+  assert.deepEqual(await settled(900, 'EUR', 'FX-HSBC', { fee: 1 }), [['T1'], ['T1'], ['T2']], '只有发生额相等');
+  assert.deepEqual(await settled(15590, 'HKD', 'FX-SCB'), [['T2'], ['T2'], ['T1']]);
+  // 填的是另一张的换汇渠道：说的是另一张，那一张要的是别的币种，抵不了。
+  assert.deepEqual(await settled(899, 'EUR', 'FX-SCB'), [['T2'], ['T2'], ['T1', 'T2']]);
+});
+
+test('用 Reference 合在一起对上的几张单，填的是哪一张的换汇渠道都带全部；与我的单共用单号也一样', async (t) => {
+  const { confirm } = setup(t);
+  // T8、T9 的收款多对1 合成 X；只有 T8 的主对账Id 与我的 T1 相同。JPM-US 对着两个换汇渠道，或没有映射，都要人工填。
+  const transfer = [transferRow({ no: 'T1', main: 'K' }), transferRow({ no: 'T8', main: 'K', pay: 'JPM-US', recv: 'SCB-GB', out: ['USD', 380], into: ['HKD', 3000] }), transferRow({ no: 'T9', main: 'M9', pay: 'UBS-LU', recv: 'SCB-GB', out: ['USD', 610], into: ['HKD', 4800] })];
+  const repair = [repairRow({ no: 'T1', side: 'out', ref: 'RO1' }), ...[['T8', 3000], ['T9', 4800]].map(([no, amount]) => repairRow({ no, side: 'in', ref: 'G', type: '多对1', amount }))];
+  const bank = [bankRow({ biz: 'P1', debit: 1000, recon: 'RO1' }), bankRow({ biz: 'X', type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'G', channel: 'SCB', region: 'GB' }), bankRow({ biz: 'Y', type: 'FundTransfer-in', credit: 7800, currency: 'HKD', recon: 'K', ...UBS })];
+  for (const more of [['FX-HSBC', 'FX-UBS'].map((fxChannel) => ({ bank: 'JPM', region: 'US', fxChannel })), []]) {
+    const batch = await confirm({ transfer, repair, bank, mapping: [...CHANNELS.mapping, ...more] }, [{ biz: 'X', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }]);
+    assert.deepEqual([flowsOf(batch).X.links, batch.query("SELECT order_no FROM claims WHERE biz_id = 'X' ORDER BY order_no").map((row) => row.order_no)], [['transfer T8 USD 380 / HKD 3000', 'transfer T9 USD 610 / HKD 4800'], ['T8', 'T9']], `${more.length} 个换汇渠道`);
+  }
+});
+
+test('认定了是其中哪几张、换到了哪几张的，登记几张就带几张，由第③步再分；不因为另外还有别的单就只剩一张或一张不带', async (t) => {
+  const { confirm } = setup(t);
+  const at = { type: 'FundTransfer-in', currency: 'HKD', ...UBS };
+  const made = (orders, rows, refs = []) => ({ transfer: orders.map(([no, pay, usd]) => transferRow({ no, main: 'M1', pay, out: ['USD', usd] })), repair: [...orders.map(([no, , usd]) => repairRow({ no, side: 'out', ref: `RO-${no}`, amount: usd })), ...refs.map(([no, ref]) => repairRow({ no, side: 'in', ref }))],
+    bank: [...orders.map(([no, pay, usd]) => { const [channel, region] = pay.split('-'); return bankRow({ biz: `P-${no}`, debit: usd, recon: `RO-${no}`, channel, region }); }), ...rows.map(([biz, recon]) => bankRow({ biz, credit: 7800, recon, ...at }))] });
+  const nosOf = (batch) => flowsOf(batch).X.links.map((text) => text.split(' ')[1]);
+  // 三张单都对得上 X：填的是 T1、T2 的换汇渠道，带它们两张。
+  const three = made([['T1', 'HSBC-SG', 1000], ['T2', 'HSBC-SG', 1000], ['T3', 'SCB-GB', 1001]], [['X', 'M1']]);
+  const some = await confirm(three, [{ biz: 'X', type: 'Fundtransfer-in&FX', fx: 'FX-HSBC' }]);
+  assert.deepEqual([nosOf(some), some.query("SELECT order_no FROM claims WHERE biz_id = 'X' ORDER BY order_no").map((row) => row.order_no)], [['T1', 'T2'], ['T1', 'T2']]);
+  // X 自动算给 T1，T2、T3 各有自己的收款；填的是 T2、T3 的换汇渠道：换到它们两张。
+  const moved = await confirm(made([['T1', 'HSBC-SG', 1000], ['T2', 'SCB-GB', 1001], ['T3', 'SCB-GB', 1001]], [['X', 'M1'], ['Y2', 'RI2'], ['Y3', 'RI3']], [['T2', 'RI2'], ['T3', 'RI3']]), [{ biz: 'X', type: 'Fundtransfer-in&FX', fx: 'FX-SCB' }]);
+  assert.deepEqual([nosOf(moved), moved.query('SELECT order_no, status FROM missing_buyers').map((row) => Object.values(row))], [['T2', 'T3'], [['T1', 'rejected']]]);
 });
 
 test('已合并的子账单：同一笔的行没有都带上的标出来；补导的里 BizId 相同的不重复带', async (t) => {
@@ -265,6 +353,47 @@ function expectedOrders(flow, tables, family) {
   }
   return found.size ? [...found].sort() : plain ? 'plain' : 'not-found';
 }
+// 人工认定的调拨，单号对得上几张单（spec §4.10）：合计正好的全认；再看填的换汇渠道是哪几张付款渠道的，只剩一张的认那张；还有几张的看合计、恰好一张相等。金额是整笔加上手续费之后的。
+// 多对1 的 Reference 是几张单合用一行（币种也要与流水相同），当作一张看：有一张的换汇渠道相同就是它们几张；正好等于其中一张的只认那张，只剩它们的，合计不等也都认。
+// sides：各单两边的币种与金额，本身有问题的没有。返回哪几张，说不准为空。
+function pickOrders(nos, { flow, fx, direction, tables, sides }) {
+  const amount = (text) => (/^-?\d+(\.\d+)?$/.test(String(text).trim()) ? Math.round(Number(text) * 100) : null);
+  const keyOf = (row) => JSON.stringify([row.ReconciliationId, row.Channel.toUpperCase(), row.地区.toUpperCase(), Boolean(Number(row['Credit Amount'])), Boolean(Number(row['Debit Amount'])), code(row.Currency)]);
+  const isMerged = (row) => /^已合并(状态)?$/.test(row.合并状态) && row.ReconciliationId;
+  const rows = [];
+  if (isMerged(flow)) {
+    const seen = new Set();
+    for (const list of [tables.bank, tables.buyer || []]) for (const row of list.map((cells) => read(D.BANK_HEADERS, cells))) if (isMerged(row) && keyOf(row) === keyOf(flow) && !seen.has(row.BizId)) { seen.add(row.BizId); rows.push(row); }
+  } else rows.push(flow);
+  const values = rows.map((row) => { const fee = String(row['Extra Fee']).trim() === '' ? 0 : amount(row['Extra Fee']); const value = fee === null ? null : cents(row['Credit Amount']) + cents(row['Debit Amount']) + fee; return value === null || value < 0 ? null : value; });
+  const total = values.includes(null) ? null : values.reduce((sum, value) => sum + value, 0);
+  const [cur, amt] = direction === 2 ? ['out_cur', 'out_amt'] : ['in_cur', 'in_amt'];
+  const is = (list) => total !== null && list.every((row) => row.out_cur !== null && row[cur] === code(flow.Currency)) && list.reduce((sum, row) => sum + cents(row[amt]), 0) === total;
+  const channelOf = (no) => {
+    const faces = tables.transfer.map((cells) => read(D.TRANSFER_HEADERS, cells)).filter((row) => row.订单号 === no && !(row.付款币种 && row.收款币种 && code(row.付款币种) === code(row.收款币种)));
+    const found = new Set(faces.map((row) => {
+      const region = (row.付款账户名.split('-')[1] || '').trim();
+      const fits = new Set(region ? tables.mapping.filter((item) => item.bank.toUpperCase() === row.付款银行.toUpperCase() && item.region.toUpperCase() === region.toUpperCase()).map((item) => item.fxChannel) : []);
+      return fits.size === 1 ? [...fits][0] : '';
+    }));
+    return found.size > 1 ? '' : found.size ? [...found][0] : null;
+  };
+  // 修复成功的行（没有就看全部的）都是多对1，Reference 只有这一个；这张单这一边的币种（内容有几份的，有一份是就算）与流水相同。
+  const isSameCurrency = (no) => tables.transfer.map((cells) => read(D.TRANSFER_HEADERS, cells)).some((row) => row.订单号 === no && code(direction === 2 ? row.付款币种 : row.收款币种) === code(flow.Currency));
+  const isTogether = (no) => {
+    const own = (tables.repair || []).map((cells) => read(REPAIR_HEADERS, cells)).filter((row) => row.本地订单号 === no && row.OriginBillSource.toLowerCase() === `gateway_fundtransfer-${direction === 2 ? 'out' : 'in'}` && row.处理结果 === '修复成功');
+    return isSameCurrency(no) && own.length > 0 && own.every((row) => ['多对1', '2'].includes(String(row.Type).trim()) && row.Reference === flow.ReconciliationId);
+  };
+  const all = nos.map((no) => sides.get(no));
+  if (all.length === 1 || is(all)) return all;
+  const together = all.filter((row) => isTogether(row.order_no));
+  const units = [...(together.length ? [together] : []), ...all.filter((row) => !together.includes(row)).map((row) => [row])];
+  const named = units.filter((unit) => unit.some((row) => ['', fx].includes(channelOf(row.order_no))));
+  const near = named.length ? named : units;
+  if (is(near.flat())) return near.flat();
+  const equal = [...near.filter((unit) => unit.length > 1), ...near.flat().map((row) => [row])].filter(is);
+  return equal.length === 1 ? equal[0] : near.length === 1 ? near[0] : [];
+}
 function expectedFlows(tables, batch, run) {
   const finals = new Map(batch.query('SELECT * FROM final_rows').map((row) => [row.biz_id, row]));
   const claims = Map.groupBy(batch.query('SELECT * FROM claims'), (row) => row.biz_id);
@@ -277,6 +406,7 @@ function expectedFlows(tables, batch, run) {
   const skipped = new Set((tables.config.skipCheck?.enabled ? tables.config.skipCheck.types : []).map(squash));
   const channelOf = ({ Channel, 地区 }) => new Set(tables.mapping.filter((row) => row.bank.toLowerCase() === Channel.toLowerCase() && row.region.toLowerCase() === 地区.toLowerCase()).map((row) => row.fxChannel));
   const seen = new Set();
+  const manual = new Set(); // 几张单里人工认定的
   const expected = {};
   for (const [src, rows] of [tables.bank, tables.buyer || []].entries()) for (const cells of rows) {
     const flow = read(D.BANK_HEADERS, cells);
@@ -291,17 +421,17 @@ function expectedFlows(tables, batch, run) {
     const auto = (before.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     const [was, now] = [familyOf(flow.FundType), familyOf(pending ? flow.FundType : type)];
     // 待确认、本次没有归到哪张单，原值就是这个方向的调拨而保持原值的：与人工填成同样的值一样，按单号认。
-    // 本次对上、保持原值而从一张单换到另一张的：用换到的那几张。
-    const isMoved = !pending && final?.outcome === 'kept' && auto.length > 0 && movedTo.has(flow.BizId);
-    const isByNumber = !isMoved && !auto.length && kept.has(flow.BizId) && waiting.has(flow.BizId) && now === (direction === 1 ? 'fundtransfer-in' : 'fundtransfer-out');
+    // 从一张单换到另一张的、认定了是其中哪几张的：用登记的那几张，都带。本次没有归到哪张单、人工填成这个方向的调拨的，看单号对得上的全部几张，归属登记了其中哪几张不论。
+    const isMoved = !pending && movedTo.has(flow.BizId);
+    const isSet = final?.outcome === 'changed' ? Boolean(final.adjusted) : kept.has(flow.BizId) && waiting.has(flow.BizId);
+    const isByNumber = !pending && !isMoved && !auto.length && isSet && now === (direction === 1 ? 'fundtransfer-in' : 'fundtransfer-out');
     const mine = isMoved ? movedTo.get(flow.BizId).map((row) => row.order_no) : isByNumber ? numbers.filter((row) => row.no === flow.ReconciliationId && row.dir === direction).map((row) => row.order_no)
       : pending || final?.outcome === 'kept' ? auto : (claims.get(flow.BizId) || []).filter((row) => row.dir === direction).map((row) => row.order_no).sort();
     let answer = null;
     if (pending || TRANSFER_TYPES.includes(now)) {
-      const isManual = isMoved || isByNumber || (Boolean(final?.adjusted) && final.outcome === 'changed' && JSON.stringify(auto) !== JSON.stringify(mine));
-      if (mine.length > 1 && isManual) answer = 'manual'; // 几张单的人工填写另有固定用例
-      else if (mine.length) {
-        const known = mine.map((no) => sides.get(no)).filter(Boolean);
+      if (mine.length) {
+        if (mine.length > 1 && (isByNumber || isMoved)) manual.add(flow.BizId);
+        const known = (isByNumber ? pickOrders(mine, { flow, fx, direction, tables, sides }) : mine.map((no) => sides.get(no))).filter((row) => row.out_cur !== null);
         const list = known.filter((row) => row.out_cur !== row.in_cur).map((row) => JSON.stringify(['transfer', row.order_no, [row.out_cur, cents(row.out_amt)], [row.in_cur, cents(row.in_amt)]]));
         answer = list.length ? list.sort() : known.length ? 'plain' : 'unsure'; // 单本身有问题的，没有两边的金额
       } else if (auto.length) answer = 'unsure';
@@ -311,7 +441,7 @@ function expectedFlows(tables, batch, run) {
       answer = was !== now ? 'retyped' : !TRANSFER_TYPES.includes(now) && !ORDER_TYPES[now] ? 'account' : !own ? 'outside' : skipped.has(squash(flow.FundType)) ? 'skipped'
         : TRANSFER_TYPES.includes(now) ? 'not-found' : expectedOrders(flow, tables, now);
     }
-    expected[flow.BizId] = { pending, type, fx, answer, direction };
+    expected[flow.BizId] = { pending, type, fx, answer, direction, isManual: manual.has(flow.BizId) };
   }
   return expected;
 }
@@ -369,8 +499,8 @@ test('随机数据 40 组：原来就填好而保持原值的，与原来没有�
   for (const [name, least] of [['换单：待确认的', 10], ['换单：自动结论不是待确认的', 3], ['换单：合并账单', 3]]) assert.ok((reached.get(name) || 0) >= least, `${name}：走到 ${reached.get(name) || 0} 次`);
 });
 
-const SEEDS = Number(process.env.POSITION_FUND_SEEDS || 25);
 const START = Number(process.env.POSITION_FUND_SEED_START || 1);
+const SEEDS = Number(process.env.POSITION_FUND_SEEDS || 25);
 // 给订单补上金额，让两边都有得比（随机表本来只管币种）；另一边的币种多换成别的，多出几行换汇的。
 function withAmounts(tables, seed) {
   const { chance, pick } = randomizer(seed ^ 0x2c1b3c6d);
@@ -383,14 +513,15 @@ function withAmounts(tables, seed) {
 test(`随机数据 ${SEEDS} 组：带哪几行、连上哪几张单、两边各多少，与独立写的一份逐行相同`, async (t) => {
   const { dir, adjust } = setup(t);
   const reached = new Map();
-  for (const [make, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => [[randomTables, value], [denseTables, value]])) {
+  for (const [make, seed] of Array.from({ length: SEEDS }, (_value, index) => START + index).flatMap((value) => [[randomTables, value], [denseTables, value], [pooledTables, value]])) {
     const { prior: _prior, ...tables } = withAmounts(seed % 3 ? make(seed) : splitIntoBills(make(seed), seed).tables, seed);
     const label = `${make.name} 种子 ${seed}`;
     const run = await runTables(dir, { ...tables, skipMissingBuyers: true });
     const { chance, pick } = randomizer(seed);
-    const rows = run.rows.filter((row) => chance(row.outcome === 'pending' ? 0.6 : 0.2)).map((row) => {
+    const isPooled = make === pooledTables; // 几张单合用一个单号的，多数填成调拨入
+    const rows = run.rows.filter((row) => chance(row.outcome === 'pending' ? (isPooled ? 0.9 : 0.6) : 0.2)).map((row) => {
       if (!(isFxType(row.old_type) && !row.old_fx) && chance(0.25)) return { action: '保持原值', biz: row.biz_id };
-      const type = pick(['Fundtransfer-in&FX', 'Fundtransfer-out&FX', 'Inbound&FX', 'Inbound', 'HX-in']);
+      const type = isPooled && chance(0.8) ? 'Fundtransfer-in&FX' : pick(['Fundtransfer-in&FX', 'Fundtransfer-out&FX', 'Inbound&FX', 'Inbound', 'HX-in']);
       return { biz: row.biz_id, type, fx: /&FX$/.test(type) ? pick(['FX-A', 'FX-B', tables.mine[0]].filter((fx) => fx !== row.old_fx && [...tables.assigned, ...tables.mapping.map((item) => item.fxChannel)].includes(fx))) : null };
     }).filter((row) => row.action || (row.type.toLowerCase() !== run.rows.find((item) => item.biz_id === row.biz).old_type.toLowerCase() && (!/&FX$/.test(row.type) || row.fx)));
     const last = rows.length ? await adjust(run, rows) : run;
@@ -406,13 +537,16 @@ test(`随机数据 ${SEEDS} 组：带哪几行、连上哪几张单、两边各�
         return JSON.stringify([row.kind, row.order_no, ...(row.kind === 'transfer' || want.direction !== 1 ? [sell, buy] : [buy, sell])]);
       }).sort();
       const answer = links.length ? links : got.note;
-      if (want.answer !== 'manual') assert.deepEqual(answer, want.answer, `${label} ${bizId}`);
-      const key = want.answer === 'manual' || typeof answer === 'string' ? `${want.pending ? '待确认 ' : ''}${want.answer === 'manual' ? 'manual' : answer}` : `${want.pending ? '待确认 ' : ''}${got.link.split(':')[0]}`;
-      reached.set(key, (reached.get(key) || 0) + 1);
+      assert.deepEqual(answer, want.answer, `${label} ${bizId}`);
+      const name = typeof answer === 'string' ? answer : got.link.split(':')[0];
+      const nos = links.map((text) => JSON.parse(text)[1]);
+      const isJoint = (no) => tables.repair?.some((cells) => cells[REPAIR_HEADERS.indexOf('本地订单号')] === no && /in$/i.test(cells[REPAIR_HEADERS.indexOf('OriginBillSource')]) && /^多对1/.test(cells[REPAIR_HEADERS.indexOf('Type')]));
+      const jointly = isPooled && want.isManual && nos.length ? [`${nos.length > 1 ? '几张' : '一张'}，${nos.every(isJoint) ? '都是合用一行的' : nos.some(isJoint) ? '有合用一行的' : '没有合用一行的'}`] : [];
+      for (const key of [`${want.pending ? '待确认 ' : ''}${name}`, ...(want.isManual ? [`几张单 ${name}`] : []), ...jointly]) reached.set(key, (reached.get(key) || 0) + 1);
     }
     assert.equal(batch.query('SELECT COUNT(*) AS n FROM match_flows m WHERE NOT EXISTS (SELECT 1 FROM final_cells c WHERE c.src = m.src AND c.seq = m.seq)')[0].n, 0, `${label}：原值`);
   }
   if (process.env.POSITION_FUND_SEED_START) return; // 覆盖面只看默认的那几组种子
-  assert.deepEqual(['transfer', 'inbound', 'outbound', 'list', 'plain', 'not-found', 'outside', 'account', 'retyped', 'unsure', 'manual', '待确认 transfer', '待确认 inbound', '待确认 payout', '待确认 not-found'].filter((name) => !reached.has(name)), [],
+  assert.deepEqual(['transfer', 'inbound', 'outbound', 'list', 'plain', 'not-found', 'outside', 'account', 'retyped', 'unsure', '几张单 transfer', '几张单 unsure', '几张，都是合用一行的', '几张，有合用一行的', '一张，都是合用一行的', '一张，没有合用一行的', '待确认 transfer', '待确认 inbound', '待确认 payout', '待确认 not-found'].filter((name) => !reached.has(name)), [],
     `没有走到：${JSON.stringify(Object.fromEntries(reached))}`);
 });

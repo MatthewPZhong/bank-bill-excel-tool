@@ -75,7 +75,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           return { status: 'success', revision: oa.state.revision, total, headers: ['付款方式', '付款金额'],
             rows: Array.from({ length: size }, (_item, index) => ({ importedAt: '2026-12-18 09:00:00', fileName: 'SCB-SG.xlsx', values: ['线下', String(payload.offset + index + 1)] })) };
         }),
-        listSourceFiles: reply(() => ({ status: 'success', revision: oa.state.revision, total: oa.files.length, files: oa.files })),
+        listSourceFiles: reply(() => ({ status: 'success', revision: oa.state.revision, total: oa.files.length, rowTotal: oa.files.reduce((sum, file) => sum + file.rowCount, 0), files: oa.files })),
         previewSourceFile: reply({ status: 'success', fileName: 'SCB-SG.xlsx', maxRows: 2000, firstRowNumber: 1, columns: ['A', 'B'], rows: [['Date', 'Amount'], ['18/12/2026', '<b>1</b>']] }),
         saveSourceFile: reply({ status: 'success', fileName: 'copy.xlsx' }),
         deleteSourceFile: reply((payload) => {
@@ -83,6 +83,13 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           oa.files = oa.files.filter((item) => item !== file);
           oa.state = { ...oa.state, revision: oa.state.revision + 1, rowCount: oa.state.rowCount - file.rowCount, lastBatch: null };
           return { status: 'success', rowCount: file.rowCount, state: oa.state };
+        }),
+        deleteData: reply((payload) => {
+          const files = payload.section === 'files';
+          const rowCount = files ? oa.files.reduce((sum, file) => sum + file.rowCount, 0) : payload.expectedCount;
+          if (files) oa.files = [];
+          oa.state = { ...oa.state, revision: oa.state.revision + 1, rowCount: files ? 0 : oa.state.rowCount - rowCount, lastBatch: null };
+          return { status: 'success', fileCount: files ? payload.expectedCount : 0, rowCount, remainingFiles: files ? 1 : 0, state: oa.state };
         }),
         exportData: reply({ status: 'success', rowCount: 950, fileName: 'day.xlsx' })
       };
@@ -640,7 +647,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual([result.first.payload.date, result.first.payload.offset], [result.today, 0]);
     assert.deepEqual(result.first.sections, ['调拨单', '原始账单']);
     assert.deepEqual(result.first.headers, ['生成时间', '来源文件', '付款方式', '付款金额']);
-    assert.deepEqual(result.first.buttons, ['导出', '返回']);
+    assert.deepEqual(result.first.buttons, ['删除', '导出', '返回']);
     assert.equal(result.first.exportDisabled, false);
     assert.equal(result.more.payload.offset, result.first.payload.limit);
     assert.ok(result.more.rows > result.first.payload.limit);
@@ -656,5 +663,87 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.match(result.deleted.text, /一并删除调拨单 949 行/);
     assert.equal(result.afterDelete, '共 1 个文件');
     assert.deepEqual([result.dialogs, result.leave, result.errors], [0, 'left', []]);
+  });
+
+  await test('线下调拨单：数据管理【删除】删当前栏列出的全部数据；列表空、读取中、日期没填完整、查询词还没生效时不可用；先确认（默认停在取消），数据变过时刷新', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const now = new Date(); const pad = (value) => String(value).padStart(2, '0');
+      const out = { today: now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) };
+      oa.hold.listRows = oa.defer();
+      oa.controller.commands.openDataManager();
+      const manager = oa.top();
+      const q = (selector) => manager.querySelector(selector);
+      const disabled = () => q('[data-action="delete-listed"]').disabled;
+      out.loading = disabled();
+      oa.hold.listRows.resolve(); delete oa.hold.listRows;
+      await oa.settle();
+      out.loaded = [disabled(), q('[data-action="delete-listed"]').title, q('[data-action="delete-listed"]').className, q('[data-role="count"]').textContent];
+
+      // 滚动续载期间不可用，读完、失败后都恢复。
+      const scroller = q('[data-role="scroller"]');
+      scroller.style.height = '200px'; scroller.style.overflow = 'auto';
+      const loadMore = async (reply) => {
+        const gate = oa.hold.listRows = oa.defer();
+        if (reply) oa.results.listRows = [reply];
+        const before = oa.count('listRows');
+        scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); await oa.settle();
+        const during = disabled();
+        delete oa.hold.listRows; gate.resolve(); await oa.settle();
+        return [oa.count('listRows') - before, during, disabled()];
+      };
+      out.loadingMore = [await loadMore({ status: 'failed', message: '读取失败' }), q('[data-role="count"]').textContent, await loadMore()];
+      const search = q('[data-field="search"]');
+      search.value = 'SCB';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      out.typing = disabled();
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await oa.settle();
+      out.searched = disabled();
+      const dateInput = q('[data-field="date"]');
+      Object.defineProperty(dateInput, 'validity', { get: () => ({ badInput: true }), configurable: true });
+      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+      out.partialDate = disabled();
+      delete dateInput.validity;
+      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+      q('[data-action="delete-listed"]').click(); await oa.settle();
+      out.ask = { title: oa.title(), text: oa.text(), focus: document.activeElement?.dataset.action };
+      oa.click('cancel'); await oa.settle();
+      out.cancelled = oa.count('deleteData');
+      q('[data-action="delete-listed"]').click(); await oa.settle();
+      oa.click('confirm'); await oa.settle();
+      out.done = { payload: oa.last('deleteData'), text: oa.text() };
+      oa.click('confirm'); await oa.settle();
+
+      q('[data-section="files"]').click(); await oa.settle();
+      q('[data-action="clear-date"]').click(); await oa.settle();
+      oa.results.deleteData = [{ status: 'failed', message: '数据已发生变化，请重新操作', code: 'state-changed' }];
+      const lists = oa.count('listSourceFiles');
+      q('[data-action="delete-listed"]').click(); await oa.settle();
+      oa.click('confirm'); await oa.settle();
+      out.stale = { title: oa.title(), reloaded: oa.count('listSourceFiles') - lists };
+      oa.click('confirm'); await oa.settle();
+      q('[data-action="delete-listed"]').click(); await oa.settle();
+      out.askFiles = oa.text();
+      oa.click('confirm'); await oa.settle();
+      out.files = { payload: oa.last('deleteData'), text: oa.text() };
+      oa.click('confirm'); await oa.settle();
+      out.empty = [q('.offline-allocation-empty').textContent, disabled()];
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.loaded.slice(0, 3), [false, '删除所选日期、查询条件下的全部数据', 'danger-btn small']);
+    assert.deepEqual(result.loadingMore, [[1, true, false], '续载失败：读取失败', [1, true, false]]);
+    assert.deepEqual([result.loading, result.typing, result.searched, result.partialDate], [true, true, false, true]);
+    assert.deepEqual([result.ask.title, result.ask.focus, result.cancelled], ['删除调拨单', 'cancel', 0]);
+    assert.ok(result.ask.text.includes(`确认删除列出的 2 行调拨单？ 生成日期：${result.today} 查询条件：SCB 原始账单保留，「调拨单行数」随之减少；重新导入同一份账单可以再次生成。 删除后不可恢复。`), result.ask.text);
+    assert.deepEqual(result.done.payload, { section: 'rows', date: result.today, query: 'SCB', expectedCount: 2, revision: 5 });
+    assert.match(result.done.text, /已删除调拨单 2 行/);
+    assert.deepEqual(result.stale, { title: '删除失败', reloaded: 1 });
+    assert.match(result.askFiles, /确认删除列出的 2 份原始账单？ 导入日期：全部日期 由它们生成的 950 行调拨单会一并删除。 删除后不可恢复。/);
+    assert.deepEqual(result.files.payload, { section: 'files', date: '', query: '', expectedCount: 2, revision: 6 });
+    assert.match(result.files.text, /已删除 2 份原始账单，一并删除调拨单 950 行。 软件里存的 1 个账单文件暂时删不掉/);
+    assert.deepEqual(result.empty, ['还没有导入的原始账单', true]);
+    assert.deepEqual(result.errors, []);
   });
 };

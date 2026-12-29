@@ -4,6 +4,7 @@
 //   纯函数：输入账户表快照（表头 + 行），给出按银行、地区查询的索引。口径（spec §3.1）：
 //   - 渠道 = 「银行/通道简称」-「开户地」，与模板 / 渠道名称的前两段比较（不分大小写）；
 //   - 可用 = 账户状态「正常」、是否参与对账「是」，银行账号与币种都不为空；
+//   - v3.2.37 模板勾选「需要生成自有及其他账户账单」（allAccounts）时，正常状态的客资、自有账户都可用，不看是否参与对账 ⚠️ 资金口径；
 //   - 月度余额另取已停用的账户（includeInactive）：历史月份的余额不因账户后来销户、不参与对账而漏掉；
 //   - 账户性质「客资」作大账号候选（client），「自有」只用于月度余额等（own），与 bank-account-import.js 同口径。
 const { normalizeText } = require('./utils');
@@ -47,12 +48,9 @@ function buildStatementAccountIndex(snapshot, rows) {
       currency: cell('currency').toUpperCase(),
       accountNature: NATURES[cell('nature')] || ''
     };
-    return Object.freeze({
-      ...account,
-      complete: missingHeaders.length === 0 && account.merchantId !== '' && account.currency !== '',
-      usable: missingHeaders.length === 0 && cell('status') === '正常' && cell('recon') === '是'
-        && account.merchantId !== '' && account.currency !== ''
-    });
+    const complete = missingHeaders.length === 0 && account.merchantId !== '' && account.currency !== '';
+    const normal = complete && cell('status') === '正常';
+    return Object.freeze({ ...account, complete, normal, usable: normal && cell('recon') === '是' });
   });
   const accountsById = new Map();
   const locationsByBank = new Map();
@@ -81,17 +79,19 @@ function scopeKeys(scope) {
 }
 
 // 归属范围内可用的账户行：[{ merchantId, currency, accountNature, bankName, location, rowIndex }]，同账号同币种同地区只留一条。
-//   includeInactive：另加状态不是「正常」或不参与对账的账户，带 inactive: true，排在可用的之后
-function listScopeAccountRows(index, scope, { includeOwn = false, includeInactive = false } = {}) {
+//   allAccounts：正常状态的客资、自有账户全部列出，原来就可用的客资账户排在前面；
+//   includeInactive（不看 allAccounts）：另加状态不是「正常」或不参与对账的账户，带 inactive: true，排在可用的之后
+function listScopeAccountRows(index, scope, { includeOwn = false, includeInactive = false, allAccounts = false } = {}) {
   const keys = scopeKeys(scope);
   const seen = new Set();
   const result = [];
-  const accounts = includeInactive
-    ? [...index.accounts.filter((account) => account.usable), ...index.accounts.filter((account) => !account.usable && account.complete)]
-    : index.accounts.filter((account) => account.usable);
+  const opensAll = allAccounts && !includeInactive;
+  const isStandard = (account) => account.usable && (!opensAll || account.accountNature === 'client');
+  const isExtra = (account) => !isStandard(account) && ((includeInactive && account.complete) || (opensAll && account.normal));
+  const accounts = [...index.accounts.filter(isStandard), ...index.accounts.filter(isExtra)];
   accounts.forEach((account) => {
     if (!keys.has(identityKey(account.bankName, account.location))) return;
-    if (account.accountNature !== 'client' && !(includeOwn && account.accountNature === 'own')) return;
+    if (account.accountNature !== 'client' && !((includeOwn || opensAll) && account.accountNature === 'own')) return;
     const key = JSON.stringify([account.merchantId, account.currency, account.accountNature, identityPart(account.location)]);
     if (seen.has(key)) return;
     seen.add(key);
@@ -102,7 +102,7 @@ function listScopeAccountRows(index, scope, { includeOwn = false, includeInactiv
       accountNature: account.accountNature,
       bankName: account.bankName,
       location: account.location,
-      ...(account.usable ? {} : { inactive: true })
+      ...(account.usable || opensAll ? {} : { inactive: true })
     });
   });
   return result;
@@ -116,29 +116,51 @@ function canonicalLocation(scope, location) {
 // 账号（+ 币种）在账户表里属于哪个地区，生成前核对与按地区拆分同一口径。status：
 //   ok（location）/ account-not-found / account-unusable / currency-not-found / out-of-scope（channels 列出所属渠道）/
 //   ambiguous（同一账号 + 币种在范围内属于多个地区）
-//   / not-client（clientOnly：MerchantId 取账户表的模板只用客资账户）。currency 为空时按账号全部币种判断
-function resolveAccountLocation(index, scope, merchantId, currency = '', { clientOnly = false } = {}) {
+//   / not-client（clientOnly：MerchantId 取账户表的模板只用客资账户）
+//   / nature-unsupported（allAccounts：性质不是客资或自有）/ account-inactive（allAccounts：账户状态不是「正常」）。
+//   currency 为空时按账号全部币种判断。
+//   allAccounts（v3.2.37）：先按原口径，定不出时依次放开到参与对账的客资、自有账户，再到不参与对账的，取第一个能定出地区的结果——
+//   原来能确定的账号不会因为多看了几行变成「同时属于多个地区」。性质不是客资、自有的账户放开后不能用，每一步都不看；
+//   keepsOriginal：都定不出时再按没有放开的口径（只问账户属于哪个地区时用，同渠道没有勾选的子模板原来定得出的地区不变）
+function resolveAccountLocation(index, scope, merchantId, currency = '', { clientOnly = false, allAccounts = false, keepsOriginal = false } = {}) {
   const rows = index.accountsById.get(normalizeText(merchantId)) || [];
   if (!rows.length) return { status: 'account-not-found' };
   const currencyCode = normalizeText(currency).toUpperCase();
   const keys = scopeKeys(scope);
+  const locate = (eligible, filterNature, unusableStatus = 'account-unusable') => {
+    if (!eligible.length) return { status: unusableStatus };
+    const matched = currencyCode ? eligible.filter((row) => row.currency === currencyCode) : eligible;
+    if (!matched.length) {
+      return { status: rows.some((row) => row.currency === currencyCode) ? unusableStatus : 'currency-not-found' };
+    }
+    const inScope = matched.filter((row) => keys.has(identityKey(row.bankName, row.location)));
+    if (!inScope.length) {
+      return {
+        status: 'out-of-scope',
+        channels: Array.from(new Set(matched.map((row) => [row.bankName, row.location].filter(Boolean).join('-') || '未填渠道')))
+      };
+    }
+    const { status, accepted } = filterNature(inScope);
+    if (!accepted.length) return { status };
+    const locations = Array.from(new Set(accepted.map((row) => identityPart(row.location))));
+    if (locations.length > 1) return { status: 'ambiguous', channels: accepted.map((row) => `${row.bankName}-${row.location}`) };
+    return { status: 'ok', location: canonicalLocation(scope, accepted[0].location) };
+  };
   const usable = rows.filter((row) => row.usable);
-  if (!usable.length) return { status: 'account-unusable' };
-  const matched = currencyCode ? usable.filter((row) => row.currency === currencyCode) : usable;
-  if (!matched.length) {
-    return { status: rows.some((row) => row.currency === currencyCode) ? 'account-unusable' : 'currency-not-found' };
-  }
-  const inScope = matched.filter((row) => keys.has(identityKey(row.bankName, row.location)));
-  if (!inScope.length) {
-    return {
-      status: 'out-of-scope',
-      channels: Array.from(new Set(matched.map((row) => [row.bankName, row.location].filter(Boolean).join('-') || '未填渠道')))
-    };
-  }
-  if (clientOnly && !inScope.some((row) => row.accountNature === 'client')) return { status: 'not-client' };
-  const locations = Array.from(new Set(inScope.map((row) => identityPart(row.location))));
-  if (locations.length > 1) return { status: 'ambiguous', channels: inScope.map((row) => `${row.bankName}-${row.location}`) };
-  return { status: 'ok', location: canonicalLocation(scope, inScope[0].location) };
+  const standardOf = (inScope) => (
+    clientOnly && !inScope.some((row) => row.accountNature === 'client') ? { status: 'not-client', accepted: [] } : { accepted: inScope }
+  );
+  if (!allAccounts) return locate(usable, standardOf);
+  const settled = ({ status }) => status === 'ok' || status === 'ambiguous';
+  const clientOrOwn = (inScope) => ({ status: 'nature-unsupported', accepted: inScope.filter((row) => row.accountNature !== '') });
+  const standard = locate(usable.filter((row) => row.accountNature !== ''), standardOf);
+  if (settled(standard)) return standard;
+  const reconciled = locate(usable, clientOrOwn);
+  if (settled(reconciled)) return reconciled;
+  const opened = locate(rows.filter((row) => row.normal), clientOrOwn, 'account-inactive');
+  if (settled(opened) || !keepsOriginal) return opened;
+  const original = locate(usable, standardOf);
+  return settled(original) ? original : opened;
 }
 
 // 账户表里该账号属于同一银行的哪些地区，余额导入核对文件的开户地用。先按账号 + 币种，没有该币种时按账号；停用的账户一样算
@@ -164,14 +186,14 @@ function listBankAccountLocations(index, { bankName }, merchantId, currency) {
 }
 
 // 归属范围没有可用账户的原因：not-imported / missing-headers / invalid-name / channel-not-found / no-usable-account；有时返回 ''
-function describeScopeAvailability(index, scope, { includeOwn = false } = {}) {
+function describeScopeAvailability(index, scope, { includeOwn = false, allAccounts = false } = {}) {
   if (!index.imported) return 'not-imported';
   if (index.missingHeaders.length) return 'missing-headers';
   if (!scope.bankName || !scope.location) return 'invalid-name';
   const keys = scopeKeys(scope);
   const channelRows = index.accounts.filter((account) => keys.has(identityKey(account.bankName, account.location)));
   if (!channelRows.length) return 'channel-not-found';
-  return listScopeAccountRows(index, scope, { includeOwn }).length ? '' : 'no-usable-account';
+  return listScopeAccountRows(index, scope, { includeOwn, allAccounts }).length ? '' : 'no-usable-account';
 }
 
 module.exports = {

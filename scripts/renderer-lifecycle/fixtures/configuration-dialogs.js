@@ -49,7 +49,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.api={app:{getInfo:()=>cfg.invoke('info',[],{accountMappingCount:1})},
         templates:{list:()=>cfg.invoke('refresh',[],cfg.templates),rename:payload=>cfg.invoke('rename',[payload],{status:'success',message:'重命名完成'}),
           importBundle:()=>cfg.invoke('import',[],{status:'success',message:'导入完成'}),deleteTemplate:id=>cfg.invoke('delete',[id],{status:'success'}),
-          exportBundle:selection=>cfg.invoke('export',[selection],{status:'success',message:'模板文件导出成功',filePath:'/导出/template-library.json'}),
+          exportBundle:selection=>cfg.invoke('export',[selection],{status:'success',message:'模板配置导出成功',filePath:'/导出/2026-12-28_网银账单生成-template.json'}),
           saveMappings:payload=>cfg.invoke('mappingSave',[payload],{status:'success',message:'映射保存完成'}),
           importChild:id=>cfg.invoke('importChild',[id],{status:'success',message:'已导入子模板「渠道 A-子模板-1」'}),
           saveAmountSplitRules:payload=>cfg.invoke('amount',[payload],{status:'success'}),saveBillSplitMappings:payload=>cfg.invoke('splitMapping',[payload],{status:'success'}),
@@ -194,7 +194,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('[cfg.share.checked,cfg.share.disabled,cfg.picker.hidden]'), [false, true, true]);
     await js(`cfg.handle.dispose();cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.overlay=cfg.top();void 0;`);
     assert.deepEqual(await js(`({channels:[...cfg.overlay.querySelectorAll('.template-channel-row')].map(row=>row.cells[0].textContent.trim().replace(/^[▶▼]\\s*/,'')),actions:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim())})`),
-      { channels: ['ABC-HK/SG', 'QWE-US'], actions: ['余额管理', '导入模板文件', '导出模板文件', '返回'] });
+      { channels: ['ABC-HK/SG', 'QWE-US'], actions: ['余额管理', '导入模板配置', '导出模板配置', '返回'] });
     await js(`cfg.overlay.querySelector('[data-action="back"]').click();`);
     assert.equal(await js('cfg.handle.isOpen()'), false);
   });
@@ -3317,7 +3317,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const setting=cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]');
       return {group:rows.slice(head+1,end).map(row=>(row.querySelector('.mapping-toggle-text')||row.cells[0]).textContent.trim()),next:rows[end].textContent.trim(),
         setting:[setting.cells[0].textContent.trim(),setting.querySelector('button').textContent.trim()]};})()`),
-      { group: ['特征值设置', '存在特殊日期格式', '按字段区分发生额', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'],
+      { group: ['特征值设置', '存在特殊日期格式', '按字段区分发生额', '模板表头字段不固定', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'],
         next: '账单拆分合并设置', setting: ['特征值设置', '管理'] });
     // 勾选按字段区分发生额 → 显示【维护发生额映射关系】，Credit / Debit / 按正负号 禁用；不复用 → 显示【拆分/合并账单映射关系设置】
     await js(`cfg.setToggle('按字段区分发生额',true);cfg.setToggle('复用模块字段的映射关系',false);`);
@@ -4682,11 +4682,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   // ---------------------------------------------------------------------------
   // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md）
-  // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板文件先选渠道与模板（D6）
+  // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板配置先选渠道与模板（D6）
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
-  // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方
-  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '存在Pending账单',
-    '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
+  // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方；v3.2.37：新增「需要生成自有及其他账户账单」
+  // v3.2.37：新增「模板表头字段不固定」（不是映射字段）与固定在「优先识读文件名/sheet名」正上方的「只识读文件名」，专项用例见 variable-header-dialog.js
+  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '模板表头字段不固定', '存在Pending账单',
+    '需要生成自有及其他账户账单', '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
   // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
@@ -4710,12 +4711,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   }
 
   await test('个性化映射设置：勾选行按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在勾选行最后，其下是三个下拉框行；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
-    assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式'].includes(name)).sort());
+    assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式', '模板表头字段不固定'].includes(name)).sort());
     await openPersonalizedMapping();
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 11, 14, 11, 10, 11, 12]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 13, 6, 14, 11, 10, 11, 12]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4738,6 +4739,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.negBox().checked'), true);
     await js(`cfg.setNeg(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedNegative()'), [['']]);
+  });
+
+  await test('需要生成自有及其他账户账单（v3.2.37）：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
+    const FIELD = '需要生成自有及其他账户账单';
+    const prepare = `cfg.allRow=()=>cfg.overlay.querySelector('tr[data-template-field="${FIELD}"]');
+      cfg.setAll=checked=>{const box=cfg.allRow().querySelector('.mapping-toggle-checkbox');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.savedAll=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings.filter(m=>m.templateField==='${FIELD}').map(m=>m.mappedField));void 0;`;
+    const state = `(()=>{const row=cfg.allRow(),tips=row.querySelector('.title-tips').dataset.floatingTips;
+      return {name:cfg.rowName(row),checked:row.querySelector('.mapping-toggle-checkbox').checked,button:Boolean(row.querySelector('.mapping-field-editor button')),
+        tips:['自有账户','不看是否参与对账','Billflow 任务无法手动选择','优先识读文件名/sheet名'].filter(text=>!tips.includes(text))};})()`;
+    await openPersonalizedMapping(); await js(prepare);
+    assert.deepEqual(await js(state), { name: FIELD, checked: false, button: false, tips: [] });
+    await js(`cfg.setAll(true);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedAll()'), [['是']]);
+    await openPersonalizedMapping({ mappings: [{ templateField: FIELD, mappedField: '是', mappedFields: [] }] }); await js(prepare);
+    assert.equal((await js(state)).checked, true);
+    await js(`cfg.setAll(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedAll()'), [['']]);
   });
 
   await test('采用双向子串识别账户号：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
@@ -4833,7 +4852,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       negative:cfg.negBox().checked,top:cfg.handle.isTop()})`), { count: 0, date: false, negative: false, top: true });
   });
 
-  // 导出模板文件：渠道 A（子模板 3、4）、空渠道 B、普通模板 1、2
+  // 导出模板配置：渠道 A（子模板 3、4）、空渠道 B、普通模板 1、2
   async function openBundleExport({ longName = false } = {}) {
     await js(`cfg.templates=[{id:1,name:${JSON.stringify(longName ? '跨境收款-悉尼汇丰银行-美元结算主账户-2026年度对账专用模板（含手续费拆分与退票冲正）' : '模板 A')},headers:['Currency']},
         {id:2,name:'模板 B',headers:['Currency'],templateType:'balance'},
@@ -4852,14 +4871,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
-  await test('导出模板文件：按渠道分组的勾选表默认全选、渠道收起；渠道三态、表头全选；全不选时【导出】不可用，只勾空渠道也能导出', async () => {
+  await test('导出模板配置：按渠道分组的勾选表默认全选、渠道收起；渠道三态、表头全选；全不选时【导出】不可用，只勾空渠道也能导出', async () => {
     await setup();
     await openBundleExport();
     assert.deepEqual(await js(`({title:cfg.overlay.querySelector('.dialog-title').textContent.trim(),
       head:[...cfg.overlay.querySelectorAll('thead th')].map(th=>th.textContent.trim()),
       rows:[...cfg.overlay.querySelectorAll('tbody tr')].map(row=>[row.className,row.cells[1].textContent.replace(/\\s+/g,' ').trim(),row.cells[2].textContent.trim(),row.style.display]),
       buttons:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim())})`), {
-      title: '导出模板文件', head: ['', '渠道 / 模板名称', '模板类型'],
+      title: '导出模板配置', head: ['', '渠道 / 模板名称', '模板类型'],
       rows: [['template-channel-row', '▶ 渠道 A', '', ''], ['template-child-row', '└ 渠道 A-子模板-1', '明细账单', 'none'], ['template-child-row', '└ 渠道 A-子模板-2', '明细+余额账单', 'none'],
         ['template-channel-row', '▶ 渠道 B', '', ''], ['', '模板 A', '明细账单', ''], ['', '模板 B', '余额账单', '']],
       buttons: ['导出', '取消'] });
@@ -4891,7 +4910,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.exports()'), [{ templateIds: [], channelIds: [8] }]);
   });
 
-  await test('导出模板文件：提交所选模板与整组勾选的渠道；导出中不可关闭、不重复提交；取消保存窗口时保留本窗口与勾选；失败与 IPC 断开弹提示后回到本窗口；成功后关闭并提示', async () => {
+  await test('导出模板配置：提交所选模板与整组勾选的渠道；导出中不可关闭、不重复提交；取消保存窗口时保留本窗口与勾选；失败与 IPC 断开弹提示后回到本窗口；成功后关闭并提示', async () => {
     await setup();
     await openBundleExport();
     await js(`cfg.write=cfg.defer();cfg.next.export=cfg.write;cfg.exportBtn.click();cfg.exportBtn.dispatchEvent(new Event('click'));void 0;`);
@@ -4916,10 +4935,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`cfg.exportBtn.click();`); await tick();
     assert.equal(await js('cfg.handle.isOpen()'), false);
     assert.equal(await js('cfg.manager.isTop()'), true);
-    assert.deepEqual(await js(`cfg.feedback.map(entry=>entry.slice(0,2))`), [['所选的渠道或模板已不存在，请重新打开导出窗口后再选择', 'error'], ['IPC 断开', 'error'], ['模板文件导出成功', 'success']]);
+    assert.deepEqual(await js(`cfg.feedback.map(entry=>entry.slice(0,2))`), [['所选的渠道或模板已不存在，请重新打开导出窗口后再选择', 'error'], ['IPC 断开', 'error'], ['模板配置导出成功', 'success']]);
   });
 
-  await test('导出模板文件：没有任何模板与渠道时显示「暂无模板」，【导出】不可用', async () => {
+  await test('导出模板配置：没有任何模板与渠道时显示「暂无模板」，【导出】不可用', async () => {
     await setup();
     await js(`cfg.templates=[];cfg.services.applyPreviewTemplates([]);
       cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="export-bundle"]').click();
@@ -4928,7 +4947,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       disabled:cfg.overlay.querySelector('[data-action="confirm-export"]').disabled})`), { rows: ['暂无模板'], all: false, disabled: true });
   });
 
-  for (const theme of ['light', 'dark']) await test(`导出模板文件布局（${theme}）：卡片在窗口内；长模板名在名称列内换行、不挤占类型列；勾选框成一列；【导出】在【取消】左侧`, async () => {
+  for (const theme of ['light', 'dark']) await test(`导出模板配置布局（${theme}）：卡片在窗口内；长模板名在名称列内换行、不挤占类型列；勾选框成一列；【导出】在【取消】左侧`, async () => {
     await setup({ width: 1440, height: 900, theme, zoom: 1 });
     await openBundleExport({ longName: true });
     await js(`cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').click();`);

@@ -45,7 +45,7 @@ test('maskAccountLikeTextForLog：已知账号不论写法整体替换；其余�
 });
 
 test('模板包导入跳过模板时，活动日志的原因经 maskAccountLikeTextForLog 脱敏', () => {
-  const start = MAIN_SOURCE.indexOf("message: '模板包导入时跳过模板'");
+  const start = MAIN_SOURCE.indexOf("message: '导入模板配置时跳过模板'");
   assert.ok(start > 0);
   const snippet = MAIN_SOURCE.slice(start - 400, start + 400);
   // 条目里三类大账号配置的账号都传入，按原样整体替换

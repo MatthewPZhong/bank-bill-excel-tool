@@ -8,7 +8,7 @@ v3.2.15 起，清结算系统导出的银行账户表统一存放在这里，供
 | --- | --- |
 | `service.js` | 概况与分页查询、导入（选择 → 预检 → 确认替换）、另存为原表、对外只读接口 |
 | `constants.js` | 识别结构资源 ID 与渠道列名，模板文件的必用列同样引用 |
-| `workbook.js` | 解析 `.xlsx` / `.xls`：逐个工作表比较第 1 行表头，与当前识别结构完全一致的必须恰好一个；单元格转显示文本 |
+| `workbook.js` | 解析 `.xlsx` / `.xls`：逐个工作表比较第 1 行表头，与当前识别结构完全一致的必须恰好一个；单元格转显示文本；工作表声明的范围小于实际数据时按实际内容读取（v3.2.37） |
 | `src/backend/database/bank-account-repository.js` | 主库 `bank_account_snapshot`（单行元数据）与 `bank_account_rows`（按导入时表头对齐的账户行）；整份替换在一个事务内完成 |
 | `{userData}/bank-accounts/<sha256>.<扩展名>` | 最近一次导入的原文件；导出按 SHA-256 核对后原样另存 |
 
@@ -35,7 +35,7 @@ v3.2.15 起，清结算系统导出的银行账户表统一存放在这里，供
 
 接入方自行决定筛选口径，并在各自 spec 中定义。
 
-网银账单（v3.2.31）是第一个调用方，为了与模板、映射在同一处取数，直接在数据层读 `bank_account_snapshot` / `bank_account_rows`，不经本服务：`src/backend/database/statement-account-source.js` 建索引（按快照编号缓存），`AppDatabase` 的 `getTemplateBigAccounts`、`resolveStatementAccountLocation` 等给出可用账户与所属地区。筛选口径见 [spec §3.1](../../../changes/v3.2.31/feat/statement-account-table/spec.md)。改账户表的列或存放方式时须一并核对。
+网银账单（v3.2.31）是第一个调用方，为了与模板、映射在同一处取数，直接在数据层读 `bank_account_snapshot` / `bank_account_rows`，不经本服务：`src/backend/database/statement-account-source.js` 建索引（按快照编号缓存），`AppDatabase` 的 `getTemplateBigAccounts`、`resolveStatementAccountLocation` 等给出可用账户与所属地区。筛选口径见 [spec §3.1](../../../changes/v3.2.31/feat/statement-account-table/spec.md)；模板勾选「需要生成自有及其他账户账单」时（v3.2.37）放开到正常状态的全部客资、自有账户，见 [spec §3](../../../changes/v3.2.37/feat/statement-range-all-accounts/spec.md)。改账户表的列或存放方式时须一并核对。
 
 ## Renderer
 

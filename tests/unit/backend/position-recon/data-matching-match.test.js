@@ -40,15 +40,15 @@ const choice = (id, day, gateways, row) => ({ ...ticketOf(id, '', { sell: unitOf
   choices: [...new Set(gateways.map(([, buy]) => buy))].map((buy) => keyOf('700', buy, 'sell')) });
 // 按合计配的几张单的标识。
 const totalId = (kind, ...ids) => sumIdentity(ids.map((id) => `${kind}:G${id}`));
-// 一笔付款抵几张单，票的 id 是 11、12（付款那一行是 10），或另给。每张写成 [卖出, 买入, 自己那笔收款的日期, 绑定]，后两项没有的不写。fee 是付款的含费金额，不写就正好等于几张单的合计。
-function block(day, members, { fee, kind = 'transfer', row, ids = [11, 12] } = {}) {
+// 一笔付款抵几张单，票的 id 是 11、12（付款那一行是 10），或另给。每张写成 [卖出, 买入, 自己那笔收款的日期, 绑定]，后两项没有的不写。付款的金额正好等于几张单的合计。
+function block(day, members, { kind = 'transfer', row, ids = [11, 12] } = {}) {
   const sumOf = (at) => String(members.reduce((sum, member) => sum + Number(member[at]), 0));
-  const paid = unitOf(Math.min(...ids) - 1, 'sell', fee ?? sumOf(0), day, row);
+  const paid = unitOf(Math.min(...ids) - 1, 'sell', sumOf(0), day, row);
   const tickets = members.map(([sell, buy, got = null, bound = null], at) => ticketOf(ids[at], kind, got === null ? {} : { buy: unitOf(ids[at], 'buy', buy, got) }, [keyOf(sell, buy, 'sell', ...(got === null ? [] : ['buy']))], { bound }));
   const got = tickets.every(({ units }) => units.buy) ? { side: 'buy', cur: 'USD', amt: sumOf(1), alts: [{ rows: tickets.flatMap(({ units }) => units.buy.alts[0].rows) }] } : null;
   const total = { identity: totalId(kind, ...tickets.map(({ id }) => id)), transfer: false, orders: tickets.flatMap((item) => item.orders), units: { sell: paid, buy: got },
     keys: [keyOf(paid.amt, sumOf(1), 'sell', ...(got ? ['buy'] : []))], choices: [], otherCur: '', rest: got ? [] : tickets.map(({ units }) => units.buy).filter(Boolean) };
-  return { id: Math.min(...ids), tickets, shared: [{ side: 'sell', unit: paid, members: tickets.map((_ticket, at) => at) }], split: paid.amt === sumOf(0), total };
+  return { id: Math.min(...ids), tickets, shared: [{ side: 'sell', unit: paid, members: tickets.map((_ticket, at) => at) }], total };
 }
 
 // 每次都把平盘单、票倒过来再跑一遍，结果须相同。
@@ -209,9 +209,6 @@ test('一笔付款抵几张调拨单：每张单的四个值都有平盘单就�
   const both = [[...ONE, 101], [...TWO, 102]]; // 两张单各有自己的收款
   assert.deepEqual(match(orders, [], { blocks: [block(100, both)] }), ['1 买 11 模糊 1', '1 卖 11 精准 0', '2 买 12 模糊 2', '2 卖 12 精准 0']);
   assert.deepEqual(match([orders[0], orders[2]], [], { blocks: [block(100, both)] }), ['3 买 11 模糊 2', '3 卖 11 精准 0'], '没有 1400 / 200 的');
-  // 付款多 7 块手续费，不等于两张单的合计：不能拆开，按 2107 / 300 找。
-  assert.deepEqual(match([...orders, order(4, 100, { sell: '2107', buy: '300' })], [], { blocks: [block(100, both, { fee: '2107' })] }), ['4 买 11 模糊 2', '4 卖 11 精准 0']);
-  assert.deepEqual(match(orders, [], { blocks: [block(100, both, { fee: '2107' })] }), []);
   // 两张单四个值相同，平盘单也要有两张；先取最好的一张。
   const twins = { blocks: [block(100, [ONE, ONE])] };
   assert.deepEqual(match([order(1, 100), order(3, 100, double)], [], twins), ['3 卖 11 精准 0']);
@@ -365,48 +362,40 @@ test('分不出是哪张网关单的：原主对账ID、字段规则正好指到
 
 // —— 几行里只认一行、手续费又不同 ——
 
-// 付款的几行 [行 id, BillDate, 含费金额, 其他]，不知道是哪一行；kind 为空的没有网关单。
-const eitherOf = (id, kind, rows, more) => {
+// 没有网关单的付款，几行 [行 id, BillDate, 含费金额, 其他]，不知道是哪一行。有网关单的，含费金额都等于它，不会不同。
+const eitherOf = (id, rows) => {
   const alts = rows.map(([rowId, bill, fee, own]) => ({ rows: [{ id: rowId, bizId: `B${rowId}`, side: 'sell', cur: 'CNY', raw: 'CNY', bill, value: null, mainId: '', rule: null, fee, ...own }] }));
   const amounts = [...new Set(rows.map(([, , fee]) => fee))];
-  return ticketOf(id, kind, { sell: { side: 'sell', cur: 'CNY', amt: amounts[0], alts } }, amounts.map((amt) => keyOf(amt, kind ? '100' : null, 'sell')), more);
+  return ticketOf(id, '', { sell: { side: 'sell', cur: 'CNY', amt: amounts[0], alts } }, amounts.map((amt) => keyOf(amt, null, 'sell')));
 };
 
 test('几行里只认一行、手续费又不同的：配给哪张平盘单，就认含费金额与它相同的那一行', () => {
   const orders = [order(1, 100, { sell: '701' }), order(2, 100, { sell: '702' })];
   const rowsOf = (...input) => run(...input).pairs.map((pair) => [show(pair), pair.rows, pair.step]);
-  for (const kind of ['outbound', '']) {
-    assert.deepEqual(rowsOf(orders, [eitherOf(11, kind, [[31, 100, '701'], [32, 100, '702']])]), [['1 卖 11 精准 0', [31], 'date']]);
-    assert.deepEqual(rowsOf(orders, [eitherOf(11, kind, [[31, 130, '701'], [32, 101, '702']])]), [['2 卖 11 模糊 1', [32], 'date']], '含费 701 的那一行超出日期范围');
-    // 几种金额一起求最优：12 只能配 1，11 就让出来配 2。
-    const single = eitherOf(12, kind, [[33, 100, '701']]);
-    assert.deepEqual(rowsOf(orders, [eitherOf(11, kind, [[31, 100, '701'], [32, 100, '702']]), single]), [['1 卖 12 精准 0', [33], 'date'], ['2 卖 11 精准 0', [32], 'date']]);
-    // 原主对账ID、字段规则只指到其中一行的，认那一行。
-    const mine = [orders[0], { ...orders[1], mainId: 'M1' }];
-    assert.deepEqual(rowsOf(mine, [eitherOf(11, kind, [[31, 100, '701'], [32, 100, '702', { mainId: 'M1' }]])]), [['2 卖 11 精准 0', [32], 'origin']]);
-    const rule = { rule: { refs: ['k2'], single: false, lateDays: 14, earlyDays: 14 } };
-    assert.deepEqual(rowsOf([orders[0], { ...orders[1], refs: ['k2'], pointed: { sell: true, buy: false } }], [eitherOf(11, kind, [[31, 100, '701'], [32, 101, '702', rule]])]), [['2 卖 11 模糊 1', [32], 'rule']]);
-    assert.deepEqual(rowsOf([orders[0]], [eitherOf(11, kind, [[31, 100, '701'], [32, 101, '702', rule]])]), [], '没有被指到的那一行也不改按日期配');
-    // 人工取消过 1 与 31：还有 2 与 32。
-    assert.deepEqual(rowsOf(orders, [eitherOf(11, kind, [[31, 100, '701'], [32, 100, '702']])], { vetoes: [{ order: 1, row: 31 }] }), [['2 卖 11 精准 0', [32], 'date']]);
-  }
-  assert.deepEqual(rowsOf(orders, [eitherOf(11, 'transfer', [[31, 100, '701'], [32, 100, '702']], { bound: 2 })]), [['2 卖 11 精准 0', [32], 'date']], '以前的批次另一边配给了 2');
-  assert.deepEqual(rowsOf(orders, [eitherOf(11, 'transfer', [[31, 100, '701'], [32, 100, '703']], { bound: 2 })]), []);
+  assert.deepEqual(rowsOf(orders, [eitherOf(11, [[31, 100, '701'], [32, 100, '702']])]), [['1 卖 11 精准 0', [31], 'date']]);
+  assert.deepEqual(rowsOf(orders, [eitherOf(11, [[31, 130, '701'], [32, 101, '702']])]), [['2 卖 11 模糊 1', [32], 'date']], '含费 701 的那一行超出日期范围');
+  // 几种金额一起求最优：12 只能配 1，11 就让出来配 2。
+  assert.deepEqual(rowsOf(orders, [eitherOf(11, [[31, 100, '701'], [32, 100, '702']]), eitherOf(12, [[33, 100, '701']])]), [['1 卖 12 精准 0', [33], 'date'], ['2 卖 11 精准 0', [32], 'date']]);
+  // 原主对账ID、字段规则只指到其中一行的，认那一行。
+  const mine = [orders[0], { ...orders[1], mainId: 'M1' }];
+  assert.deepEqual(rowsOf(mine, [eitherOf(11, [[31, 100, '701'], [32, 100, '702', { mainId: 'M1' }]])]), [['2 卖 11 精准 0', [32], 'origin']]);
+  const rule = { rule: { refs: ['k2'], single: false, lateDays: 14, earlyDays: 14 } };
+  assert.deepEqual(rowsOf([orders[0], { ...orders[1], refs: ['k2'], pointed: { sell: true, buy: false } }], [eitherOf(11, [[31, 100, '701'], [32, 101, '702', rule]])]), [['2 卖 11 模糊 1', [32], 'rule']]);
+  assert.deepEqual(rowsOf([orders[0]], [eitherOf(11, [[31, 100, '701'], [32, 101, '702', rule]])]), [], '没有被指到的那一行也不改按日期配');
+  // 人工取消过 1 与 31：还有 2 与 32。
+  assert.deepEqual(rowsOf(orders, [eitherOf(11, [[31, 100, '701'], [32, 100, '702']])], { vetoes: [{ order: 1, row: 31 }] }), [['2 卖 11 精准 0', [32], 'date']]);
 });
 
-test('几行里只认一行、手续费又不同的：留着的、分不出的、同金额多候选，都按它的每一种金额看', () => {
+test('几行里只认一行、手续费又不同的：分不出的、同金额多候选，都按它的每一种金额看', () => {
   const orders = [order(1, 100, { sell: '701' }), order(2, 100, { sell: '702' })];
-  const either = (kind, first = 100) => eitherOf(11, kind, [[31, first, '701'], [32, 100, '702']]);
-  // 有网关单的这一笔超出日期范围还没有配上，两种金额的平盘单都给它留着。
-  const late = eitherOf(11, 'outbound', [[31, 130, '701'], [32, 130, '702']]);
-  assert.deepEqual(match(orders, [late, looseOut(12, 100, { sell: '701' }), looseOut(13, 100, { sell: '702' })]), []);
-  // 没有网关单、两张平盘单的另一边不同：分不出是哪张。
+  const either = (first = 100) => eitherOf(11, [[31, first, '701'], [32, 100, '702']]);
+  // 两张平盘单的另一边不同：分不出是哪张。
   const apart = [orders[0], { ...orders[1], buy: { cur: 'USD', raw: 'USD', amt: '101' } }];
-  assert.deepEqual(run(apart, [either('')]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2 }]);
-  assert.deepEqual(match([apart[0]], [either('')]), ['1 卖 11 精准 0']);
-  // 12 配 1。11 的含费 701 那一行在日期范围内才算 1 的另一个候选；32 在范围内，可它是 702。
-  const manyOf = (first) => run([orders[0]], [either('outbound', first), pay(12, 100, { sell: '701' })]).pairs.map(({ many }) => many);
-  assert.deepEqual([100, 130].map(manyOf), [[true], [false]]);
+  assert.deepEqual(run(apart, [either()]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2, isMixed: true }]);
+  assert.deepEqual(match([apart[0]], [either()]), ['1 卖 11 精准 0']);
+  // 1 只配得了一笔。11 的含费 701 那一行在日期范围内才算 1 的另一个候选；32 在范围内，可它是 702。
+  const manyOf = (first) => run([orders[0]], [looseOut(10, 100, { sell: '701' }), either(first)]).pairs.map(({ ticket, many }) => [ticket, many]);
+  assert.deepEqual([100, 130].map(manyOf), [[[10, true]], [[10, false]]]);
 });
 
 // —— 只比一边 ——
@@ -474,9 +463,9 @@ test('只比一边：网关单另一边只知道币种的，币种也要相同',
   const orders = [{ ...order(1, 100), buy: { cur: 'HKD', raw: 'HKD', amt: '100' } }, order(2, 100)];
   assert.deepEqual(match(orders, [pay(11, 101, { buy: null, otherCur: 'USD' })]), ['2 卖 11 模糊 1']);
   assert.deepEqual(match(orders, [pay(11, 101, { buy: null, otherCur: 'EUR' })]), []);
-  assert.deepEqual(run(orders, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2 }]);
+  assert.deepEqual(run(orders, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2], total: 2, isMixed: true }]);
   const eight = Array.from({ length: 8 }, (_value, index) => ({ ...order(index + 1, 100), buy: { cur: 'HKD', raw: 'HKD', amt: String(100 + index) } }));
-  assert.deepEqual(run(eight, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2, 3, 4, 5], total: 8 }], '只点名前几张，另记一共几张');
+  assert.deepEqual(run(eight, [pay(11, 101, { buy: null })]).ambiguous, [{ ticket: 11, orders: [1, 2, 3, 4, 5], total: 8, isMixed: true }], '只点名前几张，另记一共几张');
   // 调拨单也一样，占用者照看。
   const held = [order(1, 100, { need: { sell: true, buy: false }, holders: { sell: [], buy: ['inbound:G9'] } }), order(2, 100)];
   assert.deepEqual(match(held, [transferOut(11, 101, { buy: null })]), ['2 卖 11 模糊 1']);
@@ -522,8 +511,8 @@ test('多对1 里有绑定的：那一张只配它绑定的；绑定的平盘单
   assert.deepEqual(match(orders, [], split), ['2 卖 11 精准 0', '3 卖 12 精准 0']);
   assert.deepEqual(match([orders[0], { ...prior, buy: { cur: 'USD', raw: 'USD', amt: null } }, orders[2]], [], split), ['2 卖 11 精准 0', '3 卖 12 精准 0'], '绑定的那张买入的金额不能用');
   assert.deepEqual(match(orders, [], { blocks: [block(100, [[...ONE, null, -1], TWO])] }), []);
-  const dearer = [4, 5].map((id) => order(id, 100, { sell: '2107', buy: '300' }));
-  const byTotal = (first, second) => match(dearer, [], { blocks: [block(100, [[...ONE, null, first], [...TWO, null, second]], { fee: '2107' })] });
+  const sums = [4, 5].map((id) => order(id, 100, whole));
+  const byTotal = (first, second) => match(sums, [], { blocks: [block(100, [[...ONE, null, first], [...TWO, null, second]])] });
   assert.deepEqual([byTotal(null, null), byTotal(5, null), byTotal(5, 5), byTotal(4, 5)], [['4 卖 11 精准 0'], ['5 卖 11 精准 0'], ['5 卖 11 精准 0'], []]);
 });
 

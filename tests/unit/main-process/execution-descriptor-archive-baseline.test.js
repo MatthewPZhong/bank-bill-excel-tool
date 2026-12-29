@@ -221,6 +221,7 @@ const newSupportActions = [
   { channel: 'amazonInbounds:import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:run', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:data:delete-raw-file', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:data:delete', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:data:link-import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:export:result', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'amazonInbounds:data:save-raw-file', kind: 'support-action', reason: 'user-document-export' },
@@ -239,6 +240,7 @@ const newSupportActions = [
   // v3.2.33 线下调拨单制作：账单入库与删除；模板写入；调拨单、原始账单、模板配置为用户另存
   { channel: 'offlineAllocation:import:commit', kind: 'support-action', reason: 'offline-allocation-data' },
   { channel: 'offlineAllocation:data:delete-file', kind: 'support-action', reason: 'offline-allocation-data' },
+  { channel: 'offlineAllocation:data:delete', kind: 'support-action', reason: 'offline-allocation-data' },
   { channel: 'offlineAllocation:template:commit-import', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:template:commit-update', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:template:rename', kind: 'support-action', reason: 'offline-allocation-template' },

@@ -22,6 +22,7 @@ const { currencyCodesOf } = require('../../backend/offline-allocation/values');
 const {
   FILE_CHANGED_CODE, FILE_TOO_LARGE_CODE, SUPPORTED_EXTENSIONS, createFileStore, extensionOf, readFileWithCap, writeTarget
 } = require('./file-store');
+const { TEMPLATE_CONFIG_MODULES, templateConfigFileName } = require('../template-config-file-name');
 const { buildAllocationWorkbook } = require('./workbook-writer');
 
 const PENDING_TTL_MS = 30 * 60 * 1000;
@@ -66,6 +67,7 @@ const NOTICE_TEXT = Object.freeze({
   'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
   'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
   'blank-formula-row': () => '整行只有没有计算结果的公式，没有生成',
+  'text-only': () => '整行只有文字、没有日期和金额，按说明文字过滤掉，没有生成调拨单，请核对',
   'amount-split': () => '金额或账户紧挨着一列短数字，可能是数字里的逗号（千分位或小数）没有加引号、被拆成了几列，金额、账户会取错列（含可能因此被过滤掉的行）',
   'date-eight-digits': (label) => `${quote(label)}是八位数字日期，按日在前读，不受「存在特殊日期格式」影响，请核对`,
   'date-order': (label) => `${quote(label)}同一列里日、月先后不一致，日期可能读反，请核对模板的「存在特殊日期格式」`
@@ -101,7 +103,7 @@ function fileNoticeLines(built) {
   }
   if (built.unreadRowNumbers.length) {
     const count = built.unreadRowNumbers.length;
-    lines.push(`有内容但没有读取的有 ${rowsText(built.unreadRowNumbers.slice(0, 5), count)}：在表头之前、汇总行（总收入笔数等）之后，或模板的列、工作表声明的范围之外，请核对`);
+    lines.push(`有内容但没有读取的有 ${rowsText(built.unreadRowNumbers.slice(0, 5), count)}：在表头之前、汇总行（总收入笔数等）之后，或在模板的列之外，或只有没有计算结果的公式，请核对`);
   }
   if (built.trailingColumns) lines.push(`csv 每行末尾都比表头多 ${built.trailingColumns} 个空列，按多余的逗号处理，请核对各列有没有错位`);
   return lines;
@@ -398,7 +400,7 @@ function createOfflineAllocationService({
   function resolveTemplateFileExport() {
     const { templateCount } = store.getOverview();
     return templateCount
-      ? { status: 'success', defaultFileName: `线下调拨单模板配置_${dateStamp(now())}.json` }
+      ? { status: 'success', defaultFileName: templateConfigFileName(TEMPLATE_CONFIG_MODULES.OFFLINE_ALLOCATION, now()) }
       : failed('还没有模板，请先【导入模板】');
   }
 
@@ -411,7 +413,7 @@ function createOfflineAllocationService({
       rowFilter: template.rowFilter, dateFormat: template.dateFormat, accountMappings: template.accountMappings,
       allocationStrategies: template.allocationStrategies
     }));
-    // 键名不用 templates：网银账单的【导入模板文件】认的是 templates，选错文件时不会被它当成网银模板导进去。
+    // 键名不用 templates：网银账单的【导入模板配置】认的是 templates，选错文件时不会被它当成网银模板导进去。
     const content = { type: TEMPLATE_FILE_TYPE, version: TEMPLATE_FILE_VERSION, allocationTemplates };
     const bytes = Buffer.from(`${JSON.stringify(content, null, 2)}\n`, 'utf8');
     if (bytes.length > maxTemplateFileBytes) {
@@ -440,7 +442,7 @@ function createOfflineAllocationService({
     if (!content || content.type !== TEMPLATE_FILE_TYPE || !Array.isArray(content.allocationTemplates)) {
       const isStatementBundle = content && (content.bundleVersion !== undefined || Array.isArray(content.templates));
       throw new FileValidationError('FILE_READ', isStatementBundle
-        ? '这是「网银账单生成」的模板文件，不能导入到线下调拨单制作'
+        ? '这是「网银账单生成」的模板配置，不能导入到线下调拨单制作'
         : '这不是线下调拨单制作的模板配置，请选择本模块【导出模板配置】得到的文件');
     }
     if (!Number.isInteger(content.version) || content.version > TEMPLATE_FILE_VERSION) {
@@ -799,11 +801,45 @@ function createOfflineAllocationService({
     });
   }
 
+  // 数据管理【删除】（v3.2.37）：整批删除当前栏在所选日期、查询条件下的全部数据，不只是已经滚动加载出来的。
+  //   expectedCount 是确认框里写的行数（原始账单为文件数）、revision 是读取列表时的修订号，有一个对不上就整体拒绝。
+  //   日期、查询词缺失按请求无效拒绝：不能当成“全部日期”“没有查询条件”去删更多。
+  function deleteData({ section, date: rawDate, query, expectedCount, revision } = {}) {
+    return serialize(async () => {
+      const isFiles = section === SECTION.FILES;
+      const label = isFiles ? '原始账单' : '调拨单';
+      try {
+        if (!Object.values(SECTION).includes(section) || typeof rawDate !== 'string' || typeof query !== 'string'
+          || !isPositiveInteger(expectedCount) || !Number.isInteger(revision)) throw invalidRequest();
+        const date = readDateFilter(rawDate);
+        if (date === null) return failed('所选日期无效，请重新选择', [], 'invalid-date');
+        const request = { date, query, expectedCount, expectedRevision: revision };
+        const { files = [], rowCount } = isFiles ? store.deleteSourceFiles(request) : store.deleteRows(request);
+        if (isFiles) await sweepStored();
+        // 只看这次删的在不在：清理时删不掉的可能是别的遗留文件。
+        const remainingFiles = files.filter((file) => fileStore.hasStored(file)).length;
+        log({
+          level: 'info',
+          message: `${MODULE_NAME}：整批删除${label}`,
+          details: [
+            `范围：${date || '全部日期'}${query.trim() ? '，按查询条件' : ''}`,
+            ...(isFiles ? [`文件数：${files.length}`] : []),
+            `调拨单行数：${rowCount}`
+          ]
+        });
+        return { status: 'success', fileCount: files.length, rowCount, remainingFiles, state: readState() };
+      } catch (error) {
+        return toFailure(error, `删除${label}`);
+      }
+    });
+  }
+
   return Object.freeze({
     commitImport,
     commitTemplateFileImport,
     commitTemplateImport,
     commitTemplateUpdate,
+    deleteData,
     deleteSourceFile,
     deleteTemplate,
     discardImport,

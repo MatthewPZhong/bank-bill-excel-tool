@@ -15,7 +15,7 @@ const { readRowsWithMetadata } = require('../file-service/readers');
 const { collectRowFilterRuleFields, compileRowFilterRules, matchesRowFilterRules } = require('../file-service/row-filter-rules');
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS } = require('../xlsx/excel-text');
 const { FIELDS, FIELD_BY_KEY, FIELD_INDEX, KIND, MODE, MODE_LABELS } = require('./definitions');
-const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText } = require('./header-layout');
+const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, textRowKindOf } = require('./header-layout');
 const { compactAccount, validateTemplateSettings } = require('./mappings');
 const { resolveSourceCell } = require('./source-cell');
 const { listUnreadSheets } = require('./source-preview');
@@ -27,6 +27,7 @@ const MAX_PROBLEM_DETAILS = 50;
 const NOTICE_SAMPLE_LIMIT = 5;
 const HEADER_ROW_SAMPLE_LIMIT = 10;
 const MISSING_ACCOUNT_ROW_LIMIT = 20;
+const TEXT_ROW_SAMPLE_LENGTH = 40;
 const DASHES = /^[-–—]+$/;
 
 // 按「种类 + 列」汇总提示；同一行的同一件事（同一个单元格被几列用到）只算一行。逐行从上到下调用。
@@ -118,6 +119,11 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       return ref === null ? item : features.get(ref).sourceField;
     });
   };
+  // 其中按特征值取的，用的是哪几条特征值。
+  const featureRulesOf = ({ mode, sources }) => {
+    const refs = mode === MODE.FEATURE ? sources : sources.map(parseLogicValueFeatureFilterRef).filter((ref) => ref !== null);
+    return [MODE.FEATURE, MODE.LOGIC].includes(mode) ? refs.map((ref) => features.get(ref)) : [];
+  };
   const mappedColumns = new Set(activeMappings.flatMap(usedColumnsOf));
   // 直接取值的日期列、金额列（行数组里的列下标）；经特征值筛选的列本来就是说明文字，不在内。
   const firstColumn = columnOffset - (Number(sheetRows.firstColumnIndex) > 0 ? Number(sheetRows.firstColumnIndex) : 0);
@@ -166,6 +172,49 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   const compiledFilter = settings.rowFilter.enabled ? compileRowFilterRules(settings.rowFilter.rules, columnByName) : null;
   const repeatedColumns = [...new Set([...mappedColumns, ...filterColumns])].filter(isRepeatedColumn)
     .map((name) => ({ name, column: XLSX.utils.encode_col(columnOffset + columnByName.get(name)) }));
+
+  const headerRows = new Set(headerRowNumbers);
+  const cellStatesOf = (index) => {
+    const rowNumber = rowNumbers[index];
+    const marks = cellMarks instanceof Map ? cellMarks.get(rowNumber) : null;
+    const rowMark = marks ? marks.get(-1) : null;
+    return rawRows[index].map((value, column) => {
+      const mark = marks ? marks.get(columnOffset + column) : null;
+      const facts = isNativeDate(rowNumber, column) ? { ...mark, numberLiteralUnverified: false, nativeDate: true } : mark;
+      return resolveSourceCell(value, facts, rowMark, textInferredValues);
+    });
+  };
+  // 只有文字的行不生成调拨单，只提示（v3.2.37，spec §4）。要先看过没有另一段表头：换了列序的表头不能当成说明行放过去。
+  //   没有一个金额取自账单列时不判断：看不出这一行有没有金额。有读不出的单元格、没有计算结果的公式的也不算。
+  //   文字填满半行以上的（headerLikeRows）可能是日期、金额列没写列名的表头：没有被「过滤账单」去掉时整批不生成。
+  const sourcesOfKind = (kind, sourcesOf) => activeMappings.filter(({ field }) => FIELD_BY_KEY.get(field).kind === kind).flatMap(sourcesOf);
+  const sheetColumnOf = (name) => firstColumn + columnByName.get(name);
+  const amountSources = sourcesOfKind(KIND.AMOUNT, usedColumnsOf);
+  const dateRules = sourcesOfKind(KIND.DATE, featureRulesOf);
+  const amountAndDateRules = [...sourcesOfKind(KIND.AMOUNT, featureRulesOf), ...dateRules];
+  const textRowOptions = {
+    names: new Set(headerRow.filter(Boolean)),
+    blankColumns: [...amountSources, ...dateRules.map((rule) => rule.sourceField)].map(sheetColumnOf),
+    isData,
+    hasFeatureValue: (cells) => amountAndDateRules.some((rule) => extractFeatureValue(cellText(cells[sheetColumnOf(rule.sourceField)]), rule) !== '')
+  };
+  const textOnlyRows = new Map();
+  const headerLikeRows = new Set();
+  for (let index = 1; amountSources.length && index < rawRows.length; index += 1) {
+    const rowNumber = rowNumbers[index];
+    const cells = shownRows[rowNumber - firstRowNumber] || [];
+    if (headerRows.has(rowNumber) || markedRowNumbers.has(rowNumber)) continue;
+    const kind = textRowKindOf(cells, textRowOptions);
+    if (!kind) continue;
+    const states = cellStatesOf(index);
+    if (states.some((cell) => cell.unreadable || cell.blankFormula) || states.every((cell) => normalizeCell(cell.value) === '')) continue;
+    if (kind === 'header') {
+      headerLikeRows.add(rowNumber);
+      continue;
+    }
+    const text = cells.map(normalizeCell).filter(Boolean).join(' ');
+    textOnlyRows.set(rowNumber, text.length > TEXT_ROW_SAMPLE_LENGTH ? `${text.slice(0, TEXT_ROW_SAMPLE_LENGTH)}…` : text);
+  }
 
   // 同一列里有的日期只能按与设置相反的先后读，其余两种都读得通的仍按设置读：设置很可能反了，日期会差几个月。
   const assumedDates = createNotices();
@@ -340,7 +389,6 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     return amount;
   }
 
-  const headerRows = new Set(headerRowNumbers);
   const isCurrency = (text) => {
     const resolved = resolveCurrencyValue(normalizeCell(text), currencyMappings, { allowFuzzy: false, knownCodeCase: true });
     return !resolved.issue && knownCurrencies.has(normalizeCell(resolved.value));
@@ -350,7 +398,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     quotedColumns: sheetRows.quotedColumns,
     firstRowNumber,
     headerRowNumbers,
-    readRowNumbers: rowNumbers.filter((rowNumber) => !headerRows.has(rowNumber)),
+    readRowNumbers: rowNumbers.filter((rowNumber) => !headerRows.has(rowNumber) && !textOnlyRows.has(rowNumber)),
     amountColumns: amountColumnIndexes,
     accountColumns: [...accountColumns].map((name) => firstColumn + columnByName.get(name)),
     currencyColumns: directColumns(KIND.CURRENCY),
@@ -362,13 +410,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   let sourceRowCount = 0;
   for (let index = 1; index < rawRows.length; index += 1) {
     const rowNumber = rowNumbers[index];
-    const marks = cellMarks instanceof Map ? cellMarks.get(rowNumber) : null;
-    const rowMark = marks ? marks.get(-1) : null;
-    const cellStates = rawRows[index].map((value, column) => {
-      const mark = marks ? marks.get(columnOffset + column) : null;
-      const facts = isNativeDate(rowNumber, column) ? { ...mark, numberLiteralUnverified: false, nativeDate: true } : mark;
-      return resolveSourceCell(value, facts, rowMark, textInferredValues);
-    });
+    const cellStates = cellStatesOf(index);
     // 过滤条件与账号一样，按单元格显示的补零写法比较。
     const row = cellStates.map((cell) => cell.text ?? cell.value);
     if (cellStates.every((cell) => !cell.unreadable && normalizeCell(cell.value) === '')) {
@@ -376,6 +418,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       continue;
     }
     sourceRowCount += 1;
+    if (textOnlyRows.has(rowNumber)) {
+      notices.add('text-only', '', rowNumber, textOnlyRows.get(rowNumber));
+      continue;
+    }
     if (csvColumns.brokenRows.has(rowNumber)) {
       addProblem(rowNumber, '列数', `比表头多 ${csvColumns.brokenRows.get(rowNumber)} 列，可能是金额或说明里的逗号没有加引号，后面的列会错位；请更正，或用 Excel 打开核对后另存为 xlsx`);
       continue;
@@ -398,6 +444,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       });
       if (!matchesRowFilterRules(row, compiledFilter)) continue;
     }
+    if (headerLikeRows.has(rowNumber)) {
+      addProblem(rowNumber, '表头', '整行只有文字，又填满半行以上，像是另一段表头，按模板的列位置读取会取错列。请把各段拆成单独的文件；确认只是说明文字的，删掉这一行，或用模板的「过滤账单」去掉');
+      continue;
+    }
     rows.push({ sourceRowNumber: rowNumber, values: buildRow(row, rowNumber, cellStates) });
   }
 
@@ -419,7 +469,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
 }
 
 // 有内容但没有读取的行：layoutRows 按整行内容找出（表头之前的另一段、汇总行之后、只写在模板列范围以外的）；另加汇总行之后只有
-//   错误值或公式的行，以及工作表声明的范围之外的行。
+//   错误值或公式的行，以及有内容的行之后只有无结果公式的行。
 function unreadRowNumbersOf({ summaryBreak, beyondRangeRowNumbers = [] }, layoutRows) {
   const rows = [...layoutRows, ...(summaryBreak ? summaryBreak.trailingRowNumbers : []), ...beyondRangeRowNumbers];
   return [...new Set(rows)].sort((left, right) => left - right);

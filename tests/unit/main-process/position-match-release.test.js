@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { P, F, BOTH, order, gateway, flow, writeoff, runMatching, adjustMatching, confirmMatching, matchedRows, orderGaps, flowGaps, gapsOf } = require('../../helpers/position-match-files');
-const { createChain, chainInput, expectedNext, compareNext } = require('../../helpers/position-match-chains');
+const { createChain, squeezeFees, chainInput, expectedNext, compareNext } = require('../../helpers/position-match-chains');
 const { randomAdjustments, expectedAfter, compareAdjusted } = require('../../helpers/position-match-runs');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-match-release-'));
@@ -293,7 +293,7 @@ test('配得上的那一对都没有变过，其中一行原来那一组却整�
 });
 
 test('试配时由网关单连着的不限换汇渠道：一张出账单已经由别的渠道的流水用掉，同额的两行照样归得开', () => {
-  const [A, B] = [gate('G1', ['USD', 1100], ['HKD', 7780], 'outbound'), gate('G2', ['USD', 1100], ['HKD', 7790], 'outbound')];
+  const [A, B] = [gate('G1', ['USD', 1099], ['HKD', 7780], 'outbound'), gate('G2', ['USD', 1099], ['HKD', 7790], 'outbound')];
   const channels = [{ channel: 'FX-A', method: BOTH }, { channel: 'FX-B', method: BOTH }];
   const cut = (biz, more) => flow({ biz, sell: ['USD', 1100], fee: -1, link: [A, B], type: 'Outbound&FX', ...more });
   const need = (biz, buy, more) => O(biz, { sell: ['USD', 1099], buy: ['HKD', buy], settle: '12-11', ...more });
@@ -645,6 +645,25 @@ test('随机的几次连着运行：沿用、放开、判重复、主对账ID �
       if (chance(0.2)) checkAgain(result, run({ ...chainInput(world), batches: [batch, ...batches] }), `${where}，再跑一遍`);
       batches = [batch, ...batches];
       if (batches.length > 1 && chance(0.15)) batches.splice(int(batches.length), 1);
+    }
+  }
+  assert.ok(Object.values(seen).every((count) => count >= 10), JSON.stringify(seen));
+});
+
+test('随机的几次连着运行，专挤手续费：只有发生额、只有含手续费的金额与网关单相等的都很多，配对、判重复、付的是哪张网关单仍与对照逐条相同', () => {
+  const seen = { 配上: 0, 对不上网关单: 0, 判重复: 0, 放开: 0 };
+  for (let seed = 1; seed <= 24; seed += 1) {
+    const chain = createChain(seed);
+    const { chance, shuffle } = chain.r;
+    let batches = [];
+    for (let round = 1; round <= chain.rounds; round += 1) {
+      const [where, world] = [`种子 ${seed} 第 ${round} 次`, squeezeFees(chain.next(), seed)];
+      const result = run({ ...chainInput(world, chance(0.5) ? shuffle : undefined), batches, limits: chance(0.5) ? { batchRows: 1 } : undefined });
+      const expected = expectedNext(world, batches);
+      assert.equal(compareNext(expected, result), '', where);
+      const reasons = flowGaps(result).map(({ reason }) => reason);
+      seen.配上 += expected.pairs.length; seen.对不上网关单 += reasons.filter((reason) => reason === 'gateway-mismatch').length; seen.判重复 += reasons.filter((reason) => reason === 'repeat').length; seen.放开 += expected.released.length;
+      batches = [confirm(result), ...batches];
     }
   }
   assert.ok(Object.values(seen).every((count) => count >= 10), JSON.stringify(seen));

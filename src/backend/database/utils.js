@@ -4,6 +4,7 @@ const { MERCHANT_ID_CURRENCY_ONLY_MARKER } = require('../file-service/common');
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
 const { normalizePendingBillConfig } = require('../file-service/pending-bill');
+const { normalizeVariableHeaderConfig } = require('../file-service/variable-headers');
 
 // v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
 // v3.2.27：'detail-balance' 明细+余额账单——照常按明细账单制作网银账单，另用「Balance（余额校验）」的列在生成时自动核对
@@ -42,6 +43,10 @@ function parseJsonArray(rawValue) {
 }
 
 // v3.2.18：特征值列表 [{ id, name, ...rule }]；非数组（含启动迁移前的旧单对象）读为 []。
+// v3.2.37：个性化映射设置「需要生成自有及其他账户账单」（映射行，值「是」），与 main.js、renderer.js 同名常量保持一致
+const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
+const ALL_ACCOUNTS_ENABLED_OPTION = '是';
+
 function parseFeatureFilterList(rawValue) {
   if (!normalizeText(rawValue)) {
     return [];
@@ -151,6 +156,10 @@ function buildTemplateSummaryFromRow(row) {
     channelName: row.channelId ? normalizeText(row.channelName) : '',
     // v3.2.31：「不同地区共用该模板」的地区（子模板取所属渠道的）；未勾选为 []
     sharedLocations: parseJsonArray(row.sharedLocationsJson).map((value) => normalizeText(value)).filter((value) => value !== ''),
+    // v3.2.37：是否勾选「需要生成自有及其他账户账单」——本模板自己勾选（决定账户能不能用）；自己或同渠道任一子模板勾选
+    //   （只决定账户属于哪个地区）
+    allAccountsEnabled: Number(row.allAccountsEnabled || 0) === 1,
+    scopeAllAccountsEnabled: Number(row.scopeAllAccountsEnabled || 0) === 1,
     // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
     templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（其他类型为空串）
@@ -168,11 +177,15 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.21：「原始账单预处理 → 跨 Sheet 回填」规则（未设置为 null；开关是映射行）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(row.crossSheetBackfillRuleJson),
     // v3.2.35：个性化映射设置「存在Pending账单」的设置（未设置为 null；开关是映射行）
-    pendingBillConfig: normalizePendingBillConfig(row.pendingBillConfigJson)
+    pendingBillConfig: normalizePendingBillConfig(row.pendingBillConfigJson),
+    // v3.2.37：个性化映射设置「模板表头字段不固定」（{ enabled, fields }；未设置为 null）
+    variableHeaderConfig: normalizeVariableHeaderConfig(row.variableHeaderConfigJson)
   };
 }
 
 module.exports = {
+  ALL_ACCOUNTS_ENABLED_OPTION,
+  ALL_ACCOUNTS_MAPPING_FIELD,
   BALANCE_TEMPLATE_FIELDS,
   FIXED_FIELD_VALUE_PREFIX,
   TEMPLATE_TYPES,

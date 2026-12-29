@@ -1,16 +1,17 @@
 'use strict';
 
 // 平盘资金性质校验·随机数据与独立对照实现逐行比对（tests/helpers/position-fund-reference.js，只照 spec §4 写，不引用规则文件）；
-// 另有几条不靠对照实现的核对（tests/helpers/position-fund-properties.js）：两边照同一份 spec 写，可能错在同一处。
+// 另有几条不靠对照实现的核对（tests/helpers/position-fund-properties.js），与真相已知的数据（position-fund-truth.js）：两边照同一份 spec 写，可能错在同一处。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { queryFile, runTables, writeAdjustments, adjustRun, confirmRun } = require('../../helpers/position-fund-files');
-const { randomTables, denseTables, randomizer } = require('../../helpers/position-fund-random');
+const { randomTables, denseTables, pooledTables, paidTables, randomizer } = require('../../helpers/position-fund-random');
 const { referenceRun } = require('../../helpers/position-fund-reference');
 const { checkProperties, checkSettled } = require('../../helpers/position-fund-properties');
+const { chainedTransfers, groupedTransfers } = require('../../helpers/position-fund-truth');
 const { createFile, writeMeta } = require('../../../src/backend/position-recon/files');
 const { FORMAT, DDL } = require('../../../src/backend/position-recon/fund-nature/files');
 
@@ -38,9 +39,9 @@ function adjustable({ rows, files, query }) {
     .filter((row) => open.has(row.seq) && !listed.has(row.biz_id)).map((row) => ({ ...row, outcome: 'unlisted' }))];
 }
 
-// 每个种子造两组：一组什么情形都有一点，一组密集（几张单抢几行流水），后一组改过的行也多。
-const KINDS = { random: { make: randomTables, share: 0.1 }, dense: { make: denseTables, share: 0.35 } };
-const kinds = (process.env.POSITION_FUND_KINDS || 'random,dense').split(',');
+// 每个种子造四组：一组什么情形都有一点，一组密集（几张单抢几行流水），一组是几张单合用一行收款的，一组是几张单合着付的；后三组改过的行也多。
+const KINDS = { random: { make: randomTables, share: 0.1 }, dense: { make: denseTables, share: 0.35 }, pooled: { make: pooledTables, share: 0.35 }, paid: { make: paidTables, share: 0.35 } };
+const kinds = (process.env.POSITION_FUND_KINDS || Object.keys(KINDS).join()).split(',');
 
 test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买入方清单，与人工填好之后的都和对照实现一致`, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-random-'));
@@ -130,4 +131,58 @@ test(`随机数据 ${SEEDS} 组：每行的去向、建议值、归属、缺买�
     assert.deepEqual([...Object.keys(REASON_LABELS).filter((name) => name !== REASON.MERGED), 'changed0', 'changed1', 'initiator0', 'missed0', 'verified1', 'channel-absent', 'row-absent', 'mismatch', 'skipped', 'filled', 'still-open', 'rejected'].filter((name) => !seen.has(name)), [], '没有走到的情形');
   }
   assert.ok((seen.get('unsure-random') || 0) <= SEEDS / 4, `分法说不准的有 ${seen.get('unsure-random')} 组，太多了`);
+});
+
+test('真相已知的随机数据：几张单共用主对账Id，缺买入方流水的恰好是付了款、收款没到或对不上的那几张；待确认的收款都照各自那张单填好以后，只剩真正没到的', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-truth-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = { 单: 0, 缺: 0, 填好: 0, 仍缺: 0 };
+  for (let seed = 1; seed <= 12; seed += 1) {
+    const { tables, legs } = chainedTransfers(seed);
+    const run = await runTables(dir, { ...tables, skipMissingBuyers: true });
+    const owed = legs.filter(({ isMine, paid }) => isMine && paid);
+    const missingOf = ({ query }) => query('SELECT order_no AS no FROM missing_buyers WHERE filled = 0 ORDER BY order_no').map(({ no }) => no);
+    const lacking = (states) => owed.filter(({ got }) => states.includes(got)).map(({ no }) => no).sort();
+    assert.deepEqual(missingOf(run), lacking(['absent', 'gross', 'bad']), `种子 ${seed}：缺买入方流水的单`);
+    const legOf = new Map(legs.map((leg) => [leg.biz, leg]));
+    const fills = run.rows.filter((row) => row.outcome === 'pending' && legOf.get(row.biz_id)?.isMine).map(({ biz_id: biz, old_fx: old }) => { const { fx } = legOf.get(biz); assert.notEqual(old, fx); return { biz, type: 'Fundtransfer-in&FX', fx }; });
+    const adjusted = await adjustRun(run, await writeAdjustments(path.join(run.dir, 'adjust.xlsx'), fills));
+    assert.equal(adjusted.outcome.status, 'success', `种子 ${seed}：${JSON.stringify(adjusted.outcome.errors)}`);
+    assert.deepEqual(missingOf(adjusted), lacking(['absent']), `种子 ${seed}：填好以后还缺的单`);
+    seen.单 += legs.length; seen.缺 += lacking(['absent', 'gross', 'bad']).length; seen.填好 += fills.length; seen.仍缺 += lacking(['absent']).length;
+  }
+  assert.ok(Object.values(seen).every((count) => count >= 50), JSON.stringify(seen));
+});
+
+test('真相已知的随机数据：几张单合着付、付款记错渠道、差几块、拆成几笔，收款有的合成一行：真正缺的一笔不少地列出来，填好以后也不盖住别的单；多问的不超过二十分之一', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'position-fund-truth-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = { 真缺: 0, 多问: 0, 填好: 0, 仍缺: 0, 填的是同组另一张的: 0 };
+  for (let seed = 1; seed <= 10; seed += 1) {
+    const { tables, legs } = groupedTransfers(seed);
+    const run = await runTables(dir, { ...tables, skipMissingBuyers: true });
+    const check = ({ query }, states) => {
+      const listed = query('SELECT order_no AS no FROM missing_buyers WHERE filled = 0 ORDER BY order_no').map(({ no }) => no);
+      const wanted = legs.filter(({ isMine, paid, got }) => isMine && paid && states.includes(got)).map(({ no }) => no);
+      assert.deepEqual(wanted.filter((no) => !listed.includes(no)), [], `种子 ${seed}：没有列出来的`);
+      seen.多问 += listed.length - wanted.length;
+      return wanted.length;
+    };
+    seen.真缺 += check(run, ['absent', 'gross', 'bad', 'short']);
+    // 待确认的收款照自己那张单填好；合成一行的，填的可能是同组哪一张的。
+    const groupOf = ({ no }) => no.split('-')[0];
+    const fills = run.rows.filter(({ outcome }) => outcome === 'pending').flatMap(({ biz_id: biz }, index) => {
+      const own = legs.filter((leg) => leg.biz === biz && leg.got !== 'absent');
+      const choices = legs.filter((leg) => leg.isMine && (own.includes(leg) || own.some((item) => item.isPooled && groupOf(item) === groupOf(leg))));
+      if (!choices.length) return [];
+      const { fx } = choices[index % choices.length];
+      if (!own.some((leg) => leg.fx === fx)) seen.填的是同组另一张的 += 1;
+      return [{ biz, type: 'Fundtransfer-in&FX', fx }];
+    });
+    const adjusted = await adjustRun(run, await writeAdjustments(path.join(run.dir, 'adjust.xlsx'), fills));
+    assert.equal(adjusted.outcome.status, 'success', `种子 ${seed}：${JSON.stringify(adjusted.outcome.errors)}`);
+    seen.填好 += fills.length;
+    seen.仍缺 += check(adjusted, ['absent']);
+  }
+  assert.ok(seen.多问 <= (seen.真缺 + seen.仍缺) / 20 && [seen.真缺, seen.填好, seen.仍缺].every((count) => count >= 100) && seen.填的是同组另一张的 >= 10, JSON.stringify(seen));
 });

@@ -36,7 +36,8 @@ const HISTORY_OPERATION = Object.freeze({
   REMAKE: 'remake',
   LINK_IMPORT_UPDATE: 'link-import-update',
   LINK_IMPORT_DELETE: 'link-import-delete',
-  RAW_FILE_DELETE: 'raw-file-delete'
+  RAW_FILE_DELETE: 'raw-file-delete',
+  LINK_DELETE: 'link-delete'
 });
 
 // 当天序号（字段 batchNo、列 batch_no）：按制单日期每天从 0001 起编（v3.2.32），是 Ref 与 payment_id 里的 4 位号，也是行的键。

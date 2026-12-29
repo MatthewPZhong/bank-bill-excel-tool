@@ -103,7 +103,7 @@ function handlerImportBundleScan(database, jsonText) {
     try {
       parsedRaw = JSON.parse(jsonText);
     } catch (e) {
-      return { status: 'failed', message: `场景模板文件格式错误：${e.message}` };
+      return { status: 'failed', message: `场景模板配置格式错误：${e.message}` };
     }
     let bundleType;
     try {
@@ -363,7 +363,7 @@ test.describe('scenarios:import-bundle handler (scan 阶段)', () => {
   test('损坏 JSON → 返 failed', () => {
     const result = handlerImportBundleScan(database, 'not-json{');
     assert.strictEqual(result.status, 'failed');
-    assert.match(result.message, /场景模板文件格式错误/);
+    assert.match(result.message, /场景模板配置格式错误/);
   });
 
   test('版本号过高 → 返 failed', () => {

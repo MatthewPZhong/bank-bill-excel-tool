@@ -291,6 +291,13 @@ function ensureTemplatePendingBillSupport(db) {
   }
 }
 
+// v3.2.37：个性化映射设置「模板表头字段不固定」的勾选与变动字段（JSON；'' 表示未设置）。不是映射行，随映射【保存】落库。
+function ensureTemplateVariableHeaderSupport(db) {
+  if (!hasColumn(db, 'templates', 'variable_header_config_json')) {
+    db.exec("ALTER TABLE templates ADD COLUMN variable_header_config_json TEXT NOT NULL DEFAULT '';");
+  }
+}
+
 // v3.2.24：模板类型（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）。'detail' 明细账单（缺省，存量模板）、
 //   'balance' 余额账单（只能是渠道子模板，供「余额校验」模式读取）。
 function ensureTemplateTypeSupport(db) {
@@ -4230,6 +4237,7 @@ function ensureStatementPendingBillSupport(db) {
 module.exports = {
   ensureStatementPendingBillSupport,
   ensureTemplatePendingBillSupport,
+  ensureTemplateVariableHeaderSupport,
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,

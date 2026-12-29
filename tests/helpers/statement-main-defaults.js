@@ -23,6 +23,10 @@ function statementMainDefaults(functionSource) {
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
     restoreSplitEntries: (entries) => entries,
     readCurrencyAccountMapping: () => null,
+    // v3.2.37：账单声明范围偏小时的日志；没有勾选「需要生成自有及其他账户账单」，全部候选都是未勾选时的候选
+    logStatementRangeExpansion: () => {},
+    standardBigAccountsOf: (config) => (config && config.bigAccounts) || [],
+    recognizeOpenedBigAccount: () => null,
     // v3.2.35：没有勾选「存在Pending账单」
     buildPendingBillConfig: () => null,
     isPendingBillEnabled: () => false,
@@ -33,6 +37,9 @@ function statementMainDefaults(functionSource) {
     PENDING_BILL_LABEL,
     PENDING_BILL_MAPPING_FIELD: PENDING_BILL_LABEL,
     PENDING_BILL_ENABLED_OPTION: '是',
+    // v3.2.37：没有勾选「模板表头字段不固定」「只识读文件名」
+    ...variableHeaderDeps(),
+    isFileNameOnlyRecognitionEnabled: () => false,
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -54,7 +61,9 @@ const MAIN_FUNCTIONS = [
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
   'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
-  'isDetailedImportErrorCode', 'assertPendingBillSavable'
+  'isDetailedImportErrorCode', 'assertPendingBillSavable',
+  'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile', 'isAllAccountsEnabled',
+  'standardBigAccountsOf', 'recognizeOpenedBigAccount'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -70,8 +79,31 @@ function pendingBillDeps() {
   };
 }
 
+// v3.2.37「模板表头字段不固定」「只识读文件名」：期望表头的生成、匹配与校验用真实模块，没有勾选时与直接用模板表头相同
+function variableHeaderDeps() {
+  const {
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, pickMostPreciseTemplates, reconcileVariableHeaderConfig, validateVariableHeaderConfig
+  } = require('../../src/backend/file-service');
+  return {
+    VARIABLE_HEADER_LABEL, alignVariableHeadersToTemplate, buildExpectedSourceHeaders, matchesExpectedHeadersAt,
+    normalizeVariableHeaderConfig, pickMostPreciseTemplates, reconcileVariableHeaderConfig, validateVariableHeaderConfig,
+    loggedVariableHeaderNames: new Set(), VARIABLE_HEADER_BUNDLE_VERSION: 19,
+    FILE_NAME_ONLY_RECOGNITION_MAPPING_FIELD: '只识读文件名', FILE_NAME_ONLY_RECOGNITION_ENABLED_OPTION: '是',
+    FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION: 19
+  };
+}
+
+// v3.2.37「需要生成自有及其他账户账单」：开关存为映射行，常量与数据层 database/utils.js 一致
+function allAccountsDeps() {
+  const { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD } = require('../../src/backend/database/utils');
+  return { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD, ALL_ACCOUNTS_BUNDLE_VERSION: 19 };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
+    logStatementRangeExpansion: () => {},
+    ...require('../../src/main-process/opened-big-account-recognition'),
     buildAccountMappingByBankId,
     resolveClearingAccountByCurrency,
     ...require('../../src/backend/database/statement-shared-location-repository'),
@@ -82,6 +114,8 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     SHARED_LOCATION_BUNDLE_VERSION: 17,
     splitTemplateName: require('../../src/backend/balance-seed-store').splitTemplateName,
     ...pendingBillDeps(),
+    ...variableHeaderDeps(),
+    ...allAccountsDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -102,4 +136,4 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
   return result;
 }
 
-module.exports = { completeStatementMain, pendingBillDeps, statementMainDefaults, withStatementMainDefaults };
+module.exports = { allAccountsDeps, completeStatementMain, pendingBillDeps, statementMainDefaults, variableHeaderDeps, withStatementMainDefaults };
