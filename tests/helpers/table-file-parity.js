@@ -200,7 +200,7 @@ async function readZipEntries(filePath) {
   const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
   const entries = new Map();
   for (const [name, entry] of Object.entries(zip.files)) {
-    // eslint-disable-next-line no-await-in-loop
+     
     if (!entry.dir) entries.set(name, await entry.async('nodebuffer'));
   }
   return entries;
@@ -224,7 +224,7 @@ async function assertSameOutputs(actualDir, expectedDir, label = '') {
     const actualPath = path.join(actualDir, name);
     const expectedPath = path.join(expectedDir, name);
     if (!name.endsWith('.xlsx')) { assertSameBytes(fs.readFileSync(actualPath), fs.readFileSync(expectedPath), `${label} ${name}`); continue; }
-    // eslint-disable-next-line no-await-in-loop
+     
     const [actual, expected] = [await readZipEntries(actualPath), await readZipEntries(expectedPath)];
     assert.deepEqual([...actual.keys()], [...expected.keys()], `${label} ${name} 的内部条目与先后`);
     for (const [entryName, bytes] of expected) {

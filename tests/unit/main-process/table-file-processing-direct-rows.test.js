@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
-const { cellBodyXml, columnLetters, renderRowXml } = require('../../../src/backend/xlsx/row-xml-renderer');
+const { xmlEncode: excelJsXmlEncode } = require('exceljs/lib/utils/utils');
+const { cellBodyXml, columnLetters, renderRowXml, xmlEncode } = require('../../../src/backend/xlsx/row-xml-renderer');
 const { createRowProjector, createToolboxOutputWriter } = require('../../../src/main-process/toolbox-output-writer');
 const { runFlow } = require('../../../src/main-process/table-file-processing/engine');
 const {
@@ -26,7 +27,7 @@ async function runBoth(dir, flow, filePaths) {
   for (const [name, directRows] of [['exceljs', false], ['direct', true]]) {
     const outputDir = path.join(dir, name);
     fs.mkdirSync(outputDir, { recursive: true });
-    // eslint-disable-next-line no-await-in-loop
+     
     results[name] = await runFlow({ flow, filePaths, outputDir, runStamp: '20260107_090000', directRows });
   }
   await assertSameOutputs(results.direct.outputDir, results.exceljs.outputDir);
@@ -48,7 +49,7 @@ async function randomInputs(dir, seed) {
 test('合并 → 拆分：特征齐全的随机输入，直接生成的行与经 ExcelJS 写出的逐字节相同', async (t) => {
   for (const seed of [1, 2, 3, 4]) {
     const dir = path.join(temporary(t), String(seed));
-    // eslint-disable-next-line no-await-in-loop
+     
     const result = await runBoth(dir, parityFlow(), await randomInputs(dir, seed));
     assert.ok(result.inputRowCount > 300, `样本要有足够的行：${result.inputRowCount}`);
     assert.ok(result.unmatchedRowCount > 0 && result.detail.nonNumeric.length > 0, '样本要覆盖未命中与未转成数字');
@@ -109,7 +110,7 @@ test('写出器：没有内容的行——有行高就写出，否则不写出�
   const failing = [{ cells: [cell(0, null, 2)] }, { cells: [cell(0, 1, 1)] }];
   const errors = [];
   for (const direct of [false, true]) {
-    // eslint-disable-next-line no-await-in-loop
+     
     await assert.rejects(writeRows(dir, `failing-${direct}`, failing, { direct }), (error) => {
       errors.push([error.message, error.detailLines.filter((line) => !line.startsWith('临时产物：'))]);
       return true;
@@ -135,7 +136,7 @@ test('取值超限：单格超长、整行超过上限时的报错与经 ExcelJS
       try { writer.emitRow({ cells }); } catch (error) { failure = [error.code, error.message, error.detailLines]; }
       return writer.abort().then(() => failure);
     });
-    // eslint-disable-next-line no-await-in-loop
+     
     const [expected, actual] = await Promise.all(messages);
     assert.ok(expected, name);
     assert.deepEqual(actual, expected, name);
@@ -154,7 +155,7 @@ test('样式数量超限：在同一格、以同样的说明报错', async (t) =
     });
     let written = 0;
     try { for (const row of rows) { writer.emitRow(row); written += 1; } } catch (error) { failures.push([written, error.message]); }
-    // eslint-disable-next-line no-await-in-loop
+     
     await writer.abort();
   }
   assert.equal(failures.length, 2);
@@ -180,4 +181,14 @@ test('列名与单元格文字：列名到 XFD，全部单个字符的转义与 
     const direct = renderRowXml({ columns: [1], bodies: [cellBodyXml(text)], hasValues: true, height: 0, hidden: false, outlineLevel: 0 }, 1, 0, [3]);
     assert.equal(direct, new RowXform().toXml(model), `从 U+${code.toString(16)} 起的 200 个字符`);
   }
+});
+
+test('文字转义与 ExcelJS 逐字符相同', () => {
+  for (let code = 0; code <= 0xffff; code += 1) {
+    const character = String.fromCharCode(code);
+    for (const text of [character, `前${character}${character}后`]) {
+      if (xmlEncode(text) !== excelJsXmlEncode(text)) assert.fail(`U+${code.toString(16)} 的转义不同`);
+    }
+  }
+  for (const text of ['', 'A&B <c> "d" \'e\'', '第一行\r\n\t第二行', '\u0000\u001f\u007f', '😀&']) assert.equal(xmlEncode(text), excelJsXmlEncode(text));
 });

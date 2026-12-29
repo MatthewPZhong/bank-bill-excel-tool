@@ -2,9 +2,18 @@
 
 // 直接拼出工作表一行的 XML，文字与 ExcelJS 4.4.0 流式写出（RowXform、CellXform）逐字符相同，省去逐格建对象。
 //   只支持写出器会给出的几种值：文本、数字、布尔、{ error }、空值；其余类型 cellBodyXml 返回 null，由调用方改走 ExcelJS。
-//   文字的转义直接用 ExcelJS 自己的函数，不另写一套。
 
-const { xmlEncode } = require('exceljs/lib/utils/utils');
+// 同 ExcelJS 的 xmlEncode：五个标记字符写成实体，XML 不允许的控制字符与 DEL 去掉，制表符、换行、回车照写。
+//   本目录不依赖 ExcelJS，所以在这里另写一份，由单测与它逐字符对照。绝大多数文字不需要转义，先判断再替换。
+// eslint-disable-next-line no-control-regex
+const ENCODED_CHARACTERS = /[<>&'"\x7f\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+const NEEDS_ENCODING = new RegExp(ENCODED_CHARACTERS.source);
+const XML_ENTITIES = Object.freeze({ '"': '&quot;', '&': '&amp;', "'": '&apos;', '<': '&lt;', '>': '&gt;' });
+const encodeCharacter = (character) => XML_ENTITIES[character] || '';
+
+function xmlEncode(text) {
+  return NEEDS_ENCODING.test(text) ? text.replace(ENCODED_CHARACTERS, encodeCharacter) : text;
+}
 
 // ExcelJS 对空值只在有样式时写出一个自闭合单元格；用空串代表它。
 const EMPTY_CELL_BODY = '';
@@ -73,4 +82,4 @@ function renderRowXml(row, rowNumber, rowStyleId, styleIds) {
   return cells === '' ? `${xml}/>` : `${xml}>${cells}</row>`;
 }
 
-module.exports = { EMPTY_CELL_BODY, cellBodyXml, columnLetters, renderRowXml };
+module.exports = { EMPTY_CELL_BODY, cellBodyXml, columnLetters, renderRowXml, xmlEncode };

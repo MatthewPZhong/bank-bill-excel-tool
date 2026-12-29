@@ -1,0 +1,156 @@
+'use strict';
+
+// 工作表按行切块：各块分头解析的结果要与整张表解析的相同；不常见的写法要认得出来，不能切错。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const { SHEET_DATA_CLOSING, SheetChunker } = require('../../../../src/backend/xlsx/sheet-chunker');
+const { scanXlsxSheet } = require('../../../../src/backend/xlsx/xlsx-sheet-scanner');
+const { openZipEntryReadStream } = require('../../../../src/backend/xlsx/zip-reader');
+const { openToolboxXlsxPass } = require('../../../../src/backend/toolbox-format/xlsx-pass');
+const { createRandom, writeRandomWorkbook } = require('../../../helpers/table-file-parity');
+
+// 把内容随机拆成大小不一的几段，模拟解压流。
+async function* inPieces(bytes, random, largest = 5000) {
+  for (let offset = 0; offset < bytes.length;) {
+    const size = 1 + random.int(largest);
+    yield bytes.subarray(offset, offset + size);
+    offset += size;
+  }
+}
+
+async function chunksOf(source, options) {
+  const chunker = new SheetChunker(source, options);
+  const prefix = await chunker.readPrefix();
+  const chunks = [];
+  for (let chunk = await chunker.nextRows(); chunk; chunk = await chunker.nextRows()) chunks.push(chunk);
+  const rest = [];
+  for await (const bytes of chunker.rest()) rest.push(bytes);
+  return { prefix, chunks, rest: Buffer.concat(rest) };
+}
+
+async function readEntry(zip, entry) {
+  const stream = await new Promise((resolve, reject) => openZipEntryReadStream(zip, entry, (error, value) => (error ? reject(error) : resolve(value))));
+  const parts = [];
+  for await (const part of stream) parts.push(part);
+  return Buffer.concat(parts);
+}
+
+test('随机位置切块后分头解析，行与整张表解析的完全相同，首尾相接就是原来的内容', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sheet-chunker-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const random = createRandom(20261229);
+  const file = await writeRandomWorkbook(path.join(directory, 'a.xlsx'), random, [{ name: 'S1', rows: 700 }, { name: 'S2', rows: 90, leadingBlankRows: 4 }]);
+  const pass = await openToolboxXlsxPass(file);
+  t.after(() => pass.close());
+  let chunkTotal = 0;
+  for (const sheet of pass.sheets) {
+    const bytes = await readEntry(pass.zip, pass.entries.get(sheet.entryPath));
+    const whole = [];
+    const summary = await pass.scanSheet(sheet, { onRow: (row) => whole.push(row) });
+    for (const targetBytes of [300, 5000, 40000, 4 * 1024 * 1024]) {
+      const { prefix, chunks, rest } = await chunksOf(inPieces(bytes, random, Math.min(5000, targetBytes)), { targetBytes });
+      assert.ok(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).equals(bytes));
+      assert.equal(new Set(chunks.map((chunk) => chunk.bytes.buffer)).size, chunks.length, '每块独占自己的内存');
+      chunkTotal += chunks.length;
+      const scan = async (parts, onRow) => scanXlsxSheet({
+        zip: { openReadStream: (_entry, callback) => callback(null, Readable.from(parts, { objectMode: false })) },
+        sheetEntry: {}, sheet, sourceFile: file, sourceRegistry: pass.sourceRegistry, sharedStrings: pass.sharedStrings, themeColors: pass.themeColors, onRow
+      });
+      const rows = [];
+      let cells = 0;
+      for (const [index, chunk] of chunks.entries()) {
+        const from = rows.length;
+        const { explicitCellCount } = await scan([prefix, chunk.bytes, SHEET_DATA_CLOSING], (row) => rows.push(row));
+        cells += explicitCellCount;
+        assert.equal(chunk.firstRow, index === 0 ? null : rows[from].rowIndex);
+      }
+      assert.deepEqual(rows, whole);
+      assert.equal(cells, summary.explicitCellCount);
+      // 行以外的结构单独扫描一遍。
+      const structure = await scan([prefix, rest], () => assert.fail('不应有行'));
+      assert.equal(structure.rowCount, 0);
+      assert.equal(structure.sheetMeta.columns.length, summary.sheetMeta.columns.length);
+    }
+  }
+  assert.ok(chunkTotal > 500, `切出 ${chunkTotal} 块`);
+});
+
+const DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\r\n';
+const row = (index, body = '<c><v>1</v></c>') => `<row r="${index}">${body}</row>`;
+const worksheet = (rows, { declaration = DECLARATION, head = '', open = '<sheetData>', close = '</sheetData>', tail = '' } = {}) =>
+  `${declaration}<worksheet>${head}${open}${rows}${close}${tail}</worksheet>`;
+const manyRows = Array.from({ length: 50 }, (_item, index) => row(index + 1)).join('');
+
+test('常见写法的变化都能切：没有声明、带 BOM、属性前后有空白、自结束的行、没有行', async () => {
+  const random = createRandom(7);
+  const samples = [
+    [worksheet(manyRows, { declaration: '' }), 50],
+    [`\ufeff${worksheet(manyRows)}`, 50],
+    [worksheet(manyRows, { declaration: "<?xml version='1.0' encoding='utf8'?>" }), 50],
+    [worksheet(manyRows, { open: '<sheetData >', close: '</sheetData >' }), 50],
+    [worksheet(Array.from({ length: 60 }, (_item, index) => `<row\n r = '${index * 2 + 1}' ht="3"/>`).join('\n')), 60],
+    [worksheet(Array.from({ length: 60 }, (_item, index) => `<row spans="1:2" r="${index + 1}"><c t="str"><v>&lt;row r="9"&gt; 100% ! ?</v></c></row>`).join('')), 60],
+    [worksheet('', { tail: '<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>' }), 0]
+  ];
+  for (const [xml, count] of samples) {
+    const bytes = Buffer.from(xml);
+    const { prefix, chunks, rest } = await chunksOf(inPieces(bytes, random, 90), { targetBytes: 200 });
+    assert.ok(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).equals(bytes));
+    assert.match(prefix.toString(), /<sheetData\s*>$/);
+    assert.match(rest.toString(), /^<\/sheetData/);
+    if (count > 0) assert.ok(chunks.length > 5, xml.slice(0, 80));
+    else assert.equal(chunks.length, 0);
+    assert.equal(chunks.reduce((total, chunk) => total + chunk.bytes.toString().match(/<row\s/g).length, 0), count);
+    for (const chunk of chunks) assert.match(chunk.bytes.toString().trimEnd(), /^<row\s[^]*(?:<\/row>|\/>)$/);
+    // 行号取自切口后面那一行。
+    for (const chunk of chunks.slice(1)) assert.equal(chunk.firstRow, Number(/\sr\s*=\s*["'](\d+)/.exec(chunk.bytes.toString())[1]));
+  }
+});
+
+test('不常见的写法一律认出来，不切', async () => {
+  const random = createRandom(11);
+  const withNoise = (noise) => worksheet(manyRows.replace(row(30), `${row(30)}${noise}`));
+  const samples = [
+    ['行之间有注释', withNoise('<!-- <row r="99"> -->'), /注释/],
+    ['单元格里有 CDATA', worksheet(manyRows.replace(row(30), row(30, '<c><v><![CDATA[</row><row r="31">]]></v></c>'))), /注释/],
+    ['行之间有处理指令', withNoise('<?keep <row r="9">?>'), /注释/],
+    ['开头有注释', worksheet(manyRows, { head: '<!-- <sheetData> -->' }), /注释/],
+    ['开头有处理指令', worksheet(manyRows, { head: '<?x ?>' }), /注释/],
+    ['带实体声明', worksheet(manyRows, { declaration: `${DECLARATION}<!DOCTYPE worksheet>` }), /注释/],
+    ['后面的行没写行号', worksheet(`${row(1)}${'<row><c><v>1</v></c></row>'.repeat(40)}`), /行号/],
+    ['标签带前缀', `<x:worksheet><x:sheetData>${manyRows.replaceAll('<row', '<x:row')}</x:sheetData></x:worksheet>`, /不常见/],
+    ['行带前缀', worksheet(manyRows.repeat(3).replaceAll('<row', '<x:row').replaceAll('</row', '</x:row')), /特别长/],
+    ['不是 UTF-8', worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="gb2312"?>' }), /UTF-8/],
+    ['没有行的写法', worksheet('', { open: '<sheetData/>', close: '' }), /预期/],
+    ['少了结尾', `<worksheet><sheetData>${manyRows}`, /不完整/],
+    ['一行特别长', worksheet(`${row(1)}${row(2, '<c><v>1</v></c>'.repeat(1000))}${row(3)}`), /特别长/]
+  ];
+  for (const [label, xml, reason] of samples) {
+    await assert.rejects(chunksOf(inPieces(Buffer.from(xml), random, 90), { targetBytes: 200, maxGapBytes: 4000 }),
+      (error) => error.code === 'XLSX_SHEET_NOT_SPLITTABLE' && reason.test(error.message), label);
+  }
+  const utf16 = Buffer.from(`\ufeff${worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="UTF-16"?>' })}`, 'utf16le');
+  await assert.rejects(chunksOf(inPieces(utf16, random), { targetBytes: 200 }), { code: 'XLSX_SHEET_NOT_SPLITTABLE' });
+});
+
+test('读取中断时把原来的错误交给调用方，提前关闭会结束来源', async () => {
+  const failing = (async function* source() {
+    yield Buffer.from(`<worksheet><sheetData>${manyRows}`);
+    throw Object.assign(new Error('解压失败'), { code: 'Z_DATA_ERROR' });
+  }());
+  await assert.rejects(chunksOf(failing, { targetBytes: 100000 }), { code: 'Z_DATA_ERROR' });
+  let closed = false;
+  const endless = (async function* source() {
+    try { for (;;) yield Buffer.from(manyRows); } finally { closed = true; }
+  }());
+  const chunker = new SheetChunker((async function* source() { yield Buffer.from('<worksheet><sheetData>'); yield* endless; }()), { targetBytes: 300 });
+  await chunker.readPrefix();
+  assert.ok(await chunker.nextRows());
+  await chunker.close();
+  assert.equal(closed, true);
+});

@@ -81,7 +81,7 @@ async function writeXlsx(filePath, firstRow, rowCount, columns, strings) {
       cells += value.text !== undefined ? textCell(ref, value.text) : `<c r="${ref}"${value.date ? ' s="1"' : ''}><v>${value.number}</v></c>`;
     }
     buffered += `<row r="${rowNumber}">${cells}</row>`;
-    // eslint-disable-next-line no-await-in-loop
+     
     if (buffered.length > 1 << 20) { await write(sheet, buffered); buffered = ''; }
   }
   sheet.end(`${buffered}</sheetData></worksheet>`);
@@ -91,7 +91,7 @@ async function writeXlsx(filePath, firstRow, rowCount, columns, strings) {
   buffered = '';
   for (const text of shared.keys()) {
     buffered += `<si><t>${text}</t></si>`;
-    // eslint-disable-next-line no-await-in-loop
+     
     if (buffered.length > 1 << 20) { await write(sst, buffered); buffered = ''; }
   }
   sst.end(`${buffered}</sst>`);
@@ -116,7 +116,7 @@ async function writeCsv(filePath, firstRow, rowCount, columns) {
     }
     buffered += `${values.join(',')}\r\n`;
     if (buffered.length > 1 << 20) {
-      // eslint-disable-next-line no-await-in-loop
+       
       if (!output.write(buffered)) await new Promise((resolve) => { output.once('drain', resolve); });
       buffered = '';
     }
@@ -147,7 +147,7 @@ async function contentDigest(directory) {
     const file = path.join(directory, name);
     bytes += fs.statSync(file).size;
     if (!name.endsWith('.xlsx')) { hash.update(name).update(fs.readFileSync(file)); continue; }
-    // eslint-disable-next-line no-await-in-loop
+     
     const { zip, entries } = await openZipWithEntries(name, file);
     for (const entry of [...entries.values()].sort((left, right) => (left.fileName < right.fileName ? -1 : 1))) {
       if (entry.fileName !== 'docProps/core.xml') hash.update(`${name}|${entry.fileName}|${entry.crc32}|${entry.uncompressedSize}\n`);
@@ -187,9 +187,9 @@ async function main() {
       for (let index = 0; index < options.files; index += 1) {
         const count = Math.min(perFile, options.rows - index * perFile);
         const file = path.join(input, `数据-${index + 1}.${options.format}`);
-        // eslint-disable-next-line no-await-in-loop
+         
         if (options.format === 'csv') await writeCsv(file, index * perFile, count, options.columns);
-        // eslint-disable-next-line no-await-in-loop
+         
         else await writeXlsx(file, index * perFile, count, options.columns, options.strings);
       }
     }
