@@ -230,7 +230,8 @@ async function runParallelFlow({
   }
 
   const waitForOutput = createOutputBackpressureHook(() => sinks.map((sink) => sink.writer));
-  async function dispatch(sheet, bytes, { rowBase = 0, firstRow = null } = {}) {
+  // readShare：读到这一块末尾时，整份文件大约已读的比例。
+  async function dispatch(sheet, bytes, { rowBase = 0, firstRow = null, readShare }) {
     // 写盘失败与读到哪里无关，直接报。
     try { await waitForOutput(); } catch (error) { fail(error); }
     const thread = await threads.acquire(CHUNKS_PER_THREAD);
@@ -238,7 +239,11 @@ async function runParallelFlow({
     const chunkId = lastChunkId += 1;
     const reply = threads.call(thread, { type: 'chunk', chunkId, sheetId: sheet.sheetId, bytes, rowBase }, [bytes.buffer]);
     reply.catch(() => {}); // 轮到结算时再处理
-    inOrder(async () => settle({ thread, chunkId, sheet, firstRow, rowBase }, await reply));
+    inOrder(async () => {
+      const result = await reply;
+      run.activeShare = readShare;
+      await settle({ thread, chunkId, sheet, firstRow, rowBase }, result);
+    });
   }
 
   async function readXlsx(source) {
@@ -252,16 +257,21 @@ async function runParallelFlow({
       kind: 'xlsx', filePath: pass.filePath, registryId: pass.sourceRegistryId, styles: await readStyleParts(pass), date1904: pass.date1904,
       sharedStrings: spill ? { spill } : { values: pass.sharedStrings.values }
     });
+    const visibleSheets = pass.sheets.filter((sheet) => !isHiddenSheet(sheet));
+    const sizeOf = (sheet) => pass.entries.get(sheet.entryPath).uncompressedSize;
+    const totalSize = visibleSheets.reduce((sum, sheet) => sum + sizeOf(sheet), 0);
+    let sizeBefore = 0; // 前面几张表的大小合计
     let sheetCount = 0;
-    for (const sheet of pass.sheets) {
-      if (isHiddenSheet(sheet)) continue;
+    for (const sheet of visibleSheets) {
       // eslint-disable-next-line no-await-in-loop
       const headerInfo = await findXlsxHeader(pass, sheet);
-      if (!headerInfo) continue;
-      sheetCount += 1;
-      inOrder(() => openOutputs(headerInfo));
-      // eslint-disable-next-line no-await-in-loop
-      await readSheet(pass, sheet, source, headerInfo);
+      if (headerInfo) {
+        sheetCount += 1;
+        inOrder(() => openOutputs(headerInfo));
+        // eslint-disable-next-line no-await-in-loop, no-loop-func
+        await readSheet(pass, sheet, source, headerInfo, (readSize) => (sizeBefore + readSize) / totalSize);
+      }
+      sizeBefore += sizeOf(sheet);
     }
     if (sheetCount === 0) throw new Error('没有可见的内容');
     inOrder(() => endInput(source, sheetCount));
@@ -286,13 +296,18 @@ async function runParallelFlow({
     return headerInfo;
   }
 
-  async function readSheet(pass, sheet, source, headerInfo) {
+  async function readSheet(pass, sheet, source, headerInfo, readShareAt) {
     const chunker = new SheetChunker(await openEntryStream(pass.zip, pass.entries.get(sheet.entryPath)), { targetBytes: chunkBytes.xlsx });
     try {
       const prefix = await chunker.readPrefix();
       const table = openSheet(source, sheet, prefix, headerInfo);
+      let readSize = prefix.length;
       // eslint-disable-next-line no-await-in-loop
-      for (let rows = await chunker.nextRows(); rows; rows = await chunker.nextRows()) await dispatch(table, rows.bytes, rows);
+      for (let rows = await chunker.nextRows(); rows; rows = await chunker.nextRows()) {
+        readSize += rows.bytes.length;
+        // eslint-disable-next-line no-await-in-loop
+        await dispatch(table, rows.bytes, { firstRow: rows.firstRow, readShare: readShareAt(readSize) });
+      }
       await checkOutsideRows(pass, sheet, prefix, chunker);
     } finally {
       await chunker.close();
@@ -339,7 +354,7 @@ async function runParallelFlow({
         position += length;
         for (const bytes of chunker.push(block.subarray(start, length))) {
           // eslint-disable-next-line no-await-in-loop
-          await dispatch(table, bytes, { rowBase: rowBaseOf(first) });
+          await dispatch(table, bytes, { rowBase: rowBaseOf(first), readShare: position / opened.size });
           first = false;
         }
       }
@@ -347,7 +362,7 @@ async function runParallelFlow({
       await handle.close();
     }
     const rest = chunker.takeRest();
-    if (rest) await dispatch(table, rest, { rowBase: rowBaseOf(first) });
+    if (rest) await dispatch(table, rest, { rowBase: rowBaseOf(first), readShare: 1 });
     inOrder(async () => {
       const result = await table.shape;
       assertCsvShape(table, result, Infinity);
@@ -553,14 +568,13 @@ async function runParallelFlow({
 
   // 各 xlsx 同时收尾，主要是等各线程回读核对。csv 收尾本身很快，旁边的汇总文件却要整个放在内存里写，所以一份一份做。
   async function finishOutputs() {
-    let finished = 0;
     const finishSink = async (sink) => {
       try {
         assertRunning();
         const result = await sink.finish();
         unfinished.delete(sink);
-        finished += 1;
-        run.reportProgress('finishing', true, finished);
+        run.finishedOutputs += 1;
+        run.reportProgress('finishing', true);
         return result;
       } catch (error) {
         // 核对不上的文件不发布，改用一个线程重做；写盘失败等照实报出。

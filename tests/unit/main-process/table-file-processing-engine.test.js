@@ -230,6 +230,24 @@ test('取消运行：停止并清理，不留输出', async (t) => {
   assert.deepEqual(fs.readdirSync(output), []);
 });
 
+test('回读核对时取消：核对完手头这张工作表就停，不等整个文件核对完', async (t) => {
+  const { files, output } = await setup(t);
+  const cancelToken = { cancelled: false };
+  const seen = [];
+  t.mock.method(Date, 'now', (() => { let at = 0; return () => { at += 1000; return at; }; })()); // 每次上报都隔得够久，不会被略过
+  await assert.rejects(run(flowOf(), files, output, {
+    cancelToken,
+    maxRowsPerSheet: 1,
+    onProgress: (progress) => {
+      if (progress.phase !== 'finishing') return;
+      seen.push(progress);
+      if (seen.length === 2) cancelToken.cancelled = true;
+    }
+  }), (error) => error.code === 'TABLE_FILE_CANCELLED');
+  assert.deepEqual(seen.map((progress) => progress.outputFileCount), [0, 0], '第一个文件还没核对完就停了');
+  assert.deepEqual(fs.readdirSync(output), []);
+});
+
 test('读取表头：只读第一个有内容的 sheet 的表头，不读数据行', async (t) => {
   const { files } = await setup(t);
   const xlsx = await inspectFileHeader(files[0]);

@@ -33,7 +33,7 @@ const {
   decodeExcelStXstring
 } = require('./excel-text');
 
-// 有批边界钩子（afterBatch）时每次喂给解析器的长度：钩子在这么长的工作表 XML 之后调用一次。
+// 有批边界钩子（afterBatch）时每次喂给解析器的长度：钩子在这么长的工作表 XML 之后调用一次，参数是这张表大约已读的比例（0～1，供显示进度）。
 //   一个共享字符串引用约 25 字节，这个长度内的引用展开后的写出量有界（与解压块大小无关）。
 const AFTER_BATCH_SLICE_LENGTH = 1024;
 // 扫描结果里带回的合并区域引用最多这么多个（个数另计，不受此限）。
@@ -1895,6 +1895,7 @@ async function scanXlsxSheet(options = {}) {
     };
     let hookPending = false;
     let endDeferred = false;
+    let fedLength = 0;
     // 有批边界钩子时，一个解压块分成小段喂给解析器，段与段之间调用钩子：工作表 XML 里很短的共享字符串引用
     //   写出时会展开成整段文本，按整块检查会在第一次检查前积压任意多的输出。没有钩子时整块一次写入。
     const writePiece = (piece) => {
@@ -1924,9 +1925,10 @@ async function scanXlsxSheet(options = {}) {
         const piece = typeof chunk === 'string' ? chunk.slice(position, end) : chunk.subarray(position, end);
         if (!writePiece(piece)) return true;
         position = end;
+        fedLength += piece.length;
         let waiting;
         try {
-          waiting = afterBatch();
+          waiting = afterBatch(fedLength / sheetEntry.uncompressedSize);
         } catch (error) {
           fail(error);
           return true;

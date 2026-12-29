@@ -27,14 +27,21 @@
 | `src/main-process/table-file-processing/run-common.js`（新） | 单线程与多线程共用的部分：流程编译、逐行处理、报错文字、收尾核对与清理（从 `engine.js` 移出，内容不变） |
 | `src/main-process/table-file-processing/parallel-engine.js`（新） | 协调线程：切块、分配行号与样式编号、按序写出、合并统计、安排回读 |
 | `src/main-process/table-file-processing/chunk-worker.js`（新） | 处理线程：解析、逐行处理、生成与压缩、回读 |
-| `src/main-process/toolbox-output-writer.js` | 两个默认关闭的选项：直接生成行文字、分段写出 |
-| `src/main-process/table-file-processing/{worker,service}.js` | 按任务分派；选线程数、建线程池、退回单线程 |
+| `src/main-process/table-file-processing/thread-pool.js`（新） | 协调线程与处理线程之间的一问一答，挑手头最空的线程 |
+| `src/main-process/table-file-processing/parallel-run.js`（新） | 主进程一侧：建线程、接端口、转达取消与进度，线程全部退出后收拾 |
+| `src/main-process/table-file-processing/progress-meter.js`（新） | 总进度、速度与剩余时间 |
+| `src/main-process/thread-budget-admission.js`（新）、`table-file-processing/run-admission.js`（新） | 按可用内存选档的公共实现（从 `vcc-financial-op-import-admission.js` 移出）；本模块的额度与名称 |
+| `src/main-process/execution-descriptors/table-file-memory-profiles.js`（新） | 三个档位的额度 |
+| `src/main-process/segmented-workbook-streams.js`（新） | 让 ExcelJS 的工作簿写出器写进分段 ZIP |
+| `src/main-process/toolbox-output-writer.js` | 可选入参 `rowProjector`、`segmentedOutput`、`scanSheet`、`onSheetVerified`，不传时行为不变 |
+| `src/main-process/table-file-processing/{worker,service}.js` | 按任务分派；选线程数、退回单线程、写执行记录 |
 
 ## 3. 直接生成行文字（R1）
 
-- `createToolboxOutputWriter({ directRowXml: true })` 只由本模块传入。表头、列宽、分页命名、工作簿骨架、附加的数透 sheet 仍由 ExcelJS 生成。
-- 每行的取值、长度检查、样式登记的顺序与原来相同，只把「建 ExcelJS 行 → 提交」换成「拼文字 → 写进同一个工作表流」。
-- 单元格样式不完整、不能共享编号时，这一行走原来的 ExcelJS 路径。
+- `createToolboxOutputWriter({ rowProjector })` 只由本模块传入，值是 `createRowProjector()` 的结果。表头、列宽、分页命名、工作簿骨架、附加的数透 sheet 仍由 ExcelJS 生成。
+- `rowProjector` 算出一行的取值、长度检查与各格的文字，与写进哪个文件无关；同一行要写进合并文件和分组文件时只算一次。
+- 样式登记的顺序与原来相同，只把「建 ExcelJS 行 → 提交」换成「拼文字 → 写进同一个工作表流」。
+- 单元格样式不完整、不能共享编号，或列号不是递增的行，走原来的 ExcelJS 路径。
 
 ## 4. 多线程的数据流（R2）
 
@@ -54,7 +61,8 @@
 ### 4.1 xlsx 切块
 
 - 每块的内容 = 该 sheet 真实的 `<sheetData>` 之前的部分（含 `<cols>` 与命名空间声明）+ 若干整行 + 结尾。最后一块用真实结尾，其余补 `</sheetData></worksheet>`。处理线程用同一个 `scanXlsxSheet` 解析，严格检查不变。
-- 不能安全切块、退回单线程的情形：`<sheetData>` 之前或行之间出现 `<!`（注释、CDATA）、处理指令，标签带前缀，不是 UTF-8，块的第一行没有行号，很长距离找不到 `</row>`。
+- 不能安全切块、退回单线程的情形：`<sheetData>` 之前或行之间出现 `<!`（注释、CDATA）、处理指令，标签带前缀，不是 UTF-8，块的第一行没有行号，`<sheetData>` 之前超过 512 KB，很长距离找不到 `</row>`。
+- 开始之前先把每个文件每张工作表的开头试切一次，免得处理到一半才发现、前面都白做。
 - 表头由协调线程用现有扫描器找到（读到表头即停）；处理线程忽略行号不大于表头行的行。
 - 协调线程核对跨块行号严格递增；不递增时退回单线程，由原代码给出准确的报错。
 - 共享字符串由协调线程载入一次（同时做大写 `_XHHHH_` 的检查）并写到临时文件，处理线程只读打开。
@@ -77,9 +85,11 @@
 ### 4.5 报错、取消与异常
 
 - 只报最靠前的一处：处理线程把一块里出错之前的行照常处理完，协调线程按块的先后处理结果，先遇到的就是最靠前的。
-- 与单个单元格有关的读取错误直接报出；整张表结构上的错误退回单线程，由原代码给出准确的说明。
-- 取消用共享标记，各线程在块与块之间检查。
-- 处理线程异常退出（如内存不足）：清掉已写的内容，退回单线程重跑，避免原来能处理的文件变得不能处理。
+- 与单个单元格有关的读取错误直接报出。文件结构上的错误，用原来的读法把这一份单独读一遍：读不了就照它的说明报，读得了才说明只是不能分块，整批退回单线程。
+- 取消用共享标记，各线程在批与批之间检查；回读核对时每核对完一张工作表也检查一次。
+- 处理线程异常退出（如内存不足）、写出的内容核对不上、行数不守恒：清掉已写的内容，退回单线程重跑，避免原来能处理的文件变得不能处理。
+- 协调线程自己异常退出时，由主进程（`parallel-run.js`）删掉它报过的「.处理中」文件夹。
+- 退回单线程之前，先等全部线程退出、归还内存额度。
 - 任何失败都删除整个「.处理中」文件夹。
 
 ## 5. 分段写 ZIP
@@ -93,14 +103,26 @@
 
 ## 7. 内存与线程数（R4、R5）
 
-- 复用 `vcc-financial-op-import-admission.js`、`vcc-financial-op-worker-temp.js`，把其中写死的名称与额度改成参数。
-- 档位登记在 `execution-descriptors/memory-profiles.js` 与 `memory-qualification.json`。
+- 申请、等待、归还的做法从 `vcc-financial-op-import-admission.js` 移到公共的 `thread-budget-admission.js`，两边各自只定额度与名称；临时目录沿用 `vcc-financial-op-worker-temp.js`。
+- 三个档位登记在 `execution-descriptors/memory-profiles.js` 与 `memory-qualification.json`，额度见 `spec.md` §6。
+- 线程的堆上限：处理线程 128 + 32 MiB，协调线程 224 + 32 MiB。
+- 会突然变大的几处各有上限，超出就改用一个线程，不等线程把堆用完：
+
+| 内容 | 上限 | 位置 |
+|---|---|---|
+| 一块展开后的文字、数透行键 | 估算 32 MiB | `chunk-worker.js` `MAX_CHUNK_BYTES` |
+| 数透表累计，加上 csv 的汇总文件 | 估算 160 MiB | `parallel-engine.js` `PIVOT_MEMORY_BYTES` |
+| `styles.xml` | 4 MiB | `parallel-engine.js` `MAX_STYLES_BYTES` |
+
 - 资源清理顺序：处理线程关闭文件并退出 → 协调线程关闭共享字符串并退出 → 主进程删除临时目录。
 
 ## 8. 进度与执行记录（R6、R7）
 
-- 进度按已写出的行数算速度，按已读的字节数占比估剩余时间。
-- 执行记录的 `detail_json` 追加线程数、平均速度、退回原因，不改表结构。
+- 读完全部输入算 1 份工作，xlsx 的回读核对另算半份（实测回读耗时是读取与写出的 0.35～0.66 倍），csv 不回读。总进度 = 已做的份数 ÷ 总份数，剩余时间按到目前为止的平均快慢推算。
+- 已读的比例：xlsx 按各张可见工作表解压后的大小，csv 按字节，再按各文件的大小加权。读取器的批回调（`afterBatch`）多带这个比例，其他调用方不用它。
+- 已核对的比例按工作表推进，写出器每核对完一张通知一次。
+- 快慢从处理到第一批数据算起，满 5 秒才显示，不含打开文件、载入共享字符串的时间。
+- 执行记录的 `detail_json` 追加 `performance`：线程数、平均速度、只用一个线程的原因，不改表结构。平均速度按整个运行时间算，含等待内存与改用一个线程之前的时间。
 
 ## 9. 测试
 
@@ -109,4 +131,15 @@
 
 ## 10. 决策与偏离
 
-实施过程中补写。
+| 编号 | 决定 | 依据 |
+|---|---|---|
+| D1 | 处理线程只计算，写文件都由协调线程做 | 每个输出文件只有一个写入方，顺序由它保证 |
+| D2 | 停止线程时先设取消标记、关端口，10 秒后仍不退出才 `terminate()` | Node 22、24 实测：线程正在加载代码时被强行结束，或堆很小时用完，整个进程可能中止（SIGABRT）。只关端口让线程自己退出没有这个问题 |
+| D3 | 提前按估算退回单线程，不靠线程报「内存用完」 | 同上。真的用完时多数情况能正常报错并退回，模拟 480 次都没有中止进程，但不能保证 |
+| D4 | 没有压缩的 xlsx 条目先接到 `PassThrough` 再逐段读取 | yauzl 给的流读到末尾时不通知逐段取用的一方，会一直等下去 |
+| D5 | csv 的错位核对由一个线程专门做，期间不分给它别的块 | 核对必须从头到尾按顺序读；和别的块轮流做会拖慢这份文件，其余线程都得等 |
+| D6 | 样式预算超限的说明，多线程只写位置，不带整格内容 | 样式由协调线程登记，那里只有位置；内容照样能按位置找到 |
+| D7 | 同一块 csv 里，编码错误与某一行的错误挨得很近时，报编码错误 | 编码按块检查，块内不再细分先后。两处都要用户处理，先报哪一处不影响结果 |
+| D8 | 直接生成行文字后，写出器的 `warningSummary` 不再计数 | 本模块一直不显示它；工具箱不走这条路径 |
+
+与 `spec.md` 的差别：无。

@@ -66,6 +66,7 @@ async function runFlow({
   const finishSink = async (sink) => {
     const result = await sink.finish();
     openSinks.delete(sink);
+    run.finishedOutputs += 1;
     run.addOutputs(result);
   };
   const nextChunk = () => {
@@ -120,8 +121,9 @@ async function runFlow({
   };
 
   const waitForOutput = createOutputBackpressureHook(() => [...openSinks].map((sink) => sink.writer));
-  const afterBatch = async () => {
+  const afterBatch = async (readShare) => {
     run.assertNotCancelled();
+    run.activeShare = readShare;
     while (closing.length > 0) {
       // eslint-disable-next-line no-await-in-loop
       await finishSink(closing.shift());

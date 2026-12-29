@@ -221,7 +221,8 @@ function createTableFileProcessingService({
 
   async function exclusive(kind, work) {
     if (active) return { status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` };
-    active = { kind, cancel: null, cancelRequested: false, progress: null, startedAt: now().toISOString() };
+    // threads：正在用几个线程；threadReason：原本要用几个线程、改成一个的原因。
+    active = { kind, cancel: null, cancelRequested: false, progress: null, threads: 1, threadReason: '', startedAt: now().toISOString() };
     try {
       return await work();
     } catch (error) {
@@ -307,10 +308,9 @@ function createTableFileProcessingService({
         onWaiting: ({ waitedMs, maxWaitMs }) => { owner.progress = { phase: 'waiting', waitedMs, maxWaitMs }; },
         start: ({ budget }) => {
           usage.threads = budget.threads;
+          owner.threads = budget.threads;
           owner.progress = null; // 不再是等待
-          return startParallelRun({
-            payload: request, budget, createWorker: workerFactory, onProgress: (value) => { owner.progress = { ...value, threads: budget.threads }; }
-          });
+          return startParallelRun({ payload: request, budget, createWorker: workerFactory, onProgress: (value) => { owner.progress = value; } });
         }
       });
     } catch (error) {
@@ -320,8 +320,10 @@ function createTableFileProcessingService({
     }
     if (outcome.status === 'completed') return outcome.value;
     usage.threads = 1;
+    owner.threads = 1;
     if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
     usage.reason = outcome.code === PARALLEL_FALLBACK ? outcome.reason : (ADMISSION_REASONS[outcome.reason] || ADMISSION_REASONS['admission-failed']);
+    owner.threadReason = usage.reason;
     safeLog('warning', '表格文件数据处理：改用一个线程处理', { flowName: request.flow.name, reason: reasonForLog(usage.reason) });
     return runOnOneThread(request);
   }
@@ -390,7 +392,10 @@ function createTableFileProcessingService({
       status: 'success',
       flows: flows.map(flowSummary),
       selection: evaluateSelection(flow),
-      active: active ? { kind: active.kind, label: TASK_LABELS[active.kind], progress: active.progress, cancelRequested: active.cancelRequested } : null,
+      active: active ? {
+        kind: active.kind, label: TASK_LABELS[active.kind], progress: active.progress, cancelRequested: active.cancelRequested,
+        threads: active.threads, threadReason: active.threadReason
+      } : null,
       // 上一次的运行结果只在它所属的流程下显示，换到别的流程不拿来当这个流程的结果。
       lastOutcome: lastOutcome && flow && lastOutcome.flowId != null && lastOutcome.flowId !== flow.id ? null : lastOutcome
     };

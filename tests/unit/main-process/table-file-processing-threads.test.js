@@ -109,9 +109,10 @@ function setup(t, { availableBytes = 8 * 1024 * MIB, timing = {}, createWorker =
     const record = lastRecord();
     return { result, record, performance: record.detail.performance, tasks: launched.map((entry) => entry.task) };
   }
-  const progress = () => { const { active } = service.state({ flowId }); return active && active.progress; };
+  const active = () => service.state({ flowId }).active;
+  const progress = () => { const running = active(); return running && running.progress; };
   const messages = (pattern) => logs.filter((entry) => pattern.test(entry.message)).flatMap((entry) => entry.details);
-  return { out, governor, admission, service, launched, start, run, lastRecord, progress, messages };
+  return { out, governor, admission, service, launched, start, run, lastRecord, active, progress, messages };
 }
 
 // 一份 xlsx、一份 csv。
@@ -173,7 +174,7 @@ test('本次 IPC 自己的活动登记不会挡住自己的申请；运行中能
   const inputs = await writeInputs(temporary(t), 3000);
   const running = runMemoryActivity(() => f.start(inputs));
   await until(() => f.progress() && f.progress().phase === 'reading');
-  assert.equal(f.progress().threads, 6);
+  assert.deepEqual([f.active().threads, f.active().threadReason], [6, '']);
   assert.ok(memoryActivitySnapshot().blockers.every((item) => item.kind === 'carrier'), '只剩自己的线程');
   assert.equal((await running).status, 'success');
   assert.equal(f.lastRecord().detail.performance.threads, 6);
@@ -361,6 +362,7 @@ test('改用一个线程时遇到低内存的独占任务：等它结束再开�
     });
     await until(() => f.progress() && f.progress().phase === 'waiting' && f.progress().maxWaitMs === undefined);
     assert.deepEqual(f.launched, []);
+    assert.deepEqual([f.active().threads, f.active().threadReason], [1, '等了 1 分钟，可用内存仍不够，或一直有其他任务在运行'], '状态框据此说明为什么改用一个线程');
     if (cancel) f.service.cancel(); else lease.release();
     const result = await running;
     assert.equal(result.status, cancel ? 'cancelled' : 'success', result.message);

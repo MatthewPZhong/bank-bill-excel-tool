@@ -384,7 +384,7 @@ class ToolboxCsvPass {
         }
         for (let offset = 0; offset < text.length; offset += CSV_AFTER_BATCH_SLICE_CHARS) {
           parser.push(text.slice(offset, offset + CSV_AFTER_BATCH_SLICE_CHARS));
-          const waiting = afterBatch();
+          const waiting = afterBatch(position / opened.size);
           // eslint-disable-next-line no-await-in-loop
           if (waiting) await waiting;
           assertNotCancelled(options.cancelToken);

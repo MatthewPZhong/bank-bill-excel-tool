@@ -1279,6 +1279,7 @@ async function scanGeneratedSheet(pass, sheet, { cancelToken = null } = {}) {
 
 // options.scanSheet：可选，(sheetIndex) => Promise<scanGeneratedSheet 的结果>。提供时各张表同时交给它（例如分给几个线程），
 //   结果仍按原来的先后核对；所有扫描都结束后本函数才返回或抛错，之后调用方可以放心删除文件。
+// options.onSheetVerified：可选，每核对完一张明细工作表调用一次，参数是它的数据行数；抛错即中止核对。
 async function validateGeneratedWorkbookStructure(filePath, expectedStructure = null, options = {}) {
   const expected = normalizeExpectedWorkbookStructure(expectedStructure);
   let pass = null;
@@ -1399,6 +1400,7 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
       }
       actualPhysicalRowCount += summary.rowCount;
       actualDataRowCount += summary.rowCount - 1;
+      if (options.onSheetVerified) options.onSheetVerified(summary.rowCount - 1);
     }
 
     if (expected && actualSheetCount !== expected.sheetCount) {
@@ -1613,8 +1615,9 @@ function createToolboxOutputWriter({
   // 数据行由别的线程生成并压缩（与 outputBackpressure 一起用）：用 registerSourceStyle、styleNumber、reserveRows 代替 emitRow。
   //   表头、样式、分页、附加 Sheet 与写后核对都不变。
   segmentedOutput = false,
-  // 可选：写后核对时逐张扫描工作表的办法，见 validateGeneratedWorkbookStructure 的 options.scanSheet。
-  scanSheet = null
+  // 可选：写后核对时逐张扫描工作表的办法、每核对完一张的通知，见 validateGeneratedWorkbookStructure 的 options.scanSheet、onSheetVerified。
+  scanSheet = null,
+  onSheetVerified = null
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
   if ((boundedOutput || outputBackpressure || rowProjector || segmentedOutput) && require('exceljs/package.json').version !== '4.4.0') {
@@ -1983,7 +1986,8 @@ function createToolboxOutputWriter({
           {
             memoryConfig,
             ...(privateDirectory ? { readerOptions: toolboxReaderOptions(memoryConfig, privateDirectory) } : {}),
-            ...(scanSheet ? { scanSheet: (sheetIndex) => scanSheet(savePath, sheetIndex) } : {})
+            ...(scanSheet ? { scanSheet: (sheetIndex) => scanSheet(savePath, sheetIndex) } : {}),
+            ...(onSheetVerified ? { onSheetVerified } : {})
           }
         );
         state = 'committed';

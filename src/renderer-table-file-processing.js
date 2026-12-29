@@ -34,6 +34,34 @@
   const pad = (value) => String(value).padStart(2, '0');
   const formatCount = (value) => Number(value || 0).toLocaleString('en-US');
   const labelOf = (pairs, key) => (pairs.find(([id]) => id === key) || [key, key])[1];
+  // 估计值只留两位有效数字，免得看着像精确数。
+  const roughCount = (value) => formatCount(Number(value.toPrecision(2)));
+  function remainingText(ms) {
+    const minutes = Math.ceil(ms / 60000);
+    if (minutes <= 1) return '不到 1 分钟';
+    if (minutes < 60) return `约 ${minutes} 分钟`;
+    return `约 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+  }
+  // 运行中的状态，一句一行；文件名单独一行，状态框窄，接在后面会从中间折断。progress 由后台上报；threads 是正在用的线程数，threadReason 是原本要用几个线程、改成一个的原因。
+  function describeRunProgress(progress, { threads = 1, threadReason = '' } = {}) {
+    if (progress.phase === 'waiting') {
+      return progress.maxWaitMs
+        ? ['正在等待可用内存，或等其他任务结束', `已等 ${Math.round(progress.waitedMs / 1000)} 秒，满 ${Math.round(progress.maxWaitMs / 1000)} 秒就改用一个线程`]
+        : ['正在等待其他任务结束…'];
+    }
+    const lines = progress.phase === 'finishing'
+      ? [`正在收尾并核对：已完成 ${progress.outputFileCount} 个输出文件`, `共读入 ${formatCount(progress.rowCount)} 行`]
+      : [`正在用 ${threads} 个线程处理第 ${progress.fileIndex}/${progress.fileCount} 个文件：`,
+        progress.fileName,
+        `已读 ${formatCount(progress.rowCount)} 行${progress.rowsPerSecond > 0 ? `，每秒约 ${roughCount(progress.rowsPerSecond)} 行` : ''}`];
+    if (progress.remainingMs >= 0) lines.push(`总进度 ${Math.floor(progress.share * 100)}%，预计还需${remainingText(progress.remainingMs)}`);
+    if (threadReason) lines.push(`改用一个线程的原因：${threadReason}`);
+    return lines;
+  }
+  // 执行记录里的处理方式：用了几个线程、只用一个的原因、按整个运行时间算的平均速度。
+  function describePerformance({ threads, reason, rowsPerSecond }) {
+    return `${threads} 个线程${reason ? `（${reason}）` : ''}${rowsPerSecond > 0 ? `，平均每秒 ${formatCount(rowsPerSecond)} 行` : ''}`;
+  }
   function todayText() {
     const date = new Date();
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
@@ -196,8 +224,7 @@
       const progress = remote.progress;
       if (!progress) return remote.kind === 'run' ? '正在准备运行…' : '正在读取表头…';
       if (progress.phase === 'inspecting') return `正在读取表头：第 ${progress.fileIndex}/${progress.fileCount} 个文件 ${progress.fileName}`;
-      if (progress.phase === 'finishing') return `正在收尾并核对：已完成 ${progress.outputFileCount} 个输出文件，共读入 ${formatCount(progress.rowCount)} 行`;
-      return `正在处理第 ${progress.fileIndex}/${progress.fileCount} 个文件：${progress.fileName}，已读 ${formatCount(progress.rowCount)} 行`;
+      return describeRunProgress(progress, remote).join('\n');
     }
 
     function renderStatus() {
@@ -924,7 +951,9 @@
         const unmatched = detail.unmatched;
         const facts = [
           ['流程名称', run.flowName], ['处理链路', run.chainLabel], ['结果', run.statusLabel],
-          ['运行时间', run.startedAtText], ['耗时', run.durationText], ['输出位置', run.outputDir || '（无）']
+          ['运行时间', run.startedAtText], ['耗时', run.durationText],
+          ...(detail.performance ? [['处理方式', describePerformance(detail.performance)]] : []),
+          ['输出位置', run.outputDir || '（无）']
         ];
         const conservationLines = conservation ? [
           `输入 ${formatCount(conservation.inputRowCount)} 行`,
@@ -1208,7 +1237,7 @@
     });
   }
 
-  const exports = Object.freeze({ createTableFileProcessingController, describeConfig, draftFromFlow, payloadFromDraft });
+  const exports = Object.freeze({ createTableFileProcessingController, describeConfig, describePerformance, describeRunProgress, draftFromFlow, payloadFromDraft });
   global.__tableFileProcessingController = exports;
   if (typeof module !== 'undefined' && module.exports) module.exports = exports;
 })(typeof window !== 'undefined' ? window : globalThis);

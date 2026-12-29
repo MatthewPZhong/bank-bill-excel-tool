@@ -1,0 +1,112 @@
+'use strict';
+
+// 表格文件数据处理的进度：速度与剩余时间的估算、两种引擎上报的总进度、状态框与执行记录的文字。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createProgressMeter } = require('../../../src/main-process/table-file-processing/progress-meter');
+const { runFlow } = require('../../../src/main-process/table-file-processing/engine');
+const { describePerformance, describeRunProgress } = require('../../../src/renderer-table-file-processing');
+const { createRandom, parityFlow, writeRandomCsv, writeRandomWorkbook } = require('../../helpers/table-file-parity');
+const { openLocalThreads, runOnThreads } = require('../../helpers/table-file-threads');
+
+function temporary(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-progress-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const round = (value) => Math.round(value * 1000) / 1000;
+
+test('估算：从处理到第一批数据算起，满 5 秒才给；读完输入算 1 份工作，xlsx 的回读核对另算半份', () => {
+  let at = 0;
+  const xlsx = createProgressMeter({ verifiesOutput: true, now: () => at });
+  const csv = createProgressMeter({ verifiesOutput: false, now: () => at });
+  const measure = (meter, seconds, rowCount, readShare, verifiedShare = 0) => {
+    at = seconds * 1000;
+    const { share, ...estimate } = meter({ rowCount, readShare, verifiedShare });
+    return [round(share), estimate];
+  };
+  assert.deepEqual(measure(xlsx, 0, 0, 0), [0, {}], '还在打开文件');
+  assert.deepEqual(measure(xlsx, 30, 1000, 0.01), [0.007, {}], '第一批');
+  assert.deepEqual(measure(xlsx, 34, 5000, 0.05), [0.033, {}], '不满 5 秒');
+  assert.deepEqual(measure(xlsx, 40, 11000, 0.11), [0.073, { rowsPerSecond: 1000, remainingMs: 139000 }], '10 秒做了 0.1 份，还剩 1.39 份');
+  assert.deepEqual(measure(xlsx, 129, 100000, 1), [0.667, { rowsPerSecond: 1000, remainingMs: 50000 }], '读完时还剩核对');
+  assert.deepEqual(measure(xlsx, 154, 100000, 1, 0.5), [0.833, { rowsPerSecond: 798, remainingMs: 25000 }]);
+  assert.deepEqual(measure(xlsx, 179, 100000, 1, 1)[1].remainingMs, 0);
+
+  measure(csv, 0, 1000, 0);
+  assert.deepEqual(measure(csv, 10, 2000, 0.25), [0.25, { rowsPerSecond: 100, remainingMs: 30000 }]);
+});
+
+test('两种引擎：总进度按各文件、各张表的大小推进，读完后随核对推进到 1', async (t) => {
+  const dir = temporary(t);
+  const random = createRandom(5);
+  const filePaths = [
+    // 隐藏的表不读，也不计入。
+    await writeRandomWorkbook(path.join(dir, '1.xlsx'), random, [{ name: 'S1', rows: 900 }, { name: 'S2', rows: 300 }, { name: '隐藏', rows: 900, state: 'hidden' }]),
+    writeRandomCsv(path.join(dir, '2.csv'), random, 900)
+  ];
+  const [first, second] = filePaths.map((filePath) => fs.statSync(filePath).size);
+  const engines = {
+    一个线程: (options) => runFlow(options),
+    几个线程: (options) => runOnThreads(openLocalThreads(3), { ...options, chunkBytes: { xlsx: 4096, csv: 700 } })
+  };
+  for (const [name, engine] of Object.entries(engines)) {
+    for (const format of ['xlsx', 'csv']) {
+      await t.test(`${name}，输出 ${format}`, async (inner) => {
+        let at = 0;
+        inner.mock.method(Date, 'now', () => { at += 1000; return at; }); // 每次上报都隔得够久，不会被略过
+        const seen = [];
+        const outputDir = path.join(temporary(inner), 'out');
+        fs.mkdirSync(outputDir);
+        const flow = parityFlow({}, format === 'csv' ? { output: { format, fieldFormats: [] } } : {});
+        const result = await engine({ flow, filePaths, outputDir, runStamp: 'x', maxRowsPerSheet: 100, onProgress: (value) => seen.push(value) });
+
+        const shares = seen.map((value) => value.share);
+        assert.deepEqual(shares, shares.toSorted((left, right) => left - right), '只增不减');
+        assert.equal(shares[0], 0);
+        assert.equal(shares.at(-1), 1);
+        const readWork = format === 'csv' ? 1 : 1 / 1.5;
+        const readShareOf = (value) => round(value.share / readWork);
+        assert.equal(readShareOf(seen.find((value) => value.fileIndex === 2)), round(first / (first + second)), '换到第二个文件时，第一个文件整份计入');
+        // 第一份文件：两张可见的表各占多少。
+        const inFirst = seen.filter((value) => value.fileIndex === 1).map((value) => value.share / readWork * (first + second) / first);
+        assert.ok(inFirst.some((share) => share > 0.3 && share < 0.45) && inFirst.some((share) => share > 0.8 && share < 0.95), '文件之内也按已读的多少推进');
+        const inSecond = seen.filter((value) => value.fileIndex === 2 && value.phase === 'reading').length;
+        assert.ok(inSecond > 5, `第二个文件上报了 ${inSecond} 次`);
+
+        const finishing = seen.filter((value) => value.phase === 'finishing');
+        assert.equal(readShareOf(finishing[0]), 1);
+        if (format === 'xlsx') {
+          const steps = finishing.filter((value, index) => index > 0 && value.outputFileCount === finishing[index - 1].outputFileCount && value.share > finishing[index - 1].share);
+          assert.ok(steps.length > 10, `同一个文件之内，每核对完一张工作表进度就推进一次（${steps.length} 次）`);
+        }
+        const last = seen.at(-1);
+        assert.deepEqual([last.rowCount, last.remainingMs], [result.inputRowCount, 0]);
+        assert.equal(last.outputFileCount, result.outputs.filter((output) => output.kind !== 'summary').length);
+      });
+    }
+  }
+});
+
+test('状态框一句一行：线程数、行数与速度、总进度与剩余时间，改用一个线程时注明原因', () => {
+  const reading = { phase: 'reading', fileIndex: 2, fileCount: 3, fileName: '流水_2.csv', rowCount: 1234567, share: 0.3789, rowsPerSecond: 12345, remainingMs: 17.2 * 60000 };
+  assert.deepEqual(describeRunProgress(reading, { threads: 6, threadReason: '' }), [
+    '正在用 6 个线程处理第 2/3 个文件：', '流水_2.csv', '已读 1,234,567 行，每秒约 12,000 行', '总进度 37%，预计还需约 18 分钟'
+  ]);
+  assert.deepEqual(describeRunProgress({ phase: 'reading', fileIndex: 1, fileCount: 1, fileName: '1.xlsx', rowCount: 0, share: 0 }, { threads: 1, threadReason: '数透表的行太多' }), [
+    '正在用 1 个线程处理第 1/1 个文件：', '1.xlsx', '已读 0 行', '改用一个线程的原因：数透表的行太多'
+  ]);
+  assert.deepEqual(describeRunProgress({ phase: 'finishing', rowCount: 2000000, outputFileCount: 2, share: 0.859, rowsPerSecond: 9000, remainingMs: 30000 }, { threads: 6 }), [
+    '正在收尾并核对：已完成 2 个输出文件', '共读入 2,000,000 行', '总进度 85%，预计还需不到 1 分钟'
+  ]);
+  assert.match(describeRunProgress({ ...reading, remainingMs: 80 * 60000 }).at(-1), /预计还需约 1 小时 20 分钟$/);
+  assert.deepEqual(describeRunProgress({ phase: 'waiting', waitedMs: 12400, maxWaitMs: 60000 }), ['正在等待可用内存，或等其他任务结束', '已等 12 秒，满 60 秒就改用一个线程']);
+  assert.deepEqual(describeRunProgress({ phase: 'waiting' }), ['正在等待其他任务结束…']);
+
+  assert.equal(describePerformance({ threads: 6, reason: '', rowsPerSecond: 12345 }), '6 个线程，平均每秒 12,345 行');
+  assert.equal(describePerformance({ threads: 1, reason: '输入合计不到 20 MB', rowsPerSecond: 0 }), '1 个线程（输入合计不到 20 MB）');
+});

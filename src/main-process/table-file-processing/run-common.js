@@ -23,6 +23,7 @@ const { classifyExcelNumberFormat, classifyNumericLexical } = require('../../bac
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
+const { createProgressMeter } = require('./progress-meter');
 const { writeWorkbookFile } = require('./workbook-file');
 
 const PENDING_SUFFIX = PENDING_DIR_SUFFIX;
@@ -260,6 +261,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
       sheetBaseName: DETAIL_SHEET_BASE_NAME,
       projectCell: projectDetailCell,
       auxiliarySheets: takeSummarySheets,
+      onSheetVerified: run.addVerifiedRows,
       ...writerOptions
     });
   const extraFiles = [];
@@ -529,6 +531,10 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
   let activeRowsBefore = 0;
   let currentFileIndex = 0;
   let lastProgressAt = 0;
+  let finishedBytes = 0; // 已处理完的输入文件的大小合计
+  let verifiedRowCount = 0;
+  const measureProgress = createProgressMeter({ verifiesOutput: compiled.format === 'xlsx' });
+  const shareOf = (part, whole) => (whole > 0 ? Math.min(1, part / whole) : 0);
 
   const run = {
     compiled,
@@ -543,23 +549,35 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
     headerInfo: null,
     inputRowCount: 0,
     splitRowCount: 0,
+    activeShare: 0, // 正在处理的文件大约已读的比例
+    finishedOutputs: 0, // 已收尾的输出文件数
     get activeFileName() { return activeInput ? activeInput.fileName : ''; },
 
     assertNotCancelled() { if (cancelToken.cancelled) throw cancelledError(); },
 
-    // finishedOutputs：几个输出文件同时收尾时，已经做完的个数。
-    reportProgress(phase, force = false, finishedOutputs = outputs.length) {
+    // share（总进度）、rowsPerSecond、remainingMs 见 progress-meter.js，后两项估不出来时没有。
+    reportProgress(phase, force = false) {
       const now = Date.now();
       if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
       lastProgressAt = now;
+      const activeBytes = activeInput ? activeInput.byteSize * run.activeShare : 0;
+      const readShare = phase === 'finishing' ? 1 : shareOf(finishedBytes + activeBytes, inputs.reduce((sum, input) => sum + input.byteSize, 0));
+      const verifiedShare = shareOf(verifiedRowCount, (wantsMerged ? run.inputRowCount : 0) + run.splitRowCount);
       onProgress({
         phase,
         fileIndex: currentFileIndex,
         fileCount: sources.length,
         fileName: sources[Math.min(currentFileIndex, sources.length) - 1] ? path.basename(sources[Math.min(currentFileIndex, sources.length) - 1]) : '',
         rowCount: run.inputRowCount,
-        outputFileCount: finishedOutputs
+        outputFileCount: run.finishedOutputs,
+        ...measureProgress({ rowCount: run.inputRowCount, readShare, verifiedShare })
       });
+    },
+    // 写完的工作表每回读核对完一张调用一次。大文件的回读要好几分钟，取消在这里也能生效。
+    addVerifiedRows(rowCount) {
+      run.assertNotCancelled();
+      verifiedRowCount += rowCount;
+      run.reportProgress('finishing');
     },
 
     async measureInputs() {
@@ -576,10 +594,12 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
       run.reportProgress('reading', true);
       activeInput = inputs[currentFileIndex - 1];
       activeRowsBefore = run.inputRowCount;
+      run.activeShare = 0;
     },
     endInput(sheetCount) {
       activeInput.sheetCount = Number(sheetCount) || 0;
       activeInput.rowCount = run.inputRowCount - activeRowsBefore;
+      finishedBytes += activeInput.byteSize;
       activeInput = null;
     },
 
