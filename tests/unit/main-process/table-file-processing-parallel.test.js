@@ -18,7 +18,7 @@ const {
 const { openLocalThreads, openWorkerThreads, runOnThreads } = require('../../helpers/table-file-threads');
 
 const SMALL_CHUNKS = Object.freeze({ xlsx: 4096, csv: 700 });
-// 尽量小的块。csv 是一行一块；xlsx 至少是解压出来的一段（16 KB）。
+// 一行一块。
 const SINGLE_ROWS = Object.freeze({ xlsx: 1, csv: 1 });
 
 function temporary(t) {
@@ -41,7 +41,7 @@ async function randomInputs(dir, seed) {
     await editEntry(await writeRandomWorkbook(at('day-1.xlsx'), random, [
       { name: '第一张', rows: 120 }, { name: '隐藏', rows: 5, state: 'hidden' }, { name: '空白', rows: 0 }, { name: 'P&L', rows: 60, leadingBlankRows: 3 }
     ]), 'xl/worksheets/sheet3.xml', (xml) => xml.replace(/<sheetData>.*<\/sheetData>/s, '<sheetData/>')),
-    await writeRandomWorkbook(at('day-2.xlsx'), random, [{ name: 'S', rows: 80 }], { date1904: true }),
+    await withoutCompression(await writeRandomWorkbook(at('day-2.xlsx'), random, [{ name: 'S', rows: 80 }], { date1904: true })),
     writeRandomCsv(at('day-10.csv'), random, 100, { bom: seed % 2 === 0, eol: seed % 3 === 0 ? '\n' : '\r\n' })
   ];
 }
@@ -108,6 +108,12 @@ async function assertFallback(dir, request, threads, reason) {
   assertNothingLeft(path.join(dir, 'parallel'));
 }
 
+// 各部分直接存放、不压缩的 xlsx：网页里直接导出的表格常是这种写法。
+async function withoutCompression(filePath) {
+  const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+  fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' }));
+  return filePath;
+}
 // 改写工作簿里的一个条目。
 async function editEntry(filePath, entryName, edit) {
   const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
@@ -209,10 +215,19 @@ test('数透表触发上限（同一块里有的表超限、有的没有，csv �
   fs.writeFileSync(at('2.csv'), lines(1000, 40));
   const pivot = (sheetName, columnField, filters = []) => ({ sheetName, rowFields: ['Region'], columnField, valueFields: [{ field: 'Amount', agg: 'sum' }], filters, totalRow: true });
   const flow = parityFlow({}, { pivots: [pivot('按说明', 'Memo'), pivot('按状态', 'Status'), pivot('香港', 'Memo', [{ field: 'Region', op: 'eq', values: 'HK' }])] });
+  let skipped = 0;
+  const watched = (port) => ({
+    on: (event, listener) => port.on(event, listener),
+    postMessage: (message, transfer) => {
+      if (message.result && message.result.outputs) skipped += message.result.outputs[0].pivots.filter((part) => part === null).length;
+      port.postMessage(message, transfer);
+    }
+  });
   for (const [name, chunkBytes] of [['small', SMALL_CHUNKS], ['whole', {}]]) {
-    const result = await assertParity(path.join(dir, name), { flow, filePaths: [at('1.csv'), at('2.csv')], chunkBytes });
+    const result = await assertParity(path.join(dir, name), { flow, filePaths: [at('1.csv'), at('2.csv')], chunkBytes }, [openLocalThreads(3, { wrap: watched })]);
     assert.deepEqual([...new Set(result.detail.pivots.map((item) => item.status))].sort(), ['ok', 'overflow']);
   }
+  assert.ok(skipped > 0, '超出上限的表，后面的块不再为它累计');
 });
 
 test('xlsx 里各种出错：与单线程报同样的错', async (t) => {
@@ -346,14 +361,81 @@ test('csv 里各种出错，两处都错时以靠前的为准：与单线程报�
   }
 });
 
+// 在 filePath 第一张表末尾加 count 行，每行有两格引用同一段 length 个字的共享字符串：文件里很短，展开后很长。
+async function withRepeatedText(filePath, count, length) {
+  let index = 0;
+  await editEntry(filePath, 'xl/sharedStrings.xml', (xml) => {
+    index = xml.match(/<si>/g).length;
+    return xml.replace('</sst>', `<si><t>${'备注'.repeat(length / 2)}</t></si></sst>`);
+  });
+  return editEntry(filePath, SHEET, (xml) => {
+    const last = Number(xml.match(/<row r="(\d+)"/g).at(-1).match(/\d+/)[0]);
+    const cell = (reference) => `<c r="${reference}" t="s"><v>${index}</v></c>`;
+    return xml.replace('</sheetData>', `${Array.from({ length: count }, (_item, at) => plainRow(last + 1 + at, `${cell(`G${last + 1 + at}`)}${cell(`L${last + 1 + at}`)}`)).join('')}</sheetData>`);
+  });
+}
+
+test('一块展开后有好几兆文字：分几次压缩，输出相同', async (t) => {
+  const dir = temporary(t);
+  const filePath = await withRepeatedText(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(67), [{ name: 'S', rows: 20 }]), 1500, 1600);
+  await assertParity(dir, { flow: parityFlow(), filePaths: [filePath], chunkBytes: {} });
+});
+
+test('会用完线程内存的不硬做，改用一个线程：展开后的文字、一块里的数透行、数透表合计、样式太多', async (t) => {
+  const random = createRandom(71);
+  const flow = parityFlow();
+  const byAccount = (count) => ({ pivots: Array.from({ length: count }, (_item, index) => ({ sheetName: `按账号${index}`, rowFields: ['Account'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true })) });
+  const accounts = (at, count) => {
+    fs.writeFileSync(at('1.csv'), [HEADERS.join(','), ...Array.from({ length: count }, (_item, index) => `USD,HK,A${100000 + index},1,,,,,OK,2,3,`)].join('\r\n'));
+    return [at('1.csv')];
+  };
+  const cases = {
+    文字: async (at) => [{ flow, filePaths: [await withRepeatedText(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 20 }]), 4000, 3000)] }, /^有很多单元格的文字特别长（1\.xlsx）$/],
+    一块里的数透行: (at) => [{ flow: parityFlow({}, byAccount(10)), filePaths: accounts(at, 6000) }, /^数透表的行太多（1\.csv）$/],
+    数透表合计: (at) => [{ flow: parityFlow({}, byAccount(1)), filePaths: accounts(at, 100), pivotMemoryLimit: 40000 }, /^数透表的行太多$/],
+    csv的汇总文件: (at) => [{ flow: parityFlow({}, { ...byAccount(1), output: { format: 'csv', fieldFormats: [] } }), filePaths: accounts(at, 100), pivotMemoryLimit: 80000 }, /^数透表的行太多$/],
+    样式: async (at) => [{ flow, filePaths: [await editEntry(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 20 }]), 'xl/styles.xml', (xml) => xml.replace('</styleSheet>', `${' '.repeat(4 * 1024 * 1024)}</styleSheet>`))] }, /^文件里的样式特别多（1\.xlsx）$/]
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    await t.test(name, async (inner) => {
+      const dir = temporary(inner);
+      const [request, reason] = await prepare(inputDir(dir));
+      await assertFallback(dir, { chunkBytes: {}, ...request }, openLocalThreads(2), reason);
+    });
+  }
+  // 同样的数透表写进 xlsx 时不必整个放在内存里，在上限之内。
+  const dir = temporary(t);
+  await assertParity(dir, { flow: parityFlow({}, byAccount(1)), filePaths: accounts(inputDir(dir), 100), pivotMemoryLimit: 80000 });
+});
+
+test('没有压缩的 xlsx 照样分成几块读完', { timeout: 60000 }, async (t) => {
+  const dir = temporary(t);
+  const filePath = await withoutCompression(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(61), [{ name: 'S', rows: 900 }]));
+  assert.ok(fs.statSync(filePath).size > 256 * 1024, '比事先试切的那一段长');
+  await assertParity(dir, { flow: parityFlow(), filePaths: [filePath] });
+});
+
+test('建好文件夹、开始改名时都先告诉调用方；改名失败时文件照样留下', async (t) => {
+  const dir = temporary(t);
+  const events = [];
+  const result = await runOnThreads(openLocalThreads(2), {
+    flow: parityFlow(), filePaths: [writeRandomCsv(inputDir(dir)('1.csv'), createRandom(59), 60)], outputDir: path.join(dir, 'out'), runStamp: '20260111_000000',
+    onPendingDirectory: (directory) => events.push(directory && [path.basename(directory), fs.existsSync(directory)]),
+    renameDirectory: async () => { events.push('改名'); throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }
+  });
+  assert.deepEqual(events, [['对照流程_20260111_000000.处理中', true], '', '改名']);
+  assert.equal(result.detail.pendingNameKept, true);
+  assert.equal(fs.readdirSync(result.outputDir).length, result.outputs.length);
+});
+
 test('不能分块的批次开始前就退回；半路才发现不能分块、线程退出或出错的，清理干净后退回', async (t) => {
   const random = createRandom(53);
   const flow = parityFlow();
   const cases = {
     按行数拆分: async (at) => [{ flow: parityFlow({ chain: 'split' }, { split: { mode: 'rows', rowsPerFile: 100 }, alsoOutputMerged: false }), filePaths: [await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 20 }])] }, /按行数拆分/],
     xls: (at) => { fs.writeFileSync(at('1.xls'), Buffer.concat([Buffer.from('d0cf11e0a1b11ae1', 'hex'), Buffer.alloc(600)])); return [{ flow, filePaths: [at('1.xls')] }, /\.xls/]; },
-    开头就有注释: async (at) => [{ flow, filePaths: [await editEntry(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 20 }]), SHEET, (xml) => xml.replace('<sheetData>', '<sheetData><!-- x -->'))] }, /./],
-    后面才有注释: async (at) => [{ flow, filePaths: [await editEntry(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 900 }]), SHEET, editRow(700, (row) => `<!-- x -->${row}`))] }, /./]
+    开头就有注释: async (at) => [{ flow, filePaths: [await editEntry(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 20 }]), SHEET, (xml) => xml.replace('<sheetData>', '<sheetData><!-- x -->'))] }, /^工作表里有注释或特殊标记（1\.xlsx）$/],
+    后面才有注释: async (at) => [{ flow, filePaths: [await editEntry(await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 900 }]), SHEET, editRow(700, (row) => `<!-- x -->${row}`))] }, /^工作表里有注释或特殊标记（1\.xlsx）$/]
   };
   for (const [name, prepare] of Object.entries(cases)) {
     await t.test(name, async (inner) => {
@@ -368,9 +450,14 @@ test('不能分块的批次开始前就退回；半路才发现不能分块、�
     const threads = openWorkerThreads(3);
     const { call } = threads.pool;
     let chunks = 0;
+    let answered = false;
     threads.pool.call = (index, message, transfer) => {
-      if (message.type === 'chunk' && (chunks += 1) === 20) threads.workers[1].terminate();
-      return call(index, message, transfer);
+      chunks += message.type === 'chunk' ? 1 : 0;
+      // 等它答复过再结束：线程还在加载代码时被结束，Node 可能让整个进程中止。
+      if (chunks >= 20 && answered) threads.workers[1].terminate();
+      const reply = call(index, message, transfer);
+      if (index === 1) reply.then(() => { answered = true; }, () => {});
+      return reply;
     };
     await assertFallback(dir, { flow, filePaths: await randomInputs(dir, 3) }, threads, /意外退出/);
     assert.ok(chunks >= 20, '样本要够大，退出时还没读完');

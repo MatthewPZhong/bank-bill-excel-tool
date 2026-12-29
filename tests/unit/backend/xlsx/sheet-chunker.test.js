@@ -52,8 +52,9 @@ test('随机位置切块后分头解析，行与整张表解析的完全相同�
     const bytes = await readEntry(pass.zip, pass.entries.get(sheet.entryPath));
     const whole = [];
     const summary = await pass.scanSheet(sheet, { onRow: (row) => whole.push(row) });
-    for (const targetBytes of [300, 5000, 40000, 4 * 1024 * 1024]) {
-      const { prefix, chunks, rest } = await chunksOf(inPieces(bytes, random, Math.min(5000, targetBytes)), { targetBytes });
+    for (const [targetBytes, largestPiece] of [[300, 300], [5000, 5000], [5000, 200000], [40000, 5000], [4 * 1024 * 1024, 5000]]) {
+      const { prefix, chunks, rest } = await chunksOf(inPieces(bytes, random, largestPiece), { targetBytes });
+      for (const chunk of chunks) assert.ok(chunk.bytes.length <= targetBytes || chunk.bytes.toString().match(/<row\s/g).length === 1, '每块不超过目标大小，除非一行就有这么长');
       assert.ok(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).equals(bytes));
       assert.equal(new Set(chunks.map((chunk) => chunk.bytes.buffer)).size, chunks.length, '每块独占自己的内存');
       chunkTotal += chunks.length;
@@ -126,6 +127,7 @@ test('不常见的写法一律认出来，不切', async () => {
     ['标签带前缀', `<x:worksheet><x:sheetData>${manyRows.replaceAll('<row', '<x:row')}</x:sheetData></x:worksheet>`, /不常见/],
     ['行带前缀', worksheet(manyRows.repeat(3).replaceAll('<row', '<x:row').replaceAll('</row', '</x:row')), /特别长/],
     ['不是 UTF-8', worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="gb2312"?>' }), /UTF-8/],
+    ['开头特别长', worksheet(manyRows, { head: `<cols>${'<col min="1" max="1" width="9"/>'.repeat(20000)}</cols>` }), /不常见/],
     ['一行特别长', worksheet(`${row(1)}${row(2, '<c><v>1</v></c>'.repeat(1000))}${row(3)}`), /特别长/]
   ];
   for (const [label, xml, reason] of samples) {

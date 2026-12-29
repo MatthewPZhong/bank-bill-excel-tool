@@ -11,7 +11,7 @@ const { openToolboxXlsxPass } = require('../../backend/toolbox-format/xlsx-pass'
 const { ToolboxExcelTextError } = require('../../backend/xlsx/excel-text');
 const { TOOLBOX_PROJECTION_PROFILES, createScannedToolboxCell, createScannedToolboxRow, toMatchValue } = require('../../backend/xlsx/model');
 const { renderRowXml } = require('../../backend/xlsx/row-xml-renderer');
-const { deflateSegment } = require('../../backend/xlsx/segmented-zip-writer');
+const { deflateSegment, joinSegments } = require('../../backend/xlsx/segmented-zip-writer');
 const { SHEET_DATA_CLOSING } = require('../../backend/xlsx/sheet-chunker');
 const { openSpilledSharedStrings } = require('../../backend/xlsx/shared-strings-provider');
 const { SourceStyleRegistry, createSourceStyleRegistryFromOoxml } = require('../../backend/xlsx/style-registry');
@@ -37,6 +37,11 @@ const MAX_CSV_RECORD_CHARS = 16 * 1024 * 1024;
 const CSV_SHEET_NAME = 'CSV';
 // 比这短的片段不单独压缩：交原文，由协调线程攒够再压。
 const RAW_PART_BYTES = 16 * 1024;
+// 写出行文字时每攒到这么多字符就先压缩一次，不把一整块的文字都留在内存里。
+const RENDER_TEXT_LENGTH = 2 * 1024 * 1024;
+// 一块展开后估算最多占这么多：很短的引用可能展开成很长的文字，一块里也可能全是不同的数透行键。再多，分给线程的堆
+//   （table-file-memory-profiles.js）就不够了；真的用完时线程会被强行结束，极少数时候整个程序会跟着中止，所以事先就停下。
+const MAX_CHUNK_BYTES = 32 * 1024 * 1024;
 const SHARED_STRINGS_CACHE = Object.freeze({ directReadCacheBytes: 16 * 1024 * 1024, lruMaxEntries: 8192 });
 const FAILURE_SUFFIX = '，本次没有输出任何文件';
 
@@ -44,11 +49,13 @@ const FAILURE_SUFFIX = '，本次没有输出任何文件';
 const REGISTERED = 1;
 const NUMBERED = 2;
 
-class UnsupportedRowError extends Error {}
+// 内容没有错，只是不能用多线程处理；说明给使用者看。
+class UnsupportedChunkError extends Error {}
 class CsvReadError extends Error {}
 
 // 说得清是哪一行的错误原样报出；其余（文件结构、读盘、意料之外的）由协调线程改用一个线程从头处理，得到准确的说明。
 function errorKind(error) {
+  if (error instanceof UnsupportedChunkError) return 'unsupported';
   if (error instanceof CsvReadError) return 'read';
   if (error instanceof TableFileRunError || error instanceof ToolboxOutputValidationError || error instanceof ToolboxExcelTextError) return 'row';
   return error instanceof ToolboxXlsxFormatError && Number.isInteger(error.context.rowIndex) ? 'row' : 'unknown';
@@ -86,6 +93,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
   let slotCount = 0;
   let styleProgress = []; // [输出][slot]
   let styleNumbers = []; // [输出][slot]，协调线程给的编号
+  let skippedPivots = []; // [输出] → 不必再累计的数透表（已超出上限、不会输出）
   // 按列记住上一格的样式；绝大多数格子与上一行同列的相同。
   let lastStyles = [];
   let lastLayout = null;
@@ -98,6 +106,11 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     stopFlag = stopBuffer ? new Int32Array(stopBuffer) : null;
     styleProgress = Array.from({ length: outputCount }, () => []);
     styleNumbers = Array.from({ length: outputCount }, () => []);
+    skippedPivots = Array.from({ length: outputCount }, () => new Set());
+  }
+
+  function skipPivots({ pivots }) {
+    for (const [output, index] of pivots) skippedPivots[output].add(index);
   }
 
   // ---- 来源文件与工作表 ----
@@ -248,11 +261,12 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     const part = state.parts[output];
     if (projector) {
       const projection = projector.project(row);
-      if (!projection.supported) throw new UnsupportedRowError('有的行不能直接写成文字');
+      if (!projection.supported) throw new UnsupportedChunkError('有的行不能直接写成文字');
       if (!projection.rendered) {
         const layout = layoutOf(state.source, row, projection);
         const { bodies, hasValues, height, hidden, outlineLevel } = projection;
         projection.rendered = { layout, columns: layout.columns, bodies, hasValues, height, hidden, outlineLevel };
+        for (const body of bodies) state.textLength += body.length;
       }
       const { rendered } = projection;
       if (!state.dry) noteStyles(state, output, rendered.layout, rendered.hasValues || rendered.height > 0, row, projection.cells);
@@ -265,9 +279,20 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
         state.lineRow = row;
       }
       part.text += state.line;
+      state.textLength += state.line.length;
     }
     part.rowCount += 1;
-    for (const pivot of part.pivots) pivot.accumulate(access);
+    for (const pivot of part.activePivots) {
+      const before = pivot.byteSize;
+      pivot.accumulate(access);
+      state.pivotBytes += pivot.byteSize - before;
+    }
+  }
+
+  // 文字按两字节一个字符算；数透累计交出去时要另抄一份。
+  function assertChunkFits({ textLength, pivotBytes }) {
+    if ((textLength + pivotBytes) * 2 <= MAX_CHUNK_BYTES) return;
+    throw new UnsupportedChunkError(textLength > pivotBytes ? '有很多单元格的文字特别长' : '数透表的行太多');
   }
 
   // 与单线程引擎的 onDataRow 逐步对应，先后不能变：出错时报哪一处、计到第几行都取决于它。
@@ -280,11 +305,11 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     const written = wantsMerged || index >= 0;
     const row = written && formats.length > 0 ? applyFieldFormats(sourceRow, access, formats, state.nonNumeric) : sourceRow;
     if (wantsMerged) emitRow(state, 0, row);
-    if (!fieldMode) return;
     if (index >= 0) {
       emitRow(state, firstGroup + index, row);
       state.splitRowCount += 1;
-    } else state.unmatched.addRow(access);
+    } else if (fieldMode) state.unmatched.addRow(access);
+    assertChunkFits(state);
   }
 
   async function processRows(chunk, rowBase, dry) {
@@ -298,9 +323,12 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
       lastRow: 0,
       nonNumeric: new Map(),
       unmatched: createUnmatchedCounter(compiled.unmatchedColumns, Infinity),
-      parts: Array.from({ length: outputCount }, () => ({
-        rowCount: 0, rows: [], text: '', pivots: compiled.pivots.map((pivot) => createPivotPart(pivot, compiled.columnOf))
-      })),
+      parts: Array.from({ length: outputCount }, (_item, output) => {
+        const pivots = compiled.pivots.map((pivot, index) => (skippedPivots[output].has(index) ? null : createPivotPart(pivot, compiled.columnOf)));
+        return { rowCount: 0, rows: [], text: '', pivots, activePivots: pivots.filter(Boolean) };
+      }),
+      textLength: 0,
+      pivotBytes: 0,
       styleEvents: [],
       lineRow: null,
       line: '',
@@ -327,7 +355,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     chunks.set(chunkId, chunk);
     const transfer = [];
     const outputs = state.parts.map((part) => {
-      const output = { rowCount: part.rowCount, pivots: part.pivots.map((pivot) => pivot.exportPart()), text: null };
+      const output = { rowCount: part.rowCount, pivots: part.pivots.map((pivot) => pivot && pivot.exportPart()), text: null };
       if (!projector && part.rowCount > 0) {
         output.text = ownBytes(Buffer.from(part.text, 'utf8'));
         transfer.push(output.text.buffer);
@@ -389,6 +417,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     const rendered = segments.map(([output, startRow, rowCount]) => {
       const rows = parts[output];
       const known = styleNumbers[output];
+      const compressed = [];
       let text = '';
       for (let index = 0; index < rowCount; index += 1) {
         const row = rows[used[output] + index];
@@ -397,12 +426,21 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
         const { layout } = row;
         const styleIds = layout.numbers[output] || (layout.numbers[output] = layout.slots.map((slot) => known[slot]));
         text += renderRowXml(row, startRow + index, layout.rowSlot >= 0 ? known[layout.rowSlot] : 0, styleIds);
+        if (text.length >= RENDER_TEXT_LENGTH) {
+          compressed.push(deflateSegment(Buffer.from(text, 'utf8')));
+          text = '';
+        }
       }
       used[output] += rowCount;
       const raw = Buffer.from(text, 'utf8');
-      const part = raw.length < RAW_PART_BYTES ? { raw: ownBytes(raw) } : deflateSegment(raw);
-      if (part.data) part.data = ownBytes(part.data);
-      transfer.push((part.raw || part.data).buffer);
+      if (compressed.length === 0 && raw.length < RAW_PART_BYTES) {
+        const part = { raw: ownBytes(raw) };
+        transfer.push(part.raw.buffer);
+        return part;
+      }
+      const part = joinSegments([...compressed, deflateSegment(raw)]);
+      part.data = ownBytes(part.data);
+      transfer.push(part.data.buffer);
       return part;
     });
     return { result: rendered, transfer };
@@ -464,8 +502,8 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
 
   // 改动共用状态（样式进度、各块数据）的消息严格按收到的先后逐个处理；整份核对与回读各做各的，与它们交错。
   const ORDERED = Object.freeze({
-    setup, source: openSource, sheet: openSheet, chunk: processChunk, redo: redoChunk, 'pivot-rows': listPivotRows, render: renderChunk,
-    'close-source': closeSource
+    setup, source: openSource, sheet: openSheet, chunk: processChunk, redo: redoChunk, 'pivot-rows': listPivotRows, 'skip-pivots': skipPivots,
+    render: renderChunk, 'close-source': closeSource
   });
   const INDEPENDENT = Object.freeze({ shape: checkShape, 'stop-shape': stopShape, verify: verifySheet });
   let previous = Promise.resolve();

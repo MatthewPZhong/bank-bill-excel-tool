@@ -233,12 +233,19 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
   const accumulators = pivots.map((pivot) => createPivotAccumulator(pivot, columnOf, run.pivotBudget));
   let pivotResults = null;
   const collectPivots = () => {
-    if (!pivotResults) pivotResults = accumulators.map((accumulator) => accumulator.result());
+    if (!pivotResults) {
+      pivotResults = accumulators.map((accumulator) => accumulator.result());
+      accumulators.length = 0;
+    }
     return pivotResults;
   };
-  const summarySheets = () => collectPivots()
-    .filter((result) => result.status === 'ok')
-    .map((result) => ({ name: result.sheetName, rows: result.rows }));
+  const writtenPivots = () => collectPivots().filter((result) => result.status === 'ok');
+  // 数透表的内容只交出一次：几个文件同时收尾时，写完的不再占内存。
+  const takeSummarySheets = () => writtenPivots().map((result) => {
+    const { rows } = result;
+    result.rows = [];
+    return { name: result.sheetName, rows };
+  });
   let rowCount = 0;
 
   const writer = format === 'csv'
@@ -252,7 +259,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
       sourceRegistryResolver: run.resolver,
       sheetBaseName: DETAIL_SHEET_BASE_NAME,
       projectCell: projectDetailCell,
-      auxiliarySheets: summarySheets,
+      auxiliarySheets: takeSummarySheets,
       ...writerOptions
     });
   const extraFiles = [];
@@ -284,7 +291,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
       if (format === 'csv') {
         const result = await writer.commit();
         outputs.push({ fileName, kind, byteSize: result.byteSize, sheetCount: 1, rowCount: result.dataRowCount });
-        const sheets = summarySheets();
+        const sheets = takeSummarySheets();
         if (sheets.length > 0) {
           const summaryName = `${baseName}${SUMMARY_SUFFIX}.xlsx`;
           const summaryPath = path.join(directory, summaryName);
@@ -295,7 +302,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
       } else {
         const result = await writer.commitAndValidate();
         // 写出器报的是明细 sheet 数；台账记整个文件的 sheet 数，加上实际写出的数透 sheet。
-        outputs.push({ fileName, kind, byteSize: result.byteSize, sheetCount: result.sheetCount + summarySheets().length, rowCount: result.dataRowCount });
+        outputs.push({ fileName, kind, byteSize: result.byteSize, sheetCount: result.sheetCount + writtenPivots().length, rowCount: result.dataRowCount });
       }
       if (outputs[0].rowCount !== rowCount) {
         throw new TableFileRunError(
@@ -499,8 +506,9 @@ function createUnmatchedCounter(columns, limit = MAX_UNMATCHED_COMBOS_TRACKED) {
 /**
  * 开始一次运行：核对输入、编译流程、建好临时文件夹。读取与写出由各引擎负责，其余都在这里。
  * 参数同 engine.js 的 runFlow。complete() 给出运行结果；fail(error, sinks) 清理后返回要抛出的错误（带 runContext）。
+ * onPendingDirectory：报告正在写的临时名称的文件夹，要改成正式名称时改报空串。线程异常退出、来不及自己清理时，由调用方据此删除。
  */
-async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory }) {
+async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory, onPendingDirectory = () => {} }) {
   const sources = sortFilePathsNaturally(Array.isArray(filePaths) ? filePaths.filter(Boolean) : []);
   if (sources.length === 0) throw new TableFileRunError('没有选择输入文件');
   if (flow.chain === CHAINS.SPLIT && sources.length !== 1) {
@@ -509,6 +517,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
   const compiled = compileFlow(flow);
   const { headers, split, wantsMerged, unmatchedFields } = compiled;
   const { finalDir, pendingDir } = await createRunDirectory(outputDir, flow.name, runStamp);
+  onPendingDirectory(pendingDir);
 
   // 输入清单一开始就按处理顺序列全：中途失败或取消时，执行记录里也能看到哪些文件没读到、当前文件读了多少行。
   const inputs = sources.map((filePath) => ({ fileName: path.basename(filePath), byteSize: 0, sheetCount: 0, rowCount: 0 }));
@@ -631,6 +640,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
       run.assertNotCancelled();
       // 到这里全部文件已写完并核对一致。文件夹改名失败（被其他程序占用等）时不删输出：留在临时名称下，由结果提示说明。
       let resultDir = finalDir;
+      onPendingDirectory('');
       try {
         await renameDirectory(pendingDir, finalDir);
       } catch (_error) {

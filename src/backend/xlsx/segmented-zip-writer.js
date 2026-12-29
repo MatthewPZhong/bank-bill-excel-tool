@@ -63,6 +63,16 @@ function deflateSegment(content, { level = zlib.constants.Z_BEST_SPEED, last = f
   };
 }
 
+// 把首尾相接的几个片段（deflateSegment 的结果，都不带结束标记）并成一个。
+function joinSegments(segments) {
+  if (segments.length === 1) return segments[0];
+  return {
+    data: Buffer.concat(segments.map(({ data }) => data)),
+    crc: segments.reduce((crc, segment) => combineCrc32(crc, segment.crc >>> 0, segment.length), 0),
+    length: segments.reduce((length, segment) => length + segment.length, 0)
+  };
+}
+
 function dosDateTime(date) {
   const year = Math.min(2043, Math.max(1980, date.getUTCFullYear()));
   const day = ((year - 1980) << 9) | ((date.getUTCMonth() + 1) << 5) | date.getUTCDate();
@@ -350,4 +360,4 @@ class SegmentedZipWriter extends EventEmitter {
   }
 }
 
-module.exports = { SegmentedZipWriter, combineCrc32, deflateSegment };
+module.exports = { SegmentedZipWriter, combineCrc32, deflateSegment, joinSegments };

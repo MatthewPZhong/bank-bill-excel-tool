@@ -197,8 +197,11 @@ test('E04-A/B policy 与 Main source selector 保持 production false，真实�
   // VCC 导入按可用内存选档，同样只向现有 Governor 申请额度（v3.2.29）。
   const vccImportAdmissionBinding = mainSource.match(/function getVccImportAdmission\(\) \{\s*const runtime = backgroundExecutionRuntimeManager\.get\(\);/)?.[0];
   assert.ok(vccImportAdmissionBinding);
-  const legacySource = mainSource.replace(vccPhaseLeaseBinding, '').replace(vccImportAdmissionBinding, '');
-  // 排除 VCC 独立 phase lease 与导入选档后，原 15 处调用加 metadata 和共享发布 owner 两处装配；
+  // 表格文件数据处理同样按可用内存选线程数（v3.2.38）。
+  const tableFileAdmissionBinding = mainSource.match(/function getTableFileRunAdmission\(\) \{\s*const runtime = backgroundExecutionRuntimeManager\.get\(\);/)?.[0];
+  assert.ok(tableFileAdmissionBinding);
+  const legacySource = mainSource.replace(vccPhaseLeaseBinding, '').replace(vccImportAdmissionBinding, '').replace(tableFileAdmissionBinding, '');
+  // 排除 VCC 独立 phase lease 与两处按内存选档后，原 15 处调用加 metadata 和共享发布 owner 两处装配；
   //   v3.2.20 随 Pending / 业务OP / 收单下线删除其中 6 处（Pending 导出 3、业务OP 导出 2、收单复制导出 1）；
   //   v3.2.26 平盘后端清空，再删除平盘只读导出 1 处（generateValidateAndPublishPositionExport），11 → 10。
   assert.equal((legacySource.match(/backgroundExecutionRuntimeManager\.get\(\)/g) || []).length, 10);

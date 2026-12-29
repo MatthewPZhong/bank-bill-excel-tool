@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const archiver = require('archiver');
-const { SegmentedZipWriter, combineCrc32, deflateSegment } = require('../../../../src/backend/xlsx/segmented-zip-writer');
+const { SegmentedZipWriter, combineCrc32, deflateSegment, joinSegments } = require('../../../../src/backend/xlsx/segmented-zip-writer');
 const { openZipWithEntries, readEntryAsString } = require('../../../../src/backend/xlsx/zip-reader');
 const { closeZip } = require('../../../../src/backend/xlsx/zip-lifecycle');
 
@@ -115,7 +115,10 @@ test('片段乱序填入，写出的内容仍按占位的先后；没压缩的�
     writer.append('后加的条目', { name: 'docProps/app.xml' });
     for (const { piece, index, slot } of slots.sort((left, right) => ((left.index * 31) % 60) - ((right.index * 31) % 60))) {
       const content = Buffer.from(piece, 'utf8');
-      slot.fill(index % 3 === 0 ? { raw: content } : deflateSegment(content));
+      const half = Math.floor(content.length / 2);
+      // 分几次压缩的（其中一段是空的）并成一个片段，与一次压缩的一样用。
+      const joined = () => joinSegments([content.subarray(0, half), Buffer.alloc(0), content.subarray(half)].map((part) => deflateSegment(part)));
+      slot.fill([() => ({ raw: content }), () => deflateSegment(content), joined][index % 3]());
     }
   });
   assert.equal(zip.heldBytes, 0);

@@ -22,6 +22,11 @@ const AGG_LABELS = Object.freeze({ sum: '求和', count: '计数' });
 
 const NO_LIMITS = Object.freeze({ rowKeys: Infinity, columnKeys: Infinity, cellsPerPivot: Infinity });
 
+// 累计时大约占多少内存（按实测取整）：每个行键一份键与标签（文字按两字节一个字符、各存一份算），展开后的每格一份累计。
+const ROW_KEY_BYTES = 170;
+const KEY_CHARACTER_BYTES = 4;
+const CELL_BYTES = 24;
+
 function createPivotBudget(totalCells = PIVOT_LIMITS.cellsPerRun) {
   return { remaining: totalCells };
 }
@@ -60,6 +65,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
   // 出现过的列值 → 留存用的那一份（见 newRow 处）。
   let columnKeys = new Map();
   let cellCount = 0;
+  let keyLength = 0; // 全部行键的字符数
   let matchedRowCount = 0;
   let overflow = null;
 
@@ -67,6 +73,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     overflow = reason;
     budget.remaining += cellCount;
     cellCount = 0;
+    keyLength = 0;
     rows = new Map();
     columnKeys = new Map();
   }
@@ -98,6 +105,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       if (newRow) {
         entry = { labels: rowColumns.map((column) => detachString(row.text(column))), cells: new Map() };
         rows.set(detachString(rowKey), entry);
+        keyLength += rowKey.length;
       }
     }
     let cells = entry.cells.get(columnKey);
@@ -156,7 +164,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     for (const columnKey of part.columnKeys) if (!columnKeys.has(columnKey)) columnKeys.set(columnKey, columnKey);
     for (const [rowKey, labels, partCells] of part.rows) {
       let entry = rows.get(rowKey);
-      if (!entry) { entry = { labels, cells: new Map() }; rows.set(rowKey, entry); }
+      if (!entry) { entry = { labels, cells: new Map() }; rows.set(rowKey, entry); keyLength += rowKey.length; }
       for (const [columnKey, values] of partCells) {
         let cells = entry.cells.get(columnKey);
         if (!cells) { cells = newCells(); entry.cells.set(columnKeys.get(columnKey), cells); }
@@ -251,7 +259,17 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     return { ...base, status: 'ok', reason: '', rows: table, longSums };
   }
 
-  return { accumulate, exportPart, growthOf, merge, result, get overflowed() { return overflow !== null; } };
+  return {
+    accumulate,
+    exportPart,
+    growthOf,
+    merge,
+    result,
+    get overflowed() { return overflow !== null; },
+    // 估算目前占用的内存；输出成表格时大约有多少格（不含合计）。
+    get byteSize() { return rows.size * ROW_KEY_BYTES + keyLength * KEY_CHARACTER_BYTES + cellCount * CELL_BYTES; },
+    get outputCellCount() { return rows.size * rowColumns.length + cellCount; }
+  };
 }
 
 // 只累计一块数据，不设上限；会不会超限由并入总表的一方判断。

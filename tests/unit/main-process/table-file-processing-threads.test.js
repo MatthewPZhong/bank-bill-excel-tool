@@ -1,0 +1,401 @@
+'use strict';
+
+// 表格文件数据处理经服务入口运行：按可用内存选线程数，不适合或做不了时改用一个线程，等待与取消。
+//   资源管理器、档位、活动登记与线程都是真的；只控制可用内存、其他活动、核心数和等待时间。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { Worker } = require('node:worker_threads');
+const JSZip = require('jszip');
+const XLSX = require('xlsx');
+const { ensureTableFileProcessingSupport } = require('../../../src/backend/database/migrations');
+const { createTableFileProcessingRepository } = require('../../../src/backend/database/table-file-processing-repository');
+const { createResourceGovernor } = require('../../../src/main-process/background-execution/resource-governor');
+const { createExperimentalMemoryPolicy } = require('../../../src/main-process/execution-descriptors/memory-profiles');
+const { inventoryForGovernor, memoryActivitySnapshot, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity,
+  sealMemoryActivityInventory } = require('../../../src/main-process/memory-activity');
+const { startParallelRun } = require('../../../src/main-process/table-file-processing/parallel-run');
+const { createTableFileRunAdmission } = require('../../../src/main-process/table-file-processing/run-admission');
+const { createTableFileProcessingService } = require('../../../src/main-process/table-file-processing/service');
+const { PARALLEL_FALLBACK } = require('../../../src/main-process/table-file-processing/thread-pool');
+const { HEADERS, assertSameOutputs, createRandom, parityFlow, writeRandomCsv, writeRandomWorkbook } = require('../../helpers/table-file-parity');
+
+const MIB = 1024 ** 2;
+const PENDING = '对照流程_20260111_000000.处理中';
+
+function temporary(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-processing-threads-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function until(condition) {
+  for (let attempt = 0; attempt < 2000; attempt += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.fail('等待的情形没有出现');
+}
+
+// 占住一个“增长未知”的后台任务，返回结束它的函数。
+function occupy() {
+  let end;
+  const work = runMemoryActivity(() => new Promise((resolve) => { end = resolve; }));
+  return async () => { end(); await work; };
+}
+
+/**
+ * createWorker(文件, 选项)：可以换掉某个线程。返回的 run(文件清单, 选项) 导入并运行一次，给出结果、执行记录与启动过的线程。
+ */
+function setup(t, { availableBytes = 8 * 1024 * MIB, timing = {}, createWorker = (filename, options) => new Worker(filename, options), flow = parityFlow(), ...options } = {}) {
+  sealMemoryActivityInventory();
+  const dir = temporary(t);
+  const db = new DatabaseSync(':memory:');
+  ensureTableFileProcessingSupport(db);
+  const governor = createResourceGovernor({
+    budgets: { cpuSlots: 4, workerThreadSlots: 5, utilityProcessSlots: 1, ioHeavySlots: 2, memoryBytes: 4 * 1024 * MIB },
+    memoryAdmission: createExperimentalMemoryPolicy({
+      sampleMemory: () => ({ availableBytes, sampledAt: Date.now() }), inventory: () => inventoryForGovernor(() => governor)
+    })
+  });
+  const unregister = registerMemoryGovernor(governor);
+  const admission = createTableFileRunAdmission({ governor, isActionQualified: () => true, retryIntervalMs: 5, maxWaitMs: 60000, ...timing });
+  const logs = [];
+  const launched = [];
+  const service = createTableFileProcessingService({
+    catalog: createTableFileProcessingRepository(db),
+    log: (entry) => logs.push(entry),
+    freeBytes: async () => Number.MAX_SAFE_INTEGER,
+    // 与正式运行一致：线程登记为“增长未知”的载体，直到真正退出。
+    workerFactory: (filename, workerOptions) => observeMemoryCarrier(() => {
+      const worker = createWorker(filename, workerOptions);
+      const { task } = workerOptions.workerData;
+      const entry = { task, tempDirectory: workerOptions.env && workerOptions.env.TMPDIR, resourceLimits: workerOptions.resourceLimits, exited: false };
+      launched.push(entry);
+      worker.on('exit', () => { entry.exited = true; });
+      return worker;
+    }),
+    admissionProvider: () => admission,
+    availableParallelism: () => 8,
+    minParallelBytes: 1,
+    ...options
+  });
+  const flowId = service.saveFlow(flow).id;
+  t.after(async () => {
+    await admission.close();
+    assert.equal(unregister(), true, '内存额度必须全部归还');
+    db.close();
+  });
+
+  const lastRecord = () => service.getRun(service.listRecords({ section: 'runs' }).rows[0].id).run;
+  const out = path.join(dir, 'out');
+  fs.mkdirSync(out);
+  // beforeRun：导入之后、运行之前要做的事。
+  async function start(filePaths, beforeRun = async () => {}) {
+    assert.equal((await service.importFiles(filePaths, { flowId })).status, 'success');
+    launched.length = 0;
+    await beforeRun();
+    return service.run({ flowId, outputDir: out });
+  }
+  async function run(filePaths) {
+    const result = await start(filePaths);
+    assert.ok(launched.every((entry) => entry.exited), '返回结果时线程已经全部退出');
+    assert.equal(governor.snapshot().activeLeaseCount, 0, '内存额度已归还');
+    for (const { tempDirectory } of launched) if (tempDirectory) assert.equal(fs.existsSync(tempDirectory), false, '临时文件夹已删除');
+    const record = lastRecord();
+    return { result, record, performance: record.detail.performance, tasks: launched.map((entry) => entry.task) };
+  }
+  const progress = () => { const { active } = service.state({ flowId }); return active && active.progress; };
+  const messages = (pattern) => logs.filter((entry) => pattern.test(entry.message)).flatMap((entry) => entry.details);
+  return { out, governor, admission, service, launched, start, run, lastRecord, progress, messages };
+}
+
+// 一份 xlsx、一份 csv。
+async function writeInputs(dir, rows = 300) {
+  const random = createRandom(97);
+  return [
+    await writeRandomWorkbook(path.join(dir, '1.xlsx'), random, [{ name: 'S1', rows }, { name: 'S2', rows: 40 }]),
+    writeRandomCsv(path.join(dir, '2.csv'), random, rows)
+  ];
+}
+
+// 执行记录里与用几个线程、什么时候运行无关的部分。
+function comparableRecord({ message, inputs, outputs, detail: { performance: _performance, ...detail }, inputRowCount, outputRowCount, unmatchedRowCount }) {
+  return { message: message.replace(/耗时.*$/s, ''), inputs, outputs: outputs.map(({ byteSize: _size, byteSizeText: _text, ...output }) => output), detail, inputRowCount, outputRowCount, unmatchedRowCount };
+}
+
+// 共用的输入（只读），以及用一个线程处理它们的结果。
+const shared = { inputs: null, single: null };
+test.before(async (t) => {
+  shared.inputs = await writeInputs(temporary(t));
+  shared.single = await runOnOneThread(t, shared.inputs);
+});
+async function runOnOneThread(t, filePaths) {
+  const outcome = await setup(t, { admissionProvider: null }).run(filePaths);
+  assert.equal(outcome.result.status, 'success', outcome.result.message);
+  assert.deepEqual(outcome.tasks, ['run']);
+  return outcome;
+}
+async function assertSameOutcome(outcome, single = shared.single) {
+  assert.equal(outcome.result.status, 'success', outcome.result.message);
+  await assertSameOutputs(outcome.result.outputDir, single.result.outputDir);
+  assert.deepEqual(comparableRecord(outcome.record), comparableRecord(single.record));
+}
+
+test('可用内存刚好够几个线程就用几个', async (t) => {
+  for (const [availableMib, threads] of [[8 * 1024, 6], [1472 + 192, 6], [1472 + 191, 4], [1088 + 192, 4], [1088 + 191, 2], [704 + 192, 2]]) {
+    const { admission } = setup(t, { availableBytes: availableMib * MIB });
+    const outcome = await admission.run({ actionKey: 'table-file:run:x6', signal: new AbortController().signal,
+      start: ({ budget }) => ({ promise: Promise.resolve(budget.threads), closed: Promise.resolve(), cancel() {} }) });
+    assert.deepEqual(outcome, { status: 'completed', value: threads }, `${availableMib} MiB`);
+  }
+});
+
+test('用 6、4、2 个线程时，输出、执行记录与一个线程时相同，另注明线程数与速度', async (t) => {
+  for (const [availableMib, threads] of [[8 * 1024, 6], [1088 + 192, 4], [704 + 192, 2]]) {
+    const f = setup(t, { availableBytes: availableMib * MIB });
+    const outcome = await f.run(shared.inputs);
+    assert.deepEqual(outcome.tasks, [...Array(threads).fill('chunks'), 'run-parallel']);
+    assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [threads, '']);
+    assert.ok(outcome.performance.rowsPerSecond > 0);
+    assert.ok(f.messages(/运行完成/).includes(`线程数：${threads}`));
+    assert.deepEqual([f.launched[0], f.launched.at(-1)].map((entry) => entry.resourceLimits.maxOldGenerationSizeMb), [128, 224]);
+    await assertSameOutcome(outcome);
+  }
+});
+
+test('本次 IPC 自己的活动登记不会挡住自己的申请；运行中能看到用了几个线程', async (t) => {
+  const f = setup(t);
+  const inputs = await writeInputs(temporary(t), 3000);
+  const running = runMemoryActivity(() => f.start(inputs));
+  await until(() => f.progress() && f.progress().phase === 'reading');
+  assert.equal(f.progress().threads, 6);
+  assert.ok(memoryActivitySnapshot().blockers.every((item) => item.kind === 'carrier'), '只剩自己的线程');
+  assert.equal((await running).status, 'success');
+  assert.equal(f.lastRecord().detail.performance.threads, 6);
+  assert.deepEqual(memoryActivitySnapshot().blockers, []);
+});
+
+test('不适合用多个线程的，照原来的方式运行并注明原因，不去申请内存', async (t) => {
+  const random = createRandom(101);
+  const xls = path.join(temporary(t), '1.xls');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([HEADERS, ['USD', 'HK', 'A1', 1, '2026-01-05', '', '', '', 'OK', 2, 3, '']]), 'S1');
+  XLSX.writeFile(book, xls, { bookType: 'biff8' });
+  const csv = writeRandomCsv(path.join(temporary(t), '1.csv'), random, 300);
+  const rows = parityFlow({ chain: 'split' }, { split: { mode: 'rows', rowsPerFile: 100 }, alsoOutputMerged: false });
+  const cases = {
+    核心不够: [{ availableParallelism: () => 3 }, csv, '处理器核心不够'],
+    'xls 输入': [{}, xls, '输入里有 .xls 文件'],
+    按行数拆分: [{ flow: rows }, csv, '按行数拆分'],
+    输入太小: [{ minParallelBytes: 20 * MIB }, csv, '输入合计不到 20 MB'],
+    没有合格的档位: [{ timing: { isActionQualified: () => false } }, csv, '这台电脑上没有启用多线程'],
+    没有接上准入: [{ admissionProvider: null }, csv, '这台电脑上没有启用多线程'],
+    后台正在关闭: [{ admissionProvider: () => { throw new Error('正在关闭'); } }, csv, '申请内存时出错']
+  };
+  for (const [name, [options, filePath, reason]] of Object.entries(cases)) {
+    const f = setup(t, options);
+    const { result, performance, tasks } = await f.run([filePath]);
+    assert.equal(result.status, 'success', `${name}：${result.message}`);
+    assert.deepEqual([tasks, performance.threads, performance.reason], [['run'], 1, reason], name);
+    assert.ok(f.messages(/运行完成/).includes(`只用一个线程的原因：${reason}`), name);
+  }
+});
+
+test('内存不够时先等，状态里能看到；一直等不到就用一个线程做完', async (t) => {
+  const f = setup(t, { availableBytes: 700 * MIB, timing: { maxWaitMs: 80 } });
+  const running = f.run(shared.inputs);
+  await until(() => f.progress() && f.progress().phase === 'waiting');
+  assert.equal(f.progress().maxWaitMs, 80);
+  const outcome = await running;
+  assert.deepEqual(outcome.tasks, ['run']);
+  assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [1, '等了 1 分钟，可用内存仍不够，或一直有其他任务在运行']);
+  assert.equal(f.messages(/改用一个线程/).length, 2);
+  await assertSameOutcome(outcome);
+});
+
+test('等内存时取消：没有启动任何线程，也没有留下文件夹', async (t) => {
+  const f = setup(t);
+  const release = occupy();
+  const running = f.run(shared.inputs);
+  await until(() => f.progress() && f.progress().phase === 'waiting');
+  f.service.cancel();
+  const { result, record, tasks } = await running;
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.message, '已取消运行，没有输出任何文件');
+  assert.equal(record.statusLabel, '已取消');
+  assert.deepEqual([tasks, fs.readdirSync(f.out), f.messages(/改用一个线程/)], [[], [], []]);
+  await release();
+});
+
+test('几个线程正在处理时取消、应用退出：线程全部退出后才返回，没有留下文件夹', async (t) => {
+  const inputs = await writeInputs(temporary(t), 20000);
+  for (const [name, stop] of Object.entries({
+    取消: (f) => { f.service.cancel(); },
+    应用退出: async (f) => { assert.deepEqual(await f.admission.close(), { closed: true, unclosedCount: 0 }); }
+  })) {
+    const f = setup(t);
+    const running = f.run(inputs);
+    await until(() => f.progress() && f.progress().phase === 'reading');
+    await stop(f);
+    const { result, record } = await running;
+    assert.equal(result.message, '已取消运行，没有输出任何文件', name);
+    assert.equal(record.inputs.length, 2);
+    assert.deepEqual(fs.readdirSync(f.out), [], name);
+  }
+});
+
+test('数据本身的问题照原来的说明报出，不再用一个线程重跑', async (t) => {
+  const inputs = await writeInputs(temporary(t));
+  fs.appendFileSync(inputs[1], '\r\nUSD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注\r\n');
+  const failures = [];
+  for (const options of [{}, { admissionProvider: null }]) {
+    const { result, record, tasks } = await setup(t, options).run(inputs);
+    failures.push([result.status, result.message, result.detailLines, record.inputs]);
+    assert.equal(tasks.includes('run'), options.admissionProvider === null);
+  }
+  assert.equal(failures[0][0], 'error');
+  assert.match(failures[0][1], /比表头多出/);
+  assert.deepEqual(failures[0], failures[1]);
+});
+
+test('几个线程做不了时改用一个线程从头做完：结果相同，执行记录注明原因，活动日志不写文件名和系统报错', async (t) => {
+  const { inputs } = shared;
+  const commented = path.join(temporary(t), '1.xlsx');
+  const zip = await JSZip.loadAsync(fs.readFileSync(inputs[0]));
+  zip.file('xl/worksheets/sheet1.xml', (await zip.file('xl/worksheets/sheet1.xml').async('string')).replace('<sheetData>', '<sheetData><!-- x -->'));
+  fs.writeFileSync(commented, await zip.generateAsync({ type: 'nodebuffer' }));
+
+  // 这一种线程启动后就把内存用完。只做小块的分配：换成把正式代码的堆调得很小，会在加载代码时用完，Node 可能让整个进程中止。
+  const outOfMemory = (task) => (filename, options) => (options.workerData.task !== task ? new Worker(filename, options)
+    : new Worker('let kept = null; setImmediate(() => { for (;;) kept = { kept }; });', { ...options, eval: true, resourceLimits: { maxOldGenerationSizeMb: 16 } }));
+  let created = 0;
+  const cases = {
+    不能切块的文件: [undefined, [commented, inputs[1]], '工作表里有注释或特殊标记（1.xlsx）', '工作表里有注释或特殊标记'],
+    处理线程内存到上限: [outOfMemory('chunks'), inputs, '分给线程的内存不够'],
+    协调线程内存到上限: [outOfMemory('run-parallel'), inputs, '分给线程的内存不够'],
+    线程建不起来: [(filename, options) => {
+      if (options.workerData.task === 'chunks' && (created += 1) === 3) throw new Error('EAGAIN /某个/路径');
+      const worker = new Worker(filename, options);
+      worker.terminate = () => assert.fail('已经建起来的线程要自己退出，不能在加载代码时强行结束');
+      return worker;
+    }, inputs, '线程没能建起来（EAGAIN /某个/路径）', '线程没能建起来']
+  };
+  for (const [name, [createWorker, filePaths, reason, logged = reason]] of Object.entries(cases)) {
+    const f = setup(t, { createWorker });
+    const outcome = await f.run(filePaths);
+    assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [1, reason], name);
+    assert.equal(outcome.tasks.at(-1), 'run', name);
+    assert.equal(fs.readdirSync(f.out).length, 1, name);
+    assert.deepEqual(f.messages(/改用一个线程/), ['流程：对照流程', `只用一个线程的原因：${logged}`], name);
+    assert.ok(f.messages(/运行完成/).includes(`只用一个线程的原因：${logged}`), name);
+    await assertSameOutcome(outcome, filePaths === inputs ? shared.single : await runOnOneThread(t, filePaths));
+  }
+});
+
+// 等处理线程都启动好，建好「处理中」文件夹、写了半份文件之后，再照 body 做的协调线程；处理线程仍是真的。
+const coordinator = (body) => (filename, options) => (options.workerData.task === 'run-parallel' ? new Worker(`
+  const { parentPort, workerData } = require('node:worker_threads');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { outputDir, ports } = workerData.payload;
+  const directory = path.join(outputDir, ${JSON.stringify(PENDING)});
+  const finish = (result) => { for (const port of ports) port.close(); parentPort.postMessage({ type: 'done', result }); };
+  Promise.all(ports.map((port) => new Promise((resolve) => {
+    port.once('message', resolve);
+    port.postMessage({ id: 1, message: { type: 'stop-shape', shapeId: 0 } });
+  }))).then(() => {
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, '半份.xlsx'), 'x');
+    parentPort.postMessage({ type: 'pending-directory', value: directory });
+    ${body}
+  });
+`, { ...options, eval: true }) : new Worker(filename, options));
+
+test('协调线程没交出结果就退出：由主进程删掉没写完的文件夹，再用一个线程做完；删不掉时在结果里指出', async (t) => {
+  // 真的协调线程，刚建好「处理中」文件夹就退出。
+  let pendingDirectory = '';
+  const createWorker = (filename, options) => {
+    if (options.workerData.task !== 'run-parallel') return new Worker(filename, options);
+    const worker = new Worker(`
+      const { parentPort } = require('node:worker_threads');
+      const post = parentPort.postMessage.bind(parentPort);
+      parentPort.postMessage = (message) => { post(message); if (message.type === 'pending-directory') process.exit(); };
+      require(${JSON.stringify(filename)});
+    `, { ...options, eval: true });
+    worker.on('message', ({ type, value }) => {
+      if (type !== 'pending-directory') return;
+      assert.ok(fs.statSync(value).isDirectory());
+      pendingDirectory = value;
+    });
+    return worker;
+  };
+  const outcome = await setup(t, { createWorker }).run(shared.inputs);
+  assert.equal(outcome.performance.reason, '协调线程没有给出结果');
+  assert.deepEqual(fs.readdirSync(path.dirname(pendingDirectory)), [path.basename(outcome.result.outputDir)]);
+  await assertSameOutcome(outcome);
+
+  const crashed = await setup(t, { createWorker: coordinator('setTimeout(() => { throw new Error("崩溃"); }, 20);') }).run(shared.inputs);
+  assert.deepEqual([crashed.result.status, crashed.performance.reason], ['success', '线程出错（崩溃）']);
+
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (target, options) => (target === pendingDirectory ? Promise.reject(new Error('EPERM')) : rm(target, options)));
+  const { result, record } = await setup(t, { createWorker }).run(shared.inputs);
+  assert.deepEqual([result.status, result.tone], ['success', 'warning']);
+  const line = `用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${pendingDirectory}`;
+  assert.ok(result.detailLines.includes(line) && record.detail.notes.includes(line));
+});
+
+test('改用一个线程时遇到低内存的独占任务：等它结束再开始，等的时候可以取消', async (t) => {
+  for (const cancel of [false, true]) {
+    const f = setup(t, { availableBytes: 512 * MIB, timing: { maxWaitMs: 20 } });
+    let lease = null;
+    const running = f.start(shared.inputs, async () => {
+      lease = await f.governor.acquirePhaseLease({ ownerKey: 'toolbox-split-read', actionKey: 'toolbox:split:prepare', operationKey: 'other',
+        resources: { cpuSlots: 1, workerThreadSlots: 1, utilityProcessSlots: 0, ioHeavySlots: 1, memoryBytes: 0 }, timeoutMs: 1000 });
+      assert.equal(lease.memoryMode, 'low');
+    });
+    await until(() => f.progress() && f.progress().phase === 'waiting' && f.progress().maxWaitMs === undefined);
+    assert.deepEqual(f.launched, []);
+    if (cancel) f.service.cancel(); else lease.release();
+    const result = await running;
+    assert.equal(result.status, cancel ? 'cancelled' : 'success', result.message);
+    assert.equal(f.launched.length, cancel ? 0 : 1);
+    if (cancel) lease.release();
+  }
+});
+
+test('取消后线程一直不退出：到时直接结束，删掉没写完的文件夹；已经在改名的等它做完', async (t) => {
+  const stubborn = coordinator('setInterval(() => {}, 1000);');
+  const committing = coordinator(`
+    parentPort.postMessage({ type: 'pending-directory', value: '' });
+    setTimeout(() => { fs.renameSync(directory, directory.replace('.处理中', '')); finish({ outputDir: directory }); }, 200);
+  `);
+  const begin = (createWorker) => {
+    const outputDir = temporary(t);
+    const run = startParallelRun({ payload: { outputDir }, budget: { threads: 2 }, createWorker, stopGraceMs: 30 });
+    return { run, outputDir };
+  };
+  const stuck = begin(stubborn);
+  await until(() => fs.existsSync(path.join(stuck.outputDir, PENDING, '半份.xlsx')));
+  stuck.run.cancel();
+  await assert.rejects(stuck.run.promise, { code: 'TABLE_FILE_CANCELLED', runContext: { inputs: [], cleanupErrors: [], pendingDir: '' } });
+  await stuck.run.closed;
+  assert.deepEqual(fs.readdirSync(stuck.outputDir), []);
+
+  const renaming = begin(committing);
+  await until(() => fs.existsSync(path.join(renaming.outputDir, PENDING, '半份.xlsx')));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  renaming.run.cancel();
+  assert.ok((await renaming.run.promise).outputDir);
+  assert.deepEqual(fs.readdirSync(renaming.outputDir), [PENDING.replace('.处理中', '')]);
+
+  // 建不了临时文件夹时一个线程也不启动。
+  t.mock.method(fs, 'mkdtempSync', () => { throw new Error('ENOSPC'); });
+  const none = startParallelRun({ payload: {}, budget: { threads: 2 }, createWorker: () => assert.fail('不应启动线程') });
+  await assert.rejects(none.promise, { code: PARALLEL_FALLBACK, reason: '线程没能建起来（建不了临时文件夹）' });
+});

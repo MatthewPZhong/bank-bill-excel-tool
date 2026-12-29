@@ -5,15 +5,18 @@
 //   同一时间只运行一个任务。活动日志只写流程名称与文件数、行数、计数，不写字段值。
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 const ExcelJS = require('exceljs');
-const { memoryCarrierAdmission } = require('../memory-activity');
+const { tableFileRunAction } = require('../execution-descriptors/table-file-memory-profiles');
+const { memoryCarrierAdmission, releaseCurrentMemoryActivity, runMemoryActivity } = require('../memory-activity');
 const {
   CHAINS,
   CHAIN_LABELS,
   FlowConfigError,
   PENDING_DIR_SUFFIX,
+  SPLIT_MODES,
   describeHeaderDifference,
   headersMatch,
   nameKey,
@@ -21,10 +24,22 @@ const {
 } = require('../../backend/table-file-processing/flow-config');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
 const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
+const { restoreWorkerError, startParallelRun } = require('./parallel-run');
+const { PARALLEL_FALLBACK } = require('./thread-pool');
 const { writeWorkbookFile } = require('./workbook-file');
 
 const WORKER_PATH = path.join(__dirname, 'worker.js');
 const WORKER_HEAP_MB = 1024;
+// 输入合计小于这么大时，用一个线程几秒就做完，不必去申请内存、起几个线程。
+const MIN_PARALLEL_BYTES = 20 * 1024 ** 2;
+// 申请不到内存额度的原因（thread-budget-admission.js 的 reason）。
+const ADMISSION_REASONS = Object.freeze({
+  unqualified: '这台电脑上没有启用多线程',
+  'budget-unavailable': '内存总量不够',
+  'sample-unavailable': '读不到系统的可用内存',
+  'wait-timeout': '等了 1 分钟，可用内存仍不够，或一直有其他任务在运行',
+  'admission-failed': '申请内存时出错'
+});
 const MAX_INPUT_FILES = 500;
 const TASK_LABELS = Object.freeze({ inspect: '读取表头', run: '运行流程' });
 const STATUS_LABELS = Object.freeze({ success: '成功', error: '失败', cancelled: '已取消' });
@@ -32,7 +47,8 @@ const KIND_LABELS = Object.freeze({ merged: '合并文件', group: '分组文件
 const SECTIONS = Object.freeze(['runs', 'inputs', 'outputs']);
 const LOG_LABELS = Object.freeze({
   flowName: '流程', chain: '处理链路', inputFileCount: '输入文件数', inputRowCount: '输入行数', outputFileCount: '输出文件数',
-  outputRowCount: '输出行数', unmatchedRowCount: '未命中行数', durationMs: '耗时（毫秒）', code: '错误代码', count: '条数', section: '栏目'
+  outputRowCount: '输出行数', unmatchedRowCount: '未命中行数', durationMs: '耗时（毫秒）', code: '错误代码', count: '条数', section: '栏目',
+  threads: '线程数', rowsPerSecond: '每秒行数', reason: '只用一个线程的原因'
 });
 
 function pad(value) {
@@ -76,6 +92,18 @@ function failure(error) {
     message: error && error.message ? error.message : String(error),
     detailLines: Array.isArray(error && error.detailLines) ? error.detailLines : []
   };
+}
+
+// 原因末尾的括号里是文件名或系统的报错，只写进执行记录，不写进活动日志。
+const reasonForLog = (reason) => reason.replace(/（[\s\S]*$/, '');
+
+// 这次运行用多个线程时要申请的动作；不适合用多个线程时说明原因。
+function planThreads({ config }, filePaths, { totalBytes, minBytes, parallelism }) {
+  if (config.split && config.split.mode === SPLIT_MODES.ROWS) return { reason: '按行数拆分' };
+  if (filePaths.some((filePath) => /\.xls$/i.test(filePath))) return { reason: '输入里有 .xls 文件' };
+  if (totalBytes < minBytes) return { reason: '输入合计不到 20 MB' };
+  const actionKey = tableFileRunAction(parallelism);
+  return actionKey ? { actionKey } : { reason: '处理器核心不够' };
 }
 
 async function defaultFreeBytes(directory) {
@@ -166,7 +194,11 @@ function createTableFileProcessingService({
   log = () => {},
   now = () => new Date(),
   freeBytes = defaultFreeBytes,
-  workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options))
+  workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options)),
+  // 取得按可用内存选线程数的准入对象（run-admission.js）；不传时一律用一个线程。
+  admissionProvider = null,
+  availableParallelism = os.availableParallelism,
+  minParallelBytes = MIN_PARALLEL_BYTES
 }) {
   let active = null;
   // 已导入的文件属于导入时所选的流程：换流程或删掉该流程即清空（spec §4.1）。
@@ -213,13 +245,7 @@ function createTableFileProcessingService({
       worker.on('message', (message) => {
         if (message.type === 'progress') owner.progress = message.value;
         else if (message.type === 'done') outcome ||= { result: message.result };
-        else if (message.type === 'error') {
-          outcome ||= { error: Object.assign(new Error(message.error.message), {
-            code: message.error.code,
-            detailLines: message.error.detailLines,
-            runContext: message.error.runContext
-          }) };
-        }
+        else if (message.type === 'error') outcome ||= { error: restoreWorkerError(message.error) };
       });
       worker.on('error', (error) => { outcome ||= { error }; });
       worker.on('exit', (code) => {
@@ -228,6 +254,76 @@ function createTableFileProcessingService({
         else reject(new Error(`后台线程意外退出（${code}）`));
       });
     });
+  }
+
+  function threadAdmission(actionKey) {
+    if (typeof admissionProvider !== 'function') return { reason: ADMISSION_REASONS.unqualified };
+    try {
+      const admission = admissionProvider();
+      return admission.isAvailable(actionKey) ? { admission } : { reason: ADMISSION_REASONS.unqualified };
+    } catch (_error) {
+      // 后台 runtime 正在关闭或没能建立：不影响运行本身。
+      return { reason: ADMISSION_REASONS['admission-failed'] };
+    }
+  }
+
+  // 本次运行的登记已经撤下，用一个线程运行时要重新登记。低内存档的拆分是独占的，正在运行时先等它结束，等待时可以取消。
+  async function runOnOneThread(request) {
+    const owner = active;
+    for (;;) {
+      if (owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
+      let launched = false;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        return await runMemoryActivity(() => { launched = true; owner.progress = null; return runWorker('run', request); }, { timeoutMs: 1000 });
+      } catch (error) {
+        if (launched || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
+        owner.progress = { phase: 'waiting' };
+      }
+    }
+  }
+
+  /**
+   * 执行一次流程：合适时按可用内存用几个线程，否则（或几个线程做不了时）用一个线程从头做，两种方式的输出相同。
+   * usage 记下实际怎么做的：threads 线程数（多线程时为处理线程数）；reason 为什么只用一个线程；leftover 换成一个线程之前没能删掉的文件夹。
+   */
+  async function execute(request, totalBytes, usage) {
+    const owner = active;
+    const plan = planThreads(request.flow, request.filePaths, { totalBytes, minBytes: minParallelBytes, parallelism: availableParallelism() });
+    const { admission, reason } = plan.actionKey ? threadAdmission(plan.actionKey) : plan;
+    usage.reason = reason || '';
+    if (!admission) return runWorker('run', request);
+
+    const controller = new AbortController();
+    owner.cancel = () => controller.abort();
+    if (owner.cancelRequested) controller.abort();
+    // 本次 IPC 已登记为“增长未知”的活动，不先撤下会挡住自己的申请。
+    releaseCurrentMemoryActivity();
+    let outcome;
+    try {
+      outcome = await admission.run({
+        actionKey: plan.actionKey,
+        signal: controller.signal,
+        onWaiting: ({ waitedMs, maxWaitMs }) => { owner.progress = { phase: 'waiting', waitedMs, maxWaitMs }; },
+        start: ({ budget }) => {
+          usage.threads = budget.threads;
+          owner.progress = null; // 不再是等待
+          return startParallelRun({
+            payload: request, budget, createWorker: workerFactory, onProgress: (value) => { owner.progress = { ...value, threads: budget.threads }; }
+          });
+        }
+      });
+    } catch (error) {
+      if (error.code !== PARALLEL_FALLBACK) throw error;
+      outcome = { status: 'fallback', reason: error.reason, code: PARALLEL_FALLBACK };
+      if (error.runContext && error.runContext.pendingDir) usage.leftover = error.runContext.pendingDir;
+    }
+    if (outcome.status === 'completed') return outcome.value;
+    usage.threads = 1;
+    if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
+    usage.reason = outcome.code === PARALLEL_FALLBACK ? outcome.reason : (ADMISSION_REASONS[outcome.reason] || ADMISSION_REASONS['admission-failed']);
+    safeLog('warning', '表格文件数据处理：改用一个线程处理', { flowName: request.flow.name, reason: reasonForLog(usage.reason) });
+    return runOnOneThread(request);
   }
 
   function flowSummary(flow) {
@@ -439,39 +535,49 @@ function createTableFileProcessingService({
       safeLog('info', '表格文件数据处理：开始运行', { flowName: flow.name, chain: flow.chain, inputFileCount: filePaths.length });
       let result = null;
       let error = null;
+      const usage = { threads: 1, reason: '', leftover: '' };
       try {
-        result = await runWorker('run', {
+        result = await execute({
           flow: { name: flow.name, chain: flow.chain, config: flow.config },
           filePaths,
           outputDir,
           runStamp: runStamp(startedAt)
-        });
+        }, evaluation.totalBytes, usage);
       } catch (caught) {
         error = caught;
       }
       const finishedAt = now();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
+      // 执行记录里注明用了几个线程、平均速度，只用一个线程时注明原因。
+      const performance = {
+        threads: usage.threads,
+        reason: usage.reason,
+        rowsPerSecond: result ? Math.round(result.inputRowCount / Math.max(durationMs / 1000, 0.001)) : 0
+      };
+      const leftoverLines = usage.leftover ? [`用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${usage.leftover}`] : [];
 
       if (result) {
         const summary = summarizeRun(result);
         const message = `${summary.message}耗时 ${formatDuration(durationMs)}。`;
-        const recorded = tryRecordRun({ flow, status: 'success', startedAt, finishedAt, result, message, outputDir: result.outputDir, inputs: result.inputs, detail: { ...result.detail, notes: summary.detailLines } });
+        const notes = [...leftoverLines, ...summary.detailLines];
+        const recorded = tryRecordRun({ flow, status: 'success', startedAt, finishedAt, result, message, outputDir: result.outputDir, inputs: result.inputs, detail: { ...result.detail, notes, performance } });
         const runId = recorded.runId;
         try { catalog.setFlowLastOutputDir(flow.id, outputDir); } catch (_error) { /* 只影响下次的默认目录 */ }
         safeLog('info', '表格文件数据处理：运行完成', {
           flowName: flow.name, chain: flow.chain, inputFileCount: result.inputs.length, inputRowCount: result.inputRowCount,
-          outputFileCount: result.outputs.length, outputRowCount: result.outputRowCount, unmatchedRowCount: result.unmatchedRowCount, durationMs
+          outputFileCount: result.outputs.length, outputRowCount: result.outputRowCount, unmatchedRowCount: result.unmatchedRowCount, durationMs,
+          ...performance, reason: reasonForLog(performance.reason)
         });
         clearSelection();
         // 状态框里只写输出文件夹的名字（完整路径太长会把面板撑高），完整位置放在详情第一行。
         //   文件已经写好而执行记录没存上时：照常报完成并清空已选文件（不要因此重跑一遍），另行提醒。
         lastOutcome = {
-          status: 'success', tone: recorded.error ? 'warning' : summary.tone, runId, flowId: flow.id,
+          status: 'success', tone: recorded.error || leftoverLines.length > 0 ? 'warning' : summary.tone, runId, flowId: flow.id,
           message: `${message}输出文件夹：${path.basename(result.outputDir)}${recorded.error ? '。这次的执行记录没有保存成功，输出文件不受影响' : ''}`,
           detailLines: [
             `输出位置：${result.outputDir}`,
             ...(recorded.error ? [`执行记录未保存：${recorded.error}`] : []),
-            ...summary.detailLines
+            ...notes
           ]
         };
         return { ...lastOutcome, outputDir: result.outputDir };
@@ -490,15 +596,15 @@ function createTableFileProcessingService({
       const message = failed.status === 'cancelled'
         ? (cleanupLines.length > 0 ? '已取消运行，但有未写完的文件没能删除，请手动清理' : '已取消运行，没有输出任何文件')
         : `运行失败：${failed.message}${cleanupLines.length > 0 ? '；有未写完的文件没能删除，请手动清理' : ''}`;
-      const detailLines = [...(failed.detailLines || []), ...cleanupLines];
+      const detailLines = [...(failed.detailLines || []), ...cleanupLines, ...leftoverLines];
       const recorded = tryRecordRun({
         flow, status: failed.status === 'cancelled' ? 'cancelled' : 'error', startedAt, finishedAt, result: null,
-        message, outputDir: context.pendingDir || '', inputs, detail: { notes: detailLines }
+        message, outputDir: context.pendingDir || '', inputs, detail: { notes: detailLines, performance }
       });
       const runId = recorded.runId;
       if (recorded.error) detailLines.push(`执行记录未保存：${recorded.error}`);
       safeLog(failed.status === 'cancelled' ? 'info' : 'error', failed.status === 'cancelled' ? '表格文件数据处理：已取消运行' : '表格文件数据处理：运行失败', {
-        flowName: flow.name, chain: flow.chain, inputFileCount: inputs.length, durationMs, code: error && error.code ? String(error.code) : ''
+        flowName: flow.name, chain: flow.chain, inputFileCount: inputs.length, durationMs, threads: performance.threads, code: error && error.code ? String(error.code) : ''
       });
       lastOutcome = { status: failed.status, tone: failed.status === 'cancelled' ? 'warning' : 'error', message, detailLines, runId, flowId: flow.id };
       return lastOutcome;

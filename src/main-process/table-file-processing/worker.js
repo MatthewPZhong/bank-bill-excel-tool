@@ -49,7 +49,9 @@ async function runParallel({ ports, ...payload }) {
   const { runParallelFlow } = require('./parallel-engine');
   const pool = createPortPool(ports);
   try {
-    return await runParallelFlow({ ...payload, pool, cancelToken, onProgress: progress });
+    return await runParallelFlow({
+      ...payload, pool, cancelToken, onProgress: progress, onPendingDirectory: (value) => parentPort.postMessage({ type: 'pending-directory', value })
+    });
   } finally {
     pool.close();
   }

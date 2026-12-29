@@ -9,8 +9,8 @@
 
 const SHEET_DATA_CLOSING = Buffer.from('</sheetData></worksheet>');
 const DEFAULT_TARGET_BYTES = 1024 * 1024;
-// 开头这么长还没出现 `<sheetData`，或这么长一段里没有可以切开的行：不是常见写法。
-const MAX_PREFIX_BYTES = 8 * 1024 * 1024;
+// 开头这么长还没出现 `<sheetData`（每一块都要带着开头解析一遍），或这么长一段里没有可以切开的行：不是常见写法。
+const MAX_PREFIX_BYTES = 512 * 1024;
 const MAX_GAP_BYTES = 8 * 1024 * 1024;
 const LESS_THAN = 0x3c;
 const SLASH = 0x2f;
@@ -71,25 +71,24 @@ class SheetChunker {
     }
   }
 
-  // 下一块行：{ bytes, firstRow }，全部给完后返回 null。bytes 独占自己的内存，可以直接转交给别的线程。
+  // 下一块行：{ bytes, firstRow }，全部给完后返回 null。每块不超过 targetBytes，除非一行就有这么长。bytes 独占自己的内存，可以直接转交给别的线程。
   //   firstRow 为这一块第一行的行号；开头那一块不要求写行号，为 null。
   async nextRows() {
     if (this.rowsEnded) return null;
     for (;;) {
       const tail = this._inspect();
+      const end = tail >= 0 ? tail : this.length;
+      const cut = end > this.targetBytes ? this._findCut(end) : null;
+      if (cut) {
+        const chunk = this._take(cut.at);
+        this.nextFirstRow = cut.row;
+        return chunk;
+      }
       if (tail >= 0) {
         this.rowsEnded = true;
         return tail > 0 ? this._take(tail) : null;
       }
-      if (this.length >= this.targetBytes) {
-        const cut = this._findCut();
-        if (cut) {
-          const chunk = this._take(cut.at);
-          this.nextFirstRow = cut.row;
-          return chunk;
-        }
-        if (this.length > this.maxGapBytes) throw new SheetSplitError('工作表里有特别长的一行');
-      }
+      if (this.length > this.maxGapBytes) throw new SheetSplitError('工作表里有特别长的一行');
       // eslint-disable-next-line no-await-in-loop
       if (!(await this._fill())) throw new Error('工作表内容不完整');
     }
@@ -174,18 +173,27 @@ class SheetChunker {
     return tail;
   }
 
-  // 最靠后的一个 `<row`：前面的行都完整，可以从这里切开。标签还没读全的往前再找。
-  _findCut() {
-    const bytes = this._bytes();
-    for (let at = bytes.lastIndexOf('<row'); at > 0; at = bytes.lastIndexOf('<row', at - 1)) {
-      if (at + 4 >= bytes.length || !isNameEnd(bytes[at + 4])) continue;
-      const end = bytes.indexOf(GREATER_THAN, at);
-      if (end < 0) continue;
-      const row = /\sr\s*=\s*["'](\d+)["']/.exec(bytes.latin1Slice(at, end));
-      if (!row) throw new SheetSplitError('工作表的行没有写行号');
-      return { at, row: Number(row[1]) };
+  // 可以切开的位置，即某一行的 `<row`（前面的行都完整）：targetBytes 之内最靠后的一个，没有时取之后、end 之前的第一个。标签还没读全的不算。
+  _findCut(end) {
+    const bytes = this.buffer.subarray(0, end);
+    for (let at = bytes.lastIndexOf('<row', this.targetBytes); at > 0; at = bytes.lastIndexOf('<row', at - 1)) {
+      const row = this._rowNumberAt(bytes, at);
+      if (row !== null) return { at, row };
+    }
+    for (let at = bytes.indexOf('<row', this.targetBytes + 1); at >= 0; at = bytes.indexOf('<row', at + 1)) {
+      const row = this._rowNumberAt(bytes, at);
+      if (row !== null) return { at, row };
     }
     return null;
+  }
+
+  // at 处的 `<row` 标签写的行号；标签没读全，或不是 row 标签时返回 null。
+  _rowNumberAt(bytes, at) {
+    const end = bytes.indexOf(GREATER_THAN, at);
+    if (end < 0 || !isNameEnd(bytes[at + 4])) return null;
+    const row = /\sr\s*=\s*["'](\d+)["']/.exec(bytes.latin1Slice(at, end));
+    if (!row) throw new SheetSplitError('工作表的行没有写行号');
+    return Number(row[1]);
   }
 }
 

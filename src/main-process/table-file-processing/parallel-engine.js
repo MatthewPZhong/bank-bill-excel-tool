@@ -8,7 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { Readable } = require('node:stream');
+const { PassThrough, Readable } = require('node:stream');
 const { FileValidationError } = require('../../backend/file-service/common');
 const { CSV_FILE_CHANGED_MESSAGE, willStreamToolboxCsv } = require('../../backend/toolbox-format/csv-pass');
 const { openToolboxXlsxPass } = require('../../backend/toolbox-format/xlsx-pass');
@@ -19,13 +19,13 @@ const { SheetChunker, SheetSplitError } = require('../../backend/xlsx/sheet-chun
 const { TOOLBOX_XLSX_METADATA_LIMITS, findRelationshipEntry, readToolboxMetadataEntryAsString } = require('../../backend/xlsx/workbook-parts');
 const { scanXlsxSheet } = require('../../backend/xlsx/xlsx-sheet-scanner');
 const { closeZip } = require('../../backend/xlsx/zip-lifecycle');
-const { openZipWithEntries } = require('../../backend/xlsx/zip-reader');
+const { openZipEntryReadStream, openZipWithEntries } = require('../../backend/xlsx/zip-reader');
 const { createHeaderInfo, isHiddenSheet, isToolboxRowMeaningful } = require('../toolbox-format-io');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
 const { ToolboxOutputValidationError, createOutputBackpressureHook } = require('../toolbox-output-writer');
 const { NUMBERED } = require('./chunk-worker');
-const { THREAD_FAILED, createThreadScheduler } = require('./thread-pool');
+const { PARALLEL_FALLBACK, THREAD_FAILED, createThreadScheduler } = require('./thread-pool');
 const {
   OUTPUT_KINDS,
   READER_OPTIONS,
@@ -47,10 +47,15 @@ const SHARED_STRINGS_MEMORY_BYTES = 8 * 1024 * 1024;
 const SHARED_STRINGS_CACHE_BYTES = 1024 * 1024;
 // 事先试切每张工作表的开头：写法合不合适，看开头一小段就知道。
 const PROBE_BYTES = 64 * 1024;
+// 样式表比这大的不分给几个线程：每个线程都要解析一份，解析时的占用约为原文的十倍。平常的文件只有几十 KB。
+const MAX_STYLES_BYTES = 4 * 1024 * 1024;
+// 协调线程的堆（table-file-memory-profiles.js）里留给数透表的部分，按估算比较：累计的占用，加上 csv 的汇总文件（整个放在内存里写，每格约 450 字节）。
+//   超出就改用一个线程。真的把堆用完时线程会被强行结束，极少数时候整个程序会跟着中止，所以不等到那一步。
+const PIVOT_MEMORY_BYTES = 160 * 1024 * 1024;
+const SUMMARY_CELL_BYTES = 450;
 const FAILURE_SUFFIX = '，本次没有输出任何文件';
-const PARALLEL_FALLBACK = 'TABLE_FILE_PARALLEL_FALLBACK';
 
-// 这批文件不能用多线程处理完，改用一个线程从头做。reason 给使用者看，写进执行记录。
+// 这批文件不能用多线程处理完，改用一个线程从头做。reason 给使用者看，写进执行记录；文件名、系统的报错放在末尾的括号里，活动日志不写这一段。
 class ParallelFallbackError extends Error {
   constructor(reason, cause = undefined) {
     super(`改用一个线程处理：${reason}`, { cause });
@@ -60,6 +65,8 @@ class ParallelFallbackError extends Error {
   }
 }
 
+const splitFallback = (error, fileName) => new ParallelFallbackError(`${error.message}（${fileName}）`, error);
+
 // 处理线程随答复报来的错误（chunk-worker.js 的 describeError）还原成 Error。
 const restoreError = ({ message, ...fields }) => Object.assign(new Error(message), fields);
 // 代码出错或内存不够（JS 自带的错误类型），不是给使用者看的说明。
@@ -67,9 +74,16 @@ const isUnexpected = (error) => error instanceof TypeError || error instanceof R
 const asBuffer = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 const isMeaningful = (row) => isToolboxRowMeaningful(row, TOOLBOX_PROJECTION_PROFILES.XLSX_LEGACY) || hasContentBeyondMatchText(row);
 
+// 返回可以逐段取用（for await）的流。没有压缩的条目，底层给的流读到末尾时不通知这样取用的一方，会一直等下去；接到 PassThrough 上就能正常结束。
 function openEntryStream(zip, entry) {
   return new Promise((resolve, reject) => {
-    zip.openReadStream(entry, (error, stream) => { if (error) reject(error); else resolve(stream); });
+    openZipEntryReadStream(zip, entry, (error, stream) => {
+      if (error) { reject(error); return; }
+      const content = new PassThrough();
+      stream.on('error', (streamError) => content.destroy(streamError));
+      content.on('close', () => { stream.unpipe(content); stream.destroy(); });
+      resolve(stream.pipe(content));
+    });
   });
 }
 
@@ -98,6 +112,7 @@ async function probeWorksheets(filePath) {
     const opened = await openZipWithEntries(path.basename(filePath), filePath, { rejectDuplicateEntries: true });
     zip = opened.zip;
     for (const [name, entry] of opened.entries) {
+      if (/^xl\/styles\.xml$/i.test(name) && entry.uncompressedSize > MAX_STYLES_BYTES) throw new SheetSplitError('文件里的样式特别多');
       if (!/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) continue;
       // eslint-disable-next-line no-await-in-loop
       const chunker = new SheetChunker(await openEntryStream(zip, entry), { targetBytes: PROBE_BYTES });
@@ -105,7 +120,7 @@ async function probeWorksheets(filePath) {
       try { await chunker.readPrefix(); await chunker.nextRows(); } finally { await chunker.close(); }
     }
   } catch (error) {
-    if (error instanceof SheetSplitError) throw new ParallelFallbackError(error.message, error);
+    if (error instanceof SheetSplitError) throw splitFallback(error, path.basename(filePath));
   } finally {
     if (zip) await closeZip(zip).catch(() => {});
   }
@@ -114,14 +129,15 @@ async function probeWorksheets(filePath) {
 /**
  * 参数同 engine.js 的 runFlow，另有 pool（thread-pool.js 的 createPortPool，由调用方关闭）与 tempRoot（本次运行专用的临时文件夹，由调用方删除）。
  * 不支持按行数拆分。成功返回运行结果；失败抛错，错误上带 runContext；要改用一个线程时抛 ParallelFallbackError，此时已清理干净。
- * chunkBytes：{ xlsx, csv } 每块的目标大小，不传时用各切块器的默认值；maxRowsPerSheet：每张工作表的行数上限。两者只供测试调小。
+ * onPendingDirectory 见 openFlowRun。chunkBytes：{ xlsx, csv } 每块的目标大小，不传时用各切块器的默认值；maxRowsPerSheet：每张工作表的行数上限；
+ * pivotMemoryLimit：数透表最多占多少内存。三者只供测试调小。
  */
 async function runParallelFlow({
   flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory = renameWithRetry, pool, tempRoot,
-  chunkBytes = {}, maxRowsPerSheet
+  onPendingDirectory, chunkBytes = {}, maxRowsPerSheet, pivotMemoryLimit = PIVOT_MEMORY_BYTES
 }) {
   await assertSplittable(filePaths, cancelToken);
-  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory });
+  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory, onPendingDirectory });
   const { compiled } = run;
   const { format, split, wantsMerged, fieldMode, rowsMode } = compiled;
   const threads = createThreadScheduler(pool);
@@ -164,7 +180,7 @@ async function runParallelFlow({
         // eslint-disable-next-line no-await-in-loop
         else await readXlsx(source);
       } catch (error) {
-        inOrder(async () => { throw error instanceof SheetSplitError ? new ParallelFallbackError(error.message, error) : await explainReadFailure(source, error); });
+        inOrder(async () => { throw error instanceof SheetSplitError ? splitFallback(error, run.activeFileName) : await explainReadFailure(source, error); });
         return;
       }
     }
@@ -181,7 +197,7 @@ async function runParallelFlow({
       run.inputRowCount = rowsBefore + rowCount;
       return describeReadError(readError, run.activeFileName, FAILURE_SUFFIX);
     }
-    return new ParallelFallbackError(`文件「${run.activeFileName}」不能分成几块同时读`, error);
+    return new ParallelFallbackError(`有的文件不能分成几块同时读（${run.activeFileName}）`, error);
   }
 
   // 让各处理线程都打开这份来源。之后分给它们的块、样式都凭 sourceId 对应。
@@ -437,6 +453,7 @@ async function runParallelFlow({
 
   // 这一块处理到第 result.rowCount 个数据行时出的错，换成给使用者看的说明。
   async function describeFailure({ thread, chunkId, sheet, rowBase }, { failure: { kind, error }, rowCount }) {
+    if (kind === 'unsupported') return splitFallback(restoreError(error), run.activeFileName);
     if (kind === 'unknown') return explainReadFailure(sheet.source, restoreError(error));
     let described = error;
     if (sheet.shape) {
@@ -470,10 +487,30 @@ async function runParallelFlow({
   async function accumulatePivots({ thread, chunkId, rowBase }, outputs) {
     const targets = [];
     outputs.forEach(({ rowCount, pivots }, output) => {
-      if (rowCount > 0) pivots.forEach((part, index) => targets.push({ accumulator: sinks[output].accumulators[index], part }));
+      if (rowCount > 0) pivots.forEach((part, index) => { if (part) targets.push({ output, index, accumulator: sinks[output].accumulators[index], part }); });
     });
-    if (targets.length === 0 || mergePivotParts(targets, run.pivotBudget)) return;
-    // 有的表会在这一块里触发上限：取回各行的取值，照原来的办法逐行累加。
+    if (targets.length === 0) return;
+    if (!mergePivotParts(targets, run.pivotBudget)) {
+      await replayPivots({ thread, chunkId, rowBase });
+      // 超出上限的表不会输出，各线程不必再为它累计。
+      const pivots = targets.filter(({ accumulator }) => accumulator.overflowed).map(({ output, index }) => [output, index]);
+      threads.broadcast({ type: 'skip-pivots', pivots }).catch(fail);
+    }
+    if (pivotMemoryBytes() > pivotMemoryLimit) throw new ParallelFallbackError('数透表的行太多');
+  }
+
+  function pivotMemoryBytes() {
+    let accumulated = 0;
+    let largestSummary = 0;
+    for (const { accumulators } of sinks) {
+      accumulated += accumulators.reduce((total, accumulator) => total + accumulator.byteSize, 0);
+      largestSummary = Math.max(largestSummary, accumulators.reduce((total, accumulator) => total + accumulator.outputCellCount, 0));
+    }
+    return accumulated + (format === 'csv' ? largestSummary * SUMMARY_CELL_BYTES : 0);
+  }
+
+  // 有的表会在这一块里触发上限：取回各行的取值，照原来的办法逐行累加。
+  async function replayPivots({ thread, chunkId, rowBase }) {
     const { columns, rows } = await threads.call(thread, { type: 'pivot-rows', chunkId, rowBase });
     const positions = new Map(columns.map((column, index) => [column, index]));
     for (const [group, texts, cells] of rows) {
@@ -514,11 +551,12 @@ async function runParallelFlow({
     }
   }
 
-  // 各输出文件同时收尾；都结束后按原来的次序记入结果。
+  // 各 xlsx 同时收尾，主要是等各线程回读核对。csv 收尾本身很快，旁边的汇总文件却要整个放在内存里写，所以一份一份做。
   async function finishOutputs() {
     let finished = 0;
-    const results = await Promise.all(sinks.map(async (sink) => {
+    const finishSink = async (sink) => {
       try {
+        assertRunning();
         const result = await sink.finish();
         unfinished.delete(sink);
         finished += 1;
@@ -531,7 +569,10 @@ async function runParallelFlow({
           ? new ParallelFallbackError(cause && cause.code === THREAD_FAILED ? cause.message : '写出的文件没有通过核对', error) : error);
         return null;
       }
-    }));
+    };
+    const results = [];
+    if (format === 'csv') for (const sink of sinks) results.push(await finishSink(sink));
+    else results.push(...await Promise.all(sinks.map(finishSink)));
     if (failure) throw failure;
     for (const result of results) run.addOutputs(result);
   }

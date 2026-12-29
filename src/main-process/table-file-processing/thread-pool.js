@@ -3,6 +3,8 @@
 // 协调线程与处理线程（chunk-worker.js 的 serveChunkProcessor）之间的一问一答，以及哪个线程手头有空。
 
 const THREAD_FAILED = 'TABLE_FILE_THREAD_FAILED';
+// 这批文件不能用多线程处理完、要改用一个线程从头做的错误代码（parallel-engine.js 与 parallel-run.js 抛出，service.js 据此改用一个线程）。
+const PARALLEL_FALLBACK = 'TABLE_FILE_PARALLEL_FALLBACK';
 
 // 线程那边出的意外（退出、代码出错）；数据本身的问题写在答复里，不走这里。
 function threadError(message) {
@@ -116,4 +118,4 @@ function createThreadScheduler(pool) {
   return scheduler;
 }
 
-module.exports = { THREAD_FAILED, createPortPool, createThreadScheduler };
+module.exports = { PARALLEL_FALLBACK, THREAD_FAILED, createPortPool, createThreadScheduler };

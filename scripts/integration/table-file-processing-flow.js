@@ -10,6 +10,8 @@
 //         各行末尾统一多写逗号的照常输出并提醒核对，前一列带货币符号的余额被拆开时照常输出并提示核对，导出执行记录覆盖已有文件；
 //         1904 日期系统的工作簿里，日期、时刻、时长写进明细与数透都不变；数据管理的日期写法不对时报错，不当成全部日期；
 //         活动日志只记计数，不含字段值、金额与文件路径。
+//   全部用例跑两遍：先用一个线程，再用几个线程（v3.2.38）。第二遍按随包清单与真实生产策略选档，只注入 Windows 平台事实与可用内存，
+//         不代表 Windows 实机验收；最后核对除 .xls 以外的每次运行确实用了几个线程、内存额度全部归还。
 //
 // 流程与执行记录在主库 table_file_*；明细行不进任何数据库。全部数据为临时合成数据。
 // 用法：node scripts/integration/table-file-processing-flow.js
@@ -24,7 +26,11 @@ const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
 
 const { AppDatabase } = require('../../src/backend/database');
+const { createResourceGovernor } = require('../../src/main-process/background-execution/resource-governor');
+const { registerMemoryGovernor, sealMemoryActivityInventory } = require('../../src/main-process/memory-activity');
+const { createTableFileRunAdmission } = require('../../src/main-process/table-file-processing/run-admission');
 const { createTableFileProcessingService } = require('../../src/main-process/table-file-processing/service');
+const { loadProductionMemoryProfiles } = require('../../tests/helpers/production-memory-policy');
 
 const TABLES = ['table_file_flows', 'table_file_run_inputs', 'table_file_run_outputs', 'table_file_runs'];
 const HEADERS = ['Currency', 'Region', 'Account', 'Amount', 'Date'];
@@ -51,8 +57,31 @@ function readBack(filePath) {
   }));
 }
 
-async function run() {
-  console.log('==== 表格文件数据处理 流程、运行与执行记录 集成验证 ====');
+// 正式版在 16 GB、8 核的 Windows 电脑上取得的准入：真实的资源管理器、随包清单与生产策略。
+function openWindowsAdmission() {
+  sealMemoryActivityInventory();
+  const profiles = loadProductionMemoryProfiles({
+    runtime: { platform: 'win32', arch: 'x64', versions: { electron: '36.9.5' } },
+    sampleMemory: () => ({ availableBytes: 8 * 1024 ** 3, sampledAt: Date.now() })
+  });
+  const governor = createResourceGovernor({
+    budgets: { cpuSlots: 4, workerThreadSlots: 5, utilityProcessSlots: 1, ioHeavySlots: 2, memoryBytes: 4 * 1024 ** 3 },
+    memoryAdmission: profiles.createProductionMemoryPolicy({ compatibilityMemoryBytes: 0, getGovernor: () => governor })
+  });
+  const unregister = registerMemoryGovernor(governor);
+  const admission = createTableFileRunAdmission({ governor, isActionQualified: profiles.hasQualifiedTableFileProfile });
+  return {
+    options: { admissionProvider: () => admission, availableParallelism: () => 8, minParallelBytes: 1 },
+    async close() {
+      assert.equal((await admission.close()).closed, true);
+      assert.equal(unregister(), true, '内存额度全部归还');
+    }
+  };
+}
+
+// 用同一套用例跑一遍；admission 为 null 时用一个线程。返回各用例的结果。
+async function runCases(title, admission) {
+  console.log(`==== 表格文件数据处理 流程、运行与执行记录 集成验证（${title}） ====`);
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-processing-flow-'));
   const userData = path.join(temporary, 'userData');
   const files = path.join(temporary, 'files');
@@ -67,7 +96,7 @@ async function run() {
   const now = () => new Date(2026, 7, 11, 9, 30, tick++);
   let database = new AppDatabase(dbPath);
   database.init();
-  const makeService = () => createTableFileProcessingService({ catalog: database.tableFileProcessingCatalog(), log: (entry) => logs.push(entry), now });
+  const makeService = () => createTableFileProcessingService({ catalog: database.tableFileProcessingCatalog(), log: (entry) => logs.push(entry), now, ...(admission ? admission.options : {}) });
   let service = makeService();
   const results = [];
   const ids = {};
@@ -439,6 +468,16 @@ async function run() {
       for (const secret of ['00123', '00456', '1234.5', '1,234.50', temporary, 'USD-HK']) {
         assert.equal(text.includes(secret), false, `活动日志里不应出现「${secret}」`);
       }
+    }],
+    [admission ? '除 .xls 以外的每次运行都用了几个线程；没有剩下的内存额度' : '每次运行都只用一个线程，并注明原因', async () => {
+      const runs = service.listRecords({ section: 'runs' }).rows.map((row) => service.getRun(row.id).run);
+      assert.ok(runs.length > 10);
+      for (const { flowName, message, detail: { performance } } of runs) {
+        // 「错误值合并」的输入是 .xls。
+        const reason = flowName === '错误值合并' ? '输入里有 .xls 文件' : (admission ? '' : '输入合计不到 20 MB');
+        assert.deepEqual([performance.threads, performance.reason], [reason ? 1 : 6, reason], `${flowName}：${message}`);
+      }
+      if (admission) await admission.close();
     }]
   ];
 
@@ -448,17 +487,21 @@ async function run() {
         // eslint-disable-next-line no-await-in-loop
         await body();
         results.push({ label, ok: true });
-        console.log(`PASS ${label}`);
+        console.log(`PASS ${title}：${label}`);
       } catch (error) {
-        results.push({ label, ok: false, error });
-        console.log(`FAIL ${label}\n  ${error && error.stack ? error.stack : error}`);
+        results.push({ label: `${title}：${label}`, ok: false, error });
+        console.log(`FAIL ${title}：${label}\n  ${error && error.stack ? error.stack : error}`);
       }
     }
   } finally {
     try { database.close(); } catch (_error) { /* 已关闭 */ }
     fs.rmSync(temporary, { recursive: true, force: true });
   }
+  return results;
+}
 
+async function run() {
+  const results = [...await runCases('一个线程', null), ...await runCases('几个线程', openWindowsAdmission())];
   const passed = results.filter((item) => item.ok).length;
   console.log(`\n==== ${passed}/${results.length} PASS ====`);
   if (passed !== results.length) {
