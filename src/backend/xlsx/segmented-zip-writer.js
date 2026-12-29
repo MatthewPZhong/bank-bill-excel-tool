@@ -56,8 +56,10 @@ function combineCrc32(first, second, secondLength) {
  */
 function deflateSegment(content, { level = zlib.constants.Z_BEST_SPEED, last = false } = {}) {
   const { Z_FINISH, Z_SYNC_FLUSH } = zlib.constants;
+  const data = zlib.deflateRawSync(content, { level, chunkSize: 128 * 1024, finishFlush: last ? Z_FINISH : Z_SYNC_FLUSH });
   return {
-    data: zlib.deflateRawSync(content, { level, chunkSize: 128 * 1024, finishFlush: last ? Z_FINISH : Z_SYNC_FLUSH }),
+    // zlib 给的是整段缓冲里的一小截，等着写盘的片段很多时会多占好几倍内存：用不到一半就另抄一份。
+    data: data.length * 2 >= data.buffer.byteLength ? data : Buffer.from(data),
     crc: zlib.crc32(content),
     length: content.length
   };
@@ -286,6 +288,8 @@ class SegmentedZipWriter extends EventEmitter {
 
   finalize() {
     if (this.finalized || this.aborted) return;
+    // 写盘已经失败时后面的都没有写，照实报出原因，不能说成条目没写完。
+    if (this.failure) throw this.failure;
     this._pump();
     if (this.current < this.entries.length) throw new Error('ZIP 还有没写完的条目，不能结束');
     this.finalized = true;

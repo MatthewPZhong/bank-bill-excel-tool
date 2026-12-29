@@ -32,7 +32,9 @@ const FORWARD_GAP_RECORDS = 64;
 const STALE_WINDOW_DIRECT_READS = 64;
 const UINT32_RANGE = 0x100000000;
 const MAX_SAFE_OFFSET_HIGH = 0x1FFFFF;
+// 落盘后逐条解码。缺省的解码器把每条开头的 U+FEFF 当作字节顺序标记去掉，取回的文字与写入的不同；要求一字不差的调用方传 keepLeadingBom。
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const EXACT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // 索引记录里的内容偏移（8 字节小端）；超出安全整数范围返回 -1。
 function indexedOffset(buffer, at) {
@@ -76,7 +78,8 @@ class AdaptiveSharedStringsProvider {
     preserveOnClose = false,
     cacheMaxBytes,
     directReadCacheBytes,
-    strictClose = false
+    strictClose = false,
+    keepLeadingBom = false
   } = {}) {
     const budget = Number(memoryBudgetBytes);
     const lruSize = Number(lruMaxEntries);
@@ -105,6 +108,7 @@ class AdaptiveSharedStringsProvider {
     this.cacheMaxBytes = cacheMaxBytes;
     this.directReadCacheBytes = directReadCacheBytes;
     this.strictClose = strictClose === true;
+    this.decoder = keepLeadingBom === true ? EXACT_UTF8_DECODER : UTF8_DECODER;
     this.cacheBytes = 0;
     this.peakCacheBytes = 0;
     this.peakMemoryBytes = 0;
@@ -382,7 +386,7 @@ class AdaptiveSharedStringsProvider {
 
   _decodePayload(payload) {
     try {
-      const value = UTF8_DECODER.decode(payload);
+      const value = this.decoder.decode(payload);
       assertExcelCellTextLength(value);
       return value;
     } catch (error) {
@@ -630,7 +634,8 @@ function openSpilledSharedStrings({ binPath, idxPath, binBytes, count }, options
     lruMaxEntries: options.lruMaxEntries,
     cacheMaxBytes: options.cacheMaxBytes,
     directReadCacheBytes: options.directReadCacheBytes,
-    strictClose: options.strictClose
+    strictClose: options.strictClose,
+    keepLeadingBom: options.keepLeadingBom
   });
   provider.readOnly = true;
   provider.mode = 'disk';

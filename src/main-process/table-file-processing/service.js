@@ -269,14 +269,14 @@ function createTableFileProcessingService({
   }
 
   // 本次运行的登记已经撤下，用一个线程运行时要重新登记。低内存档的拆分是独占的，正在运行时先等它结束，等待时可以取消。
-  async function runOnOneThread(request) {
+  async function runOnOneThread(request, usage) {
     const owner = active;
     for (;;) {
       if (owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
       let launched = false;
       try {
         // eslint-disable-next-line no-await-in-loop
-        return await runMemoryActivity(() => { launched = true; owner.progress = null; return runWorker('run', request); }, { timeoutMs: 1000 });
+        return await runMemoryActivity(() => { launched = true; usage.threads = 1; owner.progress = null; return runWorker('run', request); }, { timeoutMs: 1000 });
       } catch (error) {
         if (launched || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
         owner.progress = { phase: 'waiting' };
@@ -286,14 +286,15 @@ function createTableFileProcessingService({
 
   /**
    * 执行一次流程：合适时按可用内存用几个线程，否则（或几个线程做不了时）用一个线程从头做，两种方式的输出相同。
-   * usage 记下实际怎么做的：threads 线程数（多线程时为处理线程数）；reason 为什么只用一个线程；leftover 换成一个线程之前没能删掉的文件夹。
+   * usage 记下实际怎么做的：threads 线程数（多线程时为处理线程数，还没开始处理时为 0）；reason 为什么只用一个线程；
+   *   leftover 换成一个线程之前没能删掉的输出文件夹；tempLeftover 没能删掉的临时文件夹，里面有原表的文字。
    */
   async function execute(request, totalBytes, usage) {
     const owner = active;
     const plan = planThreads(request.flow, request.filePaths, { totalBytes, minBytes: minParallelBytes, parallelism: availableParallelism() });
     const { admission, reason } = plan.actionKey ? threadAdmission(plan.actionKey) : plan;
     usage.reason = reason || '';
-    if (!admission) return runWorker('run', request);
+    if (!admission) { usage.threads = 1; return runWorker('run', request); }
 
     const controller = new AbortController();
     owner.cancel = () => controller.abort();
@@ -310,7 +311,13 @@ function createTableFileProcessingService({
           usage.threads = budget.threads;
           owner.threads = budget.threads;
           owner.progress = null; // 不再是等待
-          return startParallelRun({ payload: request, budget, createWorker: workerFactory, onProgress: (value) => { owner.progress = value; } });
+          return startParallelRun({
+            payload: request,
+            budget,
+            createWorker: workerFactory,
+            onProgress: (value) => { owner.progress = value; },
+            onLeftover: (directory) => { usage.tempLeftover = directory; }
+          });
         }
       });
     } catch (error) {
@@ -319,13 +326,13 @@ function createTableFileProcessingService({
       if (error.runContext && error.runContext.pendingDir) usage.leftover = error.runContext.pendingDir;
     }
     if (outcome.status === 'completed') return outcome.value;
-    usage.threads = 1;
+    usage.threads = 0;
     owner.threads = 1;
     if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED' });
     usage.reason = outcome.code === PARALLEL_FALLBACK ? outcome.reason : (ADMISSION_REASONS[outcome.reason] || ADMISSION_REASONS['admission-failed']);
     owner.threadReason = usage.reason;
     safeLog('warning', '表格文件数据处理：改用一个线程处理', { flowName: request.flow.name, reason: reasonForLog(usage.reason) });
-    return runOnOneThread(request);
+    return runOnOneThread(request, usage);
   }
 
   function flowSummary(flow) {
@@ -540,7 +547,7 @@ function createTableFileProcessingService({
       safeLog('info', '表格文件数据处理：开始运行', { flowName: flow.name, chain: flow.chain, inputFileCount: filePaths.length });
       let result = null;
       let error = null;
-      const usage = { threads: 1, reason: '', leftover: '' };
+      const usage = { threads: 0, reason: '', leftover: '', tempLeftover: '' };
       try {
         result = await execute({
           flow: { name: flow.name, chain: flow.chain, config: flow.config },
@@ -559,11 +566,20 @@ function createTableFileProcessingService({
         reason: usage.reason,
         rowsPerSecond: result ? Math.round(result.inputRowCount / Math.max(durationMs / 1000, 0.001)) : 0
       };
-      const leftoverLines = usage.leftover ? [`用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${usage.leftover}`] : [];
+      const leftoverLines = [
+        ...(usage.leftover ? [`用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${usage.leftover}`] : []),
+        ...(usage.tempLeftover ? [`临时文件夹没能删除，里面有原表的文字，请手动删除：${usage.tempLeftover}`] : [])
+      ];
+      // 有东西没删掉时，主消息里也要写明；unfinished：留下的是没写完的输出文件，不只是临时文件。
+      const leftoverNote = (unfinished) => {
+        if (unfinished) return '有未写完的文件没能删除，请手动清理';
+        return usage.tempLeftover ? '有临时文件没能删除，请手动清理' : '';
+      };
 
       if (result) {
         const summary = summarizeRun(result);
-        const message = `${summary.message}耗时 ${formatDuration(durationMs)}。`;
+        const leftoverText = leftoverNote(Boolean(usage.leftover));
+        const message = `${summary.message}${leftoverText ? `${leftoverText}。` : ''}耗时 ${formatDuration(durationMs)}。`;
         const notes = [...leftoverLines, ...summary.detailLines];
         const recorded = tryRecordRun({ flow, status: 'success', startedAt, finishedAt, result, message, outputDir: result.outputDir, inputs: result.inputs, detail: { ...result.detail, notes, performance } });
         const runId = recorded.runId;
@@ -598,9 +614,12 @@ function createTableFileProcessingService({
       if (cleanupLines.length > 0 && context.pendingDir) {
         cleanupLines.push(`留下的文件不完整，请手动删除这个文件夹：${context.pendingDir}`);
       }
-      const message = failed.status === 'cancelled'
-        ? (cleanupLines.length > 0 ? '已取消运行，但有未写完的文件没能删除，请手动清理' : '已取消运行，没有输出任何文件')
-        : `运行失败：${failed.message}${cleanupLines.length > 0 ? '；有未写完的文件没能删除，请手动清理' : ''}`;
+      const unfinished = cleanupLines.length > 0 || Boolean(usage.leftover);
+      const leftoverText = leftoverNote(unfinished);
+      let message = `运行失败：${failed.message}${leftoverText ? `；${leftoverText}` : ''}`;
+      if (failed.status === 'cancelled') {
+        message = unfinished ? `已取消运行，但${leftoverText}` : `已取消运行，没有输出任何文件${leftoverText ? `；${leftoverText}` : ''}`;
+      }
       const detailLines = [...(failed.detailLines || []), ...cleanupLines, ...leftoverLines];
       const recorded = tryRecordRun({
         flow, status: failed.status === 'cancelled' ? 'cancelled' : 'error', startedAt, finishedAt, result: null,

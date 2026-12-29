@@ -39,6 +39,7 @@ test('估算：从处理到第一批数据算起，满 5 秒才给；读完输�
 
   measure(csv, 0, 1000, 0);
   assert.deepEqual(measure(csv, 10, 2000, 0.25), [0.25, { rowsPerSecond: 100, remainingMs: 30000 }]);
+  assert.deepEqual(measure(csv, 20, 2500, 0.2), [0.25, { rowsPerSecond: 75, remainingMs: 60000 }], '算出来比上次小时，仍按上次的');
 });
 
 test('两种引擎：总进度按各文件、各张表的大小推进，读完后随核对推进到 1', async (t) => {
@@ -47,9 +48,11 @@ test('两种引擎：总进度按各文件、各张表的大小推进，读完�
   const filePaths = [
     // 隐藏的表不读，也不计入。
     await writeRandomWorkbook(path.join(dir, '1.xlsx'), random, [{ name: 'S1', rows: 900 }, { name: 'S2', rows: 300 }, { name: '隐藏', rows: 900, state: 'hidden' }]),
-    writeRandomCsv(path.join(dir, '2.csv'), random, 900)
+    writeRandomCsv(path.join(dir, '2.csv'), random, 900),
+    await writeRandomWorkbook(path.join(dir, '3.xlsx'), random, [{ name: 'S', rows: 900 }])
   ];
-  const [first, second] = filePaths.map((filePath) => fs.statSync(filePath).size);
+  const [first, second, third] = filePaths.map((filePath) => fs.statSync(filePath).size);
+  const total = first + second + third;
   const engines = {
     一个线程: (options) => runFlow(options),
     几个线程: (options) => runOnThreads(openLocalThreads(3), { ...options, chunkBytes: { xlsx: 4096, csv: 700 } })
@@ -71,12 +74,14 @@ test('两种引擎：总进度按各文件、各张表的大小推进，读完�
         assert.equal(shares.at(-1), 1);
         const readWork = format === 'csv' ? 1 : 1 / 1.5;
         const readShareOf = (value) => round(value.share / readWork);
-        assert.equal(readShareOf(seen.find((value) => value.fileIndex === 2)), round(first / (first + second)), '换到第二个文件时，第一个文件整份计入');
+        assert.equal(readShareOf(seen.find((value) => value.fileIndex === 2)), round(first / total), '换到第二个文件时，第一个文件整份计入');
+        assert.equal(readShareOf(seen.find((value) => value.fileIndex === 3)), round((first + second) / total), '换到第三个文件时，前两个文件整份计入');
         // 第一份文件：两张可见的表各占多少。
-        const inFirst = seen.filter((value) => value.fileIndex === 1).map((value) => value.share / readWork * (first + second) / first);
+        const inFirst = seen.filter((value) => value.fileIndex === 1).map((value) => value.share / readWork * total / first);
         assert.ok(inFirst.some((share) => share > 0.3 && share < 0.45) && inFirst.some((share) => share > 0.8 && share < 0.95), '文件之内也按已读的多少推进');
-        const inSecond = seen.filter((value) => value.fileIndex === 2 && value.phase === 'reading').length;
-        assert.ok(inSecond > 5, `第二个文件上报了 ${inSecond} 次`);
+        // 小的 csv 一次就读完，看第三个文件。
+        const inThird = new Set(seen.filter((value) => value.fileIndex === 3 && value.phase === 'reading').map(readShareOf));
+        assert.ok(inThird.size > 4, `处理第三个文件时进度一点点推进（${[...inThird].join('、')}）`);
 
         const finishing = seen.filter((value) => value.phase === 'finishing');
         assert.equal(readShareOf(finishing[0]), 1);
@@ -86,9 +91,43 @@ test('两种引擎：总进度按各文件、各张表的大小推进，读完�
         }
         const last = seen.at(-1);
         assert.deepEqual([last.rowCount, last.remainingMs], [result.inputRowCount, 0]);
-        assert.equal(last.outputFileCount, result.outputs.filter((output) => output.kind !== 'summary').length);
+        // csv 的每份明细另有一份汇总文件，写完一起算。
+        const step = format === 'csv' ? 2 : 1;
+        assert.deepEqual([...new Set(finishing.map((value) => value.outputFileCount))], Array.from({ length: 9 }, (_item, index) => index * step));
+        assert.equal(last.outputFileCount, result.outputs.length);
       });
     }
+  }
+});
+
+test('按行数拆分一边读一边收尾：总进度不倒退，阶段仍是读取；全部未命中、没有要核对的行时，最后也到 1', async (t) => {
+  const dir = temporary(t);
+  const random = createRandom(6);
+  const filePath = await writeRandomWorkbook(path.join(dir, '1.xlsx'), random, [{ name: 'S', rows: 2200 }]);
+  t.mock.method(Date, 'now', (() => { let at = 0; return () => { at += 1000; return at; }; })());
+  const progressOf = async (engine, flow) => {
+    const seen = [];
+    const outputDir = path.join(temporary(t), 'out');
+    fs.mkdirSync(outputDir);
+    const result = await engine({ flow, filePaths: [filePath], outputDir, runStamp: 'x', onProgress: (value) => seen.push(value) });
+    const shares = seen.map((value) => value.share);
+    assert.deepEqual(shares, shares.toSorted((left, right) => left - right), '只增不减');
+    assert.equal(shares.at(-1), 1);
+    return { seen, result };
+  };
+
+  const byRows = parityFlow({ chain: 'split' }, { split: { mode: 'rows', rowsPerFile: 200 }, alsoOutputMerged: false });
+  const { seen, result } = await progressOf(runFlow, byRows);
+  const reading = seen.filter((value) => value.phase === 'reading');
+  assert.equal(reading.length, seen.findIndex((value) => value.phase === 'finishing'), '读完之前一直是读取阶段');
+  assert.ok(reading.at(-1).outputFileCount >= 5 && result.outputs.length > 8);
+  const halfway = reading.find((value) => value.outputFileCount === 3);
+  assert.ok(halfway.share < 0.5, `读了三成左右，写完的都核对过，总进度是 ${halfway.share}`);
+
+  const unmatched = parityFlow({}, { alsoOutputMerged: false, split: { mode: 'field', groups: [{ fileName: '没有', conditions: [{ field: 'Currency', values: 'XXX' }] }] } });
+  for (const engine of [runFlow, (options) => runOnThreads(openLocalThreads(2), options)]) {
+    const { result: { unmatchedRowCount, inputRowCount } } = await progressOf(engine, unmatched);
+    assert.equal(unmatchedRowCount, inputRowCount);
   }
 });
 
@@ -109,4 +148,5 @@ test('状态框一句一行：线程数、行数与速度、总进度与剩余�
 
   assert.equal(describePerformance({ threads: 6, reason: '', rowsPerSecond: 12345 }), '6 个线程，平均每秒 12,345 行');
   assert.equal(describePerformance({ threads: 1, reason: '输入合计不到 20 MB', rowsPerSecond: 0 }), '1 个线程（输入合计不到 20 MB）');
+  assert.equal(describePerformance({ threads: 0, reason: '', rowsPerSecond: 0 }), '没有开始处理');
 });

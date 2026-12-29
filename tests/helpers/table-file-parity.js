@@ -62,7 +62,7 @@ function stylesXml() {
     + `<cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
 }
 
-const NOTES = ['普通文字', 'a & b < c > d "e" \'f\'', '第一行\n第二行', '带回车\r\n的文字', ' 前后空格 ', '=1+1', '_x0041_ 小写转义', '表情😀结束', 'tab\there', 'l’été', '0012', '1,234.50', '(5.00)', '-', 'abc'];
+const NOTES = ['普通文字', 'a & b < c > d "e" \'f\'', '第一行\n第二行', '带回车\r\n的文字', ' 前后空格 ', '=1+1', '_x0041_ 小写转义', '表情😀结束', 'tab\there', 'l’été', '\ufeff00123', '0012', '1,234.50', '(5.00)', '-', 'abc'];
 
 function createSharedStrings() {
   const index = new Map();

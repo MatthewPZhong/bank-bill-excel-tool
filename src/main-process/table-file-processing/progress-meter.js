@@ -10,13 +10,14 @@ const MIN_SAMPLE_MS = 5000;
 function createProgressMeter({ verifiesOutput, now = Date.now }) {
   const totalWork = verifiesOutput ? 1 + VERIFY_WORK : 1;
   let first = null;
+  let done = 0;
   /**
    * rowCount：已处理的行数；readShare：输入已读的比例；verifiedShare：输出已核对的比例（0～1）。
-   * 返回总进度 share（0～1），估得出来时还有每秒行数 rowsPerSecond 与剩余毫秒数 remainingMs。
+   * 返回总进度 share（0～1，只增不减），估得出来时还有每秒行数 rowsPerSecond 与剩余毫秒数 remainingMs。
    *   快慢从处理到第一批数据算起，不含打开文件、载入共享字符串。
    */
   return function measure({ rowCount, readShare, verifiedShare }) {
-    const done = readShare + verifiedShare * (totalWork - 1);
+    done = Math.max(done, readShare + verifiedShare * (totalWork - 1));
     const share = done / totalWork;
     if (rowCount === 0) return { share };
     const at = now();

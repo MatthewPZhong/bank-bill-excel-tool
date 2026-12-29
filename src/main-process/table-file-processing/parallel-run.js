@@ -1,12 +1,13 @@
 'use strict';
 
-// 用几个线程执行一次流程，主进程这一侧：建线程、接上端口、转达取消与进度，全部线程退出之后收拾临时文件夹。
+// 用几个线程执行一次流程，主进程这一侧：建好输出文件夹，建线程、接上端口、转达取消与进度；全部线程退出之后删掉临时文件夹，
+//   收到完整结果时把输出文件夹改成正式名称，否则确认它已经删掉。
 //   协调线程（worker.js 的 run-parallel）与每个处理线程（chunks）之间各有一对端口，数据不经过主进程。
 
-const fs = require('node:fs');
 const path = require('node:path');
 const { MessageChannel } = require('node:worker_threads');
 const { createWorkerTempDirectory } = require('../vcc-financial-op-worker-temp');
+const { createRunDirectory, publishRun, removeRunDirectory } = require('./run-directory');
 const { PARALLEL_FALLBACK } = require('./thread-pool');
 
 const WORKER_PATH = path.join(__dirname, 'worker.js');
@@ -24,19 +25,19 @@ function restoreWorkerError({ message, code, detailLines, runContext, reason }) 
 
 /**
  * payload：同单线程的 run（flow、filePaths、outputDir、runStamp）；budget：{ threads, chunkLimits, coordinatorLimits }；
- * createWorker(文件, 选项)：建线程，由调用方登记占用。
+ * createWorker(文件, 选项)：建线程，由调用方登记占用；onLeftover(路径)：含原表文字的临时文件夹没能删掉。
  * 返回 { promise, closed, cancel }：全部线程退出、收拾干净之后 promise 才有结果，closed 同时完成。
- * 处理线程出了意外由协调线程报来；协调线程自己没给出结果就退出（内存到上限、崩溃）时，这里删掉它没写完的文件夹。
- * 两种情形都以 PARALLEL_FALLBACK 失败，由调用方改用一个线程从头做。
+ * 有线程出了意外、协调线程没给出结果就退出（内存到上限、崩溃）时，以 PARALLEL_FALLBACK 失败，由调用方改用一个线程从头做；
+ * 这时输出文件夹一定还是「处理中」的名称，并且已经删掉（没能删掉的写在 runContext 里），重做不会多出一份输出。
  */
-function startParallelRun({ payload, budget, createWorker, onProgress = () => {}, stopGraceMs = STOP_GRACE_MS }) {
+function startParallelRun({ payload, budget, createWorker, onProgress = () => {}, onLeftover = () => {}, stopGraceMs = STOP_GRACE_MS }) {
+  const { outputDir, runStamp, ...task } = payload;
   const cancelBuffer = new SharedArrayBuffer(4);
   const temporaryFiles = createWorkerTempDirectory('table-file-processing-');
   const running = new Set();
+  let directory = null; // 输出文件夹，见 run-directory.js
   let outcome = null; // 协调线程给出的结果：{ result } 或 { error }
   let problem = ''; // 没有结果时的原因
-  let pendingDirectory = '';
-  let committing = false; // 已经开始把文件夹改成正式名称：不再强行结束
   let cancelRequested = false;
   let graceTimer = null;
   let resolvePromise;
@@ -45,40 +46,40 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
   const promise = new Promise((resolve, reject) => { resolvePromise = resolve; rejectPromise = reject; });
   const closed = new Promise((resolve) => { resolveClosed = resolve; });
 
+  // 让各线程自己停下，到时还没退出的直接结束。
   function stop() {
+    if (graceTimer) return;
     Atomics.store(new Int32Array(cancelBuffer), 0, 1);
-    graceTimer = setTimeout(() => {
-      if (!committing) for (const worker of running) worker.terminate();
-    }, stopGraceMs);
+    graceTimer = setTimeout(() => { for (const worker of running) worker.terminate(); }, stopGraceMs);
     graceTimer.unref();
+  }
+
+  function describeFailure() {
+    if (!outcome) return cancelRequested ? cancelledError() : fallbackError(problem || '协调线程没有给出结果');
+    const { error } = outcome;
+    // 处理线程为什么退出只有这里知道，协调线程只看到它退出了。
+    return error.code === PARALLEL_FALLBACK && problem ? Object.assign(fallbackError(problem), { runContext: error.runContext }) : error;
   }
 
   async function finish() {
     clearTimeout(graceTimer);
-    temporaryFiles.remove();
-    if (outcome && outcome.error) {
-      // 处理线程为什么退出只有这里知道，协调线程只看到它退出了。
-      const { code, runContext } = outcome.error;
-      rejectPromise(code === PARALLEL_FALLBACK && problem ? Object.assign(fallbackError(problem), { runContext }) : outcome.error);
-    } else if (outcome) resolvePromise(outcome.result);
+    if (!temporaryFiles.remove()) onLeftover(temporaryFiles.directory);
+    if (outcome && outcome.result) resolvePromise(await publishRun(outcome.result, directory));
     else {
-      const error = cancelRequested ? cancelledError() : fallbackError(problem || '协调线程没有给出结果');
-      const cleanupErrors = [];
-      if (pendingDirectory) {
-        try {
-          await fs.promises.rm(pendingDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-        } catch (cleanupError) {
-          cleanupErrors.push(`未能删除「${path.basename(pendingDirectory)}」：${cleanupError.message || cleanupError}`);
-        }
-      }
-      error.runContext = { inputs: [], cleanupErrors, pendingDir: cleanupErrors.length > 0 ? pendingDirectory : '' };
+      const error = describeFailure();
+      const leftover = directory ? await removeRunDirectory(directory.pendingDir) : '';
+      error.runContext = {
+        inputs: [], ...error.runContext, cleanupErrors: leftover ? [leftover] : [], pendingDir: leftover ? directory.pendingDir : ''
+      };
       rejectPromise(error);
     }
     resolveClosed();
   }
 
-  function launch(task, taskPayload, transferList, resourceLimits, onMessage) {
-    const worker = createWorker(WORKER_PATH, { workerData: { task, payload: taskPayload, cancelBuffer }, transferList, resourceLimits, env: temporaryFiles.env });
+  function launch(name, taskPayload, transferList, resourceLimits, onMessage) {
+    const worker = createWorker(WORKER_PATH, {
+      workerData: { task: name, payload: taskPayload, cancelBuffer }, transferList, resourceLimits, env: temporaryFiles.env
+    });
     running.add(worker);
     worker.on('message', onMessage);
     worker.on('error', (error) => {
@@ -87,6 +88,8 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
     worker.on('exit', () => {
       running.delete(worker);
       if (running.size === 0) finish();
+      // 协调线程没给出结果就退出了：处理线程可能还在整份核对一个大文件，也让它们停下。
+      else if (name === 'run-parallel' && !outcome) stop();
     });
   }
 
@@ -94,36 +97,42 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
     if (type === 'progress') onProgress(value);
     else if (type === 'done') outcome ||= { result };
     else if (type === 'error') outcome ||= { error: restoreWorkerError(error) };
-    else if (type === 'pending-directory') {
-      pendingDirectory = value;
-      committing = value === '';
-    }
   };
 
-  const ports = [];
-  try {
-    if (!temporaryFiles.directory) throw new Error('建不了临时文件夹');
-    for (let index = 0; index < budget.threads; index += 1) {
-      const { port1, port2 } = new MessageChannel();
-      ports.push(port1);
-      launch('chunks', { port: port2 }, [port2], budget.chunkLimits, () => {});
+  async function begin() {
+    try {
+      if (!temporaryFiles.directory) throw fallbackError('线程没能建起来（建不了临时文件夹）');
+      directory = await createRunDirectory(outputDir, task.flow.name, runStamp);
+      if (cancelRequested) throw cancelledError();
+    } catch (error) {
+      outcome = { error };
+      await finish();
+      return;
     }
-    launch('run-parallel', { ...payload, ports, tempRoot: temporaryFiles.directory }, ports, budget.coordinatorLimits, onCoordinatorMessage);
-  } catch (error) {
-    problem = `线程没能建起来（${error.message}）`;
-    if (running.size === 0) finish();
-    else {
-      // 端口一关，已经建起来的处理线程就会自己结束。
-      stop();
-      for (const port of ports) port.close();
+    const ports = [];
+    try {
+      for (let index = 0; index < budget.threads; index += 1) {
+        const { port1, port2 } = new MessageChannel();
+        ports.push(port1);
+        launch('chunks', { port: port2 }, [port2], budget.chunkLimits, () => {});
+      }
+      launch('run-parallel', { ...task, directory, ports, tempRoot: temporaryFiles.directory }, ports, budget.coordinatorLimits, onCoordinatorMessage);
+    } catch (error) {
+      problem = `线程没能建起来（${error.message}）`;
+      if (running.size === 0) await finish();
+      else {
+        // 端口一关，已经建起来的处理线程就会自己结束。
+        stop();
+        for (const port of ports) port.close();
+      }
     }
   }
 
+  begin();
   return Object.freeze({
     promise,
     closed,
     cancel() {
-      if (cancelRequested) return;
       cancelRequested = true;
       stop();
     }

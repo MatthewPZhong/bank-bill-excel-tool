@@ -23,7 +23,7 @@ const { openZipEntryReadStream, openZipWithEntries } = require('../../backend/xl
 const { createHeaderInfo, isHiddenSheet, isToolboxRowMeaningful } = require('../toolbox-format-io');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
-const { ToolboxOutputValidationError, createOutputBackpressureHook } = require('../toolbox-output-writer');
+const { ToolboxOutputValidationError } = require('../toolbox-output-writer');
 const { NUMBERED } = require('./chunk-worker');
 const { PARALLEL_FALLBACK, THREAD_FAILED, createThreadScheduler } = require('./thread-pool');
 const {
@@ -34,13 +34,16 @@ const {
   csvMisalignedError,
   describeReadError,
   hasContentBeyondMatchText,
-  openFlowRun,
-  renameWithRetry
+  openFlowRun
 } = require('./run-common');
 
 // 每个处理线程手头最多几块：一块在做、一块等着，线程不用等协调线程。
 const CHUNKS_PER_THREAD = 2;
 const CSV_BLOCK_BYTES = 1024 * 1024;
+// 全部输出文件合计，等着写盘的内容最多攒这么多，超过就先不读，降到一半以下再继续：输出可能有三十来个文件，不能各算各的。
+const MAX_PENDING_BYTES = 32 * 1024 * 1024;
+// 全部输出文件合计，已经写好、在等前面的块写好才能接上去的内容最多攒这么多，超过就先不派新的块。
+const MAX_HELD_BYTES = 16 * 1024 * 1024;
 // 共享字符串不超过这么大时直接交给各线程一份，更大的写到临时文件，各线程只读打开。
 const SHARED_STRINGS_MEMORY_BYTES = 8 * 1024 * 1024;
 // 协调线程自己只读几行表头，用不着大的缓存。
@@ -127,17 +130,19 @@ async function probeWorksheets(filePath) {
 }
 
 /**
- * 参数同 engine.js 的 runFlow，另有 pool（thread-pool.js 的 createPortPool，由调用方关闭）与 tempRoot（本次运行专用的临时文件夹，由调用方删除）。
+ * flow、filePaths、cancelToken、onProgress 同 engine.js 的 runFlow。directory：调用方建好的输出文件夹（run-directory.js 的 createRunDirectory），
+ * 成功返回之后由调用方改成正式名称（publishRun），失败时由调用方确认已经删掉；pool：thread-pool.js 的 createPortPool，由调用方关闭；
+ * tempRoot：本次运行专用的临时文件夹，由调用方删除。
  * 不支持按行数拆分。成功返回运行结果；失败抛错，错误上带 runContext；要改用一个线程时抛 ParallelFallbackError，此时已清理干净。
- * onPendingDirectory 见 openFlowRun。chunkBytes：{ xlsx, csv } 每块的目标大小，不传时用各切块器的默认值；maxRowsPerSheet：每张工作表的行数上限；
- * pivotMemoryLimit：数透表最多占多少内存。三者只供测试调小。
+ * chunkBytes：{ xlsx, csv } 每块的目标大小，不传时用各切块器的默认值；maxRowsPerSheet：每张工作表的行数上限；pivotMemoryLimit：数透表最多占多少内存；
+ * sharedStringsMemory：共享字符串超过多大就写到临时文件；maxPendingBytes、maxHeldBytes 见上。这几项只供测试调小。
  */
 async function runParallelFlow({
-  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory = renameWithRetry, pool, tempRoot,
-  onPendingDirectory, chunkBytes = {}, maxRowsPerSheet, pivotMemoryLimit = PIVOT_MEMORY_BYTES
+  flow, filePaths, directory, cancelToken = { cancelled: false }, onProgress = () => {}, pool, tempRoot, chunkBytes = {}, maxRowsPerSheet,
+  pivotMemoryLimit = PIVOT_MEMORY_BYTES, sharedStringsMemory = SHARED_STRINGS_MEMORY_BYTES, maxPendingBytes = MAX_PENDING_BYTES, maxHeldBytes = MAX_HELD_BYTES
 }) {
   await assertSplittable(filePaths, cancelToken);
-  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory, onPendingDirectory });
+  const run = await openFlowRun({ flow, filePaths, directory, cancelToken, onProgress });
   const { compiled } = run;
   const { format, split, wantsMerged, fieldMode, rowsMode } = compiled;
   const threads = createThreadScheduler(pool);
@@ -191,7 +196,11 @@ async function runParallelFlow({
     let rowCount = 0;
     try {
       await streamMergeInputFile(filePath, {
-        cancelToken, readerOptions: READER_OPTIONS, isExtraMeaningfulRow: hasContentBeyondMatchText, onDataRow: () => { rowCount += 1; }
+        cancelToken,
+        afterBatch: async () => {}, // 读取的分段与节奏要同单线程引擎：有几处错时，先报哪一处取决于此
+        readerOptions: READER_OPTIONS,
+        isExtraMeaningfulRow: hasContentBeyondMatchText,
+        onDataRow: () => { rowCount += 1; }
       });
     } catch (readError) {
       run.inputRowCount = rowsBefore + rowCount;
@@ -229,12 +238,17 @@ async function runParallelFlow({
     return { source, sheetId, headerRowIndex, shape: null, shapeThread: 0, shapeResult: null, lastRow: 0, readRowCount: 0, dataRowCount: 0 };
   }
 
-  const waitForOutput = createOutputBackpressureHook(() => sinks.map((sink) => sink.writer));
+  async function waitForOutput() {
+    if (sinks.reduce((total, { writer }) => total + writer.pendingOutputBytes, 0) <= maxPendingBytes) return;
+    await Promise.all(sinks.map(({ writer }) => writer.waitOutputBelow(maxPendingBytes / 2 / sinks.length)));
+  }
+  // csv 的内容按次序交来，不会有等着接上去的。
+  const canHoldMore = () => format === 'csv' || sinks.reduce((total, { writer }) => total + writer.bufferStats.heldBytes, 0) <= maxHeldBytes;
   // readShare：读到这一块末尾时，整份文件大约已读的比例。
   async function dispatch(sheet, bytes, { rowBase = 0, firstRow = null, readShare }) {
     // 写盘失败与读到哪里无关，直接报。
     try { await waitForOutput(); } catch (error) { fail(error); }
-    const thread = await threads.acquire(CHUNKS_PER_THREAD);
+    const thread = await threads.acquire(CHUNKS_PER_THREAD, canHoldMore);
     assertRunning();
     const chunkId = lastChunkId += 1;
     const reply = threads.call(thread, { type: 'chunk', chunkId, sheetId: sheet.sheetId, bytes, rowBase }, [bytes.buffer]);
@@ -249,7 +263,7 @@ async function runParallelFlow({
   async function readXlsx(source) {
     const pass = await openToolboxXlsxPass(source.filePath, {
       ...READER_OPTIONS, cancelToken, sharedStringsMode: 'adaptive', sstTempRoot: path.join(tempRoot, String(source.id)),
-      memoryBudgetBytes: SHARED_STRINGS_MEMORY_BYTES, cacheMaxBytes: SHARED_STRINGS_CACHE_BYTES
+      sharedStringsKeepLeadingBom: true, memoryBudgetBytes: sharedStringsMemory, cacheMaxBytes: SHARED_STRINGS_CACHE_BYTES
     });
     run.resolver.set(pass.sourceRegistryId, pass.sourceRegistry);
     const spill = typeof pass.sharedStrings.describeSpill === 'function' ? pass.sharedStrings.describeSpill() : null;
@@ -357,6 +371,11 @@ async function runParallelFlow({
           await dispatch(table, bytes, { rowBase: rowBaseOf(first), readShare: position / opened.size });
           first = false;
         }
+        if (chunker.stuck) {
+          // 引号没有关闭时，整份核对会说明是哪一行；真有这么长的一行，改用一个线程读。
+          inOrder(() => checkCsvShapeUpTo(table, table.dataRowCount + 1));
+          throw new SheetSplitError('csv 里有特别长的一行');
+        }
       }
     } finally {
       await handle.close();
@@ -411,6 +430,12 @@ async function runParallelFlow({
       : describeReadError(restoreError(readFailure), run.activeFileName, FAILURE_SUFFIX);
   }
 
+  // 让整份核对至少做完前 rowCount 个数据行，其中有问题就在这里报出。
+  async function checkCsvShapeUpTo(table, rowCount) {
+    await threads.call(table.shapeThread, { type: 'stop-shape', shapeId: table.sheetId, afterRows: rowCount });
+    assertCsvShape(table, await table.shape, rowCount);
+  }
+
   // ---- 按块的先后结算 ----
 
   function openOutputs(headerInfo) {
@@ -430,10 +455,12 @@ async function runParallelFlow({
   async function settle(chunk, result) {
     run.assertNotCancelled();
     const { sheet } = chunk;
+    // xlsx 的行号接不上时，顺序读取读到这一块的第一行就会报错，先于这一块里别的问题。
+    if (!startsInOrder(chunk, result)) throw await explainReadFailure(sheet.source, new Error('这一块的行号与前面的接不上'));
     const numbers = numberStyles(chunk, result);
     if (sheet.shapeResult) assertCsvShape(sheet, sheet.shapeResult, sheet.dataRowCount + result.rowCount);
     if (result.failure) throw await describeFailure(chunk, result);
-    if (!isNextInOrder(chunk, result)) throw await explainReadFailure(sheet.source, new Error('这一块的行号与前面的接不上'));
+    advance(chunk, result);
     run.inputRowCount += result.rowCount;
     run.splitRowCount += result.splitRowCount;
     for (const [field, count] of result.nonNumeric) run.nonNumeric.set(field, (run.nonNumeric.get(field) || 0) + count);
@@ -472,10 +499,8 @@ async function runParallelFlow({
     if (kind === 'unknown') return explainReadFailure(sheet.source, restoreError(error));
     let described = error;
     if (sheet.shape) {
-      // csv 的列数、编码与引号问题以整份核对为准：至少让它核对到这一行，看哪一处在前。
-      const failingRow = kind === 'read' ? Infinity : sheet.dataRowCount + rowCount;
-      await threads.call(sheet.shapeThread, { type: 'stop-shape', shapeId: sheet.sheetId, afterRows: failingRow });
-      assertCsvShape(sheet, await sheet.shape, failingRow);
+      // csv 的列数、编码与引号问题以整份核对为准，看哪一处在前。
+      await checkCsvShapeUpTo(sheet, kind === 'read' ? Infinity : sheet.dataRowCount + rowCount);
       if (kind === 'read') return explainReadFailure(sheet.source, restoreError(error));
       if (rowBase !== sheet.readRowCount) {
         ({ error: described } = await threads.call(thread, { type: 'redo', chunkId, rowBase: sheet.readRowCount }));
@@ -485,18 +510,21 @@ async function runParallelFlow({
     return describeReadError(restoreError(described), run.activeFileName, FAILURE_SUFFIX);
   }
 
-  // 这一块能不能接在已结算的内容后面，能就把它计入。xlsx 每块内部的行号由读取器核对递增，这里核对块与块之间；csv 的第一块里要有表头。
-  function isNextInOrder({ sheet, firstRow, rowBase }, { readRowCount, rowCount, firstRow: actualFirstRow, lastRow }) {
+  // xlsx 每块内部的行号由读取器核对递增，这里核对块与块之间。firstRow 是切块时看到的第一行的行号（表头所在的第一块没有），
+  //   第一行就读不下去时也有；另一个是处理线程实际读到的，两个应当相同。
+  function startsInOrder({ sheet, firstRow }, { readRowCount, firstRow: actualFirstRow }) {
+    if (sheet.shape) return true;
+    if (firstRow !== null && firstRow <= sheet.lastRow) return false;
+    return readRowCount === 0 || (actualFirstRow > sheet.lastRow && (firstRow === null || firstRow === actualFirstRow));
+  }
+
+  // 这一块没有错，计入已结算的行。
+  function advance({ sheet, rowBase }, { readRowCount, rowCount, lastRow }) {
     if (sheet.shape) {
-      if (rowBase === 0 && readRowCount < sheet.headerRowIndex) return false;
+      if (rowBase === 0 && readRowCount < sheet.headerRowIndex) throw new ParallelFallbackError('csv 的第一块里没有表头');
       sheet.readRowCount += readRowCount;
       sheet.dataRowCount += rowCount;
-      return true;
-    }
-    if (readRowCount === 0) return true;
-    if (actualFirstRow <= sheet.lastRow || (firstRow !== null && firstRow !== actualFirstRow)) return false;
-    sheet.lastRow = lastRow;
-    return true;
+    } else if (readRowCount > 0) sheet.lastRow = lastRow;
   }
 
   async function accumulatePivots({ thread, chunkId, rowBase }, outputs) {
@@ -573,7 +601,7 @@ async function runParallelFlow({
         assertRunning();
         const result = await sink.finish();
         unfinished.delete(sink);
-        run.finishedOutputs += 1;
+        run.finishedOutputs += result.outputs.length;
         run.reportProgress('finishing', true);
         return result;
       } catch (error) {
@@ -615,7 +643,7 @@ async function runParallelFlow({
     if (!run.headerInfo) throw new TableFileRunError('没有找到可处理的数据，请重新选择文件');
     run.reportProgress('finishing', true);
     await finishOutputs();
-    return await run.complete();
+    return run.complete();
   } catch (error) {
     fail(error);
     await releaseThreads();

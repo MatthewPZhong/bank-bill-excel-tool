@@ -138,13 +138,38 @@ test('不常见的写法一律认出来，不切', async () => {
   await assert.rejects(chunksOf(inPieces(utf16, random), { targetBytes: 200 }), { code: 'XLSX_SHEET_NOT_SPLITTABLE' });
 });
 
+test('超过 65536 个字符的属性认得出来，不论落在哪一段：开头、行里、结尾；普通内容里双引号隔得再远也在界限之内', async () => {
+  const random = createRandom(17);
+  const list = (length) => 'A1 '.repeat(length).slice(0, length);
+  const formatting = (length) => `<conditionalFormatting sqref="${list(length)}"/>`;
+  const places = {
+    开头: (length) => worksheet(manyRows, { head: `<sheetPr codeName="${list(length)}"/>` }),
+    行里: (length) => worksheet(manyRows.replace('<row r="30">', `<row r="30" spans="${list(length)}">`)),
+    结尾: (length) => worksheet(manyRows, { tail: formatting(length) }),
+    结尾的第二处: (length) => worksheet(manyRows, { tail: `${formatting(60000)}${formatting(length)}` })
+  };
+  for (const [label, build] of Object.entries(places)) {
+    for (const largestPiece of [700, 200000]) {
+      const read = (length) => chunksOf(inPieces(Buffer.from(build(length)), random, largestPiece), { targetBytes: 200 });
+      const { prefix, chunks, rest } = await read(65536);
+      assert.equal(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).toString(), build(65536));
+      await assert.rejects(read(65537), (error) => error.code === 'XLSX_SHEET_NOT_SPLITTABLE' && /特别长的内容/.test(error.message), label);
+    }
+  }
+});
+
 test('空白工作表的 `<sheetData/>` 没有行可取；内容没写完整的不算不能切，报普通的错误', async () => {
   const random = createRandom(13);
   const xml = worksheet('', { open: '<sheetData />', close: '', tail: '<pageMargins left="1"/>' });
   const { prefix, chunks, rest } = await chunksOf(inPieces(Buffer.from(xml), random, 40));
   assert.deepEqual([prefix.toString(), chunks, rest.toString()], [xml.slice(0, xml.indexOf('<pageMargins')), [], '<pageMargins left="1"/></worksheet>']);
-  await assert.rejects(chunksOf(inPieces(Buffer.from(`<worksheet><sheetData>${manyRows}`), random, 90), { targetBytes: 200 }),
-    (error) => error.code === undefined && /不完整/.test(error.message));
+  // 报错之前先给出已经读全的行，最后读了一半的不算。
+  const cut = new SheetChunker(inPieces(Buffer.from(`<worksheet><sheetData>${manyRows.slice(0, -10)}`), random, 90), { targetBytes: 1000 });
+  await cut.readPrefix();
+  const taken = [await cut.nextRows(), await cut.nextRows()];
+  assert.equal(Buffer.concat(taken.map(({ bytes }) => bytes)).toString(), manyRows.slice(0, manyRows.lastIndexOf('<row')));
+  assert.equal(taken[1].firstRow, Number(/r="(\d+)"/.exec(taken[1].bytes.toString())[1]));
+  await assert.rejects(cut.nextRows(), (error) => error.code === undefined && /不完整/.test(error.message));
 });
 
 test('读取中断时把原来的错误交给调用方，提前关闭会结束来源', async () => {

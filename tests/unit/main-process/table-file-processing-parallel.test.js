@@ -11,6 +11,7 @@ const path = require('node:path');
 const JSZip = require('jszip');
 const { runFlow } = require('../../../src/main-process/table-file-processing/engine');
 const { PARALLEL_FALLBACK } = require('../../../src/main-process/table-file-processing/parallel-engine');
+const { CsvChunker } = require('../../../src/backend/table-file-processing/csv-chunker');
 const { createThreadScheduler } = require('../../../src/main-process/table-file-processing/thread-pool');
 const {
   HEADERS, assertSameOutputs, comparableResult, createRandom, groupBy, parityFlow, writeRandomCsv, writeRandomWorkbook
@@ -186,6 +187,18 @@ test('一个文件写成好几张工作表：一块内容跨两张表时，行�
   assert.ok(result.outputs[0].sheetCount > 40, `合并文件要有很多张表：${result.outputs[0].sheetCount}`);
 });
 
+// 开头的 U+FEFF 丢了，「\ufeff00123」与「00123」就成了同一个编号；样本里各种文字都要经过临时文件。
+test('共享字符串写到临时文件时一字不差，与留在内存里、与单线程的输出都相同', async (t) => {
+  for (const seed of [81, 82]) {
+    const dir = path.join(temporary(t), String(seed));
+    const filePaths = await randomInputs(dir, seed);
+    await editEntry(filePaths[0], 'xl/sharedStrings.xml', (xml) => xml.replaceAll('0012<', '\ufeff0012<'));
+    for (const [name, sharedStringsMemory] of [['spilled', 1], ['memory', 8 * 1024 * 1024]]) {
+      await assertParity(path.join(dir, name), { flow: parityFlow(), filePaths, sharedStringsMemory });
+    }
+  }
+});
+
 test('共享字符串很大时写到临时文件、各线程只读打开：输出相同，临时文件随后删掉', async (t) => {
   const dir = temporary(t);
   const at = inputDir(dir);
@@ -245,7 +258,9 @@ test('xlsx 里各种出错：与单线程报同样的错', async (t) => {
     样式序号不存在: [SHEET, editRow(70, (_row, number) => plainRow(number, `<c r="A${number}" s="900"><v>1</v></c>`)), /./],
     结尾没有配对: [SHEET, (xml) => xml.replace('</sheetData>', '</sheetData><mergeCells><mergeCell ref="A1:B2"></mergeCells>'), /./],
     行写在第二个区域里: [SHEET, (xml) => xml.replace('</sheetData>', '</sheetData><sheetData><row r="900"/></sheetData>'), /./],
-    文件没写完: [SHEET, (xml) => xml.slice(0, xml.indexOf('</sheetData>') - 30), /./]
+    文件没写完: [SHEET, (xml) => xml.slice(0, xml.indexOf('</sheetData>') - 30), /./],
+    // 出错的行在已经读全、还没凑够一块的那一截里。
+    文件没写完而前面的公式没有结果: [SHEET, (xml) => editRow(103, (_row, number) => plainRow(number, `<c r="B${number}"><f>SUM(B1:B2)</f></c>`))(xml).replace(/.{10}<\/sheetData>.*/s, ''), /公式没有保存计算结果/]
   };
   for (const [name, [entryName, edit, pattern]] of Object.entries(cases)) {
     await t.test(name, async (inner) => {
@@ -276,6 +291,18 @@ test('xlsx 的行号问题正好落在两块之间：与单线程报同样的错
       assert.equal(failure.runContext.inputRowCount, 4);
     });
   }
+});
+
+test('两块之间行号重复、后一块的第二行公式没有结果：先报行号', async (t) => {
+  const dir = temporary(t);
+  const file = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(44), [{ name: 'S', rows: 3 }]), SHEET, (xml) => {
+    const [header] = /<row r="1".*?<\/row>/s.exec(xml);
+    const wide = (number) => plainRow(number, `<c r="A${number}" t="inlineStr"><is><t>USD</t></is></c><c r="L${number}" t="inlineStr"><is><t>${'x'.repeat(20000)}</t></is></c>`);
+    return xml.replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${header}${wide(2)}${plainRow(2, '<c r="A2"><v>1</v></c>')}${plainRow(3, '<c r="B3"><f>SUM(B1:B2)</f></c>')}</sheetData>`);
+  });
+  const failure = await assertSameFailure(dir, { flow: parityFlow(), filePaths: [file] });
+  assert.match(failure.message, /严格递增/);
+  assert.equal(failure.runContext.inputRowCount, 1);
 });
 
 test('压缩数据损坏、不是工作簿、没有内容、文件不存在、第二份表头不同：与单线程报同样的错', async (t) => {
@@ -361,6 +388,49 @@ test('csv 里各种出错，两处都错时以靠前的为准：与单线程报�
   }
 });
 
+test('csv 里一行特别长：引号没有关闭的不再往下积攒，与单线程报同样的错；真有这么长的一行改用一个线程', { timeout: 120000 }, async (t) => {
+  const HEADER = `${HEADERS.join(',')}\r\n`;
+  const good = 'USD,HK,A1,1,2026-01-05,,,,OK,3.00,1,x\r\n';
+  const open = 'USD,HK,"start\r\n';
+  const filler = (bytes) => 'x,y\r\n'.repeat(Math.ceil(bytes / 5));
+  const MIB = 1024 ** 2;
+  const cases = {
+    // 一条记录最长 16 Mi 个字符，每 16 Ki 个字符核对一次：过了这个长度，后面不远处又有一个位置不对的引号，先报的是太长。
+    过长与引号错误挨着: [`${HEADER}${good}${open}${filler(16 * MIB + 20 * 1024)}USD,"foo,bar"\r\n${good}`, 'EXECUTION_ROW_MEMORY_LIMIT'],
+    引号一直没有关闭: [`${HEADER}${good}${open}${filler(40 * MIB)}`, 'EXECUTION_ROW_MEMORY_LIMIT'],
+    到文件末尾才发现没有关闭: [`${HEADER}${good}${open}${filler(9 * MIB)}`, 'CSV_QUOTE_AMBIGUOUS']
+  };
+  for (const [name, [content, code]] of Object.entries(cases)) {
+    await t.test(name, async (inner) => {
+      const dir = temporary(inner);
+      const filePaths = [inputDir(dir)('1.csv')];
+      fs.writeFileSync(filePaths[0], content);
+      const request = { flow: parityFlow(), filePaths, chunkBytes: {} };
+      const expected = await failureOf(runSingle(dir, 'single', request));
+      assert.deepEqual([expected.code, expected.runContext.inputRowCount], [code, 1]);
+      const pushed = [];
+      const { push } = CsvChunker.prototype;
+      inner.mock.method(CsvChunker.prototype, 'push', function count(bytes) { pushed.push(bytes.length); return push.call(this, bytes); });
+      assert.deepEqual(await failureOf(runParallel(dir, 'parallel', request)), expected);
+      assert.ok(pushed.reduce((sum, length) => sum + length, 0) <= 10 * MIB, '停在能认出太长的地方，不把后面的都攒在内存里');
+    });
+  }
+  const dir = temporary(t);
+  const filePaths = [inputDir(dir)('1.csv')];
+  fs.writeFileSync(filePaths[0], `${HEADER}${good}USD,HK,"${filler(9 * MIB)}",1,2026-01-05,,,,OK,3.00,1,x\r\n${good}`);
+  await assertFallback(dir, { flow: parityFlow(), filePaths, chunkBytes: {} }, openLocalThreads(2), /^csv 里有特别长的一行（1\.csv）$/);
+});
+
+test('xlsx 里有超过 65536 个字符的属性：单线程不接受，多线程也不能当成没事', async (t) => {
+  const dir = temporary(t);
+  const sqref = Array.from({ length: 10500 }, (_item, index) => `B${(index + 1) * 2}`).join(' ');
+  const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(73), [{ name: 'S', rows: 2 }]), SHEET,
+    (xml) => xml.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`));
+  const request = { flow: parityFlow(), filePaths: [filePath] };
+  assert.equal((await failureOf(runSingle(dir, 'single', request))).code, 'TOOLBOX_XLSX_FORMAT_INVALID');
+  await assertFallback(dir, request, openLocalThreads(2), /^工作表里有特别长的内容（1\.xlsx）$/);
+});
+
 // 在 filePath 第一张表末尾加 count 行，每行有两格引用同一段 length 个字的共享字符串：文件里很短，展开后很长。
 async function withRepeatedText(filePath, count, length) {
   let index = 0;
@@ -415,17 +485,51 @@ test('没有压缩的 xlsx 照样分成几块读完', { timeout: 60000 }, async 
   await assertParity(dir, { flow: parityFlow(), filePaths: [filePath] });
 });
 
-test('建好文件夹、开始改名时都先告诉调用方；改名失败时文件照样留下', async (t) => {
+test('第一块迟迟写不出来时，后面写好的攒到上限就不再往下读；上限再小也做得完', { timeout: 60000 }, async (t) => {
   const dir = temporary(t);
-  const events = [];
-  const result = await runOnThreads(openLocalThreads(2), {
-    flow: parityFlow(), filePaths: [writeRandomCsv(inputDir(dir)('1.csv'), createRandom(59), 60)], outputDir: path.join(dir, 'out'), runStamp: '20260111_000000',
-    onPendingDirectory: (directory) => events.push(directory && [path.basename(directory), fs.existsSync(directory)]),
-    renameDirectory: async () => { events.push('改名'); throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); }
-  });
-  assert.deepEqual(events, [['对照流程_20260111_000000.处理中', true], '', '改名']);
-  assert.equal(result.detail.pendingNameKept, true);
-  assert.equal(fs.readdirSync(result.outputDir).length, result.outputs.length);
+  const filePaths = [await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(79), [{ name: 'S', rows: 1500 }])];
+  let chunkCount = 0;
+  let countWhenIdle = 0;
+  let held = null;
+  // 扣住第一块写好的内容，直到不再有新的块派下来。
+  const release = () => {
+    if (chunkCount !== countWhenIdle) { countWhenIdle = chunkCount; setTimeout(release, 150); return; }
+    held.port.postMessage(held.message, held.transfer);
+  };
+  const slowFirst = (port) => {
+    let renderId = null;
+    return {
+      on: (event, listener) => port.on(event, (received) => {
+        if (received.message && received.message.type === 'chunk') chunkCount += 1;
+        if (received.message && received.message.type === 'render' && received.message.chunkId === 1) renderId = received.id;
+        listener(received);
+      }),
+      postMessage: (message, transfer) => {
+        if (message.id !== renderId) { port.postMessage(message, transfer); return; }
+        held = { port, message, transfer };
+        release();
+      }
+    };
+  };
+  await assertParity(dir, { flow: parityFlow(), filePaths, maxHeldBytes: 200 * 1024 }, [openLocalThreads(3, { wrap: slowFirst })]);
+  assert.ok(chunkCount > 150 && countWhenIdle < chunkCount / 2, `共 ${chunkCount} 块，扣住第一块时派到第 ${countWhenIdle} 块`);
+
+  await assertParity(path.join(dir, 'tiny'), { flow: parityFlow(), filePaths, maxHeldBytes: 0, maxPendingBytes: 0 });
+});
+
+test('处理线程还原不出收到的内容（内存不够）：线程就此退出，改用一个线程，不会一直等下去', { timeout: 20000 }, async (t) => {
+  const dir = temporary(t);
+  let count = 0;
+  const failing = (port) => {
+    const listeners = {};
+    port.on('message', (received) => {
+      count += received.message.type === 'chunk' ? 1 : 0;
+      if (count === 5) listeners.messageerror(new Error('还原失败'));
+      else listeners.message(received);
+    });
+    return { on: (event, listener) => { listeners[event] = listener; }, close: () => port.close(), postMessage: (message, transfer) => port.postMessage(message, transfer) };
+  };
+  await assertFallback(dir, { flow: parityFlow(), filePaths: await randomInputs(dir, 3) }, openLocalThreads(2, { wrap: failing }), /意外退出/);
 });
 
 test('不能分块的批次开始前就退回；半路才发现不能分块、线程退出或出错的，清理干净后退回', async (t) => {
@@ -564,7 +668,21 @@ test('线程分派：派给手头事少的；都满了就等；留给别的事�
   waiting[1].resolve();
   await settled;
 
-  const blocked = threads.acquire(2);
+  // 另外的条件不满足时也等，有事做完了再问；手头都空着时不问，免得没有人来叫醒。
+  let ready = false;
+  let allowed = null;
+  const conditional = threads.acquire(9, () => ready).then((index) => { allowed = index; });
+  threads.release(0);
+  await new Promise(setImmediate);
+  assert.equal(allowed, null);
+  ready = true;
+  threads.release(0);
+  await conditional;
+  assert.equal(allowed, 0, '0 号的都做完了，手头最少');
+  const fresh = createThreadScheduler(pool);
+  assert.equal(await fresh.acquire(1, () => false), 0);
+
+  const blocked = threads.acquire(2, () => false);
   threads.stop(new Error('停止'));
   await assert.rejects(blocked, /停止/);
   await assert.rejects(threads.acquire(9), /停止/);

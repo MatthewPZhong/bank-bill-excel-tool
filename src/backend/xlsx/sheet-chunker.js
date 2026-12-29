@@ -12,6 +12,10 @@ const DEFAULT_TARGET_BYTES = 1024 * 1024;
 // 开头这么长还没出现 `<sheetData`（每一块都要带着开头解析一遍），或这么长一段里没有可以切开的行：不是常见写法。
 const MAX_PREFIX_BYTES = 512 * 1024;
 const MAX_GAP_BYTES = 8 * 1024 * 1024;
+// 扫描器不接受超过 65536 个字符的属性（例如条件格式的 sqref），报不报错还取决于内容分几段交给它，切块之后就与顺序读取不同了。
+//   属性用双引号括着，所以连续这么多字节都没有双引号时才可能有这样的属性。很长的一段文字也会算进来，只是改用一个线程而已。
+const MAX_UNQUOTED_BYTES = 65536;
+const DOUBLE_QUOTE = 0x22;
 const LESS_THAN = 0x3c;
 const SLASH = 0x2f;
 const GREATER_THAN = 0x3e;
@@ -45,6 +49,7 @@ class SheetChunker {
     this.buffer = Buffer.alloc(0);
     this.length = 0;
     this.inspected = 0;
+    this.unquoted = 0; // 读到的内容末尾已有多少字节没有双引号
     this.sourceEnded = false;
     this.rowsEnded = false;
   }
@@ -90,7 +95,11 @@ class SheetChunker {
       }
       if (this.length > this.maxGapBytes) throw new SheetSplitError('工作表里有特别长的一行');
       // eslint-disable-next-line no-await-in-loop
-      if (!(await this._fill())) throw new Error('工作表内容不完整');
+      if (await this._fill()) continue;
+      // 内容没写完整。已经读全的行先给出去，下一次再报错：这些行里也有错的话，那一处更靠前。
+      const complete = this._bytes().lastIndexOf('</row>');
+      if (complete < 0) throw new Error('工作表内容不完整');
+      return this._take(complete + 6);
     }
   }
 
@@ -102,6 +111,7 @@ class SheetChunker {
     for (;;) {
       const { done, value } = await this.source.next();
       if (done) return;
+      this._assertShortAttributes(value);
       yield value;
     }
   }
@@ -118,6 +128,7 @@ class SheetChunker {
     if (this.sourceEnded) return false;
     const { done, value } = await this.source.next();
     if (done) { this.sourceEnded = true; return false; }
+    this._assertShortAttributes(value);
     if (this.length + value.length > this.buffer.length) {
       const grown = Buffer.allocUnsafeSlow(Math.max(this.targetBytes + 256 * 1024, (this.length + value.length) * 2));
       this.buffer.copy(grown, 0, 0, this.length);
@@ -126,6 +137,18 @@ class SheetChunker {
     value.copy(this.buffer, this.length);
     this.length += value.length;
     return true;
+  }
+
+  // bytes 是紧接着读到的内容。从上一个双引号跳到它后面 MAX_UNQUOTED_BYTES 之内最远的一个，跳不过去就是太长了。
+  _assertShortAttributes(bytes) {
+    let last = -1 - this.unquoted;
+    while (last + MAX_UNQUOTED_BYTES + 1 < bytes.length) {
+      const next = bytes.lastIndexOf(DOUBLE_QUOTE, last + MAX_UNQUOTED_BYTES + 1);
+      if (next < 0 || next <= last) throw new SheetSplitError('工作表里有特别长的内容');
+      last = next;
+    }
+    const final = bytes.lastIndexOf(DOUBLE_QUOTE);
+    this.unquoted = final < 0 ? this.unquoted + bytes.length : bytes.length - 1 - final;
   }
 
   // 去掉前 count 个字节，剩下的留在原来的内存里往前挪。

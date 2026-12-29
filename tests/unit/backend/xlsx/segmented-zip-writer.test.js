@@ -191,10 +191,19 @@ test('没填完就结束、重复填入、重名条目都报错；放弃之后�
   await new Promise((resolve) => { stream.on('close', resolve); stream.destroy(); });
 });
 
-test('写盘失败时等待落盘的一方立即收到该错误', async (t) => {
+test('压缩结果不带着用不到的缓冲：等着写盘的片段很多时，占用的内存与内容相当', () => {
+  for (const length of [0, 100, 5000, 64 * 1024, 700 * 1024]) {
+    const { data } = deflateSegment(crypto.randomBytes(length));
+    assert.ok(data.buffer.byteLength <= Math.max(Buffer.poolSize, data.length * 2), `${data.length} 字节占着 ${data.buffer.byteLength} 字节`);
+  }
+});
+
+test('写盘失败时等待落盘的一方立即收到该错误，结束时报的也是它，不说成条目没写完', async (t) => {
   const file = temporaryFile(t);
   const stream = fs.createWriteStream(path.join(path.dirname(file), '没有这个目录', 'x.zip'));
   const zip = new SegmentedZipWriter({ stream });
   zip.append('x'.repeat(200000), { name: 'a.xml' });
   await assert.rejects(zip.waitBelow(0), { code: 'ENOENT' });
+  zip.append('之后加的写不出去', { name: 'b.xml' });
+  assert.throws(() => zip.finalize(), { code: 'ENOENT' });
 });

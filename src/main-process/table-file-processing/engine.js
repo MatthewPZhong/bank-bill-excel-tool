@@ -26,9 +26,9 @@ const {
   describeReadError,
   hasContentBeyondMatchText,
   openFlowRun,
-  projectDetailCell,
-  renameWithRetry
+  projectDetailCell
 } = require('./run-common');
+const { publishRun } = require('./run-directory');
 
 const MAX_ROW_SPLIT_FILES = 1000;
 
@@ -41,10 +41,9 @@ const MAX_ROW_SPLIT_FILES = 1000;
  * 成功返回运行结果；失败抛错，错误上带 runContext.inputs（已读到的输入文件信息）。
  */
 async function runFlow({
-  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory = renameWithRetry,
-  directRows = true, maxRowsPerSheet
+  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory, directRows = true, maxRowsPerSheet
 }) {
-  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory });
+  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress });
   const { compiled } = run;
   const { format, formats, split, wantsMerged, fieldMode, rowsMode, matchGroup, needsAccess } = compiled;
   const access = createRowAccess();
@@ -66,7 +65,7 @@ async function runFlow({
   const finishSink = async (sink) => {
     const result = await sink.finish();
     openSinks.delete(sink);
-    run.finishedOutputs += 1;
+    run.finishedOutputs += result.outputs.length;
     run.addOutputs(result);
   };
   const nextChunk = () => {
@@ -167,7 +166,7 @@ async function runFlow({
       await finishSink(sink);
       run.reportProgress('finishing', true);
     }
-    return await run.complete();
+    return await publishRun(run.complete(), run.directory, renameDirectory);
   } catch (error) {
     throw await run.fail(error, new Set([...openSinks, ...closing]));
   }

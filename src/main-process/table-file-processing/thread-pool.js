@@ -91,11 +91,12 @@ function createThreadScheduler(pool) {
     },
     call: (index, message, transfer) => scheduler.track(pool.call(index, message, transfer)),
     broadcast: (message) => Promise.all(load.map((_count, index) => scheduler.call(index, message))),
-    // 挑一个手头不到 limit 件事的线程，记上一件；都满着就等。
-    async acquire(limit) {
+    // 挑一个手头不到 limit 件事的线程，记上一件；都满着就等。ready()：另外的条件，不满足时也等，手头的事每做完一件再问一次；
+    //   全都空着时不问：不会再有事做完来叫醒这里。
+    async acquire(limit, ready = () => true) {
       for (;;) {
         if (stopped) throw stopped;
-        const index = leastLoaded(limit);
+        const index = load.every((count) => count === 0) || ready() ? leastLoaded(limit) : -1;
         if (index >= 0) { load[index] += 1; return index; }
         // eslint-disable-next-line no-await-in-loop
         await changed;

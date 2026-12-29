@@ -23,10 +23,6 @@ function chunksOf(bytes, random, targetBytes) {
     const size = 1 + random.int(targetBytes * 3);
     chunks.push(...chunker.push(bytes.subarray(offset, offset + size)));
     offset += size;
-    if (random.chance(0.05)) {
-      const complete = chunker.takeComplete();
-      if (complete) chunks.push(complete);
-    }
   }
   const rest = chunker.takeRest();
   if (rest) chunks.push(rest);
@@ -55,13 +51,15 @@ test('随机内容切块后分头解析，行与整份解析的相同', () => {
   assert.ok(quotedBreaks > 3000, `引号里的换行 ${quotedBreaks} 处`);
 });
 
-test('没有可以切开的换行时不切：引号一直没关闭、整份没有换行', () => {
-  const chunker = new CsvChunker({ targetBytes: 10 });
-  assert.deepEqual(chunker.push(Buffer.from('a,"b\nc\nd\ne\nf\ng\nh\n')), []);
-  assert.equal(chunker.takeComplete(), null);
-  assert.equal(chunker.length, 17);
+test('没有可以切开的换行时不切：引号一直没关闭、整份没有换行；攒得太长时说明，由调用方停下', () => {
+  const chunker = new CsvChunker({ targetBytes: 10, maxRecordBytes: 16 });
+  assert.deepEqual(chunker.push(Buffer.from('a,"b\nc\nd\ne\nf\ng\n')), []);
+  assert.deepEqual([chunker.length, chunker.stuck], [15, false]);
+  assert.deepEqual(chunker.push(Buffer.from('h\n')), []);
+  assert.deepEqual([chunker.length, chunker.stuck], [17, true]);
   const [first] = chunker.push(Buffer.from('i",1\nj,2\n'));
   assert.equal(first.toString(), 'a,"b\nc\nd\ne\nf\ng\nh\ni",1\nj,2\n');
+  assert.equal(chunker.stuck, false);
   const single = new CsvChunker({ targetBytes: 10 });
   assert.deepEqual(single.push(Buffer.from('x'.repeat(50))), []);
   assert.equal(single.takeRest().length, 50);

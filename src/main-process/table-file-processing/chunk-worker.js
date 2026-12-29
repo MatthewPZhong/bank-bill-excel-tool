@@ -15,7 +15,7 @@ const { deflateSegment, joinSegments } = require('../../backend/xlsx/segmented-z
 const { SHEET_DATA_CLOSING } = require('../../backend/xlsx/sheet-chunker');
 const { openSpilledSharedStrings } = require('../../backend/xlsx/shared-strings-provider');
 const { SourceStyleRegistry, createSourceStyleRegistryFromOoxml } = require('../../backend/xlsx/style-registry');
-const { ToolboxXlsxFormatError, scanXlsxSheet } = require('../../backend/xlsx/xlsx-sheet-scanner');
+const { scanXlsxSheet } = require('../../backend/xlsx/xlsx-sheet-scanner');
 const { createCsvRowParser } = require('../../backend/file-service/csv-row-parser');
 const { formatCsvLine } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotPart } = require('../../backend/table-file-processing/pivot');
@@ -42,7 +42,7 @@ const RENDER_TEXT_LENGTH = 2 * 1024 * 1024;
 // 一块展开后估算最多占这么多：很短的引用可能展开成很长的文字，一块里也可能全是不同的数透行键。再多，分给线程的堆
 //   （table-file-memory-profiles.js）就不够了；真的用完时线程会被强行结束，极少数时候整个程序会跟着中止，所以事先就停下。
 const MAX_CHUNK_BYTES = 32 * 1024 * 1024;
-const SHARED_STRINGS_CACHE = Object.freeze({ directReadCacheBytes: 16 * 1024 * 1024, lruMaxEntries: 8192 });
+const SHARED_STRINGS_OPTIONS = Object.freeze({ directReadCacheBytes: 16 * 1024 * 1024, lruMaxEntries: 8192, strictClose: true, keepLeadingBom: true });
 const FAILURE_SUFFIX = '，本次没有输出任何文件';
 
 // 样式在各输出文件里的进度：登记过（计入预算）、要过编号（真正写出过）。
@@ -53,12 +53,13 @@ const NUMBERED = 2;
 class UnsupportedChunkError extends Error {}
 class CsvReadError extends Error {}
 
-// 说得清是哪一行的错误原样报出；其余（文件结构、读盘、意料之外的）由协调线程改用一个线程从头处理，得到准确的说明。
+// 单元格内容的错误原样报出；其余（文件结构、读盘、意料之外的）由协调线程把这份文件从头顺序读一遍，得到准确的说明：
+//   文件损坏时，解压出来的后半截是乱的，在哪里先读不下去要以顺序读取为准。
 function errorKind(error) {
   if (error instanceof UnsupportedChunkError) return 'unsupported';
   if (error instanceof CsvReadError) return 'read';
-  if (error instanceof TableFileRunError || error instanceof ToolboxOutputValidationError || error instanceof ToolboxExcelTextError) return 'row';
-  return error instanceof ToolboxXlsxFormatError && Number.isInteger(error.context.rowIndex) ? 'row' : 'unknown';
+  const inCell = error instanceof TableFileRunError || error instanceof ToolboxOutputValidationError || error instanceof ToolboxExcelTextError;
+  return inCell ? 'row' : 'unknown';
 }
 
 function describeError(error) {
@@ -72,8 +73,8 @@ function describeError(error) {
   };
 }
 
-// 可以连同内存一起转交的字节：小的 Buffer 与别的内容共用一段内存，要另抄一份。
-const ownBytes = (bytes) => (bytes.buffer.byteLength > Buffer.poolSize ? bytes : new Uint8Array(bytes));
+// 可以连同内存一起转交的字节：小的 Buffer 与别的内容共用一段内存，要另抄一份；只占一小截的也抄，不把整段都交过去。
+const ownBytes = (bytes) => (bytes.length * 2 >= bytes.buffer.byteLength ? bytes : new Uint8Array(bytes));
 
 function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
   let compiled = null;
@@ -125,7 +126,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
       registry,
       date1904: date1904 === true,
       sharedStrings: sharedStrings && sharedStrings.spill
-        ? openSpilledSharedStrings(sharedStrings.spill, { ...SHARED_STRINGS_CACHE, strictClose: true })
+        ? openSpilledSharedStrings(sharedStrings.spill, SHARED_STRINGS_OPTIONS)
         : (sharedStrings && sharedStrings.values) || [],
       slots: new Map(),
       defaultStyleRef: registry.compoundRef(registry.defaultStyleRef)
@@ -463,6 +464,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     try {
       await streamMergeInputFile(filePath, {
         cancelToken: enough,
+        afterBatch: () => {}, // 只为与单线程引擎用同样的分段：同一段里有几处错时，报哪一处取决于分段
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText,
         onSheetHeader: (info) => {
@@ -523,6 +525,8 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
 // 在 port 上应答：收到 { id, message }，处理后回 { id, result } 或 { id, error }。
 function serveChunkProcessor(port, options) {
   const processor = createChunkProcessor(options);
+  // 收到的内容还原不出来（多半是内存不够）：答复不了是哪一次，关掉端口，协调线程按线程退出处理。
+  port.on('messageerror', () => port.close());
   port.on('message', ({ id, message }) => {
     processor.handle(message).then(
       ({ result, transfer }) => port.postMessage({ id, result }, transfer || []),

@@ -1,7 +1,7 @@
 'use strict';
 
 // 表格文件数据处理：单线程引擎（engine.js）、多线程的协调线程（parallel-engine.js）与处理线程（chunk-worker.js）共用的部分。
-//   流程编译、逐行的检查与转换、报错文字、输出文件，以及一次运行的输入清单、统计、行数守恒、改名与失败清理。
+//   流程编译、逐行的检查与转换、报错文字、输出文件，以及一次运行的输入清单、统计、行数守恒与失败清理。
 //   处理线程每个都要加载本文件：不要引入会带进 SheetJS 的模块（toolbox-merge-io、toolbox-format-io、csv-pass 等），每个线程会多占二十多 MB。
 
 const fs = require('node:fs');
@@ -24,6 +24,7 @@ const { createCsvWriter } = require('../../backend/table-file-processing/csv-wri
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
 const { createProgressMeter } = require('./progress-meter');
+const { createRunDirectory, removeRunDirectory } = require('./run-directory');
 const { writeWorkbookFile } = require('./workbook-file');
 
 const PENDING_SUFFIX = PENDING_DIR_SUFFIX;
@@ -228,7 +229,7 @@ function projectDetailCell(cell, warningCollector) {
  * emit(row, access)：row 是（可能已按字段格式改写的）来源行。
  */
 function createSink(run, { kind, baseName }, writerOptions = {}) {
-  const { compiled: { format, headers, pivots, columnOf }, headerInfo, pendingDir: directory } = run;
+  const { compiled: { format, headers, pivots, columnOf }, headerInfo, directory: { pendingDir: directory } } = run;
   const fileName = `${baseName}.${format}`;
   const savePath = path.join(directory, fileName);
   const accumulators = pivots.map((pivot) => createPivotAccumulator(pivot, columnOf, run.pivotBudget));
@@ -391,43 +392,6 @@ function compileGroupMatcher(groups, columnOf) {
   };
 }
 
-// Windows 上刚写完的文件常被杀毒软件或同步盘短暂占用，改名多等一会儿（最长约 20 秒）。
-async function renameWithRetry(from, to) {
-  let lastError = null;
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await fs.promises.rename(from, to);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (!['EBUSY', 'EPERM', 'EACCES'].includes(error && error.code)) break;
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  throw lastError;
-}
-
-// 取得本次运行自己的临时文件夹：非递归创建，已存在（别的任务刚建的也算）就换下一个名字。
-//   这样失败清理时整个删除的一定是本次运行自己建的文件夹。
-async function createRunDirectory(outputDir, flowName, runStamp) {
-  for (let suffix = 1; suffix <= 1000; suffix += 1) {
-    const name = suffix === 1 ? `${flowName}_${runStamp}` : `${flowName}_${runStamp}_${suffix}`;
-    const finalDir = path.join(outputDir, name);
-    const pendingDir = `${finalDir}${PENDING_SUFFIX}`;
-    if (fs.existsSync(finalDir)) continue;
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await fs.promises.mkdir(pendingDir);
-      return { finalDir, pendingDir };
-    } catch (error) {
-      if (!error || error.code !== 'EEXIST') throw error;
-    }
-  }
-  throw new TableFileRunError('输出目录下同名的子文件夹太多，请换一个目录');
-}
-
 /** 把流程编译成按列号取值的形式。结果只取决于流程，各线程各自编译一份。 */
 function compileFlow({ chain, config }) {
   const headers = config.expectedHeaders;
@@ -507,10 +471,10 @@ function createUnmatchedCounter(columns, limit = MAX_UNMATCHED_COMBOS_TRACKED) {
 
 /**
  * 开始一次运行：核对输入、编译流程、建好临时文件夹。读取与写出由各引擎负责，其余都在这里。
- * 参数同 engine.js 的 runFlow。complete() 给出运行结果；fail(error, sinks) 清理后返回要抛出的错误（带 runContext）。
- * onPendingDirectory：报告正在写的临时名称的文件夹，要改成正式名称时改报空串。线程异常退出、来不及自己清理时，由调用方据此删除。
+ * 参数同 engine.js 的 runFlow；directory 为调用方已经建好的文件夹（createRunDirectory 的结果），不传时在这里建。
+ * complete() 给出运行结果，还要由 publishRun 改成正式名称；fail(error, sinks) 清理后返回要抛出的错误（带 runContext）。
  */
-async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress, renameDirectory, onPendingDirectory = () => {} }) {
+async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: givenDirectory, cancelToken, onProgress }) {
   const sources = sortFilePathsNaturally(Array.isArray(filePaths) ? filePaths.filter(Boolean) : []);
   if (sources.length === 0) throw new TableFileRunError('没有选择输入文件');
   if (flow.chain === CHAINS.SPLIT && sources.length !== 1) {
@@ -518,8 +482,8 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
   }
   const compiled = compileFlow(flow);
   const { headers, split, wantsMerged, unmatchedFields } = compiled;
-  const { finalDir, pendingDir } = await createRunDirectory(outputDir, flow.name, runStamp);
-  onPendingDirectory(pendingDir);
+  const directory = givenDirectory || await createRunDirectory(outputDir, flow.name, runStamp);
+  const { pendingDir } = directory;
 
   // 输入清单一开始就按处理顺序列全：中途失败或取消时，执行记录里也能看到哪些文件没读到、当前文件读了多少行。
   const inputs = sources.map((filePath) => ({ fileName: path.basename(filePath), byteSize: 0, sheetCount: 0, rowCount: 0 }));
@@ -533,6 +497,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
   let lastProgressAt = 0;
   let finishedBytes = 0; // 已处理完的输入文件的大小合计
   let verifiedRowCount = 0;
+  let phase = 'reading';
   const measureProgress = createProgressMeter({ verifiesOutput: compiled.format === 'xlsx' });
   const shareOf = (part, whole) => (whole > 0 ? Math.min(1, part / whole) : 0);
 
@@ -540,7 +505,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
     compiled,
     sources,
     inputs,
-    pendingDir,
+    directory,
     resolver: new Map(),
     pivotBudget: createPivotBudget(),
     nonNumeric: new Map(),
@@ -555,14 +520,17 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
 
     assertNotCancelled() { if (cancelToken.cancelled) throw cancelledError(); },
 
-    // share（总进度）、rowsPerSecond、remainingMs 见 progress-meter.js，后两项估不出来时没有。
-    reportProgress(phase, force = false) {
+    // share（总进度）、rowsPerSecond、remainingMs 见 progress-meter.js，后两项估不出来时没有。nextPhase：进入哪个阶段，不传时阶段不变。
+    reportProgress(nextPhase = phase, force = false) {
+      phase = nextPhase;
       const now = Date.now();
       if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
       lastProgressAt = now;
       const activeBytes = activeInput ? activeInput.byteSize * run.activeShare : 0;
       const readShare = phase === 'finishing' ? 1 : shareOf(finishedBytes + activeBytes, inputs.reduce((sum, input) => sum + input.byteSize, 0));
-      const verifiedShare = shareOf(verifiedRowCount, (wantsMerged ? run.inputRowCount : 0) + run.splitRowCount);
+      // 按行数拆分时一边读一边收尾，写出的全核对过也只对应已读的那一部分。没有要核对的行（全部未命中）时，开始收尾就算核对完。
+      const rowsToVerify = (wantsMerged ? run.inputRowCount : 0) + run.splitRowCount;
+      const verifiedShare = rowsToVerify > 0 ? shareOf(verifiedRowCount, rowsToVerify) * readShare : Number(phase === 'finishing');
       onProgress({
         phase,
         fileIndex: currentFileIndex,
@@ -577,7 +545,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
     addVerifiedRows(rowCount) {
       run.assertNotCancelled();
       verifiedRowCount += rowCount;
-      run.reportProgress('finishing');
+      run.reportProgress();
     },
 
     async measureInputs() {
@@ -628,8 +596,8 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
       pivotReports.push(...result.pivots);
     },
 
-    // 全部输出收尾之后：核对行数守恒（硬校验，不守恒按失败处理），改成正式名称，给出运行结果。
-    async complete() {
+    // 全部输出收尾之后：核对行数守恒（硬校验，不守恒按失败处理），给出运行结果。
+    complete() {
       const { inputRowCount } = run;
       const unmatchedRowCount = run.unmatched.rowCount;
       const detailOutputs = outputs.filter((output) => output.kind !== OUTPUT_KINDS.SUMMARY);
@@ -658,16 +626,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
         );
       }
       run.assertNotCancelled();
-      // 到这里全部文件已写完并核对一致。文件夹改名失败（被其他程序占用等）时不删输出：留在临时名称下，由结果提示说明。
-      let resultDir = finalDir;
-      onPendingDirectory('');
-      try {
-        await renameDirectory(pendingDir, finalDir);
-      } catch (_error) {
-        resultDir = pendingDir;
-      }
       return {
-        outputDir: resultDir,
         inputs,
         outputs,
         inputRowCount,
@@ -675,7 +634,6 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
         unmatchedRowCount,
         detail: {
           conservation,
-          pendingNameKept: resultDir !== finalDir,
           unmatched: {
             rowCount: unmatchedRowCount,
             fields: unmatchedFields,
@@ -706,17 +664,10 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, 
           cleanupErrors.push(cleanupError.message || String(cleanupError));
         }
       }
-      try {
-        await fs.promises.rm(pendingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
-      } catch (cleanupError) {
-        cleanupErrors.push(`未能删除「${path.basename(pendingDir)}」：${cleanupError.message || cleanupError}`);
-      }
-      // 以文件夹最终是否还在为准：中途某个文件一时删不掉、随后整个文件夹删掉了，不算没清理干净。
-      //   只有明确查到文件夹已不存在（ENOENT）才算删掉了；查不了（没权限、网络盘断开）时保留提示。
-      if (cleanupErrors.length > 0) {
-        const gone = await fs.promises.stat(pendingDir).then(() => false, (statError) => Boolean(statError) && statError.code === 'ENOENT');
-        if (gone) cleanupErrors.length = 0;
-      }
+      // 中途某个文件一时删不掉、随后整个文件夹删掉了，不算没清理干净。
+      const leftover = await removeRunDirectory(pendingDir);
+      if (leftover) cleanupErrors.push(leftover);
+      else cleanupErrors.length = 0;
       const finalError = cancelToken.cancelled && !(error instanceof TableFileRunError && error.code === 'TABLE_FILE_CANCELLED')
         ? cancelledError()
         : (error && typeof error === 'object' ? error : new Error(String(error)));
@@ -744,6 +695,5 @@ module.exports = {
   describeReadError,
   hasContentBeyondMatchText,
   openFlowRun,
-  projectDetailCell,
-  renameWithRetry
+  projectDetailCell
 };

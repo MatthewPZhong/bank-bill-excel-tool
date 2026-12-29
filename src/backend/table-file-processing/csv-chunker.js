@@ -7,13 +7,16 @@
 //   换行认 \r\n、\n 与单独的 \r，同解析器一致。
 
 const DEFAULT_TARGET_BYTES = 512 * 1024;
+// 这么长还没有可以切开的换行：多半是引号没有关闭，再读下去整份文件都会攒在内存里。
+const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const QUOTE = 0x22;
 const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 
 class CsvChunker {
-  constructor({ targetBytes = DEFAULT_TARGET_BYTES } = {}) {
+  constructor({ targetBytes = DEFAULT_TARGET_BYTES, maxRecordBytes = MAX_RECORD_BYTES } = {}) {
     this.targetBytes = targetBytes;
+    this.maxRecordBytes = maxRecordBytes;
     this.buffer = Buffer.alloc(0);
     this.length = 0;
     this.quoted = false;
@@ -30,10 +33,8 @@ class CsvChunker {
     return chunks;
   }
 
-  // 手头已有的完整记录（到最后一个可以切开的换行为止）；没有时返回 null。
-  takeComplete() {
-    return this.lastBreak > 0 ? this._take(this.lastBreak) : null;
-  }
+  // 手头的内容太长，还没有可以切开的换行：调用方不要再接着读。
+  get stuck() { return this.lastBreak === 0 && this.length > this.maxRecordBytes; }
 
   // 手头剩下的全部内容，最后一条记录可以没有换行；没有时返回 null。
   takeRest() {

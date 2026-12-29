@@ -7,6 +7,7 @@ const path = require('node:path');
 const { MessageChannel, Worker } = require('node:worker_threads');
 const { serveChunkProcessor } = require('../../src/main-process/table-file-processing/chunk-worker');
 const { runParallelFlow } = require('../../src/main-process/table-file-processing/parallel-engine');
+const { createRunDirectory, publishRun, removeRunDirectory } = require('../../src/main-process/table-file-processing/run-directory');
 const { createPortPool } = require('../../src/main-process/table-file-processing/thread-pool');
 
 const WORKER_PATH = require.resolve('../../src/main-process/table-file-processing/worker');
@@ -37,12 +38,16 @@ function openWorkerThreads(size, workerOptions = {}) {
   return { pool: createPortPool(ports), workers, closed: Promise.all(workers.map((worker) => new Promise((resolve) => { worker.once('exit', resolve); }))) };
 }
 
-/** 在 threads（上面两个函数之一的返回值）上运行一次，结束后关闭线程。 */
-async function runOnThreads(threads, { outputDir, ...options }) {
+/** 在 threads（上面两个函数之一的返回值）上运行一次，结束后关闭线程。输出文件夹由这里建好、改名，同主进程的做法（parallel-run.js）。 */
+async function runOnThreads(threads, { outputDir, runStamp, ...options }) {
   fs.mkdirSync(outputDir, { recursive: true });
   const tempRoot = fs.mkdtempSync(path.join(outputDir, '..', 'threads-temp-'));
+  const directory = await createRunDirectory(outputDir, options.flow.name, runStamp);
   try {
-    return await runParallelFlow({ outputDir, ...options, pool: threads.pool, tempRoot });
+    return await publishRun(await runParallelFlow({ ...options, directory, pool: threads.pool, tempRoot }), directory);
+  } catch (error) {
+    await removeRunDirectory(directory.pendingDir);
+    throw error;
   } finally {
     threads.pool.close();
     await threads.closed;

@@ -305,7 +305,7 @@ async function openToolboxXlsxPass(filePath, options = {}) {
       sharedStrings = await loadSharedStringsProvider(zip, sharedStringsEntry, {
         sourceFile, tempRoot: options.sstTempRoot,
         memoryBudgetBytes: options.memoryBudgetBytes, cacheMaxBytes: options.cacheMaxBytes,
-        lruMaxEntries: options.lruMaxEntries, strictClose: true, cancelToken: options.cancelToken,
+        lruMaxEntries: options.lruMaxEntries, strictClose: true, keepLeadingBom: options.sharedStringsKeepLeadingBom, cancelToken: options.cancelToken,
         rejectUppercaseXstringEscape: options.xlsxRejectUppercaseEscape === true
       });
     } else {

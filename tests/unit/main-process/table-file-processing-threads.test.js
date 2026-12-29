@@ -25,7 +25,6 @@ const { PARALLEL_FALLBACK } = require('../../../src/main-process/table-file-proc
 const { HEADERS, assertSameOutputs, createRandom, parityFlow, writeRandomCsv, writeRandomWorkbook } = require('../../helpers/table-file-parity');
 
 const MIB = 1024 ** 2;
-const PENDING = '对照流程_20260111_000000.处理中';
 
 function temporary(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-processing-threads-'));
@@ -225,12 +224,12 @@ test('等内存时取消：没有启动任何线程，也没有留下文件夹',
   const running = f.run(shared.inputs);
   await until(() => f.progress() && f.progress().phase === 'waiting');
   f.service.cancel();
-  const { result, record, tasks } = await running;
+  const { result, record, performance, tasks } = await running;
+  await release();
   assert.equal(result.status, 'cancelled');
   assert.equal(result.message, '已取消运行，没有输出任何文件');
-  assert.equal(record.statusLabel, '已取消');
+  assert.deepEqual([record.statusLabel, performance.threads, performance.reason], ['已取消', 0, '']);
   assert.deepEqual([tasks, fs.readdirSync(f.out), f.messages(/改用一个线程/)], [[], [], []]);
-  await release();
 });
 
 test('几个线程正在处理时取消、应用退出：线程全部退出后才返回，没有留下文件夹', async (t) => {
@@ -305,57 +304,128 @@ test('几个线程做不了时改用一个线程从头做完：结果相同，�
   }
 });
 
-// 等处理线程都启动好，建好「处理中」文件夹、写了半份文件之后，再照 body 做的协调线程；处理线程仍是真的。
-const coordinator = (body) => (filename, options) => (options.workerData.task === 'run-parallel' ? new Worker(`
+// 真的协调线程，要发出 type 这种消息时退出；afterwards 为 true 时先发出再退出。
+const exitAt = (type, afterwards = false) => (filename, options) => (options.workerData.task !== 'run-parallel' ? new Worker(filename, options) : new Worker(`
+  const { parentPort } = require('node:worker_threads');
+  const post = parentPort.postMessage.bind(parentPort);
+  parentPort.postMessage = (message) => {
+    if (message.type !== ${JSON.stringify(type)}) { post(message); return; }
+    if (${afterwards}) post(message);
+    process.exit();
+  };
+  require(${JSON.stringify(filename)});
+`, { ...options, eval: true }));
+
+// 照 body 做的协调线程与处理线程；其余线程仍是真的。协调线程先在主进程建好的文件夹里写半份文件。
+const scripted = (body) => (filename, options) => (!['chunks', 'run-parallel'].includes(options.workerData.task) ? new Worker(filename, options) : new Worker(`
   const { parentPort, workerData } = require('node:worker_threads');
   const fs = require('node:fs');
   const path = require('node:path');
-  const { outputDir, ports } = workerData.payload;
-  const directory = path.join(outputDir, ${JSON.stringify(PENDING)});
-  const finish = (result) => { for (const port of ports) port.close(); parentPort.postMessage({ type: 'done', result }); };
-  Promise.all(ports.map((port) => new Promise((resolve) => {
-    port.once('message', resolve);
-    port.postMessage({ id: 1, message: { type: 'stop-shape', shapeId: 0 } });
-  }))).then(() => {
-    fs.mkdirSync(directory);
-    fs.writeFileSync(path.join(directory, '半份.xlsx'), 'x');
-    parentPort.postMessage({ type: 'pending-directory', value: directory });
-    ${body}
-  });
-`, { ...options, eval: true }) : new Worker(filename, options));
+  const { task, payload } = workerData;
+  const stopped = () => Atomics.load(new Int32Array(workerData.cancelBuffer), 0) !== 0;
+  if (task === 'run-parallel') fs.writeFileSync(path.join(payload.directory.pendingDir, '半份.xlsx'), 'x');
+  ${body}
+`, { ...options, eval: true }));
 
-test('协调线程没交出结果就退出：由主进程删掉没写完的文件夹，再用一个线程做完；删不掉时在结果里指出', async (t) => {
-  // 真的协调线程，刚建好「处理中」文件夹就退出。
-  let pendingDirectory = '';
-  const createWorker = (filename, options) => {
-    if (options.workerData.task !== 'run-parallel') return new Worker(filename, options);
-    const worker = new Worker(`
-      const { parentPort } = require('node:worker_threads');
-      const post = parentPort.postMessage.bind(parentPort);
-      parentPort.postMessage = (message) => { post(message); if (message.type === 'pending-directory') process.exit(); };
-      require(${JSON.stringify(filename)});
-    `, { ...options, eval: true });
-    worker.on('message', ({ type, value }) => {
-      if (type !== 'pending-directory') return;
-      assert.ok(fs.statSync(value).isDirectory());
-      pendingDirectory = value;
-    });
-    return worker;
+// 不经过服务，直接起停一次。
+function begin(t, options = {}) {
+  const outputDir = temporary(t);
+  const payload = { outputDir, runStamp: '20260111_000000', flow: parityFlow(), filePaths: shared.inputs, ...options.payload };
+  return { outputDir, run: startParallelRun({ budget: { threads: 2 }, createWorker: () => assert.fail('不应启动线程'), ...options, payload }) };
+}
+const NOTHING_LEFT = { inputs: [], cleanupErrors: [], pendingDir: '' };
+
+test('协调线程不论什么时候退出，都只有一份正式输出：没交出结果的重做，已经交出的照用', async (t) => {
+  const cases = {
+    刚开始: [exitAt('progress'), true, '协调线程没有给出结果'],
+    全部写完还没交出结果: [exitAt('done'), true, '协调线程没有给出结果'],
+    写到一半出错: [(filename, options) => (options.workerData.task === 'run-parallel'
+      ? scripted("setTimeout(() => { throw new Error('崩溃'); }, 20);")(filename, options) : new Worker(filename, options)), true, '线程出错（崩溃）'],
+    交出结果之后: [exitAt('done', true), false, '']
   };
-  const outcome = await setup(t, { createWorker }).run(shared.inputs);
-  assert.equal(outcome.performance.reason, '协调线程没有给出结果');
-  assert.deepEqual(fs.readdirSync(path.dirname(pendingDirectory)), [path.basename(outcome.result.outputDir)]);
-  await assertSameOutcome(outcome);
+  for (const [name, [createWorker, redone, reason]] of Object.entries(cases)) {
+    const f = setup(t, { createWorker });
+    const outcome = await f.run(shared.inputs);
+    assert.deepEqual([outcome.tasks.includes('run'), outcome.performance.reason], [redone, reason], name);
+    assert.deepEqual(fs.readdirSync(f.out), [path.basename(outcome.result.outputDir)], name);
+    await assertSameOutcome(outcome);
+  }
+});
 
-  const crashed = await setup(t, { createWorker: coordinator('setTimeout(() => { throw new Error("崩溃"); }, 20);') }).run(shared.inputs);
-  assert.deepEqual([crashed.result.status, crashed.performance.reason], ['success', '线程出错（崩溃）']);
+test('协调线程没交出结果就退出时，处理线程马上停下，不等它们做完手头的事', { timeout: 20000 }, async (t) => {
+  // 处理线程只在看到停下的标记之后才退出。
+  const createWorker = scripted("if (task === 'chunks') { const timer = setInterval(() => { if (stopped()) clearInterval(timer); }, 5); }");
+  const { outputDir, run } = begin(t, { createWorker, stopGraceMs: 60000 });
+  await assert.rejects(run.promise, { code: PARALLEL_FALLBACK, reason: '协调线程没有给出结果', runContext: NOTHING_LEFT });
+  await run.closed;
+  assert.deepEqual(fs.readdirSync(outputDir), []);
+});
 
+test('输出文件夹改不了名时留在临时名称下并说明；建不了时照原样报错，不启动线程', async (t) => {
+  const rename = t.mock.method(fs.promises, 'rename', async () => { throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' }); });
+  const f = setup(t);
+  const { result, record, performance } = await f.run(shared.inputs);
+  rename.mock.restore();
+  assert.deepEqual([result.status, result.tone, record.detail.pendingNameKept, performance.threads], ['success', 'warning', true, 6]);
+  assert.match(result.outputDir, /\.处理中$/);
+  assert.ok(result.detailLines.some((line) => line.includes('处理中')));
+  await assertSameOutputs(result.outputDir, shared.single.result.outputDir);
+
+  const missing = begin(t, { payload: { outputDir: path.join(temporary(t), '没有这个文件夹') } });
+  await assert.rejects(missing.run.promise, { code: 'ENOENT', runContext: NOTHING_LEFT });
+  await missing.run.closed;
+});
+
+test('没能删掉的东西都要说明：没写完的输出文件夹；处理时用的临时文件夹，里面有原表的文字', async (t) => {
+  // 模拟被别的程序占用：在主进程里删不掉，测试结束后再删。
+  const locked = new Set();
   const { rm } = fs.promises;
-  t.mock.method(fs.promises, 'rm', (target, options) => (target === pendingDirectory ? Promise.reject(new Error('EPERM')) : rm(target, options)));
-  const { result, record } = await setup(t, { createWorker }).run(shared.inputs);
-  assert.deepEqual([result.status, result.tone], ['success', 'warning']);
-  const line = `用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${pendingDirectory}`;
-  assert.ok(result.detailLines.includes(line) && record.detail.notes.includes(line));
+  const { rmSync } = fs;
+  t.mock.method(fs.promises, 'rm', (target, options) => (locked.has(target) ? Promise.reject(new Error('EPERM')) : rm(target, options)));
+  t.mock.method(fs, 'rmSync', (target, options) => { if (locked.has(target)) throw new Error('EPERM'); rmSync(target, options); });
+  t.after(() => { for (const target of locked) rmSync(target, { recursive: true, force: true }); });
+  // 线程一启动就占住这次运行的临时文件夹；lockOutput 为 true 时连同输出文件夹。
+  const locking = (createWorker, lockOutput) => (filename, options) => {
+    if (options.workerData.task === 'run-parallel') {
+      locked.add(options.env.TMPDIR);
+      if (lockOutput) locked.add(options.workerData.payload.directory.pendingDir);
+    }
+    return createWorker(filename, options);
+  };
+  const real = (filename, options) => new Worker(filename, options);
+  const broken = await writeInputs(temporary(t));
+  fs.appendFileSync(broken[1], '\r\nUSD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注\r\n');
+  const UNFINISHED = '有未写完的文件没能删除，请手动清理';
+  const TEMPORARY = '有临时文件没能删除，请手动清理';
+  const cases = {
+    做完: [real, false, shared.inputs, new RegExp(`${TEMPORARY}。耗时`), 'success'],
+    '做完，之前改用过一个线程': [exitAt('progress'), true, shared.inputs, new RegExp(`${UNFINISHED}。耗时`), 'success'],
+    数据有问题: [real, false, broken, new RegExp(`^运行失败：.*；${TEMPORARY}$`), 'error'],
+    '数据有问题，输出也没删掉': [scripted("if (task === 'run-parallel') parentPort.postMessage({ type: 'error', error: { message: '数据有问题', code: 'TABLE_FILE_RUN_FAILED', detailLines: [] } });"), true, shared.inputs, new RegExp(`^运行失败：数据有问题；${UNFINISHED}$`), 'error'],
+    取消: [real, false, null, new RegExp(`^已取消运行，没有输出任何文件；${TEMPORARY}$`), 'cancelled']
+  };
+  const large = await writeInputs(temporary(t), 20000);
+  for (const [name, [createWorker, lockOutput, filePaths, message, status]] of Object.entries(cases)) {
+    locked.clear();
+    const f = setup(t, { createWorker: locking(createWorker, lockOutput) });
+    const running = f.start(filePaths || large);
+    if (!filePaths) {
+      await until(() => f.progress() && f.progress().phase === 'reading');
+      f.service.cancel();
+    }
+    const result = await running;
+    assert.equal(result.status, status, `${name}：${result.message}`);
+    assert.match(result.message, message, name);
+    assert.notEqual(result.tone, 'success', name);
+    const record = f.lastRecord();
+    assert.match(record.message, message, name);
+    const [tempDirectory, outputDirectory] = locked;
+    const lines = [`临时文件夹没能删除，里面有原表的文字，请手动删除：${tempDirectory}`];
+    if (lockOutput) lines.push(`${status === 'success' ? '用多个线程处理时' : ''}留下的文件不完整，请手动删除这个文件夹：${outputDirectory}`);
+    for (const line of lines) assert.ok(result.detailLines.includes(line) && record.detail.notes.includes(line), `${name}：${line}`);
+    assert.equal(fs.readdirSync(f.out).length, (status === 'success' ? 1 : 0) + (lockOutput ? 1 : 0), name);
+    for (const target of locked) rmSync(target, { recursive: true, force: true });
+  }
 });
 
 test('改用一个线程时遇到低内存的独占任务：等它结束再开始，等的时候可以取消', async (t) => {
@@ -372,39 +442,30 @@ test('改用一个线程时遇到低内存的独占任务：等它结束再开�
     assert.deepEqual([f.active().threads, f.active().threadReason], [1, '等了 1 分钟，可用内存仍不够，或一直有其他任务在运行'], '状态框据此说明为什么改用一个线程');
     if (cancel) f.service.cancel(); else lease.release();
     const result = await running;
+    if (cancel) lease.release();
     assert.equal(result.status, cancel ? 'cancelled' : 'success', result.message);
     assert.equal(f.launched.length, cancel ? 0 : 1);
-    if (cancel) lease.release();
   }
 });
 
-test('取消后线程一直不退出：到时直接结束，删掉没写完的文件夹；已经在改名的等它做完', async (t) => {
-  const stubborn = coordinator('setInterval(() => {}, 1000);');
-  const committing = coordinator(`
-    parentPort.postMessage({ type: 'pending-directory', value: '' });
-    setTimeout(() => { fs.renameSync(directory, directory.replace('.处理中', '')); finish({ outputDir: directory }); }, 200);
-  `);
-  const begin = (createWorker) => {
-    const outputDir = temporary(t);
-    const run = startParallelRun({ payload: { outputDir }, budget: { threads: 2 }, createWorker, stopGraceMs: 30 });
-    return { run, outputDir };
-  };
-  const stuck = begin(stubborn);
-  await until(() => fs.existsSync(path.join(stuck.outputDir, PENDING, '半份.xlsx')));
+test('取消后线程一直不退出：到时直接结束，删掉没写完的文件夹；还没启动线程时取消，也不留文件夹', async (t) => {
+  const stuck = begin(t, { createWorker: scripted('setInterval(() => {}, 1000);'), stopGraceMs: 30 });
+  await until(() => fs.readdirSync(stuck.outputDir).some((name) => fs.existsSync(path.join(stuck.outputDir, name, '半份.xlsx'))));
   stuck.run.cancel();
-  await assert.rejects(stuck.run.promise, { code: 'TABLE_FILE_CANCELLED', runContext: { inputs: [], cleanupErrors: [], pendingDir: '' } });
+  await assert.rejects(stuck.run.promise, { code: 'TABLE_FILE_CANCELLED', runContext: NOTHING_LEFT });
   await stuck.run.closed;
   assert.deepEqual(fs.readdirSync(stuck.outputDir), []);
 
-  const renaming = begin(committing);
-  await until(() => fs.existsSync(path.join(renaming.outputDir, PENDING, '半份.xlsx')));
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  renaming.run.cancel();
-  assert.ok((await renaming.run.promise).outputDir);
-  assert.deepEqual(fs.readdirSync(renaming.outputDir), [PENDING.replace('.处理中', '')]);
+  let started = 0;
+  const early = begin(t, { createWorker: (...worker) => { started += 1; return new Worker(...worker); } });
+  early.run.cancel();
+  await assert.rejects(early.run.promise, { code: 'TABLE_FILE_CANCELLED', runContext: NOTHING_LEFT });
+  await early.run.closed;
+  assert.deepEqual([started, fs.readdirSync(early.outputDir)], [0, []]);
 
   // 建不了临时文件夹时一个线程也不启动。
   t.mock.method(fs, 'mkdtempSync', () => { throw new Error('ENOSPC'); });
-  const none = startParallelRun({ payload: {}, budget: { threads: 2 }, createWorker: () => assert.fail('不应启动线程') });
+  const none = startParallelRun({ payload: { outputDir: early.outputDir, runStamp: 'x', flow: parityFlow() }, budget: { threads: 2 }, createWorker: () => assert.fail('不应启动线程') });
   await assert.rejects(none.promise, { code: PARALLEL_FALLBACK, reason: '线程没能建起来（建不了临时文件夹）' });
+  assert.deepEqual(fs.readdirSync(early.outputDir), []);
 });
