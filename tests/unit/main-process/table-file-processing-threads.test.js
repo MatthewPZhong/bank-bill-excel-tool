@@ -286,9 +286,16 @@ test('几个线程做不了时改用一个线程从头做完：结果相同，�
       return worker;
     }, inputs, '线程没能建起来（EAGAIN /某个/路径）', '线程没能建起来']
   };
-  for (const [name, [createWorker, filePaths, reason, logged = reason]] of Object.entries(cases)) {
-    const f = setup(t, { createWorker });
+  for (const [name, [createWorker = (filename, options) => new Worker(filename, options), filePaths, reason, logged = reason]] of Object.entries(cases)) {
+    let shown = null;
+    const f = setup(t, {
+      createWorker: (filename, options) => {
+        if (options.workerData.task === 'run') shown = [f.active().threads, f.active().threadReason];
+        return createWorker(filename, options);
+      }
+    });
     const outcome = await f.run(filePaths);
+    assert.deepEqual(shown, [1, reason], `${name}：改用一个线程后，状态框不能还写原来的线程数`);
     assert.deepEqual([outcome.performance.threads, outcome.performance.reason], [1, reason], name);
     assert.equal(outcome.tasks.at(-1), 'run', name);
     assert.equal(fs.readdirSync(f.out).length, 1, name);

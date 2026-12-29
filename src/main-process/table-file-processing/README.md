@@ -80,6 +80,7 @@ channel 前缀 `tableFileProcessing:`，preload 命名空间 `window.desktopApi.
 - 单测：`tests/unit/backend/table-file-processing/`（配置校验、单元格取值、数透与 csv）、`tests/unit/backend/database/table-file-processing-repository.test.js`、`tests/unit/main-process/table-file-processing-engine.test.js`、`tests/unit/main-process/table-file-processing-service.test.js`（真实后台线程）、`tests/unit/renderer-table-file-processing.test.js`（接线合同）、`tests/unit/main-process/toolbox-output-writer.test.js`（附加 sheet）。
 - 多线程与新旧对照：`tests/unit/main-process/table-file-processing-direct-rows.test.js`（直接写出行文字与原来的写法）、`table-file-processing-parallel.test.js`（多线程与单线程）、`table-file-processing-threads.test.js`（选线程数、等待、退回、取消）、`table-file-memory-profiles.test.js`（档位）、`table-file-progress.test.js`（进度）；切块与拼 xlsx 见 `tests/unit/backend/xlsx/`、`tests/unit/backend/table-file-processing/`。改动任何一处写出、分组或切块的代码都要跑这几组。
 - 速度与内存：`node scripts/perf/table-file-processing-speed.js`（合成数据，按几种方式各跑一次并核对内容一致）。
+- 比较两次运行的输出文件夹（例如新旧版本各跑一次）：用 Edge 或 Chrome 打开 `scripts/perf/compare-table-file-outputs.html`，选两个文件夹；只在本机读取，不必安装 Node。
 - 渲染行为：`node scripts/test-renderer-lifecycle.js table-file-processing`。
 - 集成：`node scripts/integration/table-file-processing-flow.js`（全部用例按一个线程、几个线程各跑一遍）。
 - 未实测：多线程在 Windows 上的耗时与内存（`knowledge/backlog.md` B326、B401）。

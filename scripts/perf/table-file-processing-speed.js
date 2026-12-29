@@ -2,8 +2,9 @@
 //   （按一个字段拆 7 个文件、同时输出合并文件、带一张数透表），输出每秒行数与内存峰值，并核对各方式的输出内容一致。
 //
 // 用法：node scripts/perf/table-file-processing-speed.js [--rows 60000] [--columns 45] [--files 2] [--format xlsx|csv]
-//         [--output xlsx|csv] [--strings shared|inline] [--modes exceljs,direct,2,4,6] [--sheet-rows 行数] [--keep 目录]
+//         [--output xlsx|csv] [--strings shared|inline] [--unique 1] [--modes exceljs,direct,2,4,6] [--sheet-rows 行数] [--keep 目录]
 //   modes：exceljs = v3.2.37 的写法（单线程）；direct = 直接生成行文字（单线程）；数字 = 处理线程数。
+//   unique：有几列的文字每行都不同（流水号、订单号之类）。共享字符串超过 8 MB 时，处理线程改从临时文件里读，行数多、这样的列多时才测得到。
 //   sheet-rows：每张工作表最多几行，不传时用正式的上限。千万行的数据会写成十几张表、分给各线程同时回读，行数少的样本要调小它才测得出来。
 //   每种方式在单独的子进程里跑，互不影响内存读数。数据全部虚构；默认写在系统临时目录，跑完删除。
 
@@ -25,7 +26,7 @@ const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 function parseArguments(argv) {
-  const options = { rows: 60000, columns: 45, files: 2, format: 'xlsx', output: 'xlsx', strings: 'shared', modes: 'exceljs,direct,2,4,6', 'sheet-rows': 0, keep: '', child: '', input: '', out: '' };
+  const options = { rows: 60000, columns: 45, files: 2, format: 'xlsx', output: 'xlsx', strings: 'shared', unique: 1, modes: 'exceljs,direct,2,4,6', 'sheet-rows': 0, keep: '', child: '', input: '', out: '' };
   for (let index = 0; index < argv.length; index += 2) {
     const name = argv[index].replace(/^--/, '');
     if (!Object.hasOwn(options, name)) throw new Error(`不认识的参数：${argv[index]}`);
@@ -43,10 +44,10 @@ function columnName(column) {
   return letters;
 }
 
-// 一格的内容：币种、流水号（每行不同）、金额、日期、少量重复的文字，按列轮流。
-function valueOf(row, column) {
+// 一格的内容：币种、流水号（每行不同）、金额、日期、少量重复的文字，按列轮流。第 2 列起、除金额以外的前 unique 列是流水号。
+function valueOf(row, column, unique) {
   if (column === 0) return { text: GROUPS[(row * 7919) % (GROUPS.length + 1)] || 'OTHER' };
-  if (column === 1) return { text: `TXN${String(row * 104729 + 1e12)}` };
+  if (column === 1 ? unique > 0 : column > 2 && column <= unique + 1) return { text: `TXN${column === 1 ? '' : column}${String(row * 104729 + 1e12)}` };
   if (column === 2) return { number: `${((row * 7907) % 10000000) / 100}` };
   switch (column % 5) {
     case 0: return { text: `类别${(row + column) % 40}` };
@@ -57,7 +58,7 @@ function valueOf(row, column) {
   }
 }
 
-async function writeXlsx(filePath, firstRow, rowCount, columns, strings) {
+async function writeXlsx(filePath, firstRow, rowCount, { columns, strings, unique }) {
   const letters = Array.from({ length: columns }, (_item, column) => columnName(column));
   const shared = new Map();
   const sharedIndex = (text) => {
@@ -79,7 +80,7 @@ async function writeXlsx(filePath, firstRow, rowCount, columns, strings) {
     const rowNumber = index + 2;
     let cells = '';
     for (let column = 0; column < columns; column += 1) {
-      const value = valueOf(firstRow + index, column);
+      const value = valueOf(firstRow + index, column, unique);
       const ref = `${letters[column]}${rowNumber}`;
       cells += value.text !== undefined ? textCell(ref, value.text) : `<c r="${ref}"${value.date ? ' s="1"' : ''}><v>${value.number}</v></c>`;
     }
@@ -108,13 +109,13 @@ async function writeXlsx(filePath, firstRow, rowCount, columns, strings) {
   await closed;
 }
 
-async function writeCsv(filePath, firstRow, rowCount, columns) {
+async function writeCsv(filePath, firstRow, rowCount, { columns, unique }) {
   const output = fs.createWriteStream(filePath);
   let buffered = `${headersOf(columns).join(',')}\r\n`;
   for (let index = 0; index < rowCount; index += 1) {
     const values = [];
     for (let column = 0; column < columns; column += 1) {
-      const value = valueOf(firstRow + index, column);
+      const value = valueOf(firstRow + index, column, unique);
       values.push(value.text !== undefined ? value.text : value.number);
     }
     buffered += `${values.join(',')}\r\n`;
@@ -191,7 +192,7 @@ async function main() {
   if (options.child) { await runChild(options); return; }
   const root = options.keep ? path.resolve(options.keep) : fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-speed-'));
   try {
-    const input = path.join(root, `in-${options.format}-${options.strings}-${options.rows}x${options.columns}x${options.files}`);
+    const input = path.join(root, `in-${options.format}-${options.strings}-${options.rows}x${options.columns}x${options.files}${options.unique === 1 ? '' : `-u${options.unique}`}`);
     if (!fs.existsSync(input)) {
       fs.mkdirSync(input, { recursive: true });
       const perFile = Math.ceil(options.rows / options.files);
@@ -199,9 +200,9 @@ async function main() {
         const count = Math.min(perFile, options.rows - index * perFile);
         const file = path.join(input, `数据-${index + 1}.${options.format}`);
          
-        if (options.format === 'csv') await writeCsv(file, index * perFile, count, options.columns);
+        if (options.format === 'csv') await writeCsv(file, index * perFile, count, options);
          
-        else await writeXlsx(file, index * perFile, count, options.columns, options.strings);
+        else await writeXlsx(file, index * perFile, count, options);
       }
     }
     const inputBytes = fs.readdirSync(input).reduce((sum, name) => sum + fs.statSync(path.join(input, name)).size, 0);
