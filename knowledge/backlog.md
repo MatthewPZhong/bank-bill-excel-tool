@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B402（P2 · 已知问题）平盘、VCC、工具箱低内存档等：xlsx 的共享字符串写到临时文件后，文字开头的 U+FEFF 会丢掉（资金红线 · 须人工复核）
+
+- **来源**：2026-12-29 `perf/table-file-processing-speed` 的 Codex 审查；表格文件数据处理已改（读取选项 `keepLeadingBom`），其他模块保持原样
+- **影响**：共享字符串超过各模块的内存上限、写到临时文件时，`src/backend/xlsx/shared-strings-provider.js` 逐条解码会把开头的 U+FEFF（看不见的字符，常见于从 csv 复制进 Excel 的编号）当成字节顺序标记去掉。`\uFEFF00123` 与 `00123` 读出来相同，会被当成同一个编号去匹配；文件小、留在内存里时不会丢，所以同一个值的结果随文件大小变化。涉及 `rich-workbook.js`（平盘）、`vcc-financial-op/workbook-reader.js`、`template-resources/xlsx-header-reader.js`、工具箱低内存档（`execution-memory-options.js`）
+- **关闭条件**：先确认各模块匹配编号时要不要去掉它：要去的在匹配规则里统一去，读取层不再丢；然后各入口打开 `keepLeadingBom`，补大小两种文件结果相同的用例
+- **目标版本**：未定
+
 ### B401（P1 · 待核验）表格文件数据处理：多线程未在 Windows 上实测，正式版前按实测决定三个内存档位的去留（资金红线 · 须人工复核）
 
 - **来源**：v3.2.38（暂定）`perf/table-file-processing-speed`，[spec](../changes/v3.2.38/perf/table-file-processing-speed/spec.md) U4、A6；编号跳过其他分支已用的 B393–B400
