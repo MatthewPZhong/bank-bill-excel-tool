@@ -206,9 +206,9 @@ function isAccountNumber(cell) {
 //   返回 [{ rowNumber, missing }]，missing 为对不上的固定列名
 function findHeadersWithoutFixedColumns(rows, expectedHeaders) {
   const fixed = Array.from(new Set(expectedHeaders.filter((expected) => expected !== '' && !isVariableHeaderToken(expected))));
-  // 只差一个固定列的两种写法：少了这一列，或这一列换了名字
+  // 只差一个固定列的三种写法：少了这一列，这一列换了名字，这一列的列名是空白
   const nearHeaders = fixed.length > VARIABLE_HEADER_MIN_FIXED_COUNT ? [] : expectedHeaders.flatMap((expected, index) => (
-    fixed.includes(expected) ? [expectedHeaders.toSpliced(index, 1), expectedHeaders.with(index, VARIABLE_HEADER_TOKEN_PREFIX)] : []
+    fixed.includes(expected) ? [expectedHeaders.toSpliced(index, 1), expectedHeaders.with(index, VARIABLE_HEADER_TOKEN_PREFIX), expectedHeaders.with(index, '')] : []
   ));
   const isAt = (cells, headers) => cells.some((_cell, start) => matchesExpectedHeadersAt(cells, start, headers));
   const missingIn = (cells) => {

@@ -271,6 +271,8 @@ for (const extension of ['xlsx', 'csv']) {
     const two = buildExpectedSourceHeaders({ headers: ['日期', '币种', '收入', '支出'], variableHeaderConfig: config('收入', '支出') });
     rejects([['日期', 'In', 'Out'], ['日期', '币种', 'In', 'Out']], /第 1 行.*「币种」/, two);
     rejects([['日期', '币种', 'In', 'Out'], ['交易日期', '币种', 'In', 'Out']], /第 3 行.*「日期」/, two);
+    rejects([['日期', '', 'In', 'Out'], ['日期', '币种', 'In', 'Out']], /第 1 行.*「币种」/, two);
+    rejects([whole, renamed('币种', '')], /第 3 行.*「币种」/);
   });
 }
 
