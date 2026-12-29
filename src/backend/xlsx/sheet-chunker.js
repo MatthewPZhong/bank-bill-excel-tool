@@ -5,7 +5,7 @@
 //   每块都从 `<row` 开始、由若干整行组成，首尾相接就是原来的全部行；开头 + 一块行 + SHEET_DATA_CLOSING 是一张完整的小工作表，
 //   用原来的扫描器解析，严格检查不变。开头 + 结尾另由调用方扫描一遍，检查行以外的结构。
 //   只处理常见写法。注释、CDATA、处理指令里可能藏着看似标签的文字，标签可能带前缀，行可能没写行号（要靠前一行推算）：
-//   遇到这些就抛 SheetSplitError，由调用方改用一个线程从头顺序读取，不在这里另写一套解析。
+//   遇到这些就抛 SheetSplitError，由调用方改用一个线程从头顺序读取，不在这里另写一套解析。内容本身有错（没写完整）抛普通的错误。
 
 const SHEET_DATA_CLOSING = Buffer.from('</sheetData></worksheet>');
 const DEFAULT_TARGET_BYTES = 1024 * 1024;
@@ -49,7 +49,7 @@ class SheetChunker {
     this.rowsEnded = false;
   }
 
-  // 读到 `<sheetData>` 为止，返回开头的字节。
+  // 读到 `<sheetData>` 为止，返回开头的字节。`<sheetData/>`（空白工作表）同样算在开头里，这时没有行可取。
   async readPrefix() {
     for (;;) {
       const bytes = this._bytes();
@@ -58,7 +58,7 @@ class SheetChunker {
         const end = bytes.indexOf(GREATER_THAN, at);
         if (end >= 0) {
           if (!isNameEnd(bytes[at + 10])) throw new SheetSplitError('工作表的写法不常见');
-          if (bytes[end - 1] === SLASH) throw new SheetSplitError('工作表的行不在预期的位置');
+          this.rowsEnded = bytes[end - 1] === SLASH;
           const prefix = Buffer.from(bytes.subarray(0, end + 1));
           this._assertPlainPrefix(prefix);
           this._discard(end + 1);
@@ -91,11 +91,11 @@ class SheetChunker {
         if (this.length > this.maxGapBytes) throw new SheetSplitError('工作表里有特别长的一行');
       }
       // eslint-disable-next-line no-await-in-loop
-      if (!(await this._fill())) throw new SheetSplitError('工作表内容不完整');
+      if (!(await this._fill())) throw new Error('工作表内容不完整');
     }
   }
 
-  // 行都取完之后剩下的内容（从 `</sheetData>` 起），逐段给出。
+  // 行都取完之后剩下的内容（通常从 `</sheetData>` 起），逐段给出。
   async* rest() {
     if (!this.rowsEnded) throw new Error('工作表的行还没有取完');
     if (this.length > 0) yield Buffer.from(this._bytes());

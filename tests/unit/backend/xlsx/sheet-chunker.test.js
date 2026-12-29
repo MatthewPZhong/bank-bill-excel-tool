@@ -126,8 +126,6 @@ test('不常见的写法一律认出来，不切', async () => {
     ['标签带前缀', `<x:worksheet><x:sheetData>${manyRows.replaceAll('<row', '<x:row')}</x:sheetData></x:worksheet>`, /不常见/],
     ['行带前缀', worksheet(manyRows.repeat(3).replaceAll('<row', '<x:row').replaceAll('</row', '</x:row')), /特别长/],
     ['不是 UTF-8', worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="gb2312"?>' }), /UTF-8/],
-    ['没有行的写法', worksheet('', { open: '<sheetData/>', close: '' }), /预期/],
-    ['少了结尾', `<worksheet><sheetData>${manyRows}`, /不完整/],
     ['一行特别长', worksheet(`${row(1)}${row(2, '<c><v>1</v></c>'.repeat(1000))}${row(3)}`), /特别长/]
   ];
   for (const [label, xml, reason] of samples) {
@@ -136,6 +134,15 @@ test('不常见的写法一律认出来，不切', async () => {
   }
   const utf16 = Buffer.from(`\ufeff${worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="UTF-16"?>' })}`, 'utf16le');
   await assert.rejects(chunksOf(inPieces(utf16, random), { targetBytes: 200 }), { code: 'XLSX_SHEET_NOT_SPLITTABLE' });
+});
+
+test('空白工作表的 `<sheetData/>` 没有行可取；内容没写完整的不算不能切，报普通的错误', async () => {
+  const random = createRandom(13);
+  const xml = worksheet('', { open: '<sheetData />', close: '', tail: '<pageMargins left="1"/>' });
+  const { prefix, chunks, rest } = await chunksOf(inPieces(Buffer.from(xml), random, 40));
+  assert.deepEqual([prefix.toString(), chunks, rest.toString()], [xml.slice(0, xml.indexOf('<pageMargins')), [], '<pageMargins left="1"/></worksheet>']);
+  await assert.rejects(chunksOf(inPieces(Buffer.from(`<worksheet><sheetData>${manyRows}`), random, 90), { targetBytes: 200 }),
+    (error) => error.code === undefined && /不完整/.test(error.message));
 });
 
 test('读取中断时把原来的错误交给调用方，提前关闭会结束来源', async () => {
