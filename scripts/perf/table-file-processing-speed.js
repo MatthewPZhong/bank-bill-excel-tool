@@ -2,8 +2,9 @@
 //   （按一个字段拆 7 个文件、同时输出合并文件、带一张数透表），输出每秒行数与内存峰值，并核对各方式的输出内容一致。
 //
 // 用法：node scripts/perf/table-file-processing-speed.js [--rows 60000] [--columns 45] [--files 2] [--format xlsx|csv]
-//         [--output xlsx|csv] [--strings shared|inline] [--modes exceljs,direct,2,4,6] [--keep 目录]
+//         [--output xlsx|csv] [--strings shared|inline] [--modes exceljs,direct,2,4,6] [--sheet-rows 行数] [--keep 目录]
 //   modes：exceljs = v3.2.37 的写法（单线程）；direct = 直接生成行文字（单线程）；数字 = 处理线程数。
+//   sheet-rows：每张工作表最多几行，不传时用正式的上限。千万行的数据会写成十几张表、分给各线程同时回读，行数少的样本要调小它才测得出来。
 //   每种方式在单独的子进程里跑，互不影响内存读数。数据全部虚构；默认写在系统临时目录，跑完删除。
 
 'use strict';
@@ -18,11 +19,13 @@ const archiver = require('archiver');
 const { normalizeFlow } = require('../../src/backend/table-file-processing/flow-config');
 
 const GROUPS = ['USD', 'HKD', 'EUR', 'GBP', 'JPY', 'SGD', 'AUD'];
+// 处理线程的堆上限，同正式运行。
+const THREAD_LIMITS = { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32 };
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 function parseArguments(argv) {
-  const options = { rows: 60000, columns: 45, files: 2, format: 'xlsx', output: 'xlsx', strings: 'shared', modes: 'exceljs,direct,2,4,6', keep: '', child: '', input: '', out: '' };
+  const options = { rows: 60000, columns: 45, files: 2, format: 'xlsx', output: 'xlsx', strings: 'shared', modes: 'exceljs,direct,2,4,6', 'sheet-rows': 0, keep: '', child: '', input: '', out: '' };
   for (let index = 0; index < argv.length; index += 2) {
     const name = argv[index].replace(/^--/, '');
     if (!Object.hasOwn(options, name)) throw new Error(`不认识的参数：${argv[index]}`);
@@ -157,14 +160,22 @@ async function contentDigest(directory) {
   return { digest: hash.digest('hex').slice(0, 16), bytes };
 }
 
+async function runMode(request, mode) {
+  if (!/^\d+$/.test(mode)) {
+    const { runFlow } = require('../../src/main-process/table-file-processing/engine');
+    return runFlow({ ...request, directRows: mode !== 'exceljs' });
+  }
+  const { openWorkerThreads, runOnThreads } = require('../../tests/helpers/table-file-threads');
+  return runOnThreads(openWorkerThreads(Number(mode), { resourceLimits: THREAD_LIMITS }), request);
+}
+
 async function runChild(options) {
   const filePaths = fs.readdirSync(options.input).map((name) => path.join(options.input, name));
   const flow = flowOf(options);
   let peakRss = 0;
   const sampler = setInterval(() => { peakRss = Math.max(peakRss, process.memoryUsage.rss()); }, 50);
   const started = process.hrtime.bigint();
-  const { runFlow } = require('../../src/main-process/table-file-processing/engine');
-  const result = await runFlow({ flow, filePaths, outputDir: options.out, runStamp: '20260101_000000', directRows: options.child !== 'exceljs' });
+  const result = await runMode({ flow, filePaths, outputDir: options.out, runStamp: '20260101_000000', maxRowsPerSheet: options['sheet-rows'] || undefined }, options.child);
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   clearInterval(sampler);
   const cpu = process.cpuUsage();
@@ -200,7 +211,7 @@ async function main() {
       const out = path.join(root, `out-${mode}`);
       fs.rmSync(out, { recursive: true, force: true });
       fs.mkdirSync(out, { recursive: true });
-      const forwarded = ['--rows', options.rows, '--columns', options.columns, '--output', options.output, '--child', mode, '--input', input, '--out', out].map(String);
+      const forwarded = ['--rows', options.rows, '--columns', options.columns, '--output', options.output, '--sheet-rows', options['sheet-rows'], '--child', mode, '--input', input, '--out', out].map(String);
       const child = spawnSync(process.execPath, [__filename, ...forwarded], { encoding: 'utf8', maxBuffer: 1 << 26 });
       if (child.status !== 0) { console.log(`${mode}：失败\n${child.stderr}`); process.exitCode = 1; continue; }
       const result = JSON.parse(child.stdout.trim().split('\n').pop());
