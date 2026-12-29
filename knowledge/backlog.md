@@ -24,7 +24,7 @@
 
 - **来源**：v3.2.38（暂定）`perf/table-file-processing-speed`，[spec](../changes/v3.2.38/perf/table-file-processing-speed/spec.md) U4、A6；编号跳过其他分支已用的 B393–B400
 - **影响**：`table-file-x6-v1`、`-x4-v1`、`-x2-v1` 三个档位已写进 `memory-qualification.json`，Windows 上会直接用多线程。目前只在 Apple 芯片 Mac 上用合成数据对照过（输出逐字节相同）。改的是分组和写出路径，错行、错列或漏行会影响对账；用时与内存在 Windows 上未知
-- **关闭条件**：用便携版在 Windows 测试机上跑同一批 1.2 GB 文件，记录用时与内存峰值，与 v3.2.37 的约 83 分钟、300 MB 多比较；用随测试包提供的对比工具比较新旧两个输出文件夹；用 Excel 打开合并文件和几个分组文件，抽查行数与数透表合计。内容不一致或没有变快时，从 `memory-qualification.json` 去掉三个档位，只保留单线程的提速
+- **关闭条件**：用便携版在 Windows 测试机上跑同一批 1.2 GB 文件，记录用时与内存峰值，与 v3.2.37 的约 83 分钟、300 MB 多比较；用 Edge 打开 `scripts/perf/compare-table-file-outputs.html` 比较新旧两个输出文件夹；用 Excel 打开合并文件和几个分组文件，抽查行数与数透表合计。内容不一致或没有变快时，从 `memory-qualification.json` 去掉三个档位，只保留单线程的提速
 - **目标版本**：v3.2.38 发布前
 
 ### B392（P2 · 已知问题）工具箱与表格文件数据处理：单元格用 Excel 内置的「日期+时间」或会计、千位分隔格式时，写完后整批失败
