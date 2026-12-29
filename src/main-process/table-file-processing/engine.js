@@ -9,7 +9,7 @@ const path = require('node:path');
 const ExcelJS = require('exceljs');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
-const { createOutputBackpressureHook, createToolboxOutputWriter, defaultProjectCell } = require('../toolbox-output-writer');
+const { createOutputBackpressureHook, createRowProjector, createToolboxOutputWriter, defaultProjectCell } = require('../toolbox-output-writer');
 const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 const {
   CHAINS,
@@ -229,7 +229,7 @@ function projectDetailCell(cell, warningCollector) {
  * 一个输出文件：明细写出器 + 该文件自己的数透累加器。
  * emit(row, access)：row 是（可能已按字段格式改写的）来源行。
  */
-function createSink({ kind, baseName, format, directory, headers, headerInfo, resolver, pivots, columnOf, budget }) {
+function createSink({ kind, baseName, format, directory, headers, headerInfo, resolver, pivots, columnOf, budget, rowProjector }) {
   const fileName = `${baseName}.${format}`;
   const savePath = path.join(directory, fileName);
   const accumulators = pivots.map((pivot) => createPivotAccumulator(pivot, columnOf, budget));
@@ -255,6 +255,7 @@ function createSink({ kind, baseName, format, directory, headers, headerInfo, re
       sheetBaseName: DETAIL_SHEET_BASE_NAME,
       outputBackpressure: true,
       projectCell: projectDetailCell,
+      rowProjector,
       auxiliarySheets: summarySheets
     });
   const extraFiles = [];
@@ -422,10 +423,12 @@ async function createRunDirectory(outputDir, flowName, runStamp) {
  * 执行一个流程。
  * flow：{ name, chain, config }（flow-config 规整后的）；filePaths：输入文件；outputDir：用户选的目录；
  * runStamp：yyyyMMdd_HHmmss；cancelToken：{ cancelled }；onProgress：进度回调；renameDirectory：把临时文件夹改成正式名称（测试可替换）。
+ * directRows：xlsx 的数据行直接生成文字；false 时逐格经 ExcelJS（v3.2.37 的写法，供新旧对照测试用，两种写法的内容相同）。
  * 成功返回运行结果；失败抛错，错误上带 runContext.inputs（已读到的输入文件信息）。
  */
 async function runFlow({
-  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory = renameWithRetry
+  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory = renameWithRetry,
+  directRows = true
 }) {
   const { name: flowName, chain, config } = flow;
   const sources = sortFilePathsNaturally(Array.isArray(filePaths) ? filePaths.filter(Boolean) : []);
@@ -475,6 +478,8 @@ async function runFlow({
   const resolver = new Map();
   const budget = createPivotBudget();
   const access = createRowAccess();
+  // 所有输出共用一个：同一行写进合并文件和分组文件时，取值与文字只算一次。
+  const rowProjector = format === 'xlsx' && directRows ? createRowProjector({ projectCell: projectDetailCell }) : null;
   const nonNumeric = new Map();
   const unmatchedCombos = new Map();
   // 输入清单一开始就按处理顺序列全：中途失败或取消时，执行记录里也能看到哪些文件没读到、当前文件读了多少行。
@@ -503,7 +508,7 @@ async function runFlow({
   const newSink = (kind, baseName) => {
     const sink = createSink({
       kind, baseName, format, directory: pendingDir, headers, headerInfo, resolver,
-      pivots: config.pivots, columnOf, budget
+      pivots: config.pivots, columnOf, budget, rowProjector
     });
     openSinks.add(sink);
     return sink;

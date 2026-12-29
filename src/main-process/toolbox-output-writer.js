@@ -27,6 +27,7 @@ const {
   assertExcelCellTextLength,
   encodeExcelStXstring
 } = require('../backend/xlsx/excel-text');
+const { EMPTY_CELL_BODY, cellBodyXml, renderRowXml } = require('../backend/xlsx/row-xml-renderer');
 const { WATERMARK_AUTHOR } = require('./workbook-watermark');
 const { closeZip } = require('../backend/xlsx/zip-lifecycle');
 const { installBoundedWorkbookStreams } = require('./bounded-workbook-streams');
@@ -340,6 +341,8 @@ function applyExcelJsStyle(target, style) {
 }
 
 const EMPTY_ROW_STYLE = Object.freeze({});
+// 直接写行时「没有行样式」的登记项：ExcelJS 给空样式的编号恒为 0。
+const NO_ROW_STYLE = Object.freeze({ style: EMPTY_ROW_STYLE, styleId: 0 });
 
 function applyRowMetadata(targetRow, sourceRow) {
   if (!targetRow || !sourceRow) return;
@@ -350,6 +353,64 @@ function applyRowMetadata(targetRow, sourceRow) {
   if (Number.isInteger(Number(sourceRow.outlineLevel)) && Number(sourceRow.outlineLevel) > 0) {
     targetRow.outlineLevel = Number(sourceRow.outlineLevel);
   }
+}
+
+function rowCharLimitError(rowCharLimit, cell) {
+  return Object.assign(new ToolboxOutputValidationError(
+    '单行内容超过工具箱的写出上限，无法生成输出',
+    [
+      `单行文本上限：${rowCharLimit} 字符`,
+      `来源：${cell.sourceFile || '（未知）'}`,
+      `Sheet：${cell.sourceSheet || '（未知）'}`,
+      `单元格：${sourceCellRef(cell)}`
+    ]
+  ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
+}
+
+/**
+ * 一行来源数据的输出内容：取值、长度检查与各格的文字，与行号、样式编号、写进哪个文件都无关。
+ * 交给写出器的 rowProjector 后，数据行由它直接生成文字，不再逐格建 ExcelJS 对象；多个写出器共用同一个时，
+ * 同一行连续写进几个文件只算一次（按行对象认，行对象交出后不得再改）。
+ * supported 为 false（列号不是严格递增、或取值类型不支持）的行由写出器改走 ExcelJS。
+ */
+function createRowProjector({ projectCell = defaultProjectCell, maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS } = {}) {
+  let lastRow = null;
+  let lastProjection = null;
+  return {
+    project(sourceRow) {
+      if (sourceRow && sourceRow === lastRow) return lastProjection;
+      const sourceCells = sourceRow && Array.isArray(sourceRow.cells) ? sourceRow.cells : [];
+      const projection = {
+        supported: true, cells: [], columns: [], bodies: [], numFmtOverrides: [], hasValues: false, height: 0, hidden: false, outlineLevel: 0
+      };
+      const { cells, columns, bodies, numFmtOverrides } = projection;
+      let rowChars = 0;
+      let previousColumn = 0;
+      for (let index = 0; index < sourceCells.length; index += 1) {
+        const cell = sourceCells[index];
+        if (!cell) continue;
+        const column = (Number.isInteger(cell.columnIndex) ? cell.columnIndex : index) + 1;
+        const projected = projectCell(cell, null);
+        const value = prepareOutputValue(projected ? projected.value : null, cell);
+        if (typeof value === 'string') {
+          rowChars += value.length;
+          if (rowChars > maxRowChars) throw rowCharLimitError(maxRowChars, cell);
+        }
+        const body = cellBodyXml(value);
+        if (body === null || column <= previousColumn) projection.supported = false;
+        else if (body !== EMPTY_CELL_BODY) projection.hasValues = true;
+        previousColumn = column;
+        cells.push(cell);
+        columns.push(column);
+        bodies.push(body);
+        numFmtOverrides.push(projected ? projected.numFmtOverride : undefined);
+      }
+      applyRowMetadata(projection, sourceRow);
+      lastRow = sourceRow;
+      lastProjection = projection;
+      return projection;
+    }
+  };
 }
 
 function sheetPropertiesFromLayout(layoutBaseline) {
@@ -1538,10 +1599,13 @@ function createToolboxOutputWriter({
   maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS,
   // 可选：收尾时调用，返回 [{ name, rows }]（rows 是二维数组，单元格为文本、有限数字或 null）。
   //   这些附加 Sheet 不带样式，排在明细 Sheet 之前；不传时行为与原来完全相同。
-  auxiliarySheets = null
+  auxiliarySheets = null,
+  // 可选：createRowProjector 的结果。传入时数据行直接生成文字（内容与 ExcelJS 写出的逐字符相同），取值与单行上限由它决定；
+  //   warningSummary 不再计数。不传时行为与原来完全相同。
+  rowProjector = null
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
-  if ((boundedOutput || outputBackpressure) && require('exceljs/package.json').version !== '4.4.0') {
+  if ((boundedOutput || outputBackpressure || rowProjector) && require('exceljs/package.json').version !== '4.4.0') {
     throw new ToolboxOutputValidationError('ExcelJS 版本变化，需要重新验证流式输出');
   }
   if (!Array.isArray(normalizedHeaders) || normalizedHeaders.length === 0) {
@@ -1615,6 +1679,22 @@ function createToolboxOutputWriter({
     const shared = complete ? style : null;
     sharedCellStyles.set(outputStyle, shared);
     return shared;
+  }
+
+  // 直接写行时按列记住上一行用的样式：来源样式引用（读取器按样式共用同一个对象）与数字格式都没变就直接复用，不再查表。
+  const lastStyles = [];
+  function directStyleFor(column, effectiveStyleRef, numFmtOverride, context) {
+    const last = lastStyles[column];
+    if (last !== undefined && last.styleRef === effectiveStyleRef && last.numFmtOverride === numFmtOverride) return last;
+    const style = sharedCellStyleFor(cachedOutputStyle(effectiveStyleRef, numFmtOverride, context));
+    if (!style) return null;
+    const entry = { styleRef: effectiveStyleRef, numFmtOverride, style, styleId: -1 };
+    lastStyles[column] = entry;
+    return entry;
+  }
+  function styleIdOf(entry) {
+    if (entry.styleId < 0) entry.styleId = writer.styles.addStyleModel(entry.style);
+    return entry.styleId;
   }
 
   // 先校验首个 Sheet 提交前必需的表头行/表头单元格/列样式预算，再创建文件流；预算失败时 generation path
@@ -1715,9 +1795,41 @@ function createToolboxOutputWriter({
     currentSheetDataRows = 0;
   }
 
+  // 直接写出一行的文字；这一行不支持时返回 false，改走 ExcelJS。顺序与 ExcelJS 路径相同：先登记行样式与各格样式（预算按这个
+  //   顺序检查），写出时再按「行样式 → 各格」取编号；既没有内容也没有行高的行不写出、不取编号，行号照样占用。
+  function emitRowXml(sourceRow) {
+    const projected = rowProjector.project(sourceRow);
+    if (!projected.supported) return false;
+    const rowStyleRef = sourceRow && (sourceRow.rowStyleRef || sourceRow.effectiveStyleRef);
+    const rowStyle = sourceRow && sourceRow.customFormat && rowStyleRef
+      ? directStyleFor(0, rowStyleRef, null, sourceRow)
+      : NO_ROW_STYLE;
+    if (!rowStyle) return false;
+    const { cells, columns, numFmtOverrides } = projected;
+    const styles = new Array(cells.length);
+    for (let index = 0; index < cells.length; index += 1) {
+      const style = directStyleFor(columns[index], cells[index].effectiveStyleRef || null, numFmtOverrides[index], cells[index]);
+      if (!style) return false;
+      styles[index] = style;
+    }
+    const rowNumber = worksheet._rowZero;
+    if (projected.hasValues || projected.height) {
+      const rowStyleId = styleIdOf(rowStyle);
+      for (let index = 0; index < styles.length; index += 1) styles[index] = styleIdOf(styles[index]);
+      worksheet.stream.write(renderRowXml(projected, rowNumber, rowStyleId, styles));
+    }
+    worksheet._rowZero = rowNumber + 1;
+    return true;
+  }
+
   function emitRow(sourceRow) {
     if (state !== 'open') throw new Error(`工具箱输出已结束：${savePath}`);
     if (currentSheetDataRows >= maxRowsPerSheet) addPage();
+    if (rowProjector && emitRowXml(sourceRow)) {
+      currentSheetDataRows += 1;
+      dataRowCount += 1;
+      return;
+    }
 
     const sourceCells = sourceRow && Array.isArray(sourceRow.cells) ? sourceRow.cells : [];
     let highestColumnIndex = -1;
@@ -1751,17 +1863,7 @@ function createToolboxOutputWriter({
       if (typeof outputValue === 'string') {
         rowChars += outputValue.length;
         // 在交给 ExcelJS 拼出整行 XML 之前拒绝：超限的行不进入输出流。
-        if (rowChars > rowCharLimit) {
-          throw Object.assign(new ToolboxOutputValidationError(
-            '单行内容超过工具箱的写出上限，无法生成输出',
-            [
-              `单行文本上限：${rowCharLimit} 字符`,
-              `来源：${cell.sourceFile || '（未知）'}`,
-              `Sheet：${cell.sourceSheet || '（未知）'}`,
-              `单元格：${sourceCellRef(cell)}`
-            ]
-          ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
-        }
+        if (rowChars > rowCharLimit) throw rowCharLimitError(rowCharLimit, cell);
       }
       projectedColumns.push(columnIndex);
       projectedCells.push(cell);
@@ -1978,6 +2080,7 @@ module.exports = {
   countStyleComponents,
   createFallbackOutputRegistry,
   createOutputBackpressureHook,
+  createRowProjector,
   createToolboxOutputWriter,
   createToolboxWarningCollector,
   defaultProjectCell,
