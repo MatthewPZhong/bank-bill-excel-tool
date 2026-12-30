@@ -381,6 +381,7 @@ module.exports = {
   assertVariableHeaderLayout,
   buildExpectedSourceHeaders,
   hasVariableHeaderToken,
+  isDateText,
   matchesExpectedHeadersAt,
   normalizeVariableHeaderConfig,
   pickMostPreciseTemplates,

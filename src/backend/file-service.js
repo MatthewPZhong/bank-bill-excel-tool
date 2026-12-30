@@ -1047,7 +1047,8 @@ function buildMappedRows({
       // 被「过滤账单」排除的行不生成明细，不算
       hasReadAmount: (row) => (!rowFilter || matchesRowFilterRules(row, rowFilter)) && rowHasMappedAmount(row),
       hasReadDate: (row) => resolveRowBillDate(row) !== '',
-      excelDateSystem
+      excelDateSystem,
+      dateParseOrder
     });
     // 核对完就放掉，不在映射期间占着内存
     sourceSheet.rows = null;

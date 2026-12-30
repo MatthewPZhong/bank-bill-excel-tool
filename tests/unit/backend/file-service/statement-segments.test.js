@@ -12,6 +12,7 @@ const XLSX = require('xlsx');
 const { buildMappedRows } = require('../../../../src/backend/file-service');
 const { buildLogicValueToken } = require('../../../../src/backend/file-service/logic-value');
 const { buildExpectedSourceHeaders } = require('../../../../src/backend/file-service/variable-headers');
+const { encodeCp932Csv } = require('../../../helpers/cp932-encoder');
 
 const D1 = '2026-12-01';
 const D2 = '2026-12-02';
@@ -219,6 +220,42 @@ test('Excel 日期单元格、日期序号与写成文本的日期一样判断',
   rejects(() => read(afterSummary, BASIC), /其下第 5 行还有交易/);
   // 序号范围以外的整数不当成日期：编号、笔数
   assert.equal(read(writeFile(t, 'count.xlsx', [H, ...FIRST, SUMMARY[0], [12, '笔', 'USD', 200, '']]), BASIC).length, 3);
+});
+
+// ⚠️ 资金口径（B395）：分段核对与正式读取要用同一个日期顺序，否则认不出那一段下面有交易，整段漏读、不提示
+test('日期顺序选「年月日时分秒」：14 位日期的多段账单同样判断，写成文本、数值都一样', (t) => {
+  const compact = { dateParseOrder: 'YMDHMS' };
+  const at = (rows, time, type = String) => rows.map((row) => [type(`${row[0].replaceAll('-', '')}${time}`), ...row.slice(1)]);
+  const shorter = (rows) => without('币种', [H, ...rows]);
+  for (const [name, type] of [['a.csv', String], ['text.xlsx', String], ['number.xlsx', Number]]) {
+    const [first, second] = [at(FIRST, '181230', type), at(SECOND, '000000', type)];
+    const run = (rows) => read(writeFile(t, name, rows), BASIC, compact);
+    assert.deepEqual(transactions(run([H, ...first, H, ...second]), BASIC), FIRST_AND_SECOND, name);
+    rejects(() => run([...shorter(first), H, ...second]), /第 1 行像另一段表头.*没有「币种」/);
+    rejects(() => run([H, ...first, ...shorter(second)]), /第 4 行像另一段表头.*没有「币种」/);
+    // 日期的列名也改了：从没有列名可依据的列里找
+    rejects(() => run([['交易时间', ...H.slice(1)], ...first, H, ...second]), /第 1 行像另一段表头.*多了「交易时间」/);
+    rejects(() => run([H, ...first, SUMMARY[0], ...second]), /其下第 5 行还有交易/);
+    // 时、月超出范围的，读到时按无效日期拒绝；那一段读不到时也要拦下
+    rejects(() => run([...shorter(at(FIRST, '996000', type)), H, ...second]), /第 1 行像另一段表头/);
+  }
+});
+
+// ⚠️ 资金口径（B399）：两项设置一起用，提示里的日文是正常的文字
+test('「原始账单为CP932 编码」的 csv 分几段：都读得准的照常导入，有一段读不准的整份拒绝', (t) => {
+  const japanese = { headers: ['取引日', '摘要', '入金額', '出金額'], mappingByField: map('取引日', '入金額', '出金額', { Description: '摘要' }) };
+  const cp932 = { readOptions: { textEncoding: 'cp932' } };
+  const [first, second] = [[D1, '振込', 100, ''], [D2, '手数料', '', 40]];
+  const write = (rows) => {
+    const filePath = writeFile(t, 'jp.csv', []);
+    fs.writeFileSync(filePath, encodeCp932Csv(rows));
+    return filePath;
+  };
+  const both = write([japanese.headers, first, japanese.headers, second]);
+  assert.deepEqual(transactions(read(both, japanese, cp932), japanese), [`${D1} 收100`, `${D2} 支40`]);
+  const swapped = ['取引日', '摘要', '出金額', '入金額'];
+  rejects(() => read(write([japanese.headers, first, swapped, second]), japanese, cp932), /第 3 行像另一段表头.*列的顺序或位置不同/);
+  rejects(() => read(write([japanese.headers, first, ...without('摘要', [japanese.headers, second], japanese.headers)]), japanese, cp932), /第 3 行像另一段表头.*没有「摘要」/);
 });
 
 test('只有日期、发生额以外的列改名：同样拒绝，另提示可以勾选「模板表头字段不固定」；日期、发生额改名的不提示', (t) => {

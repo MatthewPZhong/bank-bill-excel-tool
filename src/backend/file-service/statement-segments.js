@@ -11,13 +11,15 @@
 //   还要有带日期和发生额的行；没有读到的那些行，另要列名与模板差得不多，并且不是汇总表。
 const { FileValidationError, isStandaloneSummaryLabel, normalizeCell } = require('./common');
 const { hasEffectiveAmount, parseDateValue, splitSignedAmountValue } = require('./normalizers');
-const { VARIABLE_HEADER_LABEL, matchesExpectedHeadersAt } = require('./variable-headers');
+const { VARIABLE_HEADER_LABEL, isDateText, matchesExpectedHeadersAt } = require('./variable-headers');
 
 const LISTED_NAME_LIMIT = 3;
 const LISTED_PROBLEM_LIMIT = 5;
 // 没有列名可依据的数值单元格：2000 年至 2049 年之间的 Excel 日期序号才当作日期
 const DATE_SERIAL_FROM = 36526;
 const DATE_SERIAL_UNTIL = 54789;
+// 14 位的年月日时分秒存成数值时，从这么大起
+const COMPACT_DATE_TIME_FROM = 1e13;
 // 合计与各笔之和相差不到这么多算相等
 const AMOUNT_TOLERANCE = 0.005;
 const AMOUNT_TEXT_PATTERN = /^(?:[A-Z]{3}\s*|[A-Z]{2}(?=\$))?[-+－−(（$¥￥€£\s]*\d[\d,，]*(?:\.\d*)?[-+)）\s]*(?:[A-Z]{3}|[CD]R|元)?$/;
@@ -53,9 +55,12 @@ function isAmount(cell) {
   return AMOUNT_TEXT_PATTERN.test(normalizeCell(cell)) && hasEffectiveAmount(cell);
 }
 
-function isLikelyDate(cell) {
-  if (typeof cell === 'number') return cell >= DATE_SERIAL_FROM && cell < DATE_SERIAL_UNTIL;
-  return normalizeCell(cell) !== '' && Boolean(parseDateValue(cell, { excelDateSystem: 'unknown' }));
+// dateParseOrder：模板的日期顺序。选了「年月日时分秒」时 14 位数字也是日期，时、月超出范围的同样算：那一段读到时会按无效日期
+//   拒绝，这里不认就会整段漏读、不提示（⚠️ 资金口径，B395）
+function isLikelyDate(cell, dateParseOrder) {
+  if (typeof cell === 'number' && cell < COMPACT_DATE_TIME_FROM) return cell >= DATE_SERIAL_FROM && cell < DATE_SERIAL_UNTIL;
+  const text = normalizeCell(cell);
+  return text !== '' && isDateText(text, dateParseOrder);
 }
 
 // 带正负号的金额，认不出时为 0
@@ -73,10 +78,12 @@ function listNames(names) {
 // headers：模板表头（含空白占位）；headerRowNumbers：认出的各段表头行号；summaryBreak：读到哪个汇总行停止（见 readers.js）；
 // dateColumns、amountColumns：账单日期、发生额取自模板的第几列 [{ index, isText }]，isText 为从说明文字里筛出来的（特征值）；
 // amountSides：收入、支出分别取自哪几列 [[index], [index]]，这样的模板一行只会有一侧有数；按正负号、按字段区分或拆分的不传；
-// hasReadAmount(row)、hasReadDate(row)：按第一段的列截出来的一行，按模板的全部取值规则读不读得出发生额、账单日期。
+// hasReadAmount(row)、hasReadDate(row)：按第一段的列截出来的一行，按模板的全部取值规则读不读得出发生额、账单日期；
+// dateParseOrder：模板的日期顺序，与正式读取一致。
 // 返回 [{ rowNumber, isAfterSummary, isRenamedOnly, reason }]，都读得准时为空数组。
 function findMisreadSegments({
-  sheet, headers, headerRowNumbers, summaryBreak = null, dateColumns, amountColumns, amountSides = null, hasReadAmount, hasReadDate, excelDateSystem = '1900'
+  sheet, headers, headerRowNumbers, summaryBreak = null, dateColumns, amountColumns, amountSides = null, hasReadAmount, hasReadDate, excelDateSystem = '1900',
+  dateParseOrder = 'auto'
 }) {
   // 发生额不从账单的列取时，看不出哪一行是交易
   if (!amountColumns.length) return [];
@@ -102,13 +109,13 @@ function findMisreadSegments({
   const cellAt = (cells, index) => cells[columnIndex + index];
   const readCells = (cells) => headers.map((_header, index) => cellAt(cells, index) ?? '');
   // 汇总行以后没有读的行，另要按第一段的列看，日期、金额都是完整的写法（「共 1 页」不算）；日期不从账单的列取时看不出来
-  const isUnreadTransaction = (cells) => keyDates.some((index) => isLikelyDate(cellAt(cells, index)))
+  const isUnreadTransaction = (cells) => keyDates.some((index) => isLikelyDate(cellAt(cells, index), dateParseOrder))
     && amountColumns.some(({ index, isText }) => (isText ? hasEffectiveAmount : isAmount)(cellAt(cells, index)))
     && !cells.some((cell) => TOTALS_LABEL_PATTERN.test(normalizeCell(cell)))
     && hasReadAmount(readCells(cells)) && hasReadDate(readCells(cells));
   // 一格写的是哪一天（当天零点的时间值），不是日期时为 null。日期列里的数值不论大小都当成日期序号，与正式读取相同
   const dayOf = (cell) => {
-    const date = normalizeCell(cell) === '' ? null : parseDateValue(typeof cell === 'number' ? Math.floor(cell) : cell, { excelDateSystem });
+    const date = normalizeCell(cell) === '' ? null : parseDateValue(typeof cell === 'number' ? Math.floor(cell) : cell, { excelDateSystem, dateParseOrder });
     return date ? date.getTime() : null;
   };
 
@@ -175,8 +182,8 @@ function findMisreadSegments({
     const lacksAmountName = [...amountNames].some((name) => !present.has(name));
     return (cells) => {
       const dateColumn = ownDates.length
-        ? ownDates.find((column) => dayOf(cells[column]) !== null)
-        : cells.findIndex((cell, column) => (dateNames.size ? isUnknown(column) : !amountNames.has(names.get(column))) && isLikelyDate(cell));
+        ? ownDates.find((column) => dayOf(cells[column]) !== null || isLikelyDate(cells[column], dateParseOrder))
+        : cells.findIndex((cell, column) => (dateNames.size ? isUnknown(column) : !amountNames.has(names.get(column))) && isLikelyDate(cell, dateParseOrder));
       if (dateColumn === undefined || dateColumn < 0) return null;
       const hasAmount = ownAmounts.some((column) => hasEffectiveAmount(cells[column])) || (lacksAmountName && cells.some((cell, column) => (
         column !== dateColumn && isUnknown(column) && !NOT_AMOUNT_NAME_PATTERN.test(texts.get(column) || '')

@@ -197,6 +197,34 @@ test('没有勾选的旧模板按乱码列名对上、固定列又更多时，�
   assert.deepEqual(outcome(write('us.csv', Buffer.from('Date,Amount\r\n2026-12-01,1\r\n')), [old, fixed, template('HSBC-US', ['Date', 'Amount'])]), ['HSBC-US']);
 });
 
+// ⚠️ 资金口径：编码读不对、又另有一段表头对不上，两种情形叠在一起时，也不能改用列数更少的模板（漏读那一段，或记到别的渠道）
+test('最精确的已勾选模板有变动列、文件里另有一段对不上：有没有读不出的字都不改用列数更少的模板', (t) => {
+  const write = createWriter(t);
+  const main = loadMain();
+  const headers = ['取引日', '2026年12月', '残高', '摘要'];
+  const wide = (names) => ticked('SCB-JP', names, { variableHeaderEnabled: true, variableHeaderConfig: { enabled: true, fields: [{ header: names[1], slot: 1 }] } });
+  const narrow = ticked('MUFG-JP', ['残高', '摘要']);
+  // 第二段少了固定列「取引日」
+  const rows = [headers, ['20261201', '1', '2', '振込'], ['', '2027年1月', '残高', '摘要'], ['20270101', '3', '4', '振込']];
+  const body = encodeCp932Csv(rows);
+  const broken = Buffer.concat([body, encodeCp932('20270102,5,6,'), Buffer.from([0x81, 0x39]), encodeCp932('\r\n')]);
+  const codeOf = (file, templates) => {
+    try {
+      return main.matchFileToTemplate(file, templates).map((item) => item.name);
+    } catch (error) {
+      assert.ok(error instanceof FileValidationError, error.stack);
+      return error.code;
+    }
+  };
+  const [clean, damaged] = [write('jp.csv', body), write('broken.csv', broken)];
+  assert.deepEqual(codeOf(clean, [narrow]), ['MUFG-JP'], '列数更少的模板单独也对得上');
+  for (const order of [[wide(headers), narrow], [narrow, wide(headers)]]) {
+    assert.equal(codeOf(clean, order), 'VARIABLE_HEADER_LAYOUT_MISMATCH');
+    assert.equal(codeOf(damaged, order), 'SOURCE_TEXT_UNDECODABLE');
+  }
+  assert.equal(codeOf(clean, [narrow, wide(headers.map(garble))]), 'TEMPLATE_HEADERS_ENCODING_STALE');
+});
+
 test('内容只有二字节字符的 UTF-8 账单、只有半角片假名的列名：说明编码原因，不只报没有匹配的模板', (t) => {
   const write = createWriter(t);
   const main = loadMain();
