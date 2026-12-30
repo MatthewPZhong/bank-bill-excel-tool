@@ -25,7 +25,7 @@ const { createCsvWriter } = require('../../backend/table-file-processing/csv-wri
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
 const { createProgressMeter } = require('./progress-meter');
-const { inputVersion } = require('./input-version');
+const { inputVersion, isSameVersion } = require('./input-version');
 const { createRunDirectory, removeRunDirectory } = require('./run-directory');
 const { writeWorkbookFile } = require('./workbook-file');
 
@@ -63,6 +63,15 @@ function describeReadError(error, fileName, suffix = '') {
     ],
     'TABLE_FILE_TEXT_AMBIGUOUS_ESCAPE'
   ), { cause: error });
+}
+
+// 输入文件在处理途中变了，读到的说不准是哪一份。
+function inputChangedError(fileName, what = '被改动过') {
+  return new TableFileRunError(
+    `文件「${fileName}」在处理途中${what}${FAILURE_SUFFIX}`,
+    ['请确认文件内容无误、没有别的程序正在写它，再重新导入并运行。'],
+    'TABLE_FILE_INPUT_CHANGED'
+  );
 }
 
 // xlsx 里写了公式却没有保存计算结果的单元格（程序生成、没经 Excel 重算过的文件）：读取层读不到值，当成空白
@@ -229,9 +238,9 @@ function projectDetailCell(cell, warningCollector) {
 
 /**
  * 一个输出文件：明细写出器 + 该文件自己的数透累加器。run 见 openFlowRun；writerOptions 为 xlsx 写出器的附加选项。
- * emit(row, access)：row 是（可能已按字段格式改写的）来源行。
+ * emit(row, access)：row 是（可能已按字段格式改写的）来源行。onWriteFailure(error)：写盘失败时马上通知一次。
  */
-function createSink(run, { kind, baseName }, writerOptions = {}) {
+function createSink(run, { kind, baseName }, { onWriteFailure, ...writerOptions } = {}) {
   const { compiled: { format, headers, pivots, columnOf }, headerInfo, directory: { pendingDir: directory } } = run;
   const fileName = `${baseName}.${format}`;
   const savePath = path.join(directory, fileName);
@@ -254,7 +263,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
   let rowCount = 0;
 
   const writer = format === 'csv'
-    ? createCsvWriter({ savePath, headers })
+    ? createCsvWriter({ savePath, headers, onWriteFailure })
     : createToolboxOutputWriter({
       savePath,
       normalizedHeaders: headers,
@@ -266,6 +275,7 @@ function createSink(run, { kind, baseName }, writerOptions = {}) {
       projectCell: projectDetailCell,
       auxiliarySheets: takeSummarySheets,
       onSheetVerified: run.addVerifiedRows,
+      onWriteFailure,
       ...writerOptions
     });
   const extraFiles = [];
@@ -410,9 +420,9 @@ function createRowCheck({ format, formats, wantsMerged, fieldMode, matchGroup })
   };
 }
 
-// 表头在哪一行、各列写的是什么，用来核对几遍读到的是不是同一个表头。
-function headerRowText({ rowIndex, cells }) {
-  return JSON.stringify([rowIndex, cells.map(({ columnIndex, rawLexicalValue }) => [columnIndex, rawLexicalValue])]);
+// csv 的表头各列写的是什么，用来核对几遍读到的是不是同一个表头。不必比行号：没有内容的行读取时就跳过、不计行号，表头总在第 1 行。
+function headerRowText({ cells }) {
+  return JSON.stringify(cells.map(({ rawLexicalValue }) => rawLexicalValue));
 }
 
 function compileGroupMatcher(groups, columnOf) {
@@ -617,29 +627,22 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       activeRowsBefore = run.inputRowCount;
       run.activeShare = 0;
     },
-    // 正在处理的这份文件应当还是点运行时的那一份：等内存、处理、改用一个线程重做的途中换过的话，输出的就不是用户选的那一批了。
-    async assertInputUnchanged() {
+    // 这份文件应当还是点运行时的那一份：等内存、处理、改用一个线程重做的途中换过的话，输出的就不是用户选的那一批了。
+    async assertInputUnchanged(filePath) {
       if (!inputVersions) return;
-      const filePath = sources[currentFileIndex - 1];
       const version = await inputVersion(filePath);
-      if (version !== inputVersions.get(filePath)) throw run.inputChangedError(version ? '被改动过' : '读不到了');
+      if (!version) throw inputChangedError(path.basename(filePath), '读不到了');
+      if (!isSameVersion(version, inputVersions.get(filePath))) throw inputChangedError(path.basename(filePath));
     },
-    inputChangedError(what = '被改动过') {
-      return new TableFileRunError(
-        `文件「${run.activeFileName}」在处理途中${what}${FAILURE_SUFFIX}`,
-        ['请确认文件内容无误、没有别的程序正在写它，再重新导入并运行。'],
-        'TABLE_FILE_INPUT_CHANGED'
-      );
-    },
-    // 当前文件要从头再看一遍：读到的行数、工作表数重新计。返回的函数在中途取消时调用：还没读到原来的地方，就照原来的记。
+    // 当前文件要从头再看一遍，只为找出错在哪里：读到的行数、工作表数重新计。没有找到时调用返回的函数，照原来的记。
     restartInput() {
       const { inputRowCount } = run;
       const { sheetCount } = activeInput;
       run.inputRowCount = activeRowsBefore;
       activeInput.sheetCount = 0;
       return () => {
-        run.inputRowCount = Math.max(run.inputRowCount, inputRowCount);
-        activeInput.sheetCount = Math.max(activeInput.sheetCount, sheetCount);
+        run.inputRowCount = inputRowCount;
+        activeInput.sheetCount = sheetCount;
       };
     },
     endInput(sheetCount) {
@@ -774,6 +777,7 @@ module.exports = {
   describeReadError,
   hasContentBeyondMatchText,
   headerRowText,
+  inputChangedError,
   openFlowRun,
   projectDetailCell
 };

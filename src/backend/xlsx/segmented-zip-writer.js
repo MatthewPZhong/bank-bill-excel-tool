@@ -246,10 +246,11 @@ class SegmentedZipEntry {
 /**
  * stream：输出文件流，由调用方创建；finalize 写完后结束它。
  * append / finalize / abort 与 'error' 事件的用法同 archiver，供 ExcelJS 的 WorkbookWriter 直接使用。
+ * onFailure(error)：写盘失败时马上通知一次。
  * zip64Limit 只供测试调低。
  */
 class SegmentedZipWriter extends EventEmitter {
-  constructor({ stream, level = zlib.constants.Z_BEST_SPEED, date = new Date(), zip64Limit = ZIP64_LIMIT }) {
+  constructor({ stream, level = zlib.constants.Z_BEST_SPEED, date = new Date(), zip64Limit = ZIP64_LIMIT, onFailure = () => {} }) {
     super();
     this.stream = stream;
     this.level = level;
@@ -262,6 +263,7 @@ class SegmentedZipWriter extends EventEmitter {
     this.aborted = false;
     this.finalized = false;
     this.failure = null;
+    this.onFailure = onFailure;
     this.waiters = new Set();
     // 已收到、还没交给文件流的字节数（在等前面的片段，或还没攒够一段）。
     this.heldBytes = 0;
@@ -355,7 +357,10 @@ class SegmentedZipWriter extends EventEmitter {
 
   // 以第一处失败为准。
   _fail(error) {
-    this.failure = this.failure || error;
+    if (!this.failure) {
+      this.failure = error;
+      this.onFailure(error);
+    }
     this._settle();
   }
 

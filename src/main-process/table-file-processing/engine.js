@@ -132,7 +132,7 @@ async function runFlow({
     for (const filePath of run.sources) {
       run.beginInput();
       // eslint-disable-next-line no-await-in-loop
-      await run.assertInputUnchanged();
+      await run.assertInputUnchanged(filePath);
       // eslint-disable-next-line no-await-in-loop
       const summary = await streamMergeInputFile(filePath, {
         onSheetHeader,
@@ -142,9 +142,12 @@ async function runFlow({
         afterBatch,
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText
-      }).catch((readError) => { throw describeReadError(readError, run.activeFileName, FAILURE_SUFFIX); });
+      }).catch(async (readError) => {
+        await run.assertInputUnchanged(filePath); // 换过、改过的照这个报：读到的说不准是哪一份
+        throw describeReadError(readError, run.activeFileName, FAILURE_SUFFIX);
+      });
       // eslint-disable-next-line no-await-in-loop
-      await run.assertInputUnchanged(); // 读的途中也可能被改写
+      await run.assertInputUnchanged(filePath); // 读的途中也可能被改写
       inputCheck.endInput();
       run.endInput(summary.nonEmptySheetCount);
     }

@@ -19,7 +19,7 @@ const { createExperimentalMemoryPolicy } = require('../../../src/main-process/ex
 const { inventoryForGovernor, memoryActivitySnapshot, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity,
   sealMemoryActivityInventory } = require('../../../src/main-process/memory-activity');
 const { createWorkerTempDirectory } = require('../../../src/main-process/vcc-financial-op-worker-temp');
-const { inputVersion } = require('../../../src/main-process/table-file-processing/input-version');
+const { inputVersion, isSameVersion } = require('../../../src/main-process/table-file-processing/input-version');
 const { startParallelRun } = require('../../../src/main-process/table-file-processing/parallel-run');
 const { createTableFileRunAdmission } = require('../../../src/main-process/table-file-processing/run-admission');
 const { createTableFileProcessingService } = require('../../../src/main-process/table-file-processing/service');
@@ -345,26 +345,34 @@ test('处理了一部分才改用一个线程：状态里注明是从头重做�
   }
 });
 
-test('文件的版本：换了文件、大小变了、修改时间变了都算另一个版本；只改了属性的不算；读不到时没有版本', async (t) => {
+test('文件的版本：换了文件、大小变了、修改时间变了都算另一个版本；只改了属性的不算；读不到时没有版本；没有文件编号的只比大小与修改时间', async (t) => {
   const filePath = path.join(temporary(t), '1.csv');
   const modified = new Date('2026-01-05T10:00:00Z');
   const write = (content, target = filePath) => { fs.writeFileSync(target, content); fs.utimesSync(target, modified, modified); };
   write('A,B\n');
   const original = await inputVersion(filePath);
-  assert.equal(await inputVersion(filePath), original);
+  const isOriginal = async () => isSameVersion(await inputVersion(filePath), original);
+  assert.equal(await isOriginal(), true);
   fs.chmodSync(filePath, 0o600);
-  assert.equal(await inputVersion(filePath), original);
+  assert.equal(await isOriginal(), true);
   write('A,B\n1');
-  assert.notEqual(await inputVersion(filePath), original, '大小变了，修改时间改了回去');
+  assert.equal(await isOriginal(), false, '大小变了，修改时间改了回去');
   write('A,C\n');
-  assert.equal(await inputVersion(filePath), original, '大小与修改时间都相同的改写认不出来');
+  assert.equal(await isOriginal(), true, '大小与修改时间都相同的改写认不出来');
   fs.utimesSync(filePath, modified, new Date(modified.getTime() + 1000));
-  assert.notEqual(await inputVersion(filePath), original, '修改时间变了');
+  assert.equal(await isOriginal(), false, '修改时间变了');
   write('A,B\n', `${filePath}.new`);
   fs.renameSync(`${filePath}.new`, filePath);
-  assert.notEqual(await inputVersion(filePath), original, '换成了另一个文件');
+  assert.equal(await isOriginal(), false, '换成了另一个文件');
+  // 有的文件系统不提供文件编号，给的是 0，也可能时有时无。
+  const unnumbered = { ...original, ino: 0n };
+  for (const [one, other] of [[unnumbered, unnumbered], [original, unnumbered], [unnumbered, original]]) {
+    assert.equal(isSameVersion(one, other), true);
+    assert.equal(isSameVersion(one, { ...other, size: 5n }), false);
+    assert.equal(isSameVersion(one, { ...other, mtimeNs: 0n }), false);
+  }
   fs.rmSync(filePath);
-  assert.equal(await inputVersion(filePath), '');
+  assert.equal(await inputVersion(filePath), null);
 });
 
 // 换成大小相同的另一份内容。
@@ -427,7 +435,7 @@ test('只改了文件属性、内容和修改时间都没动（同步盘、备�
   }
 });
 
-test('点运行时读不到文件的大小和修改时间：隔一会儿再试，一直读不到就照原来的办法用一个线程；这时取消，不再看后面的文件', async (t) => {
+test('点运行时读不到文件的大小和修改时间：隔一会儿再试，一直读不到就照原来的办法用一个线程；这时取消，不再试，也不再看后面的文件', async (t) => {
   const { stat } = fs.promises;
   const [first] = shared.inputs;
   const statFirst = (answer) => {
@@ -447,11 +455,36 @@ test('点运行时读不到文件的大小和修改时间：隔一会儿再试�
   }
 
   const f = setup(t);
-  const mocked = statFirst(() => { f.service.cancel(); });
+  const mocked = statFirst(() => { f.service.cancel(); fail(); });
   const { result, performance, tasks } = await f.run(shared.inputs);
   const looked = mocked.mock.calls.filter(({ arguments: [target, options] }) => shared.inputs.includes(target) && options).length;
   mocked.mock.restore();
   assert.deepEqual([result.status, result.message, performance.threads, tasks, looked, fs.readdirSync(f.out)], ['cancelled', '已取消运行，没有输出任何文件', 0, [], 1, []]);
+});
+
+test('点运行时前面的文件一时读不到，后面的文件恰好在等的时候被换掉：照样认得出，不把新内容当成点运行时的那一份', async (t) => {
+  const inputs = await writeInputs(temporary(t));
+  const [first, second] = inputs;
+  const content = fs.readFileSync(second, 'utf8');
+  const { stat } = fs.promises;
+  let count = 0;
+  t.mock.method(fs.promises, 'stat', async (target, options) => {
+    if (target === first && options && (count += 1) <= 2) {
+      if (count === 2) REPLACE.在原文件上改写(second, content.replaceAll('USD', 'EUR'));
+      throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    }
+    return stat(target, options);
+  });
+  const f = setup(t);
+  const { result } = await f.run(inputs);
+  assert.ok(count >= 3);
+  assert.deepEqual([result.status, result.message, fs.readdirSync(f.out)], ['error', '运行失败：文件「2.csv」在处理途中被改动过，本次没有输出任何文件', []]);
+});
+
+test('平均每秒不足 1 行时，执行记录里照样有速度，与一行也没处理的分得开', async (t) => {
+  let at = Date.UTC(2026, 0, 5);
+  const { performance } = await setup(t, { admissionProvider: null, now: () => new Date(at += 60 * 60 * 1000) }).run(shared.inputs);
+  assert.ok(performance.rowsPerSecond > 0 && performance.rowsPerSecond < 1, `每秒 ${performance.rowsPerSecond} 行`);
 });
 
 test('没能用一个线程做完的，执行记录照记用过几个线程、读到多少行：取消、线程建不起来', async (t) => {

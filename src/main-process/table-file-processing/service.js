@@ -591,11 +591,11 @@ function createTableFileProcessingService({
       const finishedAt = now();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       // 执行记录里注明用了几个线程、平均速度，只用一个线程时注明原因。没做完的，速度按已经处理的行数算。
-      const performanceOf = (rowCount) => ({
-        threads: usage.threads,
-        reason: usage.reason,
-        rowsPerSecond: Math.round(rowCount / Math.max(durationMs / 1000, 0.001))
-      });
+      const performanceOf = (rowCount) => {
+        const speed = rowCount / Math.max(durationMs / 1000, 0.001);
+        // 不足 1 行的保留小数，与一行也没处理的分得开。
+        return { threads: usage.threads, reason: usage.reason, rowsPerSecond: speed < 1 ? Math.ceil(speed * 100) / 100 : Math.round(speed) };
+      };
       const leftoverLines = [
         ...(usage.leftover ? [`用多个线程处理时留下的文件不完整，请手动删除这个文件夹：${usage.leftover}`] : []),
         ...(usage.tempLeftover ? [`临时文件夹没能删除，里面有原表的文字，请手动删除：${usage.tempLeftover}`] : [])

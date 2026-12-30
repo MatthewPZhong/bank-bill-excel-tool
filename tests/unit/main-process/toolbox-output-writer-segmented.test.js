@@ -165,11 +165,15 @@ test('还有没填的段就提交、中途放弃、写盘失败：不留半成�
   assert.throws(() => plain.reserveRows(1), /未启用分段写出/);
   await plain.abort();
 
-  const broken = create(path.join('gone', 'broken.xlsx'));
+  const failures = [];
+  const broken = createToolboxOutputWriter({
+    ...commonOptions(path.join(dir, 'gone', 'broken.xlsx')), segmentedOutput: true, onWriteFailure: ({ code }) => { failures.push(code); }
+  });
   fs.rmSync(path.join(dir, 'gone'), { recursive: true });
   const [slot] = broken.reserveRows(1);
   slot.slot.fill({ raw: Buffer.alloc(200 * 1024, 32) });
   await assert.rejects(broken.waitOutputBelow(0), { code: 'ENOENT' });
   await broken.abort();
+  assert.deepEqual(failures, ['ENOENT'], '失败时马上通知，只通知一次');
   assert.deepEqual(fs.readdirSync(dir), []);
 });

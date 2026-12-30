@@ -109,6 +109,7 @@ async function assertFallback(dir, request, threads, reason) {
   assert.equal(failure.code, PARALLEL_FALLBACK, failure.message);
   assert.match(failure.reason, reason);
   assertNothingLeft(path.join(dir, 'parallel'));
+  return failure;
 }
 
 // 各部分直接存放、不压缩的 xlsx：网页里直接导出的表格常是这种写法。
@@ -261,7 +262,11 @@ test('数透表触发上限（同一块里有的表超限、有的没有，csv �
 test('xlsx 里各种出错：与单线程报同样的错', async (t) => {
   const inline = (reference, text) => `<c r="${reference}" t="inlineStr"><is><t>${text}</t></is></c>`;
   const withoutResult = (index) => editRow(index, (_row, number) => plainRow(number, `<c r="B${number}"><f>SUM(B1:B2)</f></c>`));
+  const headerCell = (cell) => editRow(0, (row, number) => row.replace(/<c r="B\d+".*?<\/c>/s, cell(number)));
   const cases = {
+    // 这两种都要先于「表头与流程要求的不一致」报出：读出来的列名本来就不可信。
+    表头里的公式没有结果: [SHEET, headerCell((number) => `<c r="B${number}" t="str"><f>A1</f></c>`), /公式没有保存计算结果/],
+    表头里的大写转义: [SHEET, headerCell((number) => inline(`B${number}`, 'AC_X0041_01')), /_X0041_/],
     公式没有结果: [SHEET, withoutResult(70), /公式没有保存计算结果/],
     大写转义: [SHEET, editRow(70, (_row, number) => plainRow(number, inline(`B${number}`, 'AC_X0041_01'))), /_X0041_/],
     共享字符串里的大写转义: ['xl/sharedStrings.xml', (xml) => xml.replace('</sst>', '<si><t>AC_X0041_01</t></si></sst>'), /_X0041_/],
@@ -495,7 +500,7 @@ test('csv 在读取途中被换成另一份大小、修改时间都相同的文�
     一行的金额多了没加引号的逗号: {
       before: build((cells, index) => { if (index === 200) { cells[amount] = `1,${cells[amount].slice(1)}`; cells[count] = '1'; } return cells; }),
       after: good,
-      codes: ['TABLE_FILE_INPUT_CHANGED']
+      codes: ['TABLE_FILE_INPUT_CHANGED', 'TABLE_FILE_CSV_MISALIGNED']
     }
   };
   for (const [name, { before, after, back = false, codes }] of Object.entries(cases)) {
@@ -504,10 +509,14 @@ test('csv 在读取途中被换成另一份大小、修改时间都相同的文�
       const at = inputDir(dir);
       const filePath = at('1.csv');
       const when = new Date(Date.UTC(2026, 0, 5));
+      let refused = false; // Windows 可能不让替换正打开着的文件：那一次换不成，也就没有这种情形
       const write = (content) => {
         fs.writeFileSync(at('next'), content);
         fs.utimesSync(at('next'), when, when);
-        fs.renameSync(at('next'), filePath);
+        try { fs.renameSync(at('next'), filePath); } catch (error) {
+          if (process.platform !== 'win32') throw error;
+          refused = true;
+        }
       };
       assert.equal(Buffer.byteLength(before), Buffer.byteLength(after));
       const request = { flow: parityFlow(), filePaths: [filePath] };
@@ -537,7 +546,7 @@ test('csv 在读取途中被换成另一份大小、修改时间都相同的文�
         else await assertSameOutputs(outcome.outputDir, single.outputDir, `第 ${swapAt} 次打开之前换掉`);
         if (opened < swapAt) break; // 这一次没有轮到换：每一次打开都试过了
       }
-      for (const code of codes) assert.ok(seen.includes(code), `${code} 没有出现：${seen.join('、')}`);
+      if (!refused) assert.deepEqual([...new Set(seen)].sort(), [...codes].sort());
     });
   }
 });
@@ -577,10 +586,12 @@ test('csv 里一行特别长：引号没有关闭的不再往下积攒，与单�
 
 test('xlsx 里有超过 65536 个字符的属性或注释：单线程不接受，多线程也不能当成没事', async (t) => {
   const sqref = Array.from({ length: 10500 }, (_item, index) => `B${(index + 1) * 2}`).join(' ');
+  const formatting = `<conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`;
   const cases = {
     '行之间的注释很长，「<」后面有空白': [2, (xml) => xml.replace('</sheetData>', `< \t!--${'"注释" '.repeat(14000)}--></sheetData>`), /注释/],
     '单元格里的注释很长，「<」后面有空白': [2, editRow(1, (row, number) => plainRow(number, `<c r="A${number}" t="str"><v>U< !--${'"注释" '.repeat(14000)}-->SD</v></c>`)), /注释/],
-    条件格式的范围很长: [2, (xml) => xml.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`)],
+    条件格式的范围很长: [2, (xml) => xml.replace('</sheetData>', `</sheetData>${formatting}`)],
+    空白工作表的条件格式范围很长: [0, (xml) => xml.replace(/<sheetData>.*<\/sheetData>/s, `<sheetData><row r="1"/></sheetData>${formatting}`)],
     // 引号少写一个，后面的行都并进一个属性：只剩一行，进出的行数却对得上。
     几百行被并进一个单引号属性: [400, (xml) => editRow(1, (row) => row.replace('<row ', "<row x='"))(xml.replaceAll("'", '')).replace('</sheetData>', "<row r=\"9999\"' ht=\"15\"/></sheetData>")]
   };
@@ -595,22 +606,36 @@ test('xlsx 里有超过 65536 个字符的属性或注释：单线程不接受�
   }
 });
 
-test('没有表头的工作表也照单线程的严格程度读：整张表的行被并进一个属性时，不能当成空表跳过', async (t) => {
+test('没有表头的工作表也照单线程的严格程度读：表头与全部数据都被并进一个属性时，不能当成空白工作表跳过', async (t) => {
+  const dir = temporary(t);
   const blanks = Array.from({ length: 5000 }, (_item, index) => `<row r="${index + 1}"/>`).join('');
-  const cases = {
-    // 少写一个引号，表头与全部数据都并进一个属性，剩下的只有空行；刚刚超过 65536 个字符，分段大一点就看不出来。
-    表头与数据都被并进一个属性: (xml) => xml.replaceAll("'", '').replace(/<sheetData>(.*)<\/sheetData>/s, (_all, rows) =>
-      `<sheetData>${blanks}<row r="5001" spans='1:2>${rows.slice(0, rows.indexOf('</row>', 67500) + 6)}<row r="9999"' ht="15"/></sheetData>`),
-    '空表，条件格式的范围很长': (xml) => xml.replace(/<sheetData>.*<\/sheetData>/s,
-      `<sheetData>${blanks}</sheetData><conditionalFormatting sqref="${'A1 '.repeat(23000)}"><cfRule type="expression" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>`)
-  };
-  for (const [name, edit] of Object.entries(cases)) {
-    await t.test(name, async (inner) => {
-      const dir = temporary(inner);
-      const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(89), [{ name: 'S1', rows: 30 }, { name: 'S2', rows: 400 }]), 'xl/worksheets/sheet2.xml', edit);
-      const failure = await assertSameFailure(dir, { flow: parityFlow(), filePaths: [filePath] });
-      assert.equal(failure.code, 'TOOLBOX_XLSX_FORMAT_INVALID');
-    });
+  // 少写一个引号，剩下的只有空行；这个属性刚刚超过 65536 个字符，分段大一点就看不出来。
+  const filePath = await editEntry(
+    await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(89), [{ name: 'S1', rows: 30 }, { name: 'S2', rows: 400 }]), 'xl/worksheets/sheet2.xml',
+    (xml) => xml.replaceAll("'", '').replace(/<sheetData>(.*)<\/sheetData>/s, (_all, rows) =>
+      `<sheetData>${blanks}<row r="5001" spans='1:2>${rows.slice(0, rows.indexOf('</row>', 67500) + 6)}<row r="9999"' ht="15"/></sheetData>`)
+  );
+  const request = { flow: parityFlow(), filePaths: [filePath] };
+  assert.equal((await assertSameFailure(dir, request)).code, 'TOOLBOX_XLSX_FORMAT_INVALID');
+  await assertFallback(dir, { ...request, chunkBytes: {} }, openLocalThreads(2), /特别长的内容/);
+});
+
+test('表头之前有好几块没有内容的行：照样找得到表头，输出相同；这些行的行号接不上时与单线程报同样的错', async (t) => {
+  const blank = (number) => `<row r="${number}"${number % 3 ? '' : ' ht="20" customHeight="1"'}><c r="A${number}"/><c r="B${number}" t="inlineStr"><is><t></t></is></c></row>`;
+  const blanks = Array.from({ length: 150 }, (_item, index) => blank(index + 1));
+  const build = async (dir, rows) => ({
+    flow: parityFlow(),
+    filePaths: [await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(133), [{ name: 'S1', rows: 80, leadingBlankRows: 150 }, { name: 'S2', rows: 40 }]),
+      SHEET, (xml) => xml.replace('<sheetData>', `<sheetData>${rows.join('')}`))]
+  });
+  const complete = temporary(t);
+  await assertParity(complete, await build(complete, blanks));
+  for (const [name, rows] of Object.entries({
+    空行之间: blanks.with(100, blank(100)),
+    最后一个空行与表头: blanks.with(149, blank(151))
+  })) {
+    const dir = temporary(t);
+    assert.equal((await assertSameFailure(dir, await build(dir, rows))).code, 'TOOLBOX_XLSX_FORMAT_INVALID', name);
   }
 });
 
@@ -627,42 +652,44 @@ test('工作表开头的标签里有「>」：不能停在那里切，否则后�
   await assertFallback(dir, { ...request, chunkBytes: { xlsx: Math.floor(size * 0.6) } }, openLocalThreads(2), /不常见/);
 });
 
-test('切块时看到了行，处理线程却说一行也没有：不能当成没有数据', async (t) => {
+test('切块时看到了行，处理线程却说一行也没有：不能当成没有数据；重读一遍没有找到错，行数照记处理完的', async (t) => {
   const dir = temporary(t);
   let count = 0;
+  let settled = 0; // 前两块的行数
   const forgetful = (port) => ({
     on: (event, listener) => port.on(event, listener),
     postMessage: (message, transfer) => {
       const { result } = message;
       count += result && result.readRowCount > 0 ? 1 : 0;
+      if (count < 3 && result && result.outputs) settled += result.rowCount;
       if (count !== 3 || !result || !result.outputs) { port.postMessage(message, transfer); return; }
       port.postMessage({ ...message, result: { ...result, rowCount: 0, splitRowCount: 0, readRowCount: 0, firstRow: 0, lastRow: 0, nonNumeric: [], unmatched: [],
         styleEvents: [], outputs: result.outputs.map((output) => ({ ...output, rowCount: 0 })) } });
     }
   });
   const filePaths = [await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(93), [{ name: 'S', rows: 120 }])];
-  await assertFallback(dir, { flow: parityFlow(), filePaths }, openLocalThreads(1, { wrap: forgetful }), /不能分成几块/);
+  const { runContext } = await assertFallback(dir, { flow: parityFlow(), filePaths }, openLocalThreads(1, { wrap: forgetful }), /不能分成几块/);
+  assert.ok(settled > 0 && settled < 100);
+  assert.equal(runContext.inputRowCount, settled);
 });
 
 test('xlsx 在读取途中被原地改写：要么报错或改用一个线程，要么输出完整的某一份，不会旧表头配新数据，也不会漏行、漏掉整张表', async (t) => {
   const [amount, balance, memo] = ['Amount', 'Balance', 'Memo'].map((name) => HEADERS.indexOf(name));
   const swapColumns = (values) => values.with(amount, values[balance]).with(balance, values[amount]);
-  const line = (number, firstColumn, values) => plainRow(number, values.map((value, column) => `<c r="${String.fromCharCode(65 + firstColumn + column)}${number}" t="inlineStr"><is><t>${value}</t></is></c>`).join(''));
-  // 一张表的各行：从第 firstRow 行、第 firstColumn 列起，表头与 count 行数据。
-  const sheet = (count, { edit = (values) => values, firstRow = 1, firstColumn = 0 } = {}) => [HEADERS, ...Array.from({ length: count }, (_item, index) => (
+  const line = (number, values) => plainRow(number, values.map((value, column) => `<c r="${String.fromCharCode(65 + column)}${number}" t="inlineStr"><is><t>${value}</t></is></c>`).join(''));
+  // 一张表的各行：表头与 count 行数据。
+  const sheet = (count, edit = (values) => values) => [HEADERS, ...Array.from({ length: count }, (_item, index) => (
     ['USD', 'HK', `A${1000 + index}`, `${1000 + index}.50`, '2026-01-05', '12:30', '说明', 'TRUE', 'OK', `${2000 + index}.75`, '12', '备注']
-  ))].map((values, index) => line(firstRow + index, firstColumn, edit(values))).join('');
-  const [checksum, header] = ['工作表的内容与文件里记的校验值对不上（1.xlsx）', 'TABLE_FILE_INPUT_CHANGED'];
-  // [原来的各张表, 改写成的各张表, 过几次读取又改回来, 应当有一次是这样发现的]
+  ))].map((values, index) => line(1 + index, edit(values))).join('');
+  // [原来的各张表, 改写成的各张表, 过几次读取又改回来]。九百行要分几次才读得完，表头与数据可能取自不同的版本。
   const cases = {
-    两列对调: [[sheet(900)], [sheet(900, { edit: swapColumns })], Infinity, checksum],
-    '找表头时列序是对的，随后改了回来': [[sheet(20, { edit: swapColumns })], [sheet(20)], 1, header],
-    '找表头时表头在下一行，随后改了回来': [[sheet(20)], [sheet(20, { firstRow: 2 })], 1, header],
-    '找表头时各列的位置是对的，随后改了回来': [[sheet(20, { firstColumn: 1 })], [sheet(20)], 1, header],
-    第二张表变成空的: [[sheet(20), sheet(20)], [sheet(20, { edit: (values) => values.with(memo, '改过') }), ''], Infinity, checksum],
-    '第二张表变成空的，随后改了回来': [[sheet(20), sheet(20)], [sheet(20), ''], 1, checksum]
+    两列对调: [[sheet(900)], [sheet(900, swapColumns)], Infinity],
+    '两列对调，随后改了回来': [[sheet(900)], [sheet(900, swapColumns)], 1],
+    '列序原来不对，有一会儿是对的': [[sheet(900, swapColumns)], [sheet(900)], 1],
+    第二张表变成空的: [[sheet(20), sheet(20)], [sheet(20, (values) => values.with(memo, '改过')), ''], Infinity],
+    '第二张表变成空的，随后改了回来': [[sheet(20), sheet(20)], [sheet(20), ''], 1]
   };
-  for (const [name, [before, after, lasting, found]] of Object.entries(cases)) {
+  for (const [name, [before, after, lasting]] of Object.entries(cases)) {
     await t.test(name, async (inner) => {
       const dir = temporary(inner);
       const at = inputDir(dir);
@@ -718,7 +745,7 @@ test('xlsx 在读取途中被原地改写：要么报错或改用一个线程，
         if (reads < swapAt) break; // 这一次没有轮到改写：每一次读取都试过了
       }
       assert.ok(swapAt > 10, `读了 ${swapAt} 次`);
-      assert.ok(reasons.has(found), [...reasons].join('、'));
+      assert.ok(reasons.has('工作表的内容与文件里记的校验值对不上（1.xlsx）'), [...reasons].join('、'));
     });
   }
 });
@@ -727,60 +754,156 @@ test('每份文件读之前、读完之后都核对它还是不是点运行时�
   const dir = temporary(t);
   const at = inputDir(dir);
   const random = createRandom(109);
-  const filePaths = [await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 60 }]), writeRandomCsv(at('2.csv'), random, 60)];
-  const request = { flow: parityFlow(), filePaths, inputVersions: await inputVersionsOf(filePaths, () => {}) };
-  const expected = await runSingle(dir, 'single', request);
+  const originals = [await writeRandomWorkbook(at('1.xlsx'), random, [{ name: 'S', rows: 60 }]), writeRandomCsv(at('2.csv'), random, 60)];
+  const expected = await runSingle(dir, 'single', { flow: parityFlow(), filePaths: originals });
   const rowCounts = expected.inputs.map(({ rowCount }) => rowCount);
+  // 核对版本时的每次查询看到什么：文件 → answer(实际查到的)。
+  const answers = new Map();
+  const { stat } = fs.promises;
+  t.mock.method(fs.promises, 'stat', async (target, ...rest) => {
+    const found = await stat(target, ...rest);
+    return rest.length > 0 && answers.has(target) ? answers.get(target)(found) : found;
+  });
   const changed = (found) => Object.assign(found, { mtimeNs: found.mtimeNs + 1n });
   const missing = () => { throw new Error('ENOENT'); };
-  // 只管核对版本时的查询：[第几次查询看到什么（读不到时一次核对会查三遍）, 报的错, 这份文件处理完了没有]
-  const cases = {
-    读之前变了: [(_count, found) => changed(found), '被改动过', false],
-    读的途中变了: [(count, found) => (count === 1 ? found : changed(found)), '被改动过', true],
-    读之前读不到了: [missing, '读不到了', false],
-    读的途中读不到了: [(count, found) => (count === 1 ? found : missing()), '读不到了', true],
-    两次都有一时读不到: [(count, found) => ([1, 2, 4].includes(count) ? missing() : found)]
-  };
-  const { stat } = fs.promises;
-  for (const [engine, runWith] of [['一个线程', runSingle], ['几个线程', runParallel]]) {
-    for (const [index, filePath] of filePaths.entries()) {
-      for (const [name, [answer, what, finished]] of Object.entries(cases)) {
-        let count = 0;
-        const mocked = t.mock.method(fs.promises, 'stat', async (target, options_) => {
-          const found = await stat(target, options_);
-          return target === filePath && options_ ? answer(count += 1, found) : found;
-        });
-        const label = `${engine}-${index}-${name}`;
-        const running = runWith(dir, label, request);
-        if (what) {
-          const { code, message, detailLines, runContext } = await failureOf(running);
-          assert.deepEqual([code, message], ['TABLE_FILE_INPUT_CHANGED', `文件「${path.basename(filePath)}」在处理途中${what}，本次没有输出任何文件`], label);
-          assert.ok(detailLines.some((text_) => text_.includes('重新导入')), label);
-          assert.deepEqual(runContext.inputs.map(({ rowCount }) => rowCount), rowCounts.map((rowCount, at_) => (at_ < index || (at_ === index && finished) ? rowCount : 0)), label);
-          assertNothingLeft(path.join(dir, label));
-        } else {
-          await assertSameOutputs((await running).outputDir, expected.outputDir, label);
-          assert.equal(count, 5, '读之前三遍，读完两遍');
-        }
-        mocked.mock.restore();
+  const cases = [];
+  // 每份文件核对几次：一个线程时读之前、读完之后；几个线程时打开前后、读完之后。
+  for (const [engine, runWith, checks] of [['一个线程', runSingle, 2], ['几个线程', runParallel, 3]]) {
+    for (const index of originals.keys()) {
+      const add = (name, answer, what, finished) => cases.push({ label: `${engine}-${index}-${name}`, runWith, checks, index, answer, what, finished });
+      for (let from = 1; from <= checks; from += 1) {
+        add(`第 ${from} 次变了`, (count, found) => (count < from ? found : changed(found)), '被改动过', from === checks);
+        add(`第 ${from} 次读不到了`, (count, found) => (count < from ? found : missing()), '读不到了', from === checks);
       }
+      add('每次都有一时读不到', (count, found) => (count % 2 === 1 ? missing() : found));
+    }
+  }
+  // 各用一份拷贝，同时进行。
+  await Promise.all(cases.map(async ({ label, runWith, checks, index, answer, what, finished }) => {
+    const copies = path.join(dir, `in-${label}`);
+    fs.mkdirSync(copies);
+    const filePaths = originals.map((filePath) => path.join(copies, path.basename(filePath)));
+    filePaths.forEach((filePath, which) => fs.copyFileSync(originals[which], filePath));
+    const inputVersions = await inputVersionsOf(filePaths, () => {});
+    let count = 0;
+    answers.set(filePaths[index], (found) => answer(count += 1, found));
+    const running = runWith(dir, label, { flow: parityFlow(), filePaths, inputVersions });
+    if (!what) {
+      await assertSameOutputs((await running).outputDir, expected.outputDir, label);
+      assert.equal(count, checks * 2, label);
+      return;
+    }
+    const { code, message, detailLines, runContext } = await failureOf(running);
+    assert.deepEqual([code, message], ['TABLE_FILE_INPUT_CHANGED', `文件「${path.basename(filePaths[index])}」在处理途中${what}，本次没有输出任何文件`], label);
+    assert.ok(detailLines.some((text_) => text_.includes('重新导入')), label);
+    assert.deepEqual(runContext.inputs.map(({ rowCount }) => rowCount), rowCounts.map((rowCount, which) => (which < index || (which === index && finished) ? rowCount : 0)), label);
+    assertNothingLeft(path.join(dir, label));
+  }));
+});
+
+test('读不下去、内容有错的文件其实已经变了：报文件变了，读到的错不作数', async (t) => {
+  const dir = temporary(t);
+  const at = inputDir(dir);
+  const random = createRandom(127);
+  const workbook = async (name, edit) => editEntry(await writeRandomWorkbook(at(name), random, [{ name: 'S', rows: 60 }]), SHEET, editRow(40, edit));
+  const inputs = {
+    结构坏了: await workbook('1.xlsx', (_row, number) => `<row r="${number}"><c r="A${number}"><v>1</c></row>`),
+    公式没有结果: await workbook('2.xlsx', (_row, number) => plainRow(number, `<c r="A${number}"><f>1+1</f></c>`)),
+    列错了位: writeRandomCsv(at('3.csv'), random, 60)
+  };
+  fs.appendFileSync(inputs.列错了位, '\r\nUSD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注\r\n');
+  const { stat } = fs.promises;
+  for (const [name, filePath] of Object.entries(inputs)) {
+    const request = { flow: parityFlow(), filePaths: [filePath], inputVersions: await inputVersionsOf([filePath], () => {}) };
+    for (const [engine, runWith, opening] of [['一个线程', runSingle, 1], ['几个线程', runParallel, 2]]) {
+      const label = `${name}-${engine}`;
+      const unchanged = await failureOf(runWith(dir, label, request));
+      assert.notEqual(unchanged.code, 'TABLE_FILE_INPUT_CHANGED', label);
+      let count = 0;
+      const mocked = t.mock.method(fs.promises, 'stat', async (target, ...rest) => {
+        const found = await stat(target, ...rest);
+        if (rest.length > 0 && target === filePath && (count += 1) > opening) found.size += 1n;
+        return found;
+      });
+      const { code, runContext } = await failureOf(runWith(dir, label, request));
+      mocked.mock.restore();
+      assert.equal(code, 'TABLE_FILE_INPUT_CHANGED', label);
+      assert.ok(runContext.inputRowCount <= unchanged.runContext.inputRowCount, `${label}：记了 ${runContext.inputRowCount} 行`);
     }
   }
 });
 
-test('csv 正在被别的程序往后写：只处理开始时已有的行，随后报文件变了，不跟着读下去', async (t) => {
+test('后一份文件在读到它之前已经换掉、前一份还没处理完又换了回来：照样认得出，换上去的内容不会当成点运行时的那一份', { timeout: 30000 }, async (t) => {
+  // 读完第二份的标志：xlsx 的行都在那一块里了；csv 另有一遍整份核对。
+  for (const [extension, lastRead] of [['.xlsx', 'chunk'], ['.csv', 'shape']]) {
+    const dir = temporary(t);
+    const at = inputDir(dir);
+    const build = (name, seed) => (extension === '.csv'
+      ? writeRandomCsv(at(`${name}.csv`), createRandom(seed), 60) : writeRandomWorkbook(at(`${name}.xlsx`), createRandom(seed), [{ name: 'S', rows: 60 }]));
+    const filePaths = [await build('1', 1), await build('2', 2)];
+    const other = await build('3', 3);
+    const [, second] = filePaths;
+    const request = { flow: parityFlow(), filePaths, inputVersions: await inputVersionsOf(filePaths, () => {}), chunkBytes: {} };
+    fs.renameSync(second, `${second}.old`);
+    fs.copyFileSync(other, second);
+    // 第一份的结果先压着，等第二份读完、换了回来再放行；一直没有读第二份的（已经认出来了），过一会儿放行。
+    let held = [];
+    const restore = () => {
+      if (!held) return;
+      fs.renameSync(second, `${second}.new`);
+      fs.renameSync(`${second}.old`, second);
+      const posts = held;
+      held = null;
+      posts.forEach((post) => post());
+    };
+    const timer = setTimeout(restore, 1500);
+    const wrap = (port) => {
+      const asked = new Map(); // 第几次提问 → [类型, 第几张表]
+      return {
+        on: (event, listener) => port.on(event, (received) => {
+          asked.set(received.id, [received.message.type, received.message.sheetId || received.message.shapeId]);
+          listener(received);
+        }),
+        postMessage: (message, transfer) => {
+          const [type, sheetId] = asked.get(message.id);
+          const post = () => port.postMessage(message, transfer);
+          if (held && type === 'chunk' && sheetId === 1) { held.push(post); return; }
+          post();
+          if (type === lastRead && sheetId === 2) restore();
+        }
+      };
+    };
+    const { code, message } = await failureOf(runParallel(dir, 'parallel', request, openLocalThreads(3, { wrap })));
+    clearTimeout(timer);
+    assert.deepEqual([code, message], ['TABLE_FILE_INPUT_CHANGED', `文件「2${extension}」在处理途中被改动过，本次没有输出任何文件`]);
+  }
+});
+
+test('csv 正在被别的程序往后写：报文件变了，不跟着读下去，也不说成原有的内容有错、不多记行数', async (t) => {
   const dir = temporary(t);
-  const filePath = writeRandomCsv(inputDir(dir)('1.csv'), createRandom(99), 400);
-  const more = Buffer.from('\r\nUSD,HK,A1,1,2026-01-05,,,,OK,3.00,1,x'.repeat(4000));
-  const { open } = fs.promises;
-  t.mock.method(fs.promises, 'open', (target, ...rest) => {
-    if (path.resolve(String(target)) === path.resolve(filePath)) fs.appendFileSync(filePath, more);
-    return open(target, ...rest);
-  });
-  const { code, runContext } = await failureOf(runParallel(dir, 'parallel', { flow: parityFlow(), filePaths: [filePath] }));
-  assert.equal(code, 'TABLE_FILE_INPUT_CHANGED');
-  assert.ok(runContext.inputRowCount > 0 && runContext.inputRowCount <= 400, `处理了 ${runContext.inputRowCount} 行`);
-  assertNothingLeft(path.join(dir, 'parallel'));
+  const { readSync } = fs;
+  const cases = [];
+  for (const [name, more] of [['另起几千行', '\r\nUSD,HK,A1,1,2026-01-05,,,,OK,3.00,1,x'.repeat(4000)], ['接在最后一行后面', ',1,2']]) {
+    // 第几遍从头读时刚打开就开始往后写：几个线程时先找表头，再整份核对列数。
+    for (const [engine, runWith, time] of [['一个线程', runSingle, 1], ['几个线程', runParallel, 1], ['几个线程', runParallel, 2]]) cases.push([`${engine}-${name}-${time}`, more, runWith, time]);
+  }
+  for (const [label, more, runWith, time] of cases) {
+    const filePath = writeRandomCsv(inputDir(dir)('1.csv'), createRandom(99), 400);
+    fs.writeFileSync(filePath, fs.readFileSync(filePath, 'utf8').trimEnd());
+    const request = { flow: parityFlow(), filePaths: [filePath], inputVersions: await inputVersionsOf([filePath], () => {}) };
+    const { inputRowCount } = await runWith(dir, `${label}-不变`, request);
+    const { ino, size } = fs.statSync(filePath);
+    let count = 0;
+    const mocked = t.mock.method(fs, 'readSync', (fd, buffer, offset, length, ...rest) => {
+      if (length >= size && fs.fstatSync(fd).ino === ino && (count += 1) === time) fs.appendFileSync(filePath, more);
+      return readSync(fd, buffer, offset, length, ...rest);
+    });
+    const { code, message, runContext } = await failureOf(runWith(dir, label, request));
+    mocked.mock.restore();
+    assert.deepEqual([code, message], ['TABLE_FILE_INPUT_CHANGED', '文件「1.csv」在处理途中被改动过，本次没有输出任何文件'], label);
+    assert.ok(count >= time && runContext.inputRowCount <= inputRowCount, `${label}：原有 ${inputRowCount} 行，记了 ${runContext.inputRowCount} 行`);
+    assertNothingLeft(path.join(dir, label));
+  }
 });
 
 // 在 filePath 第一张表末尾加 count 行，每行有两格引用同一段 length 个字的共享字符串：文件里很短，展开后很长。
@@ -1210,6 +1333,90 @@ test('等一块的结果时写盘失败：直接报出，不把整份文件重�
   });
   const { code, runContext } = await failureOf(runParallel(dir, 'parallel', { flow: parityFlow(), filePaths: [filePath] }, openLocalThreads(2, { wrap })));
   assert.deepEqual([code, runContext.inputs[0].rowCount, reopened], ['ENOSPC', 0, 0]);
+});
+
+test('csv 的行都处理完、还在等整份核对时写盘失败：马上叫停，不等它核对完', { timeout: 30000 }, async (t) => {
+  const dir = temporary(t);
+  const request = { flow: parityFlow(), filePaths: [writeRandomCsv(inputDir(dir)('1.csv'), createRandom(117), 300)] };
+  const { inputRowCount } = await runSingle(dir, 'single', request);
+  const failWriting = breakIdleGroup(t);
+  // 整份核对压着不做，等到协调线程叫停；一直没有叫停的，过一会儿放行，让下面的核对去报。
+  let stopFlag = null;
+  let stopped = false;
+  const wrap = (port) => ({
+    postMessage: (message, transfer) => port.postMessage(message, transfer),
+    on: (event, listener) => port.on(event, (received) => {
+      const { type, stopBuffer } = received.message;
+      if (type === 'setup') stopFlag = new Int32Array(stopBuffer);
+      if (type !== 'shape') { listener(received); return; }
+      let attempts = 0;
+      const timer = setInterval(() => {
+        stopped = Atomics.load(stopFlag, 0) !== 0;
+        if (stopped || (attempts += 1) > 2000) { clearInterval(timer); listener(received); }
+      }, 2);
+    })
+  });
+  t.mock.method(Date, 'now', (() => { let at = 0; return () => { at += 1000; return at; }; })()); // 每块结算完都上报进度
+  let failing = false;
+  const onProgress = ({ rowCount }) => {
+    if (rowCount < inputRowCount || failing) return;
+    failing = true;
+    failWriting();
+  };
+  const { code, runContext } = await failureOf(runParallel(dir, 'parallel', { ...request, onProgress }, openLocalThreads(2, { wrap })));
+  assert.deepEqual([code, runContext.inputs[0].rowCount, stopped], ['ENOSPC', inputRowCount, true]);
+});
+
+test('协调线程正在自己读没有内容的行时写盘失败：不再读下去', { timeout: 30000 }, async (t) => {
+  const dir = temporary(t);
+  const blanks = Array.from({ length: 60000 }, (_item, index) => `<row r="${index + 1}"/>`).join('');
+  const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(119), [{ name: 'S1', rows: 60 }, { name: 'S2', rows: 1 }]),
+    'xl/worksheets/sheet2.xml', (xml) => xml.replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${blanks}</sheetData>`));
+  const failWriting = breakIdleGroup(t);
+  const { nextRows } = SheetChunker.prototype;
+  let sheets = 0;
+  let taken = 0;
+  t.mock.method(SheetChunker.prototype, 'nextRows', async function next() {
+    if (this.targetBytes !== SMALL_CHUNKS.xlsx) return nextRows.call(this);
+    if (!this.counted) { this.counted = true; sheets += 1; }
+    if (sheets === 2 && (taken += 1) === 3) { await failWriting(); await new Promise(setImmediate); }
+    return nextRows.call(this);
+  });
+  const { code } = await failureOf(runParallel(dir, 'parallel', { flow: parityFlow(), filePaths: [filePath] }));
+  assert.equal(code, 'ENOSPC');
+  assert.ok(taken <= 4, `第二张表又取了 ${taken - 3} 块`);
+});
+
+test('单独重读一份文件找原因、已经读到出错的那一块时停下：行数照记处理完的，不把重读的算进去', { timeout: 30000 }, async (t) => {
+  for (const how of ['取消', '写盘失败']) {
+    await t.test(how, async (inner) => {
+      const dir = temporary(inner);
+      // 整张表就是一块，处理完的行数为 0。
+      const filePath = await editEntry(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(131), [{ name: 'S', rows: 900 }]), SHEET,
+        editRow(850, (_row, number) => `<row r="${number}"><c r="A${number}"><v>1</c></row>`));
+      const failWriting = breakIdleGroup(inner);
+      let failed = false;
+      let rereading = false;
+      const wrap = (port) => ({
+        on: (event, listener) => port.on(event, listener),
+        postMessage: (message, transfer) => { failed ||= Boolean(message.result && message.result.failure); port.postMessage(message, transfer); }
+      });
+      const { open } = fs;
+      inner.mock.method(fs, 'open', (target, ...rest) => {
+        rereading ||= failed && path.resolve(String(target)) === path.resolve(filePath);
+        return open(target, ...rest);
+      });
+      // 重读时，问过好多次要不要停之后才停：这时已经读过不少行。
+      let asked = 0;
+      let cancelled = false;
+      const cancelToken = { get cancelled() {
+        if (rereading && (asked += 1) === 300) { if (how === '取消') cancelled = true; else failWriting(); }
+        return cancelled;
+      } };
+      const { code, runContext } = await failureOf(runParallel(dir, 'parallel', { flow: parityFlow(), filePaths: [filePath], cancelToken, chunkBytes: {} }, openLocalThreads(1, { wrap })));
+      assert.deepEqual([code, runContext.inputs[0].rowCount, asked >= 300], [how === '取消' ? 'TABLE_FILE_CANCELLED' : 'ENOSPC', 0, true]);
+    });
+  }
 });
 
 test('单独重读一份文件找原因时写盘失败：直接报出，行数照记处理完的', { timeout: 30000 }, async (t) => {

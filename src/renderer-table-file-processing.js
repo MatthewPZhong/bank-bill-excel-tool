@@ -61,7 +61,7 @@
   }
   // 执行记录里的处理方式：用了几个线程（0 为等待时就取消了）、只用一个的原因、按整个运行时间算的平均速度。
   function describePerformance({ threads, reason, rowsPerSecond }) {
-    return `${threads > 0 ? `${threads} 个线程` : '没有开始处理'}${reason ? `（${reason}）` : ''}${rowsPerSecond > 0 ? `，平均每秒 ${formatCount(rowsPerSecond)} 行` : ''}`;
+    return `${threads > 0 ? `${threads} 个线程` : '没有开始处理'}${reason ? `（${reason}）` : ''}${rowsPerSecond > 0 ? `，平均每秒${rowsPerSecond < 1 ? '不足 1' : ` ${formatCount(rowsPerSecond)}`} 行` : ''}`;
   }
   function todayText() {
     const date = new Date();

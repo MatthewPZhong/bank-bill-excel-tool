@@ -153,6 +153,7 @@ test('状态框一句一行：线程数、行数与速度、总进度与剩余�
   assert.deepEqual(describeRunProgress({ phase: 'waiting' }), ['正在等待其他任务结束…']);
 
   assert.equal(describePerformance({ threads: 6, reason: '', rowsPerSecond: 12345 }), '6 个线程，平均每秒 12,345 行');
+  assert.equal(describePerformance({ threads: 1, reason: '', rowsPerSecond: 0.01 }), '1 个线程，平均每秒不足 1 行');
   assert.equal(describePerformance({ threads: 1, reason: '输入合计不到 20 MB', rowsPerSecond: 0 }), '1 个线程（输入合计不到 20 MB）');
   assert.equal(describePerformance({ threads: 0, reason: '', rowsPerSecond: 0 }), '没有开始处理');
 });

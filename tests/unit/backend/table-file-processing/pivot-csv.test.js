@@ -190,11 +190,11 @@ test('csv 写出：写入回调已经报错、文件流还没发出 error 时，
     return stream;
   });
   const savePath = path.join(dir, 'out.csv');
-  const writer = createCsvWriter({ savePath, headers: ['a'] });
-  assert.equal(writer.failure, null);
+  const failures = [];
+  const writer = createCsvWriter({ savePath, headers: ['a'], onWriteFailure: (error) => { failures.push(error); } });
   writer.emitRow(['1']);
   await assert.rejects(writer.waitOutputBelow(0), { code: 'ENOSPC' });
-  assert.equal(writer.failure, full, '不用等就能看到已经失败');
+  assert.deepEqual(failures, [full], '不用等就知道已经失败');
   await assert.rejects(writer.waitOutputBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
   assert.throws(() => writer.emitRow(['2']), { code: 'ENOSPC' });
   assert.throws(() => writer.emitBlock(Buffer.from('3\r\n'), 1), { code: 'ENOSPC' });

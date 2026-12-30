@@ -1617,7 +1617,9 @@ function createToolboxOutputWriter({
   segmentedOutput = false,
   // 可选：写后核对时逐张扫描工作表的办法、每核对完一张的通知，见 validateGeneratedWorkbookStructure 的 options.scanSheet、onSheetVerified。
   scanSheet = null,
-  onSheetVerified = null
+  onSheetVerified = null,
+  // 可选，只用于 segmentedOutput：写盘失败时马上通知一次，不必等到下一次调用才抛出。
+  onWriteFailure = undefined
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
   if ((boundedOutput || outputBackpressure || rowProjector || segmentedOutput) && require('exceljs/package.json').version !== '4.4.0') {
@@ -1768,7 +1770,7 @@ function createToolboxOutputWriter({
   let writer;
   let flow = null;
   if (segmentedOutput) {
-    ({ writer, flow } = createSegmentedWorkbookWriter(ExcelJS.stream.xlsx.WorkbookWriter, workbookOptions));
+    ({ writer, flow } = createSegmentedWorkbookWriter(ExcelJS.stream.xlsx.WorkbookWriter, { ...workbookOptions, onWriteFailure }));
   } else {
     writer = new ExcelJS.stream.xlsx.WorkbookWriter(workbookOptions);
     if (boundedOutput || outputBackpressure) {
@@ -1951,8 +1953,6 @@ function createToolboxOutputWriter({
       checkExecutionMemory(memoryConfig);
     },
     get bufferStats() { return flow ? flow.snapshot() : flowStats; },
-    // 分段写出时，写盘失败的原因；没有失败时为 null。
-    get failure() { return (flow && flow.failure) || null; },
     // 已交给输出流、尚未被压缩与落盘取走的字节数；未启用计量时恒为 0。
     get pendingOutputBytes() { return flow ? flow.snapshot().pendingBytes : 0; },
     async waitOutputBelow(limitBytes) {

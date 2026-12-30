@@ -652,8 +652,6 @@ async function scanXlsxSheet(options = {}) {
   const onCellLexical = typeof options.onCellLexical === 'function' ? options.onCellLexical : null;
   // 批边界钩子：每处理完一个解压块调用一次；返回 Promise 时暂停解压流，等它完成再继续。
   const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
-  // 解压出来的每一段原文，按先后各交出一次；供调用方核对读到的内容。
-  const onSourceBytes = typeof options.onSourceBytes === 'function' ? options.onSourceBytes : null;
   const maxRowBytes = options.maxRowBytes === undefined ? Infinity : options.maxRowBytes;
   // 默认 undefined：解码行为不变。只有显式要求时才拒绝大写的 _XHHHH_ 写法（见 excel-text.js）。
   const decodeOptions = options.rejectUppercaseXstringEscape === true ? { rejectUppercaseEscape: true } : undefined;
@@ -1975,7 +1973,6 @@ async function scanXlsxSheet(options = {}) {
         fail(new ToolboxXlsxCancelledError());
         return;
       }
-      if (onSourceBytes) onSourceBytes(chunk);
       if (!afterBatch) {
         writePiece(chunk);
         return;

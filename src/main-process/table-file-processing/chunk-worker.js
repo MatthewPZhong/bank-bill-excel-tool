@@ -325,7 +325,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
       readRowCount: 0,
       firstRow: 0,
       lastRow: 0,
-      header: '', // 表头及它之前第一个有内容的行
+      header: '', // csv：表头及它之前第一个有内容的行
       nonNumeric: new Map(),
       unmatched: createUnmatchedCounter(compiled.unmatchedColumns, Infinity),
       parts: Array.from({ length: outputCount }, (_item, output) => {
@@ -342,7 +342,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     try {
       await readDataRows(chunk, rowBase, {
         onDataRow: (row) => processDataRow(state, row),
-        onHeader: (row) => { state.header ||= headerRowText(row); },
+        onHeader: (row) => { if (state.source.kind === 'csv') state.header ||= headerRowText(row); },
         onRow: (row) => {
           state.readRowCount += 1;
           if (state.firstRow === 0) state.firstRow = row.rowIndex;

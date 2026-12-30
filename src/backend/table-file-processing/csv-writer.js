@@ -26,7 +26,8 @@ function formatCsvLine(values) {
   return `${line}\r\n`;
 }
 
-function createCsvWriter({ savePath, headers }) {
+// onWriteFailure(error)：写盘失败时马上通知一次；之后各操作照样抛出这个错误。
+function createCsvWriter({ savePath, headers, onWriteFailure = () => {} }) {
   if (!savePath) throw new Error('未提供 csv 输出路径');
   if (!Array.isArray(headers) || headers.length === 0) throw new Error('未提供 csv 表头');
   fs.mkdirSync(path.dirname(savePath), { recursive: true });
@@ -46,7 +47,10 @@ function createCsvWriter({ savePath, headers }) {
     }
   };
   // 写盘失败时先回调，文件流关闭之后才发出 'error'；中间这段时间也不能当成已经写好。
-  const onWritten = (error) => { if (error) failed = failed || error; settle(); };
+  const onWritten = (error) => {
+    if (error && !failed) { failed = error; onWriteFailure(error); }
+    settle();
+  };
   stream.on('error', onWritten);
   stream.on('drain', settle);
 
@@ -83,8 +87,6 @@ function createCsvWriter({ savePath, headers }) {
       dataRowCount += rowCount;
     },
     get dataRowCount() { return dataRowCount; },
-    // 写盘失败的原因，没有失败时为 null。
-    get failure() { return failed; },
     get pendingOutputBytes() { return stream.writableLength; },
     // 写盘失败时抛出该错误。
     async waitOutputBelow(limit) {

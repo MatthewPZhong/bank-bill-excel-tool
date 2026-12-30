@@ -36,12 +36,12 @@ class SegmentedEntryStream extends EventEmitter {
 /**
  * 返回 { writer, flow }：writer 用法同 ExcelJS 的 WorkbookWriter；flow 的接口同 installBoundedWorkbookStreams。
  */
-function createSegmentedWorkbookWriter(WorkbookWriter, { filename, ...options }) {
+function createSegmentedWorkbookWriter(WorkbookWriter, { filename, onWriteFailure, ...options }) {
   // ExcelJS 在构造时就建好自己的压缩包、放进两个固定条目。让它写到一个没有人用的流里再整个作废，不去碰真正的输出文件。
   const writer = new WorkbookWriter({ ...options, stream: new PassThrough() });
   writer.zip.abort();
   const stream = fs.createWriteStream(filename);
-  const zip = new SegmentedZipWriter({ stream });
+  const zip = new SegmentedZipWriter({ stream, onFailure: onWriteFailure });
   writer.stream = stream;
   writer.zip = zip;
   writer._openStream = (entryPath) => new SegmentedEntryStream(zip.openEntry(entryPath));

@@ -220,7 +220,8 @@ test('写入回调已经报错、文件流还没发出 error 时，等待落盘�
   const { _destroy: destroy } = stream;
   let finishClosing = null;
   stream._destroy = function slowDestroy(error, callback) { finishClosing = () => destroy.call(this, error, callback); };
-  const zip = new SegmentedZipWriter({ stream });
+  const failures = [];
+  const zip = new SegmentedZipWriter({ stream, onFailure: (error) => { failures.push(error); } });
   zip.append('x'.repeat(200000), { name: 'a.xml' });
   await assert.rejects(zip.waitBelow(0), { code: 'ENOSPC' });
   await assert.rejects(zip.waitBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
@@ -228,4 +229,5 @@ test('写入回调已经报错、文件流还没发出 error 时，等待落盘�
   finishClosing();
   await new Promise((resolve) => { stream.once('close', resolve); });
   assert.equal(emitted, true);
+  assert.deepEqual(failures, [full], '只通知一次');
 });
