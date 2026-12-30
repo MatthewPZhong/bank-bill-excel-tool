@@ -844,6 +844,19 @@ test('写盘失败在写出缓冲的时点以原错误类型报出；保留模�
   }
 });
 
+test('keepLeadingBom：落盘后取回的文字与写入的一字不差，开头的 U+FEFF 也在；缺省时照旧去掉它', async (t) => {
+  const values = ['\ufeff00123', '\ufeff\ufeff', 'a\ufeffb', '普通', '\ufeff'];
+  for (const [keepLeadingBom, expected] of [[true, values], [undefined, ['00123', '\ufeff', 'a\ufeffb', '普通', '']]]) {
+    const options = { memoryBudgetBytes: 1, lruMaxEntries: 1, keepLeadingBom };
+    const owner = new current.AdaptiveSharedStringsProvider({ ...options, tempRoot: fixture(t) });
+    for (const value of values) owner.append(value);
+    const reader = current.openSpilledSharedStrings(owner.describeSpill(), options);
+    for (const provider of [owner, reader]) assert.deepEqual(values.map((_value, index) => provider.get(index)), expected);
+    await reader.close();
+    await owner.close();
+  }
+});
+
 test('另一个线程只读打开已落盘的共享字符串：逐值相同，不能写入，关闭不删文件；内存模式没有可共用的文件', async (t) => {
   const tempRoot = fixture(t);
   const options = { memoryBudgetBytes: 64, lruMaxEntries: 8192, directReadCacheBytes: 4096 };

@@ -76,7 +76,7 @@ test('生成前核对：一次列全各种原因与行号，收支都为 0 的�
     '文件「A123.xlsx」账号「C1」在银行账户信息表里没有币种「GBP」：第 7 行',
     '文件「A123.xlsx」账号「C9」不在清结算系统银行账户信息表里：第 8 行',
     '文件「A123.xlsx」账号「C5」币种「USD」的账户状态不是“正常”，或不参与对账：第 9 行',
-    '文件「A123.xlsx」账号「C6」币种「USD」在银行账户信息表里不是客资账户；要制作这类账户的账单，请在映射关系管理的「个性化映射设置」勾选「需要生成自有及其他账户账单」：第 10 行',
+    '文件「A123.xlsx」账号「C6」币种「USD」在银行账户信息表里不是客资账户或银行内部户；要制作这类账户的账单，请在映射关系管理的「个性化映射设置」勾选「需要生成自有及其他账户账单」：第 10 行',
     '文件「A123.xlsx」账号「C1」的交易币种为空：第 11 行',
     '文件「A123.xlsx」没有分配大账号：第 12 行'
   ]);
@@ -209,7 +209,7 @@ test('明细+余额账单模板核对：重读银行文件时币种的认法与�
   const { readDualTemplateBankRows } = loadMain(['readDualTemplateBankRows'], {
     normalizeCell: (value) => String(value ?? '').trim(), DUAL_TEMPLATE_BANK_BALANCE_FIELD: 'BankBalance', FIXED_FIELD_VALUE_PREFIX: '__FIXED__:', path: require('node:path'), fs: { existsSync: () => true },
     buildStatementGenerationConfig: () => ({ exportTargetFields: [], mappingByTargetField: {} }), normalizeCrossSheetBackfillRule: () => null,
-    buildExpectedSourceHeaders: (template) => template.headers, createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
+    buildExpectedSourceHeaders: (template) => template.headers, statementSourceReadOptions: () => ({}), buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
   });
   [['EU'], undefined].forEach((sharedLocations) => readDualTemplateBankRows({
     template: { name: 'ZXC-US', headers: ['Closing'], balanceCheckField: 'Closing', sharedLocations }, exportMappings: [], exportTargetFields: []
@@ -308,7 +308,7 @@ test('勾选「需要生成自有及其他账户账单」：自有、不参与�
   check.assertRowAccounts({ config: { template: opened }, fileEntries: rows(['C1', 'C6', 'C7', 'C8']) });
   assert.deepEqual(linesOf(() => check.assertRowAccounts({ config: { template: opened }, fileEntries: rows(['C5', 'C9', 'C10']) })).detailLines, [
     '文件「a.xlsx」账号「C5」币种「USD」的账户状态不是“正常”：第 5 行',
-    '文件「a.xlsx」账号「C9」币种「USD」在银行账户信息表里的账户性质不是客资或自有：第 6 行',
+    '文件「a.xlsx」账号「C9」币种「USD」在银行账户信息表里的账户性质不是客资、自有或银行内部户：第 6 行',
     '文件「a.xlsx」账号「C10」币种「USD」属于 ZXC-EU，不属于本模板或已勾选的共用地区：第 7 行'
   ]);
   // 渠道里别的子模板勾选了、命中的模板没有勾选：照旧拦下，提示可以勾选；冻结的账户勾选了也不能用，不提示
@@ -316,6 +316,24 @@ test('勾选「需要生成自有及其他账户账单」：自有、不参与�
   const blocked = linesOf(() => load({ templates: [sibling], accounts })
     .assertRowAccounts({ config: { template: sibling }, fileEntries: rows(['C5', 'C7']) })).detailLines;
   assert.deepEqual(blocked.map((line) => [line.includes('不参与对账'), line.includes('勾选「需要生成自有及其他账户账单」')]), [[true, false], [true, true]]);
+});
+
+// v3.2.38（spec changes/v3.2.38/feat/statement-date-account-currency/spec.md）
+test('银行内部户与客资相同：正常且参与对账的不用勾选就通过；不参与对账的拦下并提示可以勾选，勾选后通过；状态不是正常的都拦下', () => {
+  const accounts = [
+    ['ZXC', 'US', 'N1', 'USD', '正常', '银行内部户'], ['ZXC', 'US', 'N2', 'USD', '正常', '银行内部户', '否'], ['ZXC', 'US', 'N3', 'USD', '冻结', '银行内部户']
+  ];
+  const opened = { ...TABLE_TEMPLATE, allAccountsEnabled: true };
+  const linesFor = (template, ids) => linesOf(() => load({ templates: [template], accounts }).assertRowAccounts({
+    config: { template }, fileEntries: [entry('/in/a.xlsx', ids.map((id) => [id, 'USD', '1', '']))]
+  })).detailLines.map((line) => [/账号「(N\d)」/.exec(line)[1], /勾选「需要生成自有及其他账户账单」/.test(line)]);
+  assert.deepEqual(linesFor(TABLE_TEMPLATE, ['N1', 'N2', 'N3']), [['N2', true], ['N3', false]]);
+  assert.deepEqual(linesFor(opened, ['N1', 'N2', 'N3']), [['N3', false]]);
+  // 只有银行内部户的渠道可以制作
+  const describe = (template, list) => load({ templates: [template], accounts: list }).describeUnavailableAccounts([template]);
+  assert.equal(describe(TABLE_TEMPLATE, accounts.slice(0, 1)), null);
+  assert.match(describe(TABLE_TEMPLATE, accounts.slice(1))[0], /没有可用账户/);
+  assert.match(describe(opened, accounts.slice(2))[0], /账户性质是否为客资、自有或银行内部户/);
 });
 
 test('勾选「需要生成自有及其他账户账单」后只有自有账户的渠道可以制作；没有勾选时提示可以勾选', () => {

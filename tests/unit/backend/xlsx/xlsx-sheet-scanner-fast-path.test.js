@@ -22,7 +22,7 @@ function registry() {
   return r;
 }
 
-async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellLexical } = {}) {
+async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellLexical, ...hooks } = {}) {
   const bytes = Buffer.from(xml, 'utf8');
   const chunks = [];
   for (let index = 0; index < bytes.length; index += chunkSize) chunks.push(bytes.subarray(index, index + chunkSize));
@@ -38,7 +38,8 @@ async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellL
       onRow: (row) => rows.push(row),
       ...(fastPath ? {} : { fastPath: false }),
       ...(rowCallbackLimit ? { rowCallbackLimit } : {}),
-      ...(onCellLexical ? { onCellLexical } : {})
+      ...(onCellLexical ? { onCellLexical } : {}),
+      ...hooks
     });
     return { summary, rows };
   } catch (error) {

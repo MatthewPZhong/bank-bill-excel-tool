@@ -23,8 +23,8 @@ const ROW_ACCOUNT_PROBLEM_LABELS = Object.freeze({
   'currency-not-found': ({ account, currency }) => `账号「${account}」在银行账户信息表里没有币种「${currency}」`,
   'account-unusable': ({ account, currency }) => `账号「${account}」币种「${currency}」的账户状态不是“正常”，或不参与对账`,
   'account-inactive': ({ account, currency }) => `账号「${account}」币种「${currency}」的账户状态不是“正常”`,
-  'not-client': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里不是客资账户`,
-  'nature-unsupported': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里的账户性质不是客资或自有`,
+  'not-client': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里不是客资账户或银行内部户`,
+  'nature-unsupported': ({ account, currency }) => `账号「${account}」币种「${currency}」在银行账户信息表里的账户性质不是客资、自有或银行内部户`,
   'out-of-scope': ({ account, currency, channels }) => `账号「${account}」币种「${currency}」属于 ${(channels || []).join('、')}，不属于本模板或已勾选的共用地区`,
   ambiguous: ({ account, currency, channels }) => `账号「${account}」币种「${currency}」在银行账户信息表里同时属于 ${(channels || []).join('、')}`,
   'location-changed': ({ account, currency, channels }) => `账号「${account}」币种「${currency}」属于共用地区 ${(channels || []).join('、')}，导入之后共用地区或账户表有变化，请重新导入`
@@ -41,7 +41,7 @@ const STATEMENT_ACCOUNT_AVAILABILITY_LABELS = Object.freeze({
     + '名称与账户表的「银行/通道简称」「开户地」不一致，请在模板管理中【重命名】',
   'no-usable-account': (name, _headers, allAccounts) => `银行账户信息表里「${name}」没有可用账户，请核对账户状态是否为“正常”、`
     + (allAccounts
-      ? '账户性质是否为客资或自有，以及银行账号与币种'
+      ? '账户性质是否为客资、自有或银行内部户，以及银行账号与币种'
       : `是否参与对账，以及账户性质、银行账号与币种；要制作自有、不参与对账账户的账单，请在映射关系管理勾选「${ALL_ACCOUNTS_MAPPING_FIELD}」`)
 });
 
@@ -50,8 +50,8 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
   //   模板的做法）⚠️ 资金口径：会进入明细的行（收入或支出有非 0 值）不满足时整批不生成，按文件、账号、币种列出行号。
   //   - 所有模板：按币种维护的网银账单账户号没有换出清结算账号的行（rowMetas[].unmappedAccount）；
   //   - MerchantId 取银行账户信息表的模板、勾选了「不同地区共用该模板」的模板：账号与币种都不为空，账号 + 币种在账户表里、正常且
-  //     参与对账，并属于本模板（子模板取渠道）或已勾选的共用地区；取账户表的模板还须是客资账户。模板自己勾选了「需要生成自有
-  //     及其他账户账单」时，客资、自有账户都可以，不看是否参与对账（v3.2.37）。
+  //     参与对账，并属于本模板（子模板取渠道）或已勾选的共用地区；取账户表的模板还须是客资账户或银行内部户。模板自己勾选了
+  //     「需要生成自有及其他账户账单」时，客资、自有账户与银行内部户都可以，不看是否参与对账（v3.2.37）。
   //   条目按自己的模板判断，没有记下模板的按组配置的模板。只读主库，本次核对内按模板缓存。
   function assertRowAccounts({ config, fileEntries = [] } = {}) {
     const configTemplate = config && config.template ? config.template : null;

@@ -7,7 +7,7 @@
 //   - 会话里始终保存拆分前的条目：拆出的条目带 splitSource 指回原条目，重新生成时按当时的账户表与勾选重新拆。
 
 const { isZeroOrBlankAmount } = require('../backend/file-service/normalizers');
-const { dropSupersededPendingBillRows } = require('./statement-session');
+const { cloneRowsWithMetadata, dropSupersededPendingBillRows, listDroppedSourceRows } = require('./statement-session');
 
 function normalizeText(value) {
   return value === null || value === undefined ? '' : String(value).trim();
@@ -123,10 +123,15 @@ function splitEntriesByLocation({ entries: sourceEntries, locations, locate }) {
   ));
   const fallback = rowLocations.flatMap((items) => items.slice(0, 1)).find(Boolean) || homeLocation;
   const byLocation = new Map(locations.map((location) => [location, []]));
+  const piecesByLocation = new Map(locations.map((location) => [location, new Map()])); // 各地区分到的：原条目 → 拆出的条目
+  const addPiece = (location, entry, piece) => {
+    byLocation.get(location).push(piece);
+    piecesByLocation.get(location).set(entry, piece);
+  };
   entries.forEach((entry, index) => {
     const present = locations.filter((location) => rowLocations[index].includes(location));
     if (!present.length) {
-      byLocation.get(fallback).push({ ...entry, splitSource: sourceEntries[index] });
+      addPiece(fallback, entry, { ...entry, splitSource: sourceEntries[index] });
       return;
     }
     const issueLocations = resolveIssueLocations(entry.detailRows, rowLocations[index], present);
@@ -138,8 +143,20 @@ function splitEntriesByLocation({ entries: sourceEntries, locations, locate }) {
       if (info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.every((filePath) => groupFilePaths.has(filePath))) {
         piece.detailRows.singleDateFilter = { ...info, keptInFilePaths: [] };
       }
-      byLocation.get(location).push(piece);
+      addPiece(location, entry, piece);
     });
+  });
+  // v3.2.38 ⚠️ 资金口径：处理时去掉的明细（droppedSourceRows）不参与上面的分地区。某份文件在一个地区只有去掉的明细时，那个地区分不到
+  //   这份文件，核对当天余额的来源就不知道它有明细没有计入。补给那个地区分到的第一份，同一行在一个地区只留
+  //   一次；核对时再按账户、日期取用
+  piecesByLocation.forEach((pieces) => {
+    const [first] = pieces.values();
+    if (!first) return;
+    const others = entries.filter((entry) => !pieces.has(entry)).flatMap((entry) => listDroppedSourceRows(entry && entry.detailRows));
+    if (!others.length) return;
+    // 没有拆开的条目与会话共用明细行，复制一份再补
+    if (first.detailRows === (first.splitSource && first.splitSource.detailRows)) first.detailRows = cloneRowsWithMetadata(first.detailRows);
+    first.detailRows.droppedSourceRows = listDroppedSourceRows(first.detailRows).concat(others);
   });
   return Array.from(byLocation, ([location, items]) => ({ location, entries: items })).filter((group) => group.entries.length > 0);
 }

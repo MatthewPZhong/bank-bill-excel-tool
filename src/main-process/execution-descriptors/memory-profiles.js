@@ -7,6 +7,7 @@ const { createMemorySampler } = require('../background-execution/memory-telemetr
 const qualification = require('./memory-qualification.json');
 const { inventoryForGovernor, isLegacyMemoryContinuationBlocking } = require('../memory-activity');
 const { sourceIdentity, qualifiedProfile } = require('./memory-evidence');
+const { TABLE_FILE_MEMORY_ACTIONS, tableFileMemoryProfile } = require('./table-file-memory-profiles');
 const { VCC_MEMORY_ACTIONS, vccMemoryProfile } = require('./vcc-memory-profiles');
 
 const MiB = 1024 ** 2;
@@ -18,6 +19,13 @@ const PHASES = Object.freeze({
   'rows-io': [256, 128, 1],
   'publication-io': [256, 128, 1]
 });
+
+// 按动作登记的档位：一个动作的候选是线程数从多到少的几档。各模块的档位表分开维护。
+const THREAD_TIERS = Object.freeze([
+  { actions: VCC_MEMORY_ACTIONS, build: vccMemoryProfile },
+  { actions: TABLE_FILE_MEMORY_ACTIONS, build: tableFileMemoryProfile }
+]);
+const tierOf = (actionKey) => THREAD_TIERS.find(({ actions }) => Object.hasOwn(actions, actionKey)) || null;
 
 function phaseFor(request) {
   if (!TARGET_ACTIONS.has(request.actionKey)) return null;
@@ -61,13 +69,15 @@ function createRegisteredMemoryPolicy({ compatibilityMemoryBytes, sampleMemory, 
   for (const phaseKey of Object.keys(PHASES)) {
     register(phaseKey, ['normal', 'low'].map((mode) => ({ mode, build: (evidenceId) => profile(phaseKey, mode, evidenceId) })));
   }
-  // VCC 财务OP 导入按动作登记：一个动作的候选是线程数从多到少的几档，都是普通档，不设独占的低内存档。
-  for (const [actionKey, profileIds] of Object.entries(VCC_MEMORY_ACTIONS)) {
-    register(actionKey, profileIds.map((profileId) => ({ mode: 'normal', build: (evidenceId) => vccMemoryProfile(profileId, evidenceId) })));
+  // 按线程数分档的都是普通档，不设独占的低内存档。
+  for (const { actions, build } of THREAD_TIERS) {
+    for (const [actionKey, profileIds] of Object.entries(actions)) {
+      register(actionKey, profileIds.map((profileId) => ({ mode: 'normal', build: (evidenceId) => build(profileId, evidenceId) })));
+    }
   }
   return createMemoryAdmissionPolicy({ compatibilityMemoryBytes, sampleMemory,
     resolveRequest(request) {
-      const phaseKey = Object.hasOwn(VCC_MEMORY_ACTIONS, request.actionKey) ? request.actionKey : phaseFor(request);
+      const phaseKey = tierOf(request.actionKey) ? request.actionKey : phaseFor(request);
       if (!phaseKey) return null;
       // 目标 job 的零资源 base 尚未创建载体，不与自己的 phase 形成重型互斥。
       if (request.kind === 'base') return { migrated: false, heavy: false, maxGrowthBytes: 0 };
@@ -101,12 +111,14 @@ function createProductionMemoryPolicy({ compatibilityMemoryBytes, getGovernor })
   });
 }
 
-// VCC 导入在没有合格档位时不申请额度、直接按原来的方式运行；判断与生产策略用同一份资格核验。
-function hasQualifiedVccProfile(actionKey) {
-  if (!Object.hasOwn(VCC_MEMORY_ACTIONS, actionKey)) return false;
+// 按线程数分档的任务在没有合格档位时不申请额度、直接按原来的方式运行；判断与生产策略用同一份资格核验。
+function hasQualifiedProfile({ actions, build }, actionKey) {
+  if (!Object.hasOwn(actions, actionKey)) return false;
   const evidenceFor = productionEvidence();
-  return VCC_MEMORY_ACTIONS[actionKey].some((profileId) => Boolean(evidenceFor(vccMemoryProfile(profileId))));
+  return actions[actionKey].some((profileId) => Boolean(evidenceFor(build(profileId))));
 }
+const hasQualifiedVccProfile = (actionKey) => hasQualifiedProfile({ actions: VCC_MEMORY_ACTIONS, build: vccMemoryProfile }, actionKey);
+const hasQualifiedTableFileProfile = (actionKey) => hasQualifiedProfile({ actions: TABLE_FILE_MEMORY_ACTIONS, build: tableFileMemoryProfile }, actionKey);
 
 // 只能装配到显式 non-production runtime 的 Governor；测试通过不改变 production manifest。
 function createExperimentalMemoryPolicy({ compatibilityMemoryBytes = 0, sampleMemory,
@@ -116,4 +128,5 @@ function createExperimentalMemoryPolicy({ compatibilityMemoryBytes = 0, sampleMe
     evidenceFor: (_config, mode) => modes.includes(mode) ? 'non-production-capacity-experiment' : null });
 }
 
-module.exports = { PHASES, profile, phaseFor, createProductionMemoryPolicy, createExperimentalMemoryPolicy, hasQualifiedVccProfile };
+module.exports = { PHASES, profile, phaseFor, createProductionMemoryPolicy, createExperimentalMemoryPolicy,
+  hasQualifiedTableFileProfile, hasQualifiedVccProfile };

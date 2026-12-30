@@ -66,7 +66,7 @@ function setStatus(message, tone = 'info', options = {}) {
     errorReportReady: state.hasErrorReport,
     detailAlertReady: Boolean(state.detailAlertText),
     manualBalancePromptReady: state.manualBalancePromptReady,
-    manualBalancePromptTitle: ({ gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': (state.manualBalancePrompt?.replacements||[]).some((item)=>item&&item.generationMethod==='余额账单') ? '点击处理余额替换' : '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
+    manualBalancePromptTitle: ({ source: '点击处理当天余额覆盖', gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': (state.manualBalancePrompt?.replacements||[]).some((item)=>item&&item.generationMethod==='余额账单') ? '点击处理余额替换' : '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
       || (state.manualBalancePrompt?.seedMismatch ? '点击核对上一账单日余额' : ''),
     idleTitle: options.idleTitle ?? getStatusBoxTitle(config.getAccountMappingCount()),
     logMessage: options.logMessage
@@ -96,13 +96,16 @@ function getStatusBoxTitle(accountMappingCount) {
 }
 
 // v3.2.16：「原始账单仅有币种无账户号」币种未维护大账号；v3.2.21：渠道同一账户命中余额方式不同的子模板、渠道出余额的
-//   子模板有交易缺账单日期或 MerchantId。这几类整批阻断须逐项处理，弹窗列出明细
+//   子模板有交易缺账单日期或 MerchantId；v3.2.38：币种写法没有在【映射设置】中配置、要合并的子行币种写法不同。
+//   这几类整批阻断须逐项处理，弹窗列出明细
 const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
   return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-    || code.startsWith('PENDING_BILL_') || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+    || code.startsWith('PENDING_BILL_') || code === 'CURRENCY_VALUE_UNMAPPED' || code === 'BILL_MERGE_CURRENCY_MISMATCH' || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+    // v3.2.38：条件值是乱码，逐条列出是哪条规则
+    || code === 'TEMPLATE_RULE_VALUE_GARBLED')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }
@@ -194,7 +197,8 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
   ) {
     setExportAvailability({
       detailEnabled: Boolean(result.detailReady),
-      balanceEnabled: Boolean(result.balanceReady)
+      // v3.2.38：当天余额等待确认时，会话里已有几批的仍可选择导出所有批次
+      balanceEnabled: Boolean(result.balanceReady || result.allBalanceReady)
     });
     return true;
   }
@@ -473,8 +477,8 @@ async function handleOpenAccountMappings() {
           openInteraction(kind,result,()=>createAlertDialog(text,{skipLogReport:true})); return;
         }
         applyStatementResult(result);
-        // 账单日期断档、余额校验不一致、人工补录替换直接弹出确认；关闭后仍可点击状态框重新打开。
-        if(['gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
+        // 当天余额覆盖、账单日期断档、余额校验不一致、人工补录替换直接弹出确认；关闭后仍可点击状态框重新打开。
+        if(['source','gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
         return;
       }
       if(result.status==='select-export-scope') {
@@ -485,14 +489,14 @@ async function handleOpenAccountMappings() {
       }
       if(kind==='balance'&&(result.manualBalancePromptReady||result.status==='manual-balance-required')) {
         applyManualBalancePromptStatus(result);
-        if(['gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
+        if(['source','gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
         return;
       }
       if(kind==='monthly'&&['MONTHLY_BALANCE_NO_PENDING','MONTHLY_BALANCE_FILE_MISSING'].includes(result.errorCode)) {
         state.monthlyBalanceReady=false;state.monthlyBalancePreview=null;
       }
-      // 导出明细不处理余额：尚未处理的补录或断档提示保留在状态框，否则只能重新导入才能继续。
-      const keepBalancePrompt=kind==='detail'&&!result.errorReportReady&&state.manualBalancePromptReady&&state.manualBalancePrompt;
+      // 导出明细不处理余额：尚未处理的补录或断档提示保留在状态框，否则只能重新导入才能继续。余额待确认时当前批次没有可导出的，同样保留。
+      const keepBalancePrompt=(kind==='detail'||result.errorCode==='EXPORT_EMPTY')&&!result.errorReportReady&&state.manualBalancePromptReady&&state.manualBalancePrompt;
       setStatus(result.message || (kind==='monthly'?(result.status==='success'?'月度余额账单导出成功':'月度余额账单导出失败'):''),result.status==='success'?'success':'error',{
         errorReportReady:kind==='error'&&result.status==='success'?true:Boolean(result.errorReportReady),
         manualBalancePromptReady:Boolean(keepBalancePrompt),

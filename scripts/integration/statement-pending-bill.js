@@ -202,7 +202,8 @@ function parent() {
     seed('柳');
     const correctedFile = writeSource('柳', [row(D1, 'A5', 120, '', 'pending')]);
     step('s1', '柳', [writeSource('柳', [row(D1, 'A5', 100, '', 'pending')])]);
-    step('s2', '柳', [correctedFile]);
+    // 金额更正的账单与当天已有余额的来源对不上，覆盖前先确认（v3.2.38）
+    step('s2', '柳', [correctedFile], { balance: 'cover' });
     step('s3', '柳', [correctedFile], { overwriteWith: writeSource('柳', day2) });
     step('s4', '柳', [writeSource('柳', [row(D1, 'A5', 120, '', 'cancel'), ...day3])], { exportAll: true });
 
@@ -752,8 +753,12 @@ function child() {
           }
           if (result.status === 'duplicate-review') result = await call('files.importFile', { duplicateReviewContextId: result.contextId });
           if (result.status === 'manual-balance-required' && step.balance !== 'dismiss') {
-            result = await call('files.saveBalanceSeed', step.balance === 'replace'
-              ? { confirmBalanceSeedReplaceKeys: result.manualBalancePrompt.replacements.map((item) => item.key) } : step.balance);
+            const confirmPayloads = {
+              replace: (prompt) => ({ confirmBalanceSeedReplaceKeys: prompt.replacements.map((item) => item.key) }),
+              cover: (prompt) => ({ confirmBalanceSourceKeys: prompt.sourceConflicts.map((item) => item.key) })
+            };
+            const confirmPayload = confirmPayloads[step.balance];
+            result = await call('files.saveBalanceSeed', confirmPayload ? confirmPayload(result.manualBalancePrompt) : step.balance);
           }
           failLog = false;
           failSeed = '';

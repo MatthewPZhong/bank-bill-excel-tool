@@ -34,6 +34,7 @@ const {
   mergeMappedDetailRows,
   resolveSinglePreparedFieldValue
 } = require('./statement-session');
+const { createBalanceSourceCheck } = require('./statement-balance-sources');
 const {
   createStatementGenerationHelpers,
   noValidBillDateError,
@@ -248,6 +249,23 @@ function balanceSeedReplaceKey({ templateName, merchantId, currency, billDate, m
   ].map((value) => normalizeCell(value)).join('|');
 }
 
+// 两个余额按分比较：各自保留两位小数后不同才算不同
+const isSameToCent = (left, right) => Number(Number(left).toFixed(2)) === Number(Number(right).toFixed(2));
+
+const BALANCE_SOURCE_CONFIRM_MESSAGE = '当天余额已由别的账单算出，这次的账单没有包含那些交易，请返回重选或确认覆盖';
+const BALANCE_SOURCE_KEY_PREFIX = 'source';
+
+// 覆盖别的账单算出的余额的确认键（v3.2.38）：已有余额的来源（没有来源的旧记录按金额）、这次的来源任一变化需重新确认。
+//   不含本次余额：确认之后才补录上一账单日余额、改了本次余额的，不重复询问
+function balanceSourceKey({ templateName, merchantId, currency, billDate, existing, sourceFiles }) {
+  const identityOf = (files) => files.map(({ sha256, rowCount, rowsDigest }) => [sha256, rowCount, rowsDigest]);
+  return `${BALANCE_SOURCE_KEY_PREFIX}|${JSON.stringify([
+    templateName, merchantId, currency, billDate,
+    existing.sourceFiles ? identityOf(existing.sourceFiles) : Number(existing.endBalance).toFixed(2),
+    sourceFiles ? identityOf(sourceFiles) : null
+  ])}`;
+}
+
 // 账户（无歧义的 balanceAccountKey）+ 账单日期；日期为 YYYY-MM-DD，不含 @（release 审查：原样拼接时含 @@ 的不同账户同日的
 //   人工补录会互相遮住，回写不触发替换确认）
 function balanceSeedRecordKey(record) {
@@ -368,7 +386,12 @@ function deriveBalanceRecords({
   acknowledgedBalanceSeedReplaceKeys = null,
   // v3.2.26：「单一日期文件过滤原始账单」去掉了明细的 账户 + 日期。这几天已经做过、余额在余额管理里，不是缺失的日期：
   //   文件里前后两天之间夹着这样的一天时，从余额管理的余额接着算，不从文件里更早的那一天接着算。
-  filteredDays = null
+  filteredDays = null,
+  // v3.2.38：这次导入的全部文件（不分模板组）。给出时核对当天已有余额的来源、余额记录写明来源，见 statement-balance-sources.js；
+  //   droppedSourceRows 为处理时去掉的行 [{ row, sourceFile, sourceRowNumber, uncounted }]，uncounted 为去掉它、又没有计入的设置
+  importSourceFiles = null,
+  droppedSourceRows = [],
+  acknowledgedBalanceSourceKeys = null
 }) {
   const indexes = buildFieldIndexMap(detailRows[0] || []);
   const balanceIndex = indexes.get('Balance');
@@ -439,7 +462,8 @@ function deriveBalanceRecords({
     group.dates.get(dateLabel).push({
       balanceValue: accountMode === 'statement' ? numeric(row[balanceIndex], `${dateLabel} 的 Balance`, true) : null,
       creditAmount: numeric(row[indexes.get('Credit Amount')], `${dateLabel} 的 Credit Amount`, false),
-      debitAmount: numeric(row[indexes.get('Debit Amount')], `${dateLabel} 的 Debit Amount`, false)
+      debitAmount: numeric(row[indexes.get('Debit Amount')], `${dateLabel} 的 Debit Amount`, false),
+      meta: rowMetas[rowIndex] || null
     });
   });
   if (missingMerchantIdRows.length) {
@@ -471,6 +495,59 @@ function deriveBalanceRecords({
   const manualSeedByDate = indexManualBalanceSeeds(existingBalanceSeeds, seenManualBalanceSeeds);
   const pendingBalanceSeedReplacements = [];
   const confirmedBalanceSeedReplacements = [];
+  const inspectBalanceSource = Array.isArray(importSourceFiles) ? createBalanceSourceCheck({
+    importFiles: importSourceFiles,
+    existingSeeds: existingBalanceSeeds,
+    seedKeyOf: balanceSeedRecordKey,
+    // 账户与日期按各行映射出的值，与上面分组同口径；日期读不出的不属于任何一天
+    listDroppedRows: () => droppedSourceRows.map(({ row, sourceFile, sourceRowNumber, uncounted }) => {
+      const parsedDate = parseDateValue(row[dateIndex]);
+      return {
+        key: parsedDate ? balanceSeedRecordKey({
+          merchantId: row[merchantIndex], currency: row[indexes.get('Currency')], billDate: formatDateLabel(parsedDate)
+        }) : '',
+        sourceFile,
+        sourceRowNumber,
+        creditAmount: parseNumericValue(row[indexes.get('Credit Amount')]) || 0,
+        debitAmount: parseNumericValue(row[indexes.get('Debit Amount')]) || 0,
+        uncounted
+      };
+    })
+  }) : null;
+  const pendingBalanceSourceConflicts = [];
+  const confirmedBalanceSourceConflicts = [];
+  const balanceSourceConfirmError = () => new FileValidationError('BALANCE_SOURCE_CONFIRM_REQUIRED', BALANCE_SOURCE_CONFIRM_MESSAGE, {
+    context: { templateName, bankName: bank.bankName, sourceConflicts: pendingBalanceSourceConflicts }
+  });
+  // 当天已有的余额由别的文件算出、这次没有包含那些交易（v3.2.38）。没有来源信息的旧记录只在金额不同时算；
+  //   endBalance 为将要写入的余额，算不出时为 null（没有来源信息的此时无从比较，不算）
+  const noteBalanceSourceConflict = (group, dateLabel, balanceSource, endBalance) => {
+    const { existing, missing, sourceFiles, uncountedFiles } = balanceSource || {};
+    if (!existing) return;
+    if (missing ? !missing.length : (endBalance === null || isSameToCent(endBalance, existing.endBalance))) return;
+    const conflict = {
+      templateName,
+      bankName: bank.bankName,
+      merchantId: group.merchantId,
+      currency: group.currency,
+      billDate: dateLabel,
+      existingBalance: existing.endBalance,
+      existingFileNames: (existing.sourceFiles || []).map((file) => file.name),
+      missingFileNames: (missing || []).map((file) => file.name),
+      sourceUnknown: !missing,
+      fileNames: (sourceFiles || []).map((file) => file.name),
+      // 这次也选了、但当天有明细去掉后没有计入的文件，按去掉它的设置归拢 [{ setting, fileNames }]
+      uncountedFiles,
+      balance: endBalance,
+      difference: endBalance === null ? null : sumAmounts([endBalance, -existing.endBalance])
+    };
+    conflict.key = balanceSourceKey({ ...conflict, existing, sourceFiles });
+    if (acknowledgedBalanceSourceKeys && acknowledgedBalanceSourceKeys.has(conflict.key)) {
+      confirmedBalanceSourceConflicts.push(conflict);
+    } else {
+      pendingBalanceSourceConflicts.push(conflict);
+    }
+  };
   for (const group of orderedGroups) {
     const groupMode = group.mode;
     let previousEndBalance = null;
@@ -480,6 +557,8 @@ function deriveBalanceRecords({
     for (const dateLabel of [...group.dates.keys()].sort()) {
       const entries = group.dates.get(dateLabel);
       const prompt = balancePrompt(templateName, bank.bankName, group.merchantId, group.currency, dateLabel);
+      const seedRecordKey = balanceSeedRecordKey({ merchantId: group.merchantId, currency: group.currency, billDate: dateLabel });
+      const balanceSource = inspectBalanceSource ? inspectBalanceSource(seedRecordKey, entries) : null;
       const filteredDaySeed = previousDate === null ? null : resolveFilteredDaySeed(group, prompt, previousDate, dateLabel);
       let endBalance;
       if (groupMode === 'calculated') {
@@ -560,6 +639,9 @@ function deriveBalanceRecords({
         }
         const verification = verifyStatementEndingBalance({ anchorBalance: anchor.balance, entries, dateLabel });
         if (verification.status === 'unresolved') {
+          // 当天的账单不全时余额也会对不上：先问来源，不引导用户去改本来正确的上一日余额（v3.2.38）
+          noteBalanceSourceConflict(group, dateLabel, balanceSource, null);
+          if (pendingBalanceSourceConflicts.length) throw balanceSourceConfirmError();
           // 多个候选都不符：首日提示重新补录上一账单日余额并说明对不上的明细（D7），之后的日期不生成（不提供确认继续）。
           if (anchor.source === 'seed') {
             throw new FileValidationError('BALANCE_SEED_REQUIRED', BALANCE_SEED_MISMATCH_MESSAGE, {
@@ -623,11 +705,11 @@ function deriveBalanceRecords({
         endBalance = sumAmounts([endBalance, cumulative]);
       }
       // 同一账单日已有人工补录种子、且与本次余额（原值，不含附加值；人工种子同口径）不一致时，回写前须确认替换（v3.2.16）。
-      const manualSeed = manualSeedByDate.get(balanceSeedRecordKey({ merchantId: group.merchantId, currency: group.currency, billDate: dateLabel }));
+      const manualSeed = manualSeedByDate.get(seedRecordKey);
       if (manualSeed && endBalance !== null) {
         const originalBalance = sumAmounts([endBalance, -cumulative]);
         const difference = sumAmounts([originalBalance, -manualSeed.endBalance]);
-        if (Math.abs(Number(originalBalance.toFixed(2)) - Number(Number(manualSeed.endBalance).toFixed(2))) >= 0.005) {
+        if (!isSameToCent(originalBalance, manualSeed.endBalance)) {
           const replacement = {
             templateName,
             bankName: bank.bankName,
@@ -651,6 +733,7 @@ function deriveBalanceRecords({
           }
         }
       }
+      noteBalanceSourceConflict(group, dateLabel, balanceSource, endBalance);
       lastAdjustment = cumulative;
       previousEndBalance = endBalance;
       previousDate = dateLabel;
@@ -664,11 +747,14 @@ function deriveBalanceRecords({
         merchantId: group.merchantId, currency: group.currency, billDate: dateLabel, endBalance,
         generationMethod: groupMode === 'calculated'
           ? BALANCE_SEED_GENERATION_METHODS.calculated
-          : BALANCE_SEED_GENERATION_METHODS.statement
+          : BALANCE_SEED_GENERATION_METHODS.statement,
+        ...(balanceSource && balanceSource.sourceFiles ? { sourceFiles: balanceSource.sourceFiles } : {})
       });
     }
   }
   // 全部分组算完后统一询问；抛错发生在写余额表和计算种子之前。
+  // 来源放在最前（v3.2.38）：当天的账单没有选全时，断档、不一致都可能由此而来。
+  if (pendingBalanceSourceConflicts.length) throw balanceSourceConfirmError();
   if (pendingBalanceGaps.length) {
     throw new FileValidationError('BALANCE_GAP_CONFIRM_REQUIRED', BALANCE_GAP_CONFIRM_MESSAGE, {
       context: { templateName, bankName: bank.bankName, gaps: pendingBalanceGaps }
@@ -692,6 +778,7 @@ function deriveBalanceRecords({
     skippedBalanceGaps,
     confirmedBalanceMismatches,
     confirmedBalanceSeedReplacements,
+    confirmedBalanceSourceConflicts,
     // 已确认替换的种子键（balanceSeedRecordKey）：调用方写入后从“见过的人工补录”中去掉。
     confirmedBalanceSeedReplacementKeys: confirmedBalanceSeedReplacements.map(balanceSeedRecordKey)
   };

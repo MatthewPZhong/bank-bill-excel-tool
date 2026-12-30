@@ -90,6 +90,7 @@ const {
   ensureTemplateSingleDateFilterSupport,
   ensureTemplatePendingBillSupport,
   ensureTemplateVariableHeaderSupport,
+  ensureTemplateCurrencyValueMappingSupport,
   ensureStatementPendingBillSupport,
   ensureTemplateTypeSupport,
   ensureTemplateBalanceCheckFieldSupport,
@@ -103,6 +104,7 @@ const { registerVccStorageWriteCapability, assertVccStorageContract } = require(
 const scenariosRepository = require('./database/scenarios-repository');
 const settingsRepository = require('./database/settings-repository');
 const templateRepository = require('./database/template-repository');
+const { renameTemplateHeaders } = require('./database/template-header-rename');
 // v3.2.15：网银账单渠道（取代主模板）
 const statementChannelRepository = require('./database/statement-channel-repository');
 const channelsRepository = require('./database/channels-repository');
@@ -281,6 +283,7 @@ class AppDatabase {
     this.ensureTemplateSingleDateFilterSupport();
     this.ensureTemplatePendingBillSupport();
     this.ensureTemplateVariableHeaderSupport();
+    this.ensureTemplateCurrencyValueMappingSupport();
     this.ensureTemplateTypeSupport();
     this.ensureTemplateBalanceCheckFieldSupport();
     this.ensureAccountMappingTemplateSupport();
@@ -703,6 +706,10 @@ class AppDatabase {
     return ensureTemplateVariableHeaderSupport(this.db);
   }
 
+  ensureTemplateCurrencyValueMappingSupport() {
+    return ensureTemplateCurrencyValueMappingSupport(this.db);
+  }
+
   ensureStatementPendingBillSupport() {
     return ensureStatementPendingBillSupport(this.db);
   }
@@ -1022,6 +1029,11 @@ class AppDatabase {
     return templateRepository.updateTemplateHeaders(this.db, templateId, { expectedHeaders, headers, sourceFileName });
   }
 
+  // v3.2.38：改正勾选「原始账单为CP932 编码」的模板的乱码列名，引用这些列名的设置一起改
+  renameTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName, renames }) {
+    return renameTemplateHeaders(this.db, templateId, { expectedHeaders, headers, sourceFileName, renames });
+  }
+
   deleteTemplate(templateId) {
     return templateRepository.deleteTemplate(this.db, templateId);
   }
@@ -1033,12 +1045,16 @@ class AppDatabase {
 
   // v3.2.31：MerchantId 为「取清结算系统银行账户信息表」的模板，大账号取自账户管理的账户表（只取模板自己与共用地区的、
   //   正常且参与对账的账户），不读模板里原来维护的列表；各行另带所属地区（location）。其他模板不变。
-  //   v3.2.37：勾选「需要生成自有及其他账户账单」的模板取正常状态的全部客资、自有账户；standardOnly 仍按未勾选取
+  //   v3.2.37：勾选「需要生成自有及其他账户账单」的模板取正常状态的全部客资、自有账户与银行内部户；standardOnly 仍按未勾选取
   getTemplateBigAccounts(templateId, { standardOnly = false, ...options } = {}) {
     const template = templateRepository.getTemplate(this.db, templateId);
     if (template && template.bigAccountMode === 'account-table') {
       return statementAccountSource.listScopeAccountRows(this.getStatementAccountIndex(), this.getStatementAccountScope(template), {
-        ...options, allAccounts: template.allAccountsEnabled && !standardOnly
+        ...options, allAccounts: template.allAccountsEnabled && !standardOnly,
+        // 月度余额逐个列账户的模板：不属于渠道、大账号取账户表（见 monthly-balance.js）
+        listMonthlyScopes: () => this.listTemplates()
+          .filter((item) => !item.channelId && item.bigAccountMode === 'account-table')
+          .map((item) => this.getStatementAccountScope(item))
       });
     }
     return templateRepository.getTemplateBigAccounts(this.db, templateId, options);
@@ -1079,7 +1095,7 @@ class AppDatabase {
   }
 
   describeStatementAccountAvailability(template) {
-    // 账号取自账单列的模板客资、自有账户都可以出现在账单里；MerchantId 取账户表的只用客资账户
+    // 账号取自账单列的模板客资、自有账户与银行内部户都可以出现在账单里；MerchantId 取账户表的不用自有账户
     return statementAccountSource.describeScopeAvailability(this.getStatementAccountIndex(), this.getStatementAccountScope(template), {
       includeOwn: template.bigAccountMode !== 'account-table', allAccounts: template.allAccountsEnabled
     });
@@ -1152,13 +1168,17 @@ class AppDatabase {
   getTemplateMappings(templateId) {
     const payload = templateRepository.getTemplateMappings(this.db, templateId);
     if (payload && payload.template.bigAccountMode === 'account-table') {
-      payload.bigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId));
+      const standardRows = this.getTemplateBigAccounts(templateId, { standardOnly: true });
+      payload.bigAccounts = groupBigAccountRows(standardRows);
       if (payload.template.allAccountsEnabled) {
-        // v3.2.37：同一账号客资、自有并存时合成一个候选。standardBigAccounts 为未勾选时的候选，供判断是否要弹确认页、供同渠道
-        //   没有勾选的子模板使用
+        // v3.2.37：同一账号客资、自有并存时合成一个候选。standardBigAccounts 为未勾选时的候选，供同渠道没有勾选的子模板使用
         payload.bigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId).map((row) => ({ ...row, accountNature: 'client' })));
-        payload.standardBigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId, { standardOnly: true }));
+        payload.standardBigAccounts = groupBigAccountRows(standardRows);
       }
+      // v3.2.38 ⚠️ 资金口径：未勾选时的候选里有银行内部户的，另带只含客资账户的候选，供判断多个候选是不是只因放开账户或内部户才
+      //   出现（main.js clientBigAccountsOf）。没有内部户时不带，判断与 v3.2.37 相同
+      const clientRows = this.getTemplateBigAccounts(templateId, { standardOnly: true, includeBankInternal: false });
+      if (clientRows.length < standardRows.length) payload.clientBigAccounts = groupBigAccountRows(clientRows);
     }
     return payload;
   }

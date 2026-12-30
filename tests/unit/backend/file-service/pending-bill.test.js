@@ -95,6 +95,17 @@ test('逐行判定：三类状态、不匹配、命中多类规则', () => {
   assert.deepEqual(state({ 状态: 'cancel', 摘要: '结清' }), ['', ['clear', 'reverse']]);
 });
 
+test('判定规则读取的源列：三类规则都算，特征值按它的源字段；不含识别字段（v3.2.38 比较账单内容时不看这些列）', () => {
+  const columnsOf = (rules) => {
+    const { stateColumns } = compilePendingBillConfig(config({ rules }), {
+      sourceIndexByField: indexOf(), featureFilters: [STATUS_FEATURE], hasFeatureValues: true
+    });
+    return Array.from(new Set(stateColumns)).sort((left, right) => left - right).map((index) => HEADERS[index]);
+  };
+  assert.deepEqual(columnsOf(config().rules), ['状态']);
+  assert.deepEqual(columnsOf({ pending: rule(statusRef, 'pen'), clear: rule('摘要', '入账'), reverse: rule('状态', 'cancel') }), ['状态', '摘要']);
+});
+
 test('识别值：取源字段原文、只去首尾空白，按顺序拼接；特征值取筛选后的值', () => {
   const { classify } = compilePendingBillConfig(config({ identityFields: ['流水号', '摘要'] }), { sourceIndexByField: indexOf() });
   assert.deepEqual(classify(rowOf({ 流水号: ' 0012 ', 摘要: 'A' })).parts, ['0012', 'A']);
@@ -291,11 +302,31 @@ test('拆分账单：金额全部归零、仍为过渡态的同样留下参与�
   }) }], hasBalance: () => false }), (error) => /第 2 行：同时命中/.test(error.detailLines.join()));
 });
 
+// v3.2.38「需要币种映射」⚠️ 资金口径：渠道取消后把金额改成 0，它的币种写法认不出时按原文另成一笔，与同批的 paid 对不上，不再报终态冲突
+test('需要币种映射：没有发生额、但命中判定规则的行，币种写法没有配置时同样整份不生成；其他没有发生额的行不看', (t) => {
+  const map = (rows, currencyValueMapping = { templateName: 'T', pairs: [{ source: '美元（现汇）', currency: 'USD' }] }) => mapFile(t, rows, {
+    overrides: { currencyMappings: [{ simpleChinese: '美元', englishCode: 'USD' }], currencyValueMapping }
+  });
+  const row = (currency, amount, status) => ['2026-12-28', 'A1', currency, amount, '0', 'R1', status, '货款'];
+  const entry = (name, detailRows) => ({ filePath: `/${name}`, detailRows: Object.assign(detailRows, {
+    singleDateFilter: { bankName: 'B', usesBalance: true, batchOnly: true, droppedRows: [] }
+  }) });
+  assert.throws(() => map([row('USD', '1', 'paid'), row('美元现汇', '0', 'cancel'), row('CA', '0', 'other'), row('CA', '0', 'pending')]), (error) => (
+    error.code === 'CURRENCY_VALUE_UNMAPPED' && error.detailLines.length === 2
+      && /「美元现汇」：第 3 行/.test(error.detailLines[0]) && /「CA」：第 5 行/.test(error.detailLines[1])
+  ));
+  assert.deepEqual(map([row('USD', '1', 'paid'), row('CA', '0', 'other')]).slice(1).map((mapped) => mapped[2]), ['USD', 'CA']);
+  // 配置后换成同一个币种，两份文件的终态冲突照常报出
+  assert.throws(() => planPendingBills({
+    entries: [entry('1.csv', map([row('USD', '100', 'paid')])), entry('2.csv', map([row('美元（现汇）', '0', 'cancel')]))], hasBalance: () => false
+  }), (error) => error.code === 'PENDING_BILL_ROWS_INVALID' && /终态不同/.test(error.detailLines.join()));
+});
+
 test('拆分账单第一行没有金额：留占位行，币种照拆分设置第一行取；合并后净额为 0 的一组同样；第一行有金额时只标出它', (t) => {
   const headers = HEADERS.concat('手续费', '手续费币种');
   const [main, fee] = SPLIT.billSplitRows;
   const split = (rows) => ({ ...SPLIT, feeFieldMappings: [], billSplitRows: rows });
-  const map = (rows, billSplitMerge) => {
+  const map = (rows, billSplitMerge, overrides = {}) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-bill-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     const inputFilePath = path.join(directory, 'a.csv');
@@ -303,7 +334,7 @@ test('拆分账单第一行没有金额：留占位行，币种照拆分设置�
     const mapped = buildMappedRows({
       inputFilePath, orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
       mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': '支出' },
-      expectedSourceHeaders: headers, singleDateFilter: () => true, pendingBillConfig: normalizePendingBillConfig(config()), billSplitMerge
+      expectedSourceHeaders: headers, singleDateFilter: () => true, pendingBillConfig: normalizePendingBillConfig(config()), billSplitMerge, ...overrides
     });
     return mapped.slice(1).map((row, index) => {
       const { lead = false, placeholder = false } = mapped.rowMetas[index].pendingBill;
@@ -329,4 +360,15 @@ test('拆分账单第一行没有金额：留占位行，币种照拆分设置�
   // 合并后有净额：合并出的那一行就是第一行
   const netted = split([{ ...main, mergedGroupSeq: 1 }, { ...fee, mergedGroupSeq: 1, debitSourceField: '手续费' }]);
   assert.deepEqual(map([row('100', '2')], netted).map(([currency, , , ...flags]) => [currency, ...flags]), [['USD', true, false]]);
+  // v3.2.38「需要币种映射」⚠️ 资金口径：占位行按换后的币种认定是哪一笔。写法没有配置时同样整份不生成，否则记录的币种是 CA，
+  //   以后补上配置就认不出是同一笔，取消时不冲销；一行都不输出的，命中判定规则时才要认得出
+  const currencyMappings = [{ englishCode: 'USD', chineseName: '美元' }, { englishCode: 'EUR', chineseName: '欧元' }];
+  const mapped = { currencyMappings, currencyValueMapping: { templateName: 'T', pairs: [{ source: 'US', currency: 'USD' }] } };
+  assert.deepEqual(map([row('0', '2', 'US')], two, mapped), [['USD', '0', '', true, true], ['EUR', '', '2', false, false]]);
+  assert.throws(() => map([row('0', '2', 'US'), row('0', '2', 'CA')], two, mapped),
+    (error) => /「CA」：第 3 行/.test(error.detailLines.join()) && error.detailLines.length === 1);
+  assert.throws(() => map([row('0', '0', 'CA')], two, mapped), (error) => /「CA」：第 2 行/.test(error.detailLines.join()));
+  assert.deepEqual(map([row('0', '0', 'CA').map((value) => (value === 'pending' ? 'failed' : value))], two, mapped), []);
+  assert.deepEqual(map([row('0', '0', 'US')], two, mapped), [['USD', '', '', true, true]]);
+  assert.deepEqual(map([row('0', '2', 'CA')], two, { currencyMappings }), [['CA', '0', '', true, true], ['EUR', '', '2', false, false]]);
 });

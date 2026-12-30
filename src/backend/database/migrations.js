@@ -298,6 +298,13 @@ function ensureTemplateVariableHeaderSupport(db) {
   }
 }
 
+// v3.2.38：个性化映射设置「需要币种映射」的勾选与 账单币种 → 映射币种（JSON；'' 表示未设置）。不是映射行，随映射【保存】落库。
+function ensureTemplateCurrencyValueMappingSupport(db) {
+  if (!hasColumn(db, 'templates', 'currency_value_mapping_json')) {
+    db.exec("ALTER TABLE templates ADD COLUMN currency_value_mapping_json TEXT NOT NULL DEFAULT '';");
+  }
+}
+
 // v3.2.24：模板类型（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）。'detail' 明细账单（缺省，存量模板）、
 //   'balance' 余额账单（只能是渠道子模板，供「余额校验」模式读取）。
 function ensureTemplateTypeSupport(db) {
@@ -4238,6 +4245,7 @@ module.exports = {
   ensureStatementPendingBillSupport,
   ensureTemplatePendingBillSupport,
   ensureTemplateVariableHeaderSupport,
+  ensureTemplateCurrencyValueMappingSupport,
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
   ensurePositionReconSupport,

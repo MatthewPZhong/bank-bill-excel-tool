@@ -352,21 +352,33 @@ function prepareBalanceGapSkip({
   };
 }
 
-// 余额不一致“确认继续”、人工补录“确认替换”只能确认当前 prompt 列出的项；不写人工种子，交由 execute 登记后重算。
+// 余额不一致“确认继续”、人工补录“确认替换”、当天余额“确认覆盖”只能确认当前 prompt 列出的项；不写人工种子，交由 execute 登记后重算。
 const BALANCE_CONFIRMATION_KINDS = Object.freeze({
+  source: {
+    itemsField: 'sourceConflicts',
+    payloadField: 'confirmBalanceSourceKeys',
+    preparedItemsField: 'confirmedBalanceSourceConflicts',
+    invalidMessage: '当天余额覆盖确认已失效，请重新导入文件',
+    errorCode: 'BALANCE_SOURCE_CONFIRMATION_INVALID',
+    describePrompt: () => '当前是当天已有余额的覆盖确认，请返回重选账单或确认覆盖'
+  },
   mismatch: {
     itemsField: 'mismatches',
     payloadField: 'confirmBalanceMismatchKeys',
     preparedItemsField: 'confirmedBalanceMismatches',
     invalidMessage: '余额校验确认已失效，请重新导入文件',
-    errorCode: 'BALANCE_MISMATCH_CONFIRMATION_INVALID'
+    errorCode: 'BALANCE_MISMATCH_CONFIRMATION_INVALID',
+    describePrompt: () => '当前是余额校验不一致的确认，请核查账单或确认按账单余额生成'
   },
   'seed-replace': {
     itemsField: 'replacements',
     payloadField: 'confirmBalanceSeedReplaceKeys',
     preparedItemsField: 'confirmedBalanceSeedReplacements',
     invalidMessage: '人工补录替换确认已失效，请重新导入文件',
-    errorCode: 'BALANCE_SEED_REPLACE_CONFIRMATION_INVALID'
+    errorCode: 'BALANCE_SEED_REPLACE_CONFIRMATION_INVALID',
+    describePrompt: (prompt) => `当前是${describeOriginalValueSeedSource(
+      (Array.isArray(prompt.replacements) ? prompt.replacements : []).map((replacement) => replacement && replacement.generationMethod)
+    )}余额替换的确认，请核查或确认替换`
   }
 });
 
@@ -506,22 +518,14 @@ function prepareManualBalanceSeedSubmission({
     }
   }
 
-  // 余额不一致、人工补录替换的 prompt 只接受确认，不接受人工补录（spec §4 非目标）。
+  // 余额不一致、人工补录替换、当天余额覆盖的 prompt 只接受确认，不接受人工补录（spec §4 非目标）。
   if (Object.prototype.hasOwnProperty.call(BALANCE_CONFIRMATION_KINDS, pendingPrompt.reason)) {
     const kind = BALANCE_CONFIRMATION_KINDS[pendingPrompt.reason];
     return {
       nextConfirmation: null,
       prepared: {
         proceed: false,
-        result: manualBalancePreflightError(
-          pendingPrompt.reason === 'mismatch'
-            ? '当前是余额校验不一致的确认，请核查账单或确认按账单余额生成'
-            : `当前是${describeOriginalValueSeedSource(
-              (Array.isArray(pendingPrompt.replacements) ? pendingPrompt.replacements : [])
-                .map((replacement) => replacement && replacement.generationMethod)
-            )}余额替换的确认，请核查或确认替换`,
-          kind.errorCode
-        )
+        result: manualBalancePreflightError(kind.describePrompt(pendingPrompt), kind.errorCode)
       }
     };
   }

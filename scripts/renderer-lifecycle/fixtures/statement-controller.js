@@ -441,6 +441,57 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.top().querySelector('.icon-close').click()`); await tick();
     await js(`document.getElementById('statusBox').click()`); await tick();
     assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-seed-replace-card'))`), true);
+    await js(`statementFixture.host.dispose();`);
+    await setup();
+    // v3.2.38 当天余额由别的账单算出：导入后直接弹确认；关闭后状态框可重新打开；【导出余额】选全部批次后仍待确认时同样弹出。
+    await js(`statementFixture.pendingSource=statementFixture.next.import={status:'manual-balance-required',message:'当天已有余额，这次的账单可能没有包含当天的全部交易（1 处），请返回重选或确认覆盖',manualBalancePromptReady:true,
+      manualBalancePrompt:{reason:'source',merchantId:'SRC',currency:'USD',targetBillDate:'2026-12-01',
+        sourceConflicts:[{key:'S1',merchantId:'SRC',currency:'USD',billDate:'2026-12-01',detail:'已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'}]},
+      detailReady:true,balanceReady:false};
+      statementFixture.controller.commands.importFile();`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    assert.equal(await js(`statementFixture.feedback.at(-1).options.manualBalancePromptTitle`), '点击处理当天余额覆盖');
+    await js(`statementFixture.top().querySelector('.icon-close').click()`); await tick();
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    await js(`statementFixture.top().querySelector('[data-action="review"]').click()`); await tick();
+    await js(`statementFixture.next.balance={status:'select-export-scope'};statementFixture.controller.commands.exportBalance()`); await tick();
+    await js(`statementFixture.next.balance=statementFixture.pendingSource;statementFixture.top().querySelector('[data-scope="all"]').click()`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    assert.equal(await js(`statementFixture.calls.filter(call=>call.name==='error').length`), 0);
+    await js(`statementFixture.host.dispose();`);
+  });
+  // v3.2.38（Codex 审查 P1）：当天余额等待确认时，已导入过几批的仍可点【导出余额】选所有批次；选当前批次没有可导出的，确认入口不丢
+  await test('当天余额等待确认：已有几批时【导出余额】可点，选当前批次后仍能从状态框确认，选所有批次照常导出', async () => {
+    const pendingSource = (allBalanceReady) => `{status:'manual-balance-required',message:'当天已有余额，这次的账单可能没有包含当天的全部交易（1 处），请返回重选或确认覆盖',manualBalancePromptReady:true,
+      manualBalancePrompt:{reason:'source',merchantId:'SRC',currency:'USD',targetBillDate:'2026-12-01',
+        sourceConflicts:[{key:'S1',merchantId:'SRC',currency:'USD',billDate:'2026-12-01',detail:'已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'}]},
+      detailReady:true,balanceReady:false,allBalanceReady:${allBalanceReady}}`;
+    const importPending = async (allBalanceReady) => {
+      await js(`statementFixture.next.import=${pendingSource(allBalanceReady)};document.getElementById('importFileBtn').click();`); await tick();
+      return js(`({card:Boolean(statementFixture.top()?.querySelector('.balance-source-card')),detail:document.getElementById('exportDetailBtn').disabled,balance:document.getElementById('exportBalanceBtn').disabled})`);
+    };
+    const chooseScope = async (scope, result) => {
+      await js(`statementFixture.next.balance={status:'select-export-scope'};document.getElementById('exportBalanceBtn').click();`); await tick();
+      await js(`statementFixture.next.balance=${result};statementFixture.top().querySelector('[data-scope="${scope}"]').click()`); await tick();
+    };
+    await setup();
+    assert.deepEqual(await importPending(false), { card: true, detail: false, balance: true }, '只导入过一批：没有别的批次可以一起算');
+    await js(`statementFixture.top().querySelector('[data-action="review"]').click()`); await tick();
+    assert.deepEqual(await importPending(true), { card: true, detail: false, balance: false });
+    await js(`statementFixture.top().querySelector('.icon-close').click()`); await tick();
+
+    await chooseScope('current', `{status:'error',message:'暂无可导出的余额账单',errorCode:'EXPORT_EMPTY'}`);
+    assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,text:statementFixture.text(),ready:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`),
+      { count: 0, text: '暂无可导出的余额账单', ready: true });
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true, '状态框仍可打开确认');
+    await js(`statementFixture.top().querySelector('[data-action="review"]').click()`); await tick();
+
+    await chooseScope('all', `{status:'success',message:'余额已导出'}`);
+    assert.deepEqual(await js(`({text:statementFixture.text(),scopes:statementFixture.calls.filter(call=>call.name==='balance').map(call=>call.args[0]??null),alerts:statementFixture.alerts})`),
+      { text: '余额已导出', scopes: [null, 'current', null, 'all'], alerts: [] });
+    await js(`statementFixture.host.dispose();`);
   });
   await test('导出余额范围公共工厂准确传 current/all；导出明细固定 current 不弹范围；错误报告成功后仍可再次导出', async () => {
     await setup(); await js(`statementFixture.controller.commands.importFile()`);

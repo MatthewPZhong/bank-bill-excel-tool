@@ -157,11 +157,17 @@ module.exports = async ({ js, load, reset, assert, test }) => {
   });
 
   // v3.2.21：完成大账号选择时才发现渠道同一账户命中余额方式不同的子模板（未开始即拒绝）：弹窗逐账户列出，不按失败的导入处理
-  await test('大账号选择完成时渠道余额方式冲突：提示列出冲突账户并释放本次选择', async () => {
-    await setup();
-    const rejected = { status: 'error', errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH', preservesSession: true,
+  //   v3.2.38：合并明细补上的币种与账单里的写法不同时同样（开了「重复账单过滤」时在这一步核对）
+  for (const [title, rejected] of [
+    ['渠道余额方式冲突：提示列出冲突账户', { errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH',
       message: '渠道「SCB-GB」下同一账户命中了余额方式不同的子模板，无法生成余额，请在映射关系管理中统一这些子模板的余额方式后整批重新导入',
-      detailLines: ['账户 M201（USD）：STANCHART-UK（取账单余额列）、SCB-GB（通过发生额计算）'] };
+      detailLines: ['账户 M201（USD）：STANCHART-UK（取账单余额列）、SCB-GB（通过发生额计算）'] }],
+    ['合并明细币种不同：提示列出是哪一行', { errorCode: 'BILL_MERGE_CURRENCY_MISMATCH',
+      message: '合并账单的 Currency 不一致，无法合并：第 2 行的币种有 MXN、US。',
+      detailLines: ['文件「MRB.xlsx」第 2 行：账单序号 1 没有读到币种，用的是 MXN；账单序号 2 的币种为 US'] }]
+  ]) await test(`大账号选择完成时${title}并释放本次选择`, async () => {
+    await setup();
+    Object.assign(rejected, { status: 'error', preservesSession: true });
     await js(`legacy.complete=legacy.deferred();legacy.cancellation=legacy.deferred();legacy.cancellation.resolve({status:'success'});legacy.openBigAccount();`); await settle();
     await js(`legacy.overlay.querySelector('.big-account-order-checkbox').click();legacy.overlay.querySelector('[data-action="done"]').click();
       legacy.complete.resolve(${JSON.stringify(rejected)});`); await settle();

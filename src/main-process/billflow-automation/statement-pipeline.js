@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { createStatementOutputJournal } = require('../statement-output-rollback');
+const { UNCOUNTED_ROWS_REMEDIES } = require('../statement-balance-sources');
 const {
   BALANCE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
@@ -93,6 +94,13 @@ function resolveTaskScope(bindings, institutionCode) {
   return { owners, invalidCount };
 }
 
+// 表头识别时已查明原因的错误，回执照原文写明，不归为系统异常：
+//   v3.2.37「模板表头字段不固定」：固定字段都对得上，只是列数或变动列对不上；
+//   v3.2.38「原始账单为CP932 编码」：列名还是乱码要先改正、有读不出的文字、没有勾选
+const IDENTIFY_EXPLAINED_ERROR_CODES = new Set([
+  'VARIABLE_HEADER_LAYOUT_MISMATCH', 'TEMPLATE_HEADERS_ENCODING_STALE', 'SOURCE_TEXT_UNDECODABLE', 'SOURCE_TEXT_ENCODING_HINT'
+]);
+
 // 按表头识别每个文件（与界面同一口径：两类模板一起比较，只留最精确的命中）并核对所属渠道在范围内。
 function classifyInputFiles({ files, scope, identifyInputFile, institutionCode, mask }) {
   const scopeKeys = new Set(scope.owners.map((owner) => owner.key));
@@ -103,8 +111,7 @@ function classifyInputFiles({ files, scope, identifyInputFile, institutionCode, 
     try {
       matches = identifyInputFile(file.filePath);
     } catch (error) {
-      // v3.2.37「模板表头字段不固定」：固定字段都对得上、只是列数或变动列对不上，回执写明原因，不归为系统异常
-      if (!error || error.code !== 'VARIABLE_HEADER_LAYOUT_MISMATCH') throw error;
+      if (!error || !IDENTIFY_EXPLAINED_ERROR_CODES.has(error.code)) throw error;
       throw new AutomationTaskError(error.code, mask(error.message), { detailLines: error.detailLines });
     }
     const fileLabel = mask(file.name);
@@ -196,6 +203,29 @@ function findBlockingBalanceWarning(warnings, request = null) {
         logLines: pending.map((item) => (
           `缺上一日余额：${describeAccount(item.merchantId, item.currency)}，账单日 ${item.targetBillDate || ''}`
         ))
+      }
+    );
+  }
+
+  // 当天的余额已由别的账单算出、这次的账单没有包含那些交易（v3.2.38）：多半是同一天的几份账单分在了几个任务里
+  const sourceConflicts = ofType('balance-source-confirm')
+    .flatMap((warning) => (Array.isArray(warning.sourceConflicts) ? warning.sourceConflicts : []));
+  if (sourceConflicts.length) {
+    const namesOf = (names) => names.join('、') || '未记录的文件';
+    const settings = Array.from(new Set(sourceConflicts.flatMap((item) => item.uncountedFiles.map(({ setting }) => setting))));
+    return new AutomationTaskError(
+      'AUTOMATION_BALANCE_SOURCE_CONFLICT',
+      `当天已有余额，这次的账单可能没有包含当天的全部交易（${summarizeAccounts(sourceConflicts)}）：请把同一天的账单放进同一个任务重新投递；`
+        + settings.map((setting) => `当天的明细被「${setting}」去掉的，${UNCOUNTED_ROWS_REMEDIES[setting]}；`).join('')
+        + '这次的账单已是当天的全部交易时，先在「设置 → 余额管理」删除这些账号当天的余额再投递',
+      {
+        detailLines: sourceConflicts.map((item) => (
+          `当天已有余额：账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}，${item.billDate}，`
+            + `已有 ${item.existingBalance}（来自 ${namesOf(item.existingFileNames)}），`
+            + `本次 ${item.balance === null ? '无法算出' : item.balance}（来自 ${namesOf(item.fileNames)}）`
+            + item.uncountedFiles.map(({ setting, fileNames }) => `；${fileNames.join('、')} 当天有明细被「${setting}」去掉，没有计入`).join('')
+        )),
+        logLines: sourceConflicts.map((item) => `当天已有余额：${describeAccount(item.merchantId, item.currency)}，${item.billDate}`)
       }
     );
   }
@@ -324,7 +354,8 @@ const NON_BLOCKING_WARNING_LABELS = Object.freeze({
   'detail-row-skipped': '收支都为空或 0 的行已跳过',
   'summary-row-skipped': '汇总行已跳过',
   'long-number-unverified': '长数字无法核对原值（非账号列）',
-  'feature-value-unmatched': '特征值未匹配'
+  'feature-value-unmatched': '特征值未匹配',
+  'source-text-undecodable': '有读不出的文字的文件（日文账单请在模板勾选「原始账单为CP932 编码」）'
 });
 
 // 不阻断的导入提示：只在日志里记各类条数。

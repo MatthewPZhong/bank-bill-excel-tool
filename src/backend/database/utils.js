@@ -5,6 +5,7 @@ const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
 const { normalizePendingBillConfig } = require('../file-service/pending-bill');
 const { normalizeVariableHeaderConfig } = require('../file-service/variable-headers');
+const { normalizeCurrencyValueMappingConfig } = require('../file-service/currency-value-mapping');
 
 // v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
 // v3.2.27：'detail-balance' 明细+余额账单——照常按明细账单制作网银账单，另用「Balance（余额校验）」的列在生成时自动核对
@@ -46,6 +47,9 @@ function parseJsonArray(rawValue) {
 // v3.2.37：个性化映射设置「需要生成自有及其他账户账单」（映射行，值「是」），与 main.js、renderer.js 同名常量保持一致
 const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
 const ALL_ACCOUNTS_ENABLED_OPTION = '是';
+// v3.2.38：个性化映射设置「原始账单为CP932 编码」（映射行，值「是」），与 main.js、renderer.js 同名常量保持一致
+const SOURCE_CP932_MAPPING_FIELD = '原始账单为CP932 编码';
+const SOURCE_CP932_ENABLED_OPTION = '是';
 
 function parseFeatureFilterList(rawValue) {
   if (!normalizeText(rawValue)) {
@@ -160,6 +164,8 @@ function buildTemplateSummaryFromRow(row) {
     //   （只决定账户属于哪个地区）
     allAccountsEnabled: Number(row.allAccountsEnabled || 0) === 1,
     scopeAllAccountsEnabled: Number(row.scopeAllAccountsEnabled || 0) === 1,
+    // v3.2.38：是否勾选「原始账单为CP932 编码」，决定该模板的 csv 按哪种编码读（main-process/statement-source-encoding.js）
+    sourceCp932Enabled: Number(row.sourceCp932Enabled || 0) === 1,
     // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
     templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（其他类型为空串）
@@ -179,7 +185,9 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.35：个性化映射设置「存在Pending账单」的设置（未设置为 null；开关是映射行）
     pendingBillConfig: normalizePendingBillConfig(row.pendingBillConfigJson),
     // v3.2.37：个性化映射设置「模板表头字段不固定」（{ enabled, fields }；未设置为 null）
-    variableHeaderConfig: normalizeVariableHeaderConfig(row.variableHeaderConfigJson)
+    variableHeaderConfig: normalizeVariableHeaderConfig(row.variableHeaderConfigJson),
+    // v3.2.38：个性化映射设置「需要币种映射」（{ enabled, pairs }；未设置为 null）
+    currencyValueMappingConfig: normalizeCurrencyValueMappingConfig(row.currencyValueMappingJson)
   };
 }
 
@@ -188,6 +196,8 @@ module.exports = {
   ALL_ACCOUNTS_MAPPING_FIELD,
   BALANCE_TEMPLATE_FIELDS,
   FIXED_FIELD_VALUE_PREFIX,
+  SOURCE_CP932_ENABLED_OPTION,
+  SOURCE_CP932_MAPPING_FIELD,
   TEMPLATE_TYPES,
   TEMPLATE_TYPE_LABELS,
   normalizeTemplateType,

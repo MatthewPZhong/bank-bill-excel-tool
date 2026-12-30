@@ -25,7 +25,7 @@ const {
 } = require('./readers');
 
 const CROSS_SHEET_BACKFILL_OUTPUT_SUFFIX = '_回填';
-const DATE_FORMAT_BY_ORDER = Object.freeze({ MDY: 'mm/dd/yyyy' });
+const DATE_FORMAT_BY_ORDER = Object.freeze({ MDY: 'mm/dd/yyyy', YMDHMS: 'yyyy-mm-dd' });
 const DEFAULT_DATE_FORMAT = 'dd/mm/yyyy';
 // 1904 与 1900 日期系统同一天的序号差（与 readers.js 一致）
 const EXCEL_1904_DAY_OFFSET = 1462;

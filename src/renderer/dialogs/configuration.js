@@ -13,13 +13,15 @@
     //   LOGIC_VALUE_FEATURE_CANDIDATE_PREFIX 一致）。以 NUL 开头，旧版本形如 `__FEATURE_FILTER__:1` 的源列名候补不受影响；
     //   NUL 经 innerHTML 解析会被替换，下拉框中特征值选项的 value 须用 DOM 属性赋值。
     const LOGIC_VALUE_FEATURE_CANDIDATE_PREFIX = '\u0000__FEATURE_FILTER__:';
-    // v3.2.21：模板日期格式（templates.date_format；与 main.js TEMPLATE_DATE_FORMAT_LABELS、跨 Sheet 回填「来源日期格式」同口径）。
-    //   映射关系管理「个性化映射设置 → 日期格式」不勾选为 auto，勾选后在【日期格式】弹窗选日在前 / 月在前。
+    // v3.2.21：模板日期格式（templates.date_format；与 main.js TEMPLATE_DATE_FORMAT_LABELS 一致，日、月先后与跨 Sheet 回填
+    //   「来源日期格式」同口径）。映射关系管理「个性化映射设置 → 日期格式」不勾选为 auto，勾选后在【日期格式】弹窗选日期顺序。
     const TEMPLATE_DATE_FORMAT_LABEL = '日期格式';
     // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.1）：映射关系管理里这一行显示为
     //   「存在特殊日期格式」，文字右上角带 Tips；【设置】弹出的窗口标题仍为「日期格式」，存储不变（模板 date_format）。
     const TEMPLATE_DATE_FORMAT_ROW_LABEL = '存在特殊日期格式';
     const TEMPLATE_DATE_FORMAT_ROW_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
+    // v3.2.38：网银模板的日期顺序另有「年月日时分秒」（线下调拨单共用上面的说明与弹窗，没有这一项）
+    const STATEMENT_DATE_FORMAT_ROW_TIPS = `${TEMPLATE_DATE_FORMAT_ROW_TIPS}日期写成 14 位数字的年月日时分秒（如 20261228181230）时也要勾选，并选「年月日时分秒」，不勾选时读不出这种日期。`;
     // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」的 Tips（用户原文）
     const NEGATIVE_AMOUNT_CONVERSION_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
     // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「个性化映射设置 → 采用双向子串识别账户号」的 Tips
@@ -31,19 +33,30 @@
     const VARIABLE_HEADER_SLOT_COUNT = 9;
     const VARIABLE_HEADER_MIN_FIXED_COUNT = 2;
     const VARIABLE_HEADER_TIPS = '银行每次给的账单，个别列的表头文字会变、列数和列的位置不变时勾选，再点【字段配置】把这些列设为「变动」。变动列按列的位置取数，不核对表头文字：银行如果把两个变动列的位置互换（如收入与支出），软件看不出来，收支会记反，收到换了表头的账单后请先核对结果。列数或固定列的位置变了的账单不会导入。';
+    // v3.2.38：个性化映射设置「需要币种映射」（与 file-service/currency-value-mapping.js 一致），设置存模板，不是映射行
+    const CURRENCY_VALUE_MAPPING_LABEL = '需要币种映射';
+    const CURRENCY_VALUE_MAPPING_TIPS = '原始账单的币种列写的不是币种代码时勾选（如 US 表示 USD、MX 表示 MXN），再点【映射设置】逐行填写。勾选后，账单里没有填写、也不是币种代码的写法会使整份账单不生成，并列出写法和行号；余额校验只把这样的行记为无法校验。MerchantId 为「取清结算系统银行账户信息表」时币种由大账号决定，要按账单里的币种记账，请同时勾选「币种取自账单内容」；拆分行另选了币种列、软件又能直接认出大账号时，这一行仍按账单里的写法换算和核对。映射币种填错会直接记错币种，保存后请对照原始账单核对第一份输出。';
+    const CURRENCY_VALUE_MAPPING_DIALOG_TIPS = '账单币种填原始账单币种列里的写法（如 US），整格比对，不分大小写，数字不看前面的 0（01 与 1 算同一种）；映射币种填币种代码（如 USD）。账单里已经是币种代码的不用填。MerchantId 为「原始账单仅有币种无账户号」时，这里填账单里的写法，【映射管理】里填映射后的币种与大账号。';
     // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
     const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
     // v3.2.37「个性化映射设置 → 需要生成自有及其他账户账单」的 Tips（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3.1）
-    const ALL_ACCOUNTS_TIPS = '默认只有银行账户信息表里状态为“正常”、参与对账的客资账户可以制作账单。勾选后，状态为“正常”的客资、自有账户都可以，不看是否参与对账。可选的账户变多后，账单里没有写账号、或账号有多个币种时需要手动选择大账号；Billflow 任务无法手动选择，会失败，可同时勾选「优先识读文件名/sheet名」，由文件名确定账号和币种。只对 MerchantId 为「取清结算系统银行账户信息表」或勾选了共用地区的模板有影响。';
+    const ALL_ACCOUNTS_TIPS = '默认只有银行账户信息表里状态为“正常”、参与对账的客资账户和银行内部户可以制作账单。勾选后，状态为“正常”的客资、自有账户和银行内部户都可以，不看是否参与对账。可选的账户变多后，账单里没有写账号、或账号有多个币种时需要手动选择大账号；Billflow 任务无法手动选择，会失败，可同时勾选「优先识读文件名/sheet名」，由文件名确定账号和币种。只对 MerchantId 为「取清结算系统银行账户信息表」或勾选了共用地区的模板有影响。';
+    // v3.2.38「个性化映射设置 → 原始账单为CP932 编码」的 Tips（spec changes/v3.2.38/feat/statement-cp932-source/spec.md）
+    const SOURCE_CP932_TIPS = '日本的银行导出的 csv 多为 CP932（Shift-JIS）编码，不勾选时日文会读成乱码，过滤规则等也对不上。勾选后，先按 CP932 读取该模板 csv 账单的文字，再制作账单；原文件不改动，xlsx、xls 不受影响。只给 CP932 编码的账单勾选：有一个字读不出，整份就不导入。勾选前导入的模板，列名已经是乱码，保存后请按提示选一份原始账单改正列名。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
     ];
-    // 弹窗只有一行，悬停气泡会被卡片裁掉，说明直接显示在下拉框下方
+    const STATEMENT_DATE_FORMAT_OPTIONS = [...TEMPLATE_DATE_FORMAT_OPTIONS, { value: 'YMDHMS', label: '年月日时分秒（yyyymmddhhmmss）' }];
+    // 「日期顺序」的 Tips，一条一行
     const TEMPLATE_DATE_FORMAT_HINTS = Object.freeze([
-      '只影响带分隔符（/ - .）的文本日期中日、月的先后，如 09/10/2026、09-10-26；不带分隔符的 8 位数字（20260910 按年/月/日、09102026 按日/月/年读取）、四位年份在前的日期（如 2026-09-10）、英文月份和 Excel 日期单元格不受影响。',
+      '日在前、月在前只影响带分隔符（/ - .）的文本日期中日、月的先后，如 09/10/2026、09-10-26；不带分隔符的 8 位数字（20260910 按年/月/日、09102026 按日/月/年读取）、四位年份在前的日期（如 2026-09-10）、英文月份和 Excel 日期单元格不受影响。',
       '日在前（不勾选时相同）：按日/月/年读取，这样读不是有效日期时（如 09/13/2026）按月/日/年读取；月在前则相反。',
       '原始账单为 mm/dd/yyyy 时请选月在前，否则日不大于 12 的日期（如 09/10/2026）会读成 10 月 9 日。'
+    ]);
+    const STATEMENT_DATE_FORMAT_HINTS = Object.freeze([
+      ...TEMPLATE_DATE_FORMAT_HINTS,
+      '年月日时分秒：另认 14 位数字的日期时间（如 20261228181230），只取年月日；月、日、时、分、秒不合理的按无效日期处理。其他写法的日期与不勾选时读法相同。'
     ]);
 
     // 配置写入的共同生命周期：同步锁定一次提交，关闭后仍完成后台链，界面返回绑定原句柄。
@@ -195,7 +208,7 @@
 
         if (kind === 'balance' && (result.manualBalancePromptReady || result.status === 'manual-balance-required')) {
           applyManualBalancePromptStatus(result);
-          if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+          if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
             openModal(() => createManualBalanceSeedDialog(result.manualBalancePrompt));
           }
           return;
@@ -408,9 +421,69 @@
       pushAlert(overlay, () => createAlertDialog(escapeHtml(balanceSeedBusyMessage(result)), { onConfirm: null }));
     }
 
+    // 断档「不补录」与各类「确认」共用的按钮行为：提交 payload，按结果换成下一个提示、报错或关闭；提交期间两个按钮停用、弹窗不能关闭。
+    //   onOther 为另一个按钮（补录、返回）的动作，缺省为关闭弹窗。
+    function bindBalanceConfirmActions({ overlay, dialog, confirmBtn, otherBtn, payload, onOther = () => closeModal(overlay) }) {
+      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+      let saveInProgress = false;
+      registerModal(overlay, { canClose: () => !saveInProgress });
+
+      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      otherBtn.addEventListener('click', () => {
+        const handle = modalBridge.host.getHandle(overlay);
+        if (saveInProgress || !handle?.isOpen()) return;
+        onOther(handle);
+      });
+      confirmBtn.addEventListener('click', async () => {
+        const handle = modalBridge.host.getHandle(overlay);
+        if (saveInProgress || !handle?.isOpen()) return;
+        saveInProgress = true;
+        confirmBtn.disabled = true;
+        otherBtn.disabled = true;
+        let result = null;
+        try {
+          result = await api.files.saveBalanceSeed(payload);
+          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
+        } catch (error) {
+          if (handle.isOpen()) {
+            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
+              onConfirm: null
+            }));
+          }
+          return;
+        } finally {
+          saveInProgress = false;
+          if (handle.isOpen()) {
+            confirmBtn.disabled = false;
+            otherBtn.disabled = false;
+          }
+        }
+
+        if (result.status === 'busy') {
+          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
+          return;
+        }
+        applyStatementResult(result);
+        if (!handle.isOpen()) return;
+        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
+          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
+          return;
+        }
+        if (['error', 'failed'].includes(result.status)) {
+          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
+          if (statementErrorDetailsAlerted(result)) {
+            closeModal(overlay, { status: 'submitted', value: result });
+            return;
+          }
+          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
+          return;
+        }
+        closeModal(overlay, { status: 'submitted', value: result });
+      });
+    }
+
     // 发生额计算余额的日期断档：先确认补录或不补录，补录时转入补录弹窗。
     function createBalanceGapConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card';
@@ -439,62 +512,13 @@
         </div>
       `;
 
-      const skipBtn = dialog.querySelector('[data-action="skip-all"]');
-      const fillBtn = dialog.querySelector('[data-action="fill"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
-
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      fillBtn.addEventListener('click', () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        replaceModal(handle, () => createManualBalanceSeedDialog(prompt, {}, { gapConfirmed: true }));
-      });
-      skipBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        skipBtn.disabled = true;
-        fillBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({ skipBalanceGapKeys: gaps.map((gap) => gap.key) });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            skipBtn.disabled = false;
-            fillBtn.disabled = false;
-          }
-        }
-
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="skip-all"]'),
+        otherBtn: dialog.querySelector('[data-action="fill"]'),
+        onOther: (handle) => replaceModal(handle, () => createManualBalanceSeedDialog(prompt, {}, { gapConfirmed: true })),
+        payload: { skipBalanceGapKeys: gaps.map((gap) => gap.key) }
       });
 
       overlay.appendChild(dialog);
@@ -617,7 +641,6 @@
 
     // 账单里的余额逐日校验不一致：返回核查，或确认按账单余额生成（v3.2.16）。
     function createBalanceMismatchConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-mismatch-card';
@@ -646,60 +669,12 @@
         </div>
       `;
 
-      const reviewBtn = dialog.querySelector('[data-action="review"]');
-      const confirmBtn = dialog.querySelector('[data-action="confirm"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
-
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      reviewBtn.addEventListener('click', () => closeModal(overlay));
-      confirmBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        reviewBtn.disabled = true;
-        confirmBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({
-            confirmBalanceMismatchKeys: mismatches.map((mismatch) => mismatch.key)
-          });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            reviewBtn.disabled = false;
-            confirmBtn.disabled = false;
-          }
-        }
-
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceMismatchKeys: mismatches.map((mismatch) => mismatch.key) }
       });
 
       overlay.appendChild(dialog);
@@ -708,7 +683,6 @@
 
     // 同一账单日人工补录的期末余额与本次余额不一致：返回核查，或确认替换并生成（v3.2.16）。
     function createBalanceSeedReplaceConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-seed-replace-card';
@@ -752,60 +726,55 @@
         </div>
       `;
 
-      const reviewBtn = dialog.querySelector('[data-action="review"]');
-      const confirmBtn = dialog.querySelector('[data-action="confirm"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceSeedReplaceKeys: replacements.map((item) => item.key) }
+      });
 
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      reviewBtn.addEventListener('click', () => closeModal(overlay));
-      confirmBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        reviewBtn.disabled = true;
-        confirmBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({
-            confirmBalanceSeedReplaceKeys: replacements.map((item) => item.key)
-          });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            reviewBtn.disabled = false;
-            confirmBtn.disabled = false;
-          }
-        }
+      overlay.appendChild(dialog);
+      return overlay;
+    }
 
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+    // 当天的余额已由别的账单算出、这次的账单没有包含那些交易：返回重选，或确认只按这次的账单覆盖（v3.2.38）。
+    //   detail 由主进程给出（已有余额、这次的余额及各自来自哪些文件）
+    function createBalanceSourceConfirmDialog(prompt) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card manual-balance-card balance-gap-card balance-source-card';
+      const conflicts = Array.isArray(prompt?.sourceConflicts) ? prompt.sourceConflicts : [];
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">当天余额将被覆盖</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="balance-gap-body">
+          <p class="balance-gap-intro">以下账单日已有余额，这次的账单可能没有包含当天的全部交易，共 ${conflicts.length} 处：</p>
+          <ul class="balance-gap-list">
+            ${conflicts.map((item) => `
+              <li class="balance-gap-item">
+                <span class="balance-gap-account">银行账号 ${escapeHtml(item.merchantId)}（${escapeHtml(item.currency || '(空)')}）</span>
+                <span class="balance-gap-detail">${escapeHtml(`${item.billDate}：${item.detail}`)}</span>
+              </li>
+            `).join('')}
+          </ul>
+          <p class="balance-gap-question">同一天的账单有几份时，请返回重选，把几份一起选中再导入。</p>
+          <p class="balance-gap-warning">确认覆盖的话，当天余额只按这次的账单计算，并覆盖已有的余额，之后导入从它接着计算。这次的账单已是当天的全部交易时才选它。</p>
+        </div>
+        <div class="dialog-actions right">
+          <button class="secondary-btn small" type="button" data-action="review">返回重选</button>
+          <button class="primary-btn small" type="button" data-action="confirm">确认覆盖</button>
+        </div>
+      `;
+
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceSourceKeys: conflicts.map((item) => item.key) }
       });
 
       overlay.appendChild(dialog);
@@ -821,7 +790,7 @@
     }
 
     // 缺种子的普通补录与「核对上一账单日余额」（v3.2.22 D1）prompt 可导入余额文件、可被确认后连续保存
-    //   （断档、余额不一致、人工补录替换确认都不行）。
+    //   （断档与各类确认都不行）。
     function isImportableManualBalancePrompt(prompt) {
       return Boolean(prompt) && !prompt.reason;
     }
@@ -984,9 +953,12 @@
     }
 
     function createManualBalanceSeedDialog(prompt, draft = {}, queueState = null) {
-      // 余额不一致、人工补录替换只有确认框，不进入补录。
+      // 余额不一致、人工补录替换、当天余额覆盖只有确认框，不进入补录。
       if (prompt?.reason === 'mismatch') {
         return createBalanceMismatchConfirmDialog(prompt);
+      }
+      if (prompt?.reason === 'source') {
+        return createBalanceSourceConfirmDialog(prompt);
       }
       if (prompt?.reason === 'seed-replace') {
         return createBalanceSeedReplaceConfirmDialog(prompt);
@@ -1535,6 +1507,14 @@
       return (Array.isArray(pairs) ? pairs : []).map((pair) => ({
         currency: String((pair && pair.currency) || '').trim().toUpperCase(),
         merchantId: String((pair && pair.merchantId) || '').trim()
+      }));
+    }
+
+    // v3.2.38：「需要币种映射」的 账单币种 → 映射币种 草稿
+    function cloneCurrencyValuePairs(pairs = []) {
+      return (Array.isArray(pairs) ? pairs : []).map((pair) => ({
+        source: String((pair && pair.source) || '').trim(),
+        currency: String((pair && pair.currency) || '').trim().toUpperCase()
       }));
     }
 
@@ -2630,7 +2610,7 @@
       const code = String(result && result.errorCode || '');
       return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
         || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE'
-        || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+        || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION' || code === 'CURRENCY_VALUE_UNMAPPED' || code === 'BILL_MERGE_CURRENCY_MISMATCH')
         && Array.isArray(result.detailLines)
         && result.detailLines.length > 0;
     }
@@ -2645,7 +2625,7 @@
     // 未开始的拒绝只弹提示。v3.2.21：渠道同一账户命中余额方式不同的子模板（完成大账号选择时才确定账号）时一并逐账户列出；
     //   明细含账号，此时不写入活动日志
     function createNotStartedImportAlert(result) {
-      const lines = result && result.errorCode === 'CHANNEL_BALANCE_MODE_MISMATCH' && Array.isArray(result.detailLines)
+      const lines = result && ['CHANNEL_BALANCE_MODE_MISMATCH', 'BILL_MERGE_CURRENCY_MISMATCH'].includes(result.errorCode) && Array.isArray(result.detailLines)
         ? result.detailLines
         : [];
       const html = [result && result.message || '本次导入未开始，请重新导入文件', ...lines]
@@ -2787,7 +2767,7 @@
           closeModal(handle, { status: 'submitted', value: next });
         } else if (next.status === 'error' && !next.manualBalancePromptReady) {
           replaceModal(handle, () => createAlertDialog(escapeHtml(next.message || '生成网银账单失败')));
-        } else if (['gap', 'mismatch', 'seed-replace'].includes(next.manualBalancePrompt?.reason)) {
+        } else if (['source', 'gap', 'mismatch', 'seed-replace'].includes(next.manualBalancePrompt?.reason)) {
           replaceModal(handle, () => createManualBalanceSeedDialog(next.manualBalancePrompt));
         } else {
           closeModal(handle, { status: 'submitted', value: next });
@@ -2866,7 +2846,7 @@
           if (!writeScope.isCurrent(handle)) return;
           if (result.status === 'error' && !result.manualBalancePromptReady) {
             replaceModal(handle, () => createAlertDialog(result.message));
-          } else if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+          } else if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
             replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
           } else closeModal(handle, { status: 'submitted', value: result });
         });
@@ -3895,7 +3875,7 @@
         selectionClosed = true;
         closeModal(overlay, { status: 'submitted', value: result });
         applyStatementResult(result);
-        if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+        if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
           openModal(() => createManualBalanceSeedDialog(result.manualBalancePrompt));
         }
         } catch (error) {
@@ -4444,7 +4424,69 @@
         : '<span class="template-header-update-none">无</span>';
     }
 
+    // 模板管理【更新】：选择文件 → 字段变更弹窗（叠在模板管理上）；取消选择文件不弹窗。保存映射后的列名改正提示（v3.2.38）也走这里。
+    //   isCurrent：等待选文件期间又点了别的入口时，放弃这次结果
+    async function runTemplateHeaderUpdate(manager, { templateId, channelId = null, isCurrent = () => true }) {
+      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+      let result;
+      try {
+        result = await api.templates.previewHeaderUpdate(templateId);
+      } catch (error) {
+        result = { status: 'error', message: error.message || '读取模板文件失败' };
+      }
+      if (!manager.isOpen() || !manager.isTop() || !isCurrent()) return;
+      if (!result || result.status === 'cancelled') return;
+      const ctx = { managerHandle: manager, templateId, expandChannelId: channelId };
+      if (result.status !== 'success') {
+        setStatus(result.message, 'error', { errorReportReady: Boolean(result.errorReportReady) });
+        pushModal(manager, () => createTemplateHeaderUpdateResultDialog(result, ctx));
+        return;
+      }
+      pushModal(manager, () => createTemplateHeaderUpdateDialog(result, ctx));
+    }
+
+    // v3.2.38：勾选「原始账单为CP932 编码」并保存后，模板的列名还是乱码时的提示（叠在模板管理上）。
+    //   doubtfulHeaders 有值时列名只是可能是乱码（Ҳ、±），也可能本来就是这样，列出来由用户判断
+    function createHeaderEncodingFixPromptDialog(manager, { templateId, templateName, channelId = null, doubtfulHeaders = [] }) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card alert-card template-header-update-result-card';
+      dialog.innerHTML = `
+        <div class="alert-body">
+          <div class="alert-message">
+            <div data-role="message">${doubtfulHeaders.length
+    ? `模板「${escapeHtml(templateName)}」的列名${doubtfulHeaders.map((header) => `「${escapeHtml(header)}」`).join('')}可能是乱码`
+    : `模板「${escapeHtml(templateName)}」的列名还是乱码，改正后才能导入账单`}</div>
+            <div class="template-header-update-result-label">${doubtfulHeaders.length ? '账单里的列名本来就是这样的，不用处理。是乱码的，' : ''}请选一份该银行的原始 csv 账单。软件会按列的位置对出正确的列名，确认后映射、过滤规则等一起改好，不用重新配置。也可以稍后在模板管理点【更新】处理。</div>
+          </div>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="select-file">选择原始账单</button>
+          <button class="secondary-btn small" type="button" data-action="later">稍后处理</button>
+        </div>
+      `;
+      dialog.querySelector('[data-action="later"]').addEventListener('click', () => closeModal(overlay));
+      dialog.querySelector('[data-action="select-file"]').addEventListener('click', () => {
+        if (closeModal(overlay).status === 'closed') runTemplateHeaderUpdate(manager, { templateId, channelId });
+      });
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
+    // v3.2.38：列名改正（乱码列名 → 正确列名）的各行，代替新增 / 删除字段与字段顺序
+    function headerRenameRowsHtml(renames) {
+      return `
+          <div class="template-header-update-row" data-role="renames">
+            <span class="template-header-update-label">列名改正（${renames.length}）</span>
+            <table class="template-header-rename-table">
+              <thead><tr><th>列</th><th>原来的列名</th><th>改正后</th></tr></thead>
+              <tbody>${renames.map(({ from, to, column }) => `<tr><td>${escapeHtml(column)}</td><td>${escapeHtml(from)}</td><td>${escapeHtml(to)}</td></tr>`).join('')}</tbody>
+            </table>
+          </div>`;
+    }
+
     // v3.2.18 模板管理【更新】：展示新旧模板的字段变更（分组汇总），确认后只替换表头，映射关系保留。
+    // v3.2.38：preview.encodingFix 有值时是改正乱码列名，确认后引用这些列名的映射、规则一起改
     // ctx：{ managerHandle, templateId, expandChannelId }
     function createTemplateHeaderUpdateDialog(preview, ctx) {
       const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
@@ -4456,19 +4498,24 @@
       const removed = Array.isArray(diff.removed) ? diff.removed : [];
       const affected = Array.isArray(preview.affectedMappings) ? preview.affectedMappings : [];
       const identical = Boolean(diff.identical);
+      const encodingFix = preview.encodingFix || null;
+      const fixNotes = encodingFix && Array.isArray(encodingFix.notes) ? encodingFix.notes : [];
       const affectedHtml = affected.length
         ? `<ul class="template-header-update-mappings">${affected.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>
           <div class="template-header-update-note notice-box" data-tone="warning">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
         : '<span class="template-header-update-none">无</span>';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">字段变更${titleTipsHtml('更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。')}</div>
+          <div class="dialog-title">${encodingFix
+    ? `列名改正${titleTipsHtml('这个模板的列名是按乱码保存的，这里按列的位置对出正确的列名。确认后，模板列名和引用它们的映射、过滤规则、拆分规则、特征值等一起改，其余设置不变。')}`
+    : `字段变更${titleTipsHtml('更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。')}`}</div>
           <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
         </div>
         <div class="template-header-update-body">
           <div class="template-header-update-source">模板「${escapeHtml(preview.templateName || '')}」← 文件「${escapeHtml(preview.sourceFileName || '')}」</div>
           ${identical ? '<div class="template-header-update-identical notice-box">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
-          <div class="template-header-update-row" data-role="added">
+          ${preview.encodingFixMissingNote ? `<div class="template-header-update-note notice-box" data-tone="warning" data-role="encoding-fix-missing">${escapeHtml(preview.encodingFixMissingNote)}</div>` : ''}
+          ${encodingFix ? headerRenameRowsHtml(encodingFix.renames) : `<div class="template-header-update-row" data-role="added">
             <span class="template-header-update-label">新增字段（${added.length}）</span>
             ${headerChipsHtml(added, 'is-added', '+')}
           </div>
@@ -4479,15 +4526,21 @@
           <div class="template-header-update-row" data-role="order">
             <span class="template-header-update-label">字段顺序</span>
             <span>${diff.orderChanged ? '有调整' : '无变化'}</span>
-          </div>
+          </div>`}
           <div class="template-header-update-row" data-role="affected">
-            <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
+            <span class="template-header-update-label">${encodingFix ? '仍要改选的映射' : '受影响的映射'}（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
+          ${encodingFix ? `<div class="template-header-update-row" data-role="fix-notes">
+            <span class="template-header-update-label">需要核对（${fixNotes.length}）</span>
+            ${fixNotes.length
+    ? `<ul class="template-header-update-mappings">${fixNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join('')}</ul>`
+    : '<span class="template-header-update-none">无</span>'}
+          </div>` : ''}
           ${preview.variableHeaderNote ? `<div class="template-header-update-note notice-box" data-tone="warning" data-role="variable-header-note">${escapeHtml(preview.variableHeaderNote)}</div>` : ''}
         </div>
         <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
+          <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>${encodingFix ? '改正列名' : '更新模板'}</button>
           <button class="secondary-btn small" type="button" data-action="back">返回</button>
         </div>
       `;
@@ -4505,7 +4558,8 @@
             templateId: preview.templateId,
             expectedHeaders: preview.expectedHeaders,
             headers: preview.headers,
-            sourceFileName: preview.sourceFileName
+            sourceFileName: preview.sourceFileName,
+            ...(encodingFix ? { encodingFix: true } : {})
           });
           setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
             errorReportReady: Boolean(result.errorReportReady)
@@ -4537,6 +4591,7 @@
       const dialog = document.createElement('div');
       const succeeded = result?.status === 'success';
       const staleMappings = succeeded && Array.isArray(result.staleMappings) ? result.staleMappings : [];
+      const fixNotes = succeeded && Array.isArray(result.encodingFixNotes) ? result.encodingFixNotes : [];
       // 失败或成功后列表刷新失败时，返回前需重新读取模板列表。
       const needsRefresh = !succeeded || Boolean(result?.refreshFailed);
       dialog.className = 'modal-card alert-card template-header-update-result-card';
@@ -4547,6 +4602,8 @@
             ${succeeded && result.refreshFailed ? '<div class="template-header-update-result-label" data-role="refresh-failed">模板列表刷新失败，返回时会重新读取。</div>' : ''}
             ${staleMappings.length ? `<div class="template-header-update-result-label">引用已删除字段的映射（${staleMappings.length}）：</div>
               <ul class="template-header-update-mappings">${staleMappings.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>` : ''}
+            ${fixNotes.length ? `<div class="template-header-update-result-label">需要核对（${fixNotes.length}）：</div>
+              <ul class="template-header-update-mappings" data-role="fix-notes">${fixNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join('')}</ul>` : ''}
             ${succeeded && result.variableHeaderNote ? `<div class="template-header-update-result-label" data-role="variable-header-note">${escapeHtml(result.variableHeaderNote)}</div>` : ''}
           </div>
         </div>
@@ -4691,23 +4748,13 @@
           if (!manager?.isTop() || headerUpdating) return;
           headerUpdating = true;
           const request = ++mappingRequest;
-          let result;
           try {
-            result = await api.templates.previewHeaderUpdate(template.id);
-          } catch (error) {
-            result = { status: 'error', message: error.message || '读取模板文件失败' };
+            await runTemplateHeaderUpdate(manager, {
+              templateId: template.id, channelId: template.channelId || null, isCurrent: () => request === mappingRequest
+            });
           } finally {
             headerUpdating = false;
           }
-          if (!manager.isOpen() || !manager.isTop() || request !== mappingRequest) return;
-          if (!result || result.status === 'cancelled') return;
-          const ctx = { managerHandle: manager, templateId: template.id, expandChannelId: template.channelId || null };
-          if (result.status !== 'success') {
-            setStatus(result.message, 'error', { errorReportReady: Boolean(result.errorReportReady) });
-            pushModal(manager, () => createTemplateHeaderUpdateResultDialog(result, ctx));
-            return;
-          }
-          pushModal(manager, () => createTemplateHeaderUpdateDialog(result, ctx));
         });
         row.querySelector('[data-action="rename"]').addEventListener('click', () => {
           openModal(() => createTemplateRenameDialog(template));
@@ -5140,32 +5187,32 @@
       return overlay;
     }
 
-    // v3.2.16（spec §4.2、D2）：MerchantId「原始账单仅有币种无账户号」的【映射管理】。
-    // 左半边币种、右半边大账号，逐行成对编辑：每行最左侧【新增】在该行下方插入空行，行尾【删除】（只剩一行时清空），
-    // 右下角【保存】在【返回】左侧。【保存】只校验并把配置带回映射关系管理（在映射关系管理点【保存】时写入模板）；【返回】/ × 放弃本次编辑。
-    // v3.2.19：弹窗标题为「币种映射账号管理」，入口按钮仍为【映射管理】。
-    function createCurrencyBigAccountMappingDialog({ pairs = [], onDone, onCancel }) {
+    // 两列成对、逐行编辑的币种弹窗，「币种映射账号管理」与「币种映射设置」共用。每行最左侧【新增】在该行下方插入空行，
+    //   行尾【删除】（只剩一行时清空），右下角【保存】在【返回】左侧。
+    // columns 为左右两列 { key, label, isCurrency }：isCurrency 的列填币种代码，带灰字补全、转大写，须在币种映射表里。
+    //   两列都要填；左列不能重复（不分大小写），uniqueHint 说明原因。
+    // 【保存】只校验并把各行带回映射关系管理（在映射关系管理点【保存】时写入模板）；【返回】/ × 放弃本次编辑。
+    function createCurrencyPairDialog({ title, tips = '', columns, pairs, emptyMessage, uniqueHint, onDone, onCancel }) {
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manager-card currency-big-account-card';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">币种映射账号管理</div>
+          <div class="dialog-title">${escapeHtml(title)}${tips ? titleTipsHtml(tips) : ''}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="table-wrapper">
           <table class="data-table currency-big-account-table">
             <colgroup>
               <col class="currency-big-account-insert-col" />
-              <col class="currency-big-account-currency-col" />
-              <col class="currency-big-account-merchant-col" />
+              <col />
+              <col />
               <col class="currency-big-account-delete-col" />
             </colgroup>
             <thead>
               <tr>
                 <th></th>
-                <th>币种</th>
-                <th>大账号</th>
+                ${columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join('')}
                 <th></th>
               </tr>
             </thead>
@@ -5179,134 +5226,161 @@
       `;
 
       const tbody = dialog.querySelector('tbody');
+      const pairRows = () => Array.from(tbody.querySelectorAll('tr[data-currency-pair-row]'));
+      const inputOf = (row, column) => row.querySelector(`[data-pair-key="${column.key}"]`);
+
+      function bindCurrencyInput(input) {
+        const ghost = input.parentElement.querySelector('.big-account-currency-ghost');
+        const renderSuggestion = () => {
+          ghost.value = getCurrencySuggestion(input.value);
+          return ghost.value;
+        };
+        input.addEventListener('input', renderSuggestion);
+        input.addEventListener('keydown', (event) => {
+          if (event.key !== 'ArrowRight') return;
+          const suggestion = renderSuggestion();
+          const currentValue = String(input.value || '');
+          if (suggestion && suggestion !== currentValue && suggestion.toUpperCase().startsWith(currentValue.trim().toUpperCase())) {
+            input.value = suggestion;
+            renderSuggestion();
+            event.preventDefault();
+          }
+        });
+        input.addEventListener('blur', () => {
+          input.value = input.value.trim().toUpperCase();
+          renderSuggestion();
+        });
+        renderSuggestion();
+      }
 
       function createPairRow(pair = {}) {
         const row = document.createElement('tr');
-        row.dataset.currencyBigAccountRow = 'true';
+        row.dataset.currencyPairRow = 'true';
         row.innerHTML = `
           <td class="currency-big-account-insert-cell">
             <button class="text-action" type="button" data-action="insert-below">新增</button>
           </td>
-          <td>
-            <div class="enum-input-shell big-account-currency-input-shell currency-big-account-currency-shell">
+          ${columns.map((column) => `<td>${column.isCurrency ? `
+            <div class="enum-input-shell big-account-currency-input-shell">
               <input class="new-account-input enum-ghost-input big-account-currency-ghost" type="text" tabindex="-1" disabled />
-              <input class="new-account-input enum-active-input big-account-currency-input currency-big-account-currency-input" type="text" spellcheck="false" />
-            </div>
-          </td>
-          <td>
-            <input class="mapping-text-input currency-big-account-merchant-input" type="text" spellcheck="false" />
-          </td>
+              <input class="new-account-input enum-active-input big-account-currency-input" type="text" spellcheck="false"
+                data-pair-key="${column.key}" aria-label="${escapeHtml(column.label)}" />
+            </div>` : `
+            <input class="mapping-text-input" type="text" spellcheck="false" data-pair-key="${column.key}" aria-label="${escapeHtml(column.label)}" />`}
+          </td>`).join('')}
           <td class="currency-big-account-delete-cell">
             <button class="text-action danger" type="button" data-action="delete">删除</button>
           </td>
         `;
-
-        const currencyInput = row.querySelector('.currency-big-account-currency-input');
-        const currencyGhost = row.querySelector('.big-account-currency-ghost');
-        const merchantInput = row.querySelector('.currency-big-account-merchant-input');
-        currencyInput.value = String((pair && pair.currency) || '');
-        merchantInput.value = String((pair && pair.merchantId) || '');
-
-        function renderCurrencySuggestion() {
-          const suggestion = getCurrencySuggestion(currencyInput.value);
-          currencyGhost.value = suggestion;
-          return suggestion;
-        }
-
-        renderCurrencySuggestion();
-        currencyInput.addEventListener('input', renderCurrencySuggestion);
-        currencyInput.addEventListener('keydown', (event) => {
-          if (event.key !== 'ArrowRight') return;
-          const suggestion = renderCurrencySuggestion();
-          const currentValue = String(currencyInput.value || '');
-          if (suggestion && suggestion !== currentValue && suggestion.toUpperCase().startsWith(currentValue.trim().toUpperCase())) {
-            currencyInput.value = suggestion;
-            renderCurrencySuggestion();
-            event.preventDefault();
-          }
-        });
-        currencyInput.addEventListener('blur', () => {
-          currencyInput.value = currencyInput.value.trim().toUpperCase();
-          renderCurrencySuggestion();
+        columns.forEach((column) => {
+          const input = inputOf(row, column);
+          input.value = String(pair[column.key] || '');
+          if (column.isCurrency) bindCurrencyInput(input);
         });
         row.querySelector('[data-action="insert-below"]').addEventListener('click', () => {
           const nextRow = createPairRow();
           row.after(nextRow);
-          nextRow.querySelector('.currency-big-account-currency-input').focus();
+          inputOf(nextRow, columns[0]).focus();
         });
         row.querySelector('[data-action="delete"]').addEventListener('click', () => {
-          if (tbody.querySelectorAll('tr[data-currency-big-account-row]').length > 1) {
+          if (pairRows().length > 1) {
             row.remove();
             return;
           }
-          currencyInput.value = '';
-          merchantInput.value = '';
-          renderCurrencySuggestion();
+          columns.forEach((column) => {
+            const input = inputOf(row, column);
+            input.value = '';
+            input.dispatchEvent(new Event('input'));
+          });
         });
         return row;
       }
 
-      const initialPairs = cloneCurrencyBigAccountPairs(pairs);
-      (initialPairs.length ? initialPairs : [{}]).forEach((pair) => tbody.appendChild(createPairRow(pair)));
+      (pairs.length ? pairs : [{}]).forEach((pair) => tbody.appendChild(createPairRow(pair)));
 
+      // 两列都为空的行不算
       function collectRows() {
-        return Array.from(tbody.querySelectorAll('tr[data-currency-big-account-row]')).map((row, index) => {
-          const currencyInput = row.querySelector('.currency-big-account-currency-input');
-          currencyInput.value = currencyInput.value.trim().toUpperCase();
-          return {
-            rowNumber: index + 1,
-            currency: currencyInput.value,
-            merchantId: row.querySelector('.currency-big-account-merchant-input').value.trim()
-          };
-        });
+        return pairRows().map((row, index) => {
+          const item = { rowNumber: index + 1 };
+          columns.forEach((column) => {
+            const input = inputOf(row, column);
+            input.value = column.isCurrency ? input.value.trim().toUpperCase() : input.value.trim();
+            item[column.key] = input.value;
+          });
+          return item;
+        }).filter((item) => columns.some((column) => item[column.key]));
       }
 
       function validateRows(filledRows) {
-        if (!filledRows.length) {
-          return ['请至少维护 1 组币种与大账号'];
-        }
+        if (!filledRows.length) return [emptyMessage];
         const errors = [];
         const knownCodes = new Set(getCurrencyOptionEntries().map((entry) => String(entry.code || '').trim().toUpperCase()));
-        if (!knownCodes.size) {
-          errors.push('未读取到币种选项，无法校验币种');
-        }
-        filledRows.forEach((item) => {
-          if (!item.currency) {
-            errors.push(`第 ${item.rowNumber} 行：请填写币种`);
-          } else if (knownCodes.size && !knownCodes.has(item.currency)) {
-            errors.push(`第 ${item.rowNumber} 行：币种「${item.currency}」不在币种映射表中`);
+        if (!knownCodes.size) errors.push('未读取到币种选项，无法校验币种');
+        filledRows.forEach((item) => columns.forEach((column) => {
+          const value = item[column.key];
+          if (!value) {
+            errors.push(`第 ${item.rowNumber} 行：请填写${column.label}`);
+          } else if (column.isCurrency && knownCodes.size && !knownCodes.has(value)) {
+            errors.push(`第 ${item.rowNumber} 行：${column.label}「${value}」不在币种映射表中`);
           }
-          if (!item.merchantId) {
-            errors.push(`第 ${item.rowNumber} 行：请填写大账号`);
-          }
+        }));
+        // 数字不看前面的 0，与 file-service/currency-value-mapping.js 的 keyOf 同一口径；左列是币种代码时没有影响
+        const [uniqueColumn] = columns;
+        const rowsByValue = new Map();
+        filledRows.filter((item) => item[uniqueColumn.key]).forEach((item) => {
+          const value = item[uniqueColumn.key].toUpperCase().replace(/^0+(?=\d+$)/, '');
+          rowsByValue.set(value, (rowsByValue.get(value) || []).concat(item));
         });
-        const rowNumbersByCurrency = new Map();
-        filledRows.forEach((item) => {
-          if (!item.currency) return;
-          rowNumbersByCurrency.set(item.currency, (rowNumbersByCurrency.get(item.currency) || []).concat(item.rowNumber));
-        });
-        rowNumbersByCurrency.forEach((rowNumbers, currency) => {
-          if (rowNumbers.length > 1) {
-            errors.push(`币种「${currency}」重复（第 ${rowNumbers.join('、')} 行），一个币种只能对应一个大账号`);
-          }
+        rowsByValue.forEach((sameRows) => {
+          if (sameRows.length < 2) return;
+          errors.push(`${uniqueColumn.label}「${sameRows[0][uniqueColumn.key]}」重复（第 ${sameRows.map((item) => item.rowNumber).join('、')} 行），${uniqueHint}`);
         });
         return errors;
       }
 
       dialog.querySelector('[data-action="save"]').addEventListener('click', () => {
-        const filledRows = collectRows().filter((item) => item.currency || item.merchantId);
+        const filledRows = collectRows();
         const errors = validateRows(filledRows);
         if (errors.length) {
           pushAlert(overlay, () => createAlertDialog(errors.map((line) => escapeHtml(line)).join('<br>'), { onConfirm: null }));
           return;
         }
-        onDone(filledRows.map(({ currency, merchantId }) => ({ currency, merchantId })));
+        onDone(filledRows.map((item) => Object.fromEntries(columns.map((column) => [column.key, item[column.key]]))));
       });
       dialog.querySelector('[data-action="back"]').addEventListener('click', () => onCancel());
       dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());
 
       overlay.appendChild(dialog);
       return overlay;
+    }
+
+    // v3.2.16（spec §4.2、D2）：MerchantId「原始账单仅有币种无账户号」的【映射管理】，左列币种、右列大账号。
+    // v3.2.19：弹窗标题为「币种映射账号管理」，入口按钮仍为【映射管理】。
+    function createCurrencyBigAccountMappingDialog({ pairs = [], onDone, onCancel }) {
+      return createCurrencyPairDialog({
+        title: '币种映射账号管理',
+        columns: [{ key: 'currency', label: '币种', isCurrency: true }, { key: 'merchantId', label: '大账号' }],
+        pairs: cloneCurrencyBigAccountPairs(pairs),
+        emptyMessage: '请至少维护 1 组币种与大账号',
+        uniqueHint: '一个币种只能对应一个大账号',
+        onDone,
+        onCancel
+      });
+    }
+
+    // v3.2.38（spec：changes/v3.2.38/feat/statement-date-account-currency/spec.md §5.1）：「需要币种映射」的【映射设置】，
+    //   左列账单里的写法、右列币种代码；与主进程 currency-value-mapping.js 的 validateCurrencyValueMappingConfig 同口径。
+    function createCurrencyValueMappingDialog({ pairs = [], onDone, onCancel }) {
+      return createCurrencyPairDialog({
+        title: '币种映射设置',
+        tips: CURRENCY_VALUE_MAPPING_DIALOG_TIPS,
+        columns: [{ key: 'source', label: '账单币种' }, { key: 'currency', label: '映射币种', isCurrency: true }],
+        pairs: cloneCurrencyValuePairs(pairs),
+        emptyMessage: '请至少填写 1 行账单币种与映射币种',
+        uniqueHint: '一种写法只能对应一个币种；数字不看前面的 0，01 与 1 算同一种',
+        onDone,
+        onCancel
+      });
     }
 
     function createMappingDialog(payload) {
@@ -5337,6 +5411,8 @@
       const ROW_CURRENCY_FROM_CONTENT_FIELD = '币种取自账单内容';
       // v3.2.37：「个性化映射设置 → 需要生成自有及其他账户账单」只有勾选框，带 Tips（与 main.js ALL_ACCOUNTS_MAPPING_FIELD 一致）
       const ALL_ACCOUNTS_FIELD = '需要生成自有及其他账户账单';
+      // v3.2.38：「个性化映射设置 → 原始账单为CP932 编码」只有勾选框，带 Tips（与 main.js SOURCE_CP932_MAPPING_FIELD 一致）
+      const SOURCE_CP932_FIELD = '原始账单为CP932 编码';
       // v3.2.35：「个性化映射设置 → 存在Pending账单」（与 main.js PENDING_BILL_MAPPING_FIELD 一致），勾选后显示【设置】【Pending账单记录】
       const PENDING_BILL_FIELD = '存在Pending账单';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
@@ -5398,8 +5474,8 @@
       let currentFeatureFilters = cloneFeatureFilters(payload.template && payload.template.featureFilters);
       // v3.2.22：特征值管理保存或删除失败后库中结果不确定；关闭后从本弹窗重开【管理】时带入，成功后清除
       let featureFilterResultUncertain = false;
-      // v3.2.21：模板日期格式草稿（「个性化映射设置 → 日期格式」，点【保存】时随映射提交）；不在三档内按 auto
-      let currentDateFormat = TEMPLATE_DATE_FORMAT_OPTIONS.some((option) => option.value === payload.dateFormat)
+      // v3.2.21：模板日期格式草稿（「个性化映射设置 → 日期格式」，点【保存】时随映射提交）；不认识的值按 auto
+      let currentDateFormat = STATEMENT_DATE_FORMAT_OPTIONS.some((option) => option.value === payload.dateFormat)
         ? payload.dateFormat
         : 'auto';
       // 载荷没有「个性化映射设置」分组（旧载荷）时不渲染该行，保存时也不提交日期格式（保持原值）
@@ -5408,6 +5484,9 @@
       let currentVariableHeaderFields = ((payload.template.variableHeaderConfig && payload.template.variableHeaderConfig.fields) || [])
         .map((field) => ({ header: String(field.header || ''), slot: Number(field.slot) }));
       let variableHeaderRow = null;
+      // v3.2.38：「需要币种映射」的 账单币种 → 映射币种 草稿，随映射【保存】提交；取消勾选时保留。没有渲染该行时同样不提交
+      let currentCurrencyValuePairs = cloneCurrencyValuePairs(payload.template.currencyValueMappingConfig && payload.template.currencyValueMappingConfig.pairs);
+      let currencyValueMappingRow = null;
       dialog.className = 'modal-card mapping-card';
       // v3.2.15（§4.2）：【渠道存在多个子模板】新建同名渠道；【子模板】（v3.2.26 及更早叫【设为子模板】）选择渠道；两者互斥。
       //   打开属于渠道的模板时，【子模板】为勾选状态并选中所属渠道。
@@ -5585,13 +5664,14 @@
       const selectedTemplateType = () => (isChildCheckbox.checked ? templateTypeSelect.value : 'detail');
       const isBalanceTemplateSelected = () => selectedTemplateType() === 'balance';
       const isDetailBalanceTemplateSelected = () => selectedTemplateType() === 'detail-balance';
-      // 余额账单模板只显示四个字段的行与「日期格式」行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
+      // 余额账单模板只显示四个字段的行、「日期格式」行与「需要币种映射」行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
       //   日期格式（模板 date_format）余额校验读取账单日期时同样使用：隐藏后 09/10/2026 按默认顺序读成另一个合法日期，
-      //   用户无法在保存前核对（Codex 审查第 9 轮）
+      //   用户无法在保存前核对（Codex 审查第 9 轮）。v3.2.38：余额账单的币种列同样按「需要币种映射」换成币种代码
+      const BALANCE_TEMPLATE_SETTING_ROLES = ['date-format', 'currency-value-mapping'];
       function syncBalanceTemplateRows() {
         const balanceOnly = isBalanceTemplateSelected();
         Array.from(tbody.children).forEach((row) => {
-          const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '') || row.dataset.role === 'date-format';
+          const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '') || BALANCE_TEMPLATE_SETTING_ROLES.includes(row.dataset.role || '');
           row.classList.toggle('mapping-row-balance-hidden', balanceOnly && !keep);
         });
         // v3.2.37：余额账单模板不提供「模板表头字段不固定」，字段按原列名显示
@@ -5658,8 +5738,10 @@
       //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在勾选行的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
       //   v3.2.35：三个下拉框行（按正负号拆分的发生额、根据发生额做映射的户名 / 账户号）固定在它下方，相对顺序不变。
       //   v3.2.37：「只识读文件名」不按字数排，固定在「优先识读文件名/sheet名」正上方；「模板表头字段不固定」不是映射字段，同样用占位。
+      //   v3.2.38：「需要币种映射」同样用占位。
       const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
       const PERSONALIZED_VARIABLE_HEADER_ITEM = Symbol(VARIABLE_HEADER_LABEL);
+      const PERSONALIZED_CURRENCY_VALUE_ITEM = Symbol(CURRENCY_VALUE_MAPPING_LABEL);
       const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
       const PERSONALIZED_SELECT_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
       function orderPersonalizedMappingFields(targetFields) {
@@ -5668,7 +5750,8 @@
         if (firstIndex < 0) return { fields: targetFields.slice(), head: null };
         const items = [
           { key: PERSONALIZED_DATE_FORMAT_ITEM, label: TEMPLATE_DATE_FORMAT_ROW_LABEL },
-          { key: PERSONALIZED_VARIABLE_HEADER_ITEM, label: VARIABLE_HEADER_LABEL }
+          { key: PERSONALIZED_VARIABLE_HEADER_ITEM, label: VARIABLE_HEADER_LABEL },
+          { key: PERSONALIZED_CURRENCY_VALUE_ITEM, label: CURRENCY_VALUE_MAPPING_LABEL }
         ];
         targetFields.filter(isAdvanced).forEach((field) => {
           items.push({ key: field, label: field });
@@ -5721,6 +5804,11 @@
 
         if (fieldName === PERSONALIZED_VARIABLE_HEADER_ITEM) {
           renderVariableHeaderRow();
+          return;
+        }
+
+        if (fieldName === PERSONALIZED_CURRENCY_VALUE_ITEM) {
+          renderCurrencyValueMappingRow();
           return;
         }
 
@@ -5804,6 +5892,17 @@
           renderMappingToggleRow(fieldName, {
             label: fieldName,
             tips: ALL_ACCOUNTS_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === SOURCE_CP932_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: SOURCE_CP932_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''
@@ -6189,7 +6288,7 @@
         if (dateFormatRow) return;
         dateFormatRow = renderMappingToggleRow(TEMPLATE_DATE_FORMAT_LABEL, {
           label: TEMPLATE_DATE_FORMAT_ROW_LABEL,
-          tips: TEMPLATE_DATE_FORMAT_ROW_TIPS,
+          tips: STATEMENT_DATE_FORMAT_ROW_TIPS,
           checked: currentDateFormat !== 'auto',
           checkedValue: '',
           uncheckedValue: '',
@@ -6217,7 +6316,7 @@
       function syncDateFormatPreview() {
         const preview = dateFormatRow && dateFormatRow.querySelector('.mapping-date-format-preview');
         if (!preview) return;
-        const option = TEMPLATE_DATE_FORMAT_OPTIONS.find((item) => item.value === currentDateFormat);
+        const option = STATEMENT_DATE_FORMAT_OPTIONS.find((item) => item.value === currentDateFormat);
         preview.textContent = option ? option.label : '';
         preview.hidden = !option;
       }
@@ -6226,6 +6325,8 @@
         const checkbox = dateFormatRow.querySelector('.mapping-toggle-checkbox');
         pushModal(overlay, () => createDateFormatDialog({
           initialValue: currentDateFormat === 'auto' ? 'MDY' : currentDateFormat,
+          options: STATEMENT_DATE_FORMAT_OPTIONS,
+          hints: STATEMENT_DATE_FORMAT_HINTS,
           onDone: (value) => {
             currentDateFormat = value;
             syncDateFormatPreview();
@@ -6269,6 +6370,33 @@
           }))
         });
         variableHeaderRow.dataset.role = 'variable-header';
+      }
+
+      // v3.2.38「需要币种映射」：勾选后显示【映射设置】。设置存模板 currencyValueMappingConfig，不是映射行；余额账单模板同样提供
+      function renderCurrencyValueMappingRow() {
+        if (currencyValueMappingRow) return;
+        const saved = payload.template.currencyValueMappingConfig;
+        currencyValueMappingRow = renderMappingToggleRow(CURRENCY_VALUE_MAPPING_LABEL, {
+          label: CURRENCY_VALUE_MAPPING_LABEL,
+          tips: CURRENCY_VALUE_MAPPING_TIPS,
+          checked: Boolean(saved && saved.enabled === true),
+          checkedValue: '',
+          uncheckedValue: '',
+          buttonClass: 'mapping-currency-value-btn',
+          buttonLabel: '映射设置',
+          showButtonWhenChecked: true,
+          mappingRow: false,
+          onButtonClick: () => pushModal(overlay, () => createCurrencyValueMappingDialog({
+            pairs: currentCurrencyValuePairs,
+            onDone: (nextPairs) => {
+              currentCurrencyValuePairs = cloneCurrencyValuePairs(nextPairs);
+              setStatus('币种映射已暂存，点击【保存】后保存到模板', 'info');
+              returnToModal(overlay);
+            },
+            onCancel: () => returnToModal(overlay)
+          }))
+        });
+        currencyValueMappingRow.dataset.role = 'currency-value-mapping';
       }
 
       // 勾选状态、变动字段或模板类型变化后，按当前草稿重写本页各处的字段显示名；子弹窗打开时按同一份登记显示
@@ -6920,6 +7048,10 @@
             ...(variableHeaderRow && !balanceTemplateSelected ? {
               variableHeaderConfig: { enabled: getRowToggle(variableHeaderRow).checked, fields: currentVariableHeaderFields.map((field) => ({ ...field })) }
             } : {}),
+            // v3.2.38：「需要币种映射」，未勾选时保留已填内容；勾选了却没有填写由主进程拒绝
+            ...(currencyValueMappingRow ? {
+              currencyValueMappingConfig: { enabled: getRowToggle(currencyValueMappingRow).checked, pairs: cloneCurrencyValuePairs(currentCurrencyValuePairs) }
+            } : {}),
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
             crossSheetBackfillRule: cloneCrossSheetBackfillRule(currentCrossSheetBackfillRule) || {},
             preserveOwn: true,
@@ -6935,6 +7067,9 @@
 
           if (result.status === 'success') {
             savedChannelId = result.template ? (Number(result.template.channelId || 0) || null) : templateChannelId;
+            if (result.headerEncodingFixNeeded) {
+              headerEncodingFix = { templateId: payload.template.id, templateName: result.template.name, doubtfulHeaders: result.doubtfulHeaders };
+            }
             await refreshTemplates();
             return true;
           }
@@ -6951,6 +7086,8 @@
 
         let returnToManager = false;
         let savedChannelId = templateChannelId;
+        // v3.2.38：勾选了「原始账单为CP932 编码」、列名还是乱码时，回到模板管理后接着提示改正
+        let headerEncodingFix = null;
         try {
           returnToManager = await saveMappings(draftMappings);
         } catch (error) {
@@ -6959,7 +7096,10 @@
           pushAlert(overlay, () => createAlertDialog(error.message || '模板映射保存失败'));
         } finally { writeScope.finish(handle); }
         if (returnToManager && writeScope.isCurrent(handle)) {
-          replaceModal(handle, () => createTemplateManagerDialog({ expandChannelId: savedChannelId }));
+          const { handle: manager } = replaceModal(handle, () => createTemplateManagerDialog({ expandChannelId: savedChannelId }));
+          if (headerEncodingFix && manager) {
+            pushModal(manager, () => createHeaderEncodingFixPromptDialog(manager, { ...headerEncodingFix, channelId: savedChannelId }));
+          }
         }
       });
 
@@ -8131,12 +8271,15 @@
     });
 
     // ==================== v3.2.21 模板「日期格式」 ====================
-    // v3.2.21：映射关系管理「日期格式」勾选后的弹窗：选日在前 / 月在前；【保存】只暂存，随映射【保存】提交。
-    function createDateFormatDialog({ initialValue = 'MDY', onDone, onCancel }) {
+    // v3.2.21：映射关系管理「日期格式」勾选后的弹窗：选日期顺序；【保存】只暂存，随映射【保存】提交。
+    //   选项与说明缺省为日在前 / 月在前（线下调拨单制作），网银模板另传「年月日时分秒」（v3.2.38）。
+    function createDateFormatDialog({
+      initialValue = 'MDY', options = TEMPLATE_DATE_FORMAT_OPTIONS, hints = TEMPLATE_DATE_FORMAT_HINTS, onDone, onCancel
+    }) {
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card scenario-config-card date-format-card';
-      const selected = TEMPLATE_DATE_FORMAT_OPTIONS.some((option) => option.value === initialValue) ? initialValue : 'MDY';
+      const selected = options.some((option) => option.value === initialValue) ? initialValue : 'MDY';
       dialog.innerHTML = `
         <div class="dialog-header">
           <div class="dialog-title">${escapeHtml(TEMPLATE_DATE_FORMAT_LABEL)}</div>
@@ -8144,9 +8287,9 @@
         </div>
         <div class="dialog-body scenario-config-body">
           <div class="scenario-config-row date-format-config-row">
-            <label class="scenario-config-label date-format-label" for="date-format-select">日期顺序${labelTipsHtml(TEMPLATE_DATE_FORMAT_HINTS.join('\n'))}</label>
+            <label class="scenario-config-label date-format-label" for="date-format-select">日期顺序${labelTipsHtml(hints.join('\n'))}</label>
             <select class="mapping-select date-format-select" id="date-format-select" data-role="date-format-select">
-              ${TEMPLATE_DATE_FORMAT_OPTIONS.map((option) => (
+              ${options.map((option) => (
                 `<option value="${escapeHtml(option.value)}"${option.value === selected ? ' selected' : ''}>${escapeHtml(option.label)}</option>`
               )).join('')}
             </select>

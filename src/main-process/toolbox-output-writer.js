@@ -27,9 +27,11 @@ const {
   assertExcelCellTextLength,
   encodeExcelStXstring
 } = require('../backend/xlsx/excel-text');
+const { EMPTY_CELL_BODY, cellBodyXml, renderRowXml } = require('../backend/xlsx/row-xml-renderer');
 const { WATERMARK_AUTHOR } = require('./workbook-watermark');
 const { closeZip } = require('../backend/xlsx/zip-lifecycle');
 const { installBoundedWorkbookStreams } = require('./bounded-workbook-streams');
+const { createSegmentedWorkbookWriter } = require('./segmented-workbook-streams');
 const { toolboxReaderOptions, checkExecutionMemory } = require('./background-execution/execution-memory-options');
 
 const MAX_DATA_ROWS_PER_SHEET = 1048575;
@@ -340,6 +342,8 @@ function applyExcelJsStyle(target, style) {
 }
 
 const EMPTY_ROW_STYLE = Object.freeze({});
+// 直接写行时「没有行样式」的登记项：ExcelJS 给空样式的编号恒为 0。
+const NO_ROW_STYLE = Object.freeze({ style: EMPTY_ROW_STYLE, styleId: 0 });
 
 function applyRowMetadata(targetRow, sourceRow) {
   if (!targetRow || !sourceRow) return;
@@ -350,6 +354,64 @@ function applyRowMetadata(targetRow, sourceRow) {
   if (Number.isInteger(Number(sourceRow.outlineLevel)) && Number(sourceRow.outlineLevel) > 0) {
     targetRow.outlineLevel = Number(sourceRow.outlineLevel);
   }
+}
+
+function rowCharLimitError(rowCharLimit, cell) {
+  return Object.assign(new ToolboxOutputValidationError(
+    '单行内容超过工具箱的写出上限，无法生成输出',
+    [
+      `单行文本上限：${rowCharLimit} 字符`,
+      `来源：${cell.sourceFile || '（未知）'}`,
+      `Sheet：${cell.sourceSheet || '（未知）'}`,
+      `单元格：${sourceCellRef(cell)}`
+    ]
+  ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
+}
+
+/**
+ * 一行来源数据的输出内容：取值、长度检查与各格的文字，与行号、样式编号、写进哪个文件都无关。
+ * 交给写出器的 rowProjector 后，数据行由它直接生成文字，不再逐格建 ExcelJS 对象；多个写出器共用同一个时，
+ * 同一行连续写进几个文件只算一次（按行对象认，行对象交出后不得再改）。
+ * supported 为 false（列号不是严格递增、或取值类型不支持）的行由写出器改走 ExcelJS。
+ */
+function createRowProjector({ projectCell = defaultProjectCell, maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS } = {}) {
+  let lastRow = null;
+  let lastProjection = null;
+  return {
+    project(sourceRow) {
+      if (sourceRow && sourceRow === lastRow) return lastProjection;
+      const sourceCells = sourceRow && Array.isArray(sourceRow.cells) ? sourceRow.cells : [];
+      const projection = {
+        supported: true, cells: [], columns: [], bodies: [], numFmtOverrides: [], hasValues: false, height: 0, hidden: false, outlineLevel: 0
+      };
+      const { cells, columns, bodies, numFmtOverrides } = projection;
+      let rowChars = 0;
+      let previousColumn = 0;
+      for (let index = 0; index < sourceCells.length; index += 1) {
+        const cell = sourceCells[index];
+        if (!cell) continue;
+        const column = (Number.isInteger(cell.columnIndex) ? cell.columnIndex : index) + 1;
+        const projected = projectCell(cell, null);
+        const value = prepareOutputValue(projected ? projected.value : null, cell);
+        if (typeof value === 'string') {
+          rowChars += value.length;
+          if (rowChars > maxRowChars) throw rowCharLimitError(maxRowChars, cell);
+        }
+        const body = cellBodyXml(value);
+        if (body === null || column <= previousColumn) projection.supported = false;
+        else if (body !== EMPTY_CELL_BODY) projection.hasValues = true;
+        previousColumn = column;
+        cells.push(cell);
+        columns.push(column);
+        bodies.push(body);
+        numFmtOverrides.push(projected ? projected.numFmtOverride : undefined);
+      }
+      applyRowMetadata(projection, sourceRow);
+      lastRow = sourceRow;
+      lastProjection = projection;
+      return projection;
+    }
+  };
 }
 
 function sheetPropertiesFromLayout(layoutBaseline) {
@@ -1203,9 +1265,25 @@ function formatHeadersForDetail(headers) {
   return headers.length > 0 ? headers.join(' | ') : '（空）';
 }
 
+// 严格扫描一张生成的工作表，返回 { rowCount, headers }；一行都没有时 headers 为 null。
+//   只取表头行；其余行照常严格解析、解码与计数，但不构造行模型。
+async function scanGeneratedSheet(pass, sheet, { cancelToken = null } = {}) {
+  let headers = null;
+  const summary = await pass.scanSheet(sheet, {
+    cancelToken,
+    rowCallbackLimit: 1,
+    onRow: (row) => { if (headers === null) headers = normalizedHeadersFromOutputRow(row); }
+  });
+  return { rowCount: summary.rowCount, headers };
+}
+
+// options.scanSheet：可选，(sheetIndex) => Promise<scanGeneratedSheet 的结果>。提供时各张表同时交给它（例如分给几个线程），
+//   结果仍按原来的先后核对；所有扫描都结束后本函数才返回或抛错，之后调用方可以放心删除文件。
+// options.onSheetVerified：可选，每核对完一张明细工作表调用一次，参数是它的数据行数；抛错即中止核对。
 async function validateGeneratedWorkbookStructure(filePath, expectedStructure = null, options = {}) {
   const expected = normalizeExpectedWorkbookStructure(expectedStructure);
   let pass = null;
+  let scans = null;
   try {
     pass = await openToolboxXlsxPass(filePath, options.readerOptions);
     // 附加 Sheet（如汇总表）不是明细分页：照常严格解析，不核对表头、不计入明细 Sheet 数与数据行数。
@@ -1286,28 +1364,18 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
     let actualPhysicalRowCount = 0;
     let actualDataRowCount = 0;
 
+    // 严格 opener 只解析 workbook/rels 和工作簿级元数据；必须逐个 scan，
+    // 才会严格解析并完整闭合验证每个已声明 worksheet。
+    if (typeof options.scanSheet === 'function') {
+      scans = pass.sheets.map((sheet) => options.scanSheet(sheet.sheetIndex));
+      for (const scan of scans) scan.catch(() => {});
+    }
     for (const sheet of pass.sheets) {
-      if (auxiliaryNames.has(sheet.name)) {
-        // eslint-disable-next-line no-await-in-loop
-        await pass.scanSheet(sheet, { rowCallbackLimit: 1, onRow: () => {} });
-        continue;
-      }
-      let headerSeen = false;
-      let actualHeaders = null;
-      // 严格 opener 只解析 workbook/rels 和工作簿级元数据；必须逐个 scan，
-      // 才会严格解析并完整闭合验证每个已声明 worksheet。
       // eslint-disable-next-line no-await-in-loop
-      const summary = await pass.scanSheet(sheet, {
-        // 只取表头行；其余行照常严格解析、解码与计数，但不构造行模型。
-        rowCallbackLimit: 1,
-        onRow: (row) => {
-          if (!headerSeen) {
-            headerSeen = true;
-            if (expected) actualHeaders = normalizedHeadersFromOutputRow(row);
-          }
-        }
-      });
-      if (!headerSeen || summary.rowCount < 1) {
+      const summary = await (scans ? scans[sheet.sheetIndex] : scanGeneratedSheet(pass, sheet));
+      if (auxiliaryNames.has(sheet.name)) continue;
+      const actualHeaders = summary.headers;
+      if (actualHeaders === null || summary.rowCount < 1) {
         throw new ToolboxOutputValidationError(
           '工具箱临时产物缺少分页表头',
           [`Sheet：${sheet.name}`, `临时产物：${filePath}`]
@@ -1332,6 +1400,7 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
       }
       actualPhysicalRowCount += summary.rowCount;
       actualDataRowCount += summary.rowCount - 1;
+      if (options.onSheetVerified) options.onSheetVerified(summary.rowCount - 1);
     }
 
     if (expected && actualSheetCount !== expected.sheetCount) {
@@ -1372,6 +1441,7 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
     validationError.cause = error;
     throw validationError;
   } finally {
+    if (scans) await Promise.allSettled(scans);
     if (pass) await pass.close();
   }
 }
@@ -1538,10 +1608,21 @@ function createToolboxOutputWriter({
   maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS,
   // 可选：收尾时调用，返回 [{ name, rows }]（rows 是二维数组，单元格为文本、有限数字或 null）。
   //   这些附加 Sheet 不带样式，排在明细 Sheet 之前；不传时行为与原来完全相同。
-  auxiliarySheets = null
+  auxiliarySheets = null,
+  // 可选：createRowProjector 的结果。传入时数据行直接生成文字（内容与 ExcelJS 写出的逐字符相同），取值与单行上限由它决定；
+  //   warningSummary 不再计数。不传时行为与原来完全相同。
+  rowProjector = null,
+  // 数据行由别的线程生成并压缩（与 outputBackpressure 一起用）：用 registerSourceStyle、styleNumber、reserveRows 代替 emitRow。
+  //   表头、样式、分页、附加 Sheet 与写后核对都不变。
+  segmentedOutput = false,
+  // 可选：写后核对时逐张扫描工作表的办法、每核对完一张的通知，见 validateGeneratedWorkbookStructure 的 options.scanSheet、onSheetVerified。
+  scanSheet = null,
+  onSheetVerified = null,
+  // 可选，只用于 segmentedOutput：写盘失败时马上通知一次，不必等到下一次调用才抛出。
+  onWriteFailure = undefined
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
-  if ((boundedOutput || outputBackpressure) && require('exceljs/package.json').version !== '4.4.0') {
+  if ((boundedOutput || outputBackpressure || rowProjector || segmentedOutput) && require('exceljs/package.json').version !== '4.4.0') {
     throw new ToolboxOutputValidationError('ExcelJS 版本变化，需要重新验证流式输出');
   }
   if (!Array.isArray(normalizedHeaders) || normalizedHeaders.length === 0) {
@@ -1617,6 +1698,22 @@ function createToolboxOutputWriter({
     return shared;
   }
 
+  // 直接写行时按列记住上一行用的样式：来源样式引用（读取器按样式共用同一个对象）与数字格式都没变就直接复用，不再查表。
+  const lastStyles = [];
+  function directStyleFor(column, effectiveStyleRef, numFmtOverride, context) {
+    const last = lastStyles[column];
+    if (last !== undefined && last.styleRef === effectiveStyleRef && last.numFmtOverride === numFmtOverride) return last;
+    const style = sharedCellStyleFor(cachedOutputStyle(effectiveStyleRef, numFmtOverride, context));
+    if (!style) return null;
+    const entry = { styleRef: effectiveStyleRef, numFmtOverride, style, styleId: -1 };
+    lastStyles[column] = entry;
+    return entry;
+  }
+  function styleIdOf(entry) {
+    if (entry.styleId < 0) entry.styleId = writer.styles.addStyleModel(entry.style);
+    return entry.styleId;
+  }
+
   // 先校验首个 Sheet 提交前必需的表头行/表头单元格/列样式预算，再创建文件流；预算失败时 generation path
   // 尚未被触碰，避免构造函数抛错后留下无法由调用方 abort 的半开 stream。
   const headerRowStyleRef = headerRow && (headerRow.rowStyleRef || headerRow.effectiveStyleRef);
@@ -1669,19 +1766,24 @@ function createToolboxOutputWriter({
       }
     }
   }
-  let writer = new ExcelJS.stream.xlsx.WorkbookWriter({
-    filename: savePath,
-    useStyles: true,
-    useSharedStrings: false
-  });
+  const workbookOptions = { filename: savePath, useStyles: true, useSharedStrings: false };
+  let writer;
+  let flow = null;
+  if (segmentedOutput) {
+    ({ writer, flow } = createSegmentedWorkbookWriter(ExcelJS.stream.xlsx.WorkbookWriter, { ...workbookOptions, onWriteFailure }));
+  } else {
+    writer = new ExcelJS.stream.xlsx.WorkbookWriter(workbookOptions);
+    if (boundedOutput || outputBackpressure) {
+      flow = installBoundedWorkbookStreams(writer, {
+        maxInFlightBytes: memoryConfig ? memoryConfig.maxInFlightBytes : 8 * 1024 ** 2,
+        maxSingleRecordBytes: memoryConfig ? memoryConfig.maxSingleRecordBytes : 4 * 1024 ** 2,
+        rejectOverBudget: !!boundedOutput,
+        // 逐行等待的有界模式保持逐条转交（预算按单条计）；只计量的模式把逐行文本攒成块再交给压缩。
+        coalesceChars: boundedOutput ? 0 : 64 * 1024
+      });
+    }
+  }
   writer.lastModifiedBy = WATERMARK_AUTHOR;
-  let flow = (boundedOutput || outputBackpressure) ? installBoundedWorkbookStreams(writer, {
-    maxInFlightBytes: memoryConfig ? memoryConfig.maxInFlightBytes : 8 * 1024 ** 2,
-    maxSingleRecordBytes: memoryConfig ? memoryConfig.maxSingleRecordBytes : 4 * 1024 ** 2,
-    rejectOverBudget: !!boundedOutput,
-    // 逐行等待的有界模式保持逐条转交（预算按单条计）；只计量的模式把逐行文本攒成块再交给压缩。
-    coalesceChars: boundedOutput ? 0 : 64 * 1024
-  }) : null;
   let flowStats = null;
 
   let sheetIndex = 1;
@@ -1715,9 +1817,41 @@ function createToolboxOutputWriter({
     currentSheetDataRows = 0;
   }
 
+  // 直接写出一行的文字；这一行不支持时返回 false，改走 ExcelJS。顺序与 ExcelJS 路径相同：先登记行样式与各格样式（预算按这个
+  //   顺序检查），写出时再按「行样式 → 各格」取编号；既没有内容也没有行高的行不写出、不取编号，行号照样占用。
+  function emitRowXml(sourceRow) {
+    const projected = rowProjector.project(sourceRow);
+    if (!projected.supported) return false;
+    const rowStyleRef = sourceRow && (sourceRow.rowStyleRef || sourceRow.effectiveStyleRef);
+    const rowStyle = sourceRow && sourceRow.customFormat && rowStyleRef
+      ? directStyleFor(0, rowStyleRef, null, sourceRow)
+      : NO_ROW_STYLE;
+    if (!rowStyle) return false;
+    const { cells, columns, numFmtOverrides } = projected;
+    const styles = new Array(cells.length);
+    for (let index = 0; index < cells.length; index += 1) {
+      const style = directStyleFor(columns[index], cells[index].effectiveStyleRef || null, numFmtOverrides[index], cells[index]);
+      if (!style) return false;
+      styles[index] = style;
+    }
+    const rowNumber = worksheet._rowZero;
+    if (projected.hasValues || projected.height) {
+      const rowStyleId = styleIdOf(rowStyle);
+      for (let index = 0; index < styles.length; index += 1) styles[index] = styleIdOf(styles[index]);
+      worksheet.stream.write(renderRowXml(projected, rowNumber, rowStyleId, styles));
+    }
+    worksheet._rowZero = rowNumber + 1;
+    return true;
+  }
+
   function emitRow(sourceRow) {
     if (state !== 'open') throw new Error(`工具箱输出已结束：${savePath}`);
     if (currentSheetDataRows >= maxRowsPerSheet) addPage();
+    if (rowProjector && emitRowXml(sourceRow)) {
+      currentSheetDataRows += 1;
+      dataRowCount += 1;
+      return;
+    }
 
     const sourceCells = sourceRow && Array.isArray(sourceRow.cells) ? sourceRow.cells : [];
     let highestColumnIndex = -1;
@@ -1751,17 +1885,7 @@ function createToolboxOutputWriter({
       if (typeof outputValue === 'string') {
         rowChars += outputValue.length;
         // 在交给 ExcelJS 拼出整行 XML 之前拒绝：超限的行不进入输出流。
-        if (rowChars > rowCharLimit) {
-          throw Object.assign(new ToolboxOutputValidationError(
-            '单行内容超过工具箱的写出上限，无法生成输出',
-            [
-              `单行文本上限：${rowCharLimit} 字符`,
-              `来源：${cell.sourceFile || '（未知）'}`,
-              `Sheet：${cell.sourceSheet || '（未知）'}`,
-              `单元格：${sourceCellRef(cell)}`
-            ]
-          ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
-        }
+        if (rowChars > rowCharLimit) throw rowCharLimitError(rowCharLimit, cell);
       }
       projectedColumns.push(columnIndex);
       projectedCells.push(cell);
@@ -1795,8 +1919,33 @@ function createToolboxOutputWriter({
     dataRowCount += 1;
   }
 
+  // 给接下来的 count 个数据行占位：分页规则同 emitRow，每一段给出起始行号、行数，以及用来填入内容的 slot。
+  function reserveRows(count) {
+    if (state !== 'open') throw new Error(`工具箱输出已结束：${savePath}`);
+    if (!segmentedOutput) throw new Error('工具箱输出未启用分段写出');
+    if (flow.failure) throw flow.failure;
+    const segments = [];
+    for (let left = count; left > 0;) {
+      if (currentSheetDataRows >= maxRowsPerSheet) addPage();
+      const taken = Math.min(left, maxRowsPerSheet - currentSheetDataRows);
+      segments.push({ startRow: worksheet._rowZero, rowCount: taken, slot: worksheet.stream.reserve() });
+      worksheet._rowZero += taken;
+      currentSheetDataRows += taken;
+      dataRowCount += taken;
+      left -= taken;
+    }
+    return segments;
+  }
+
   return {
     emitRow,
+    // 分段写出时逐个登记用到的来源样式，再按写出的先后取编号；登记顺序、预算与报错同 emitRow。
+    //   返回交给 styleNumber 的样式；样式不完整、不能直接写成行文字时返回 null。
+    registerSourceStyle(styleRef, numFmtOverride, context) {
+      return sharedCellStyleFor(cachedOutputStyle(styleRef, numFmtOverride, context));
+    },
+    styleNumber(style) { return writer.styles.addStyleModel(style); },
+    reserveRows,
     async emitRowAsync(row) {
       if (flow) await flow.drain();
       emitRow(row);
@@ -1836,7 +1985,12 @@ function createToolboxOutputWriter({
             normalizedHeaders,
             auxiliarySheetNames
           },
-          { memoryConfig, ...(privateDirectory ? { readerOptions: toolboxReaderOptions(memoryConfig, privateDirectory) } : {}) }
+          {
+            memoryConfig,
+            ...(privateDirectory ? { readerOptions: toolboxReaderOptions(memoryConfig, privateDirectory) } : {}),
+            ...(scanSheet ? { scanSheet: (sheetIndex) => scanSheet(savePath, sheetIndex) } : {}),
+            ...(onSheetVerified ? { onSheetVerified } : {})
+          }
         );
         state = 'committed';
         return {
@@ -1978,11 +2132,13 @@ module.exports = {
   countStyleComponents,
   createFallbackOutputRegistry,
   createOutputBackpressureHook,
+  createRowProjector,
   createToolboxOutputWriter,
   createToolboxWarningCollector,
   defaultProjectCell,
   resolveSourceStyle,
   sanitizeSheetName,
+  scanGeneratedSheet,
   sheetPropertiesFromLayout,
   sha256File,
   stripNullish,

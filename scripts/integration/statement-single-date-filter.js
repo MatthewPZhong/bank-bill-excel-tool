@@ -2,7 +2,7 @@
 //   spec：changes/v3.2.26/feat/single-date-statement-filter/spec.md
 //   在真实应用（Main + Preload + Renderer）里验证：父进程预置模板、余额与账单文件，子进程启动应用、经渲染层 IPC 导入。
 //   ① 三种出错情形（账单里的余额、按发生额计算且旧余额为人工录入 / 工具生成）勾选后都只做最晚一天，旧余额不变
-//   ② 未勾选、旧日期没做过、旧余额是自动结转：明细不去掉
+//   ② 未勾选、旧日期没做过、旧余额是自动结转：明细不去掉；旧日期已有余额而金额不同时，覆盖前先确认（v3.2.38）
 //   ③ 导入路径：单模板、按文件名映射（单 / 多模板）、选大账号后、重复账单过滤一起用（每笔交易只留一次）
 //   ④ 保存：可以没有过滤规则；没勾仍至少一条；「过滤账单」没勾时不生效
 //   ⑤ 重启、重复迁移、模板包导出再导入后勾选还在；包写 v13
@@ -128,7 +128,7 @@ const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/
   const ONLY_02 = [[0, 30], [100, 0]];
   const steps = [];
   const step = (id, templateKey, files, extra = {}) => steps.push({
-    id, templateId: templateKey === FILENAME_MAPPING ? FILENAME_MAPPING : templates[templateKey].id, files, ...extra
+    id, templateId: templateKey === FILENAME_MAPPING ? FILENAME_MAPPING : templates[templateKey].id, bankName: `${templateKey}行`, files, ...extra
   });
 
   try {
@@ -153,7 +153,7 @@ const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/
     // ② 不该去掉的情形
     define('丁', { single: false, rules: KEEP_REAL });
     seedDone('丁', '通过发生额计算');
-    step('off', '丁', [writeSource('丁', '丁-1202.xlsx', MIXED)]);
+    step('off', '丁', [writeSource('丁', '丁-1202.xlsx', MIXED)], { confirmSource: true });
     define('戊');
     seed('戊', D30, 1000);
     step('notDone', '戊', [writeSource('戊', '戊-1202.xlsx', MIXED)]);
@@ -165,7 +165,7 @@ const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/
     step('carried', '己', [writeSource('己', '己-1202.xlsx', MIXED)]);
     define('庚', { preprocess: '' });
     seedDone('庚', '通过发生额计算');
-    step('filterOff', '庚', [writeSource('庚', '庚-1202.xlsx', MIXED)]);
+    step('filterOff', '庚', [writeSource('庚', '庚-1202.xlsx', MIXED)], { confirmSource: true });
 
     // ③ 导入路径与顺序
     define('辛', { rules: KEEP_REAL });
@@ -336,16 +336,22 @@ const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/
     expectFiltered('statement', '丙', '账单里的余额', '① 账单里的余额');
 
     const ALL = [[0, 30], [5, 0], [10, 0], [100, 0]];
-    const expectKept = (id, key, expectedSeeds, label) => {
-      equal([of(id).status, of(id).singleDateDroppedRowCount, of(id).singleDateDroppedLines], ['success', undefined, undefined], `${label}：没有去掉`);
+    const expectKept = (id, key, expectedSeeds, label, status = 'success') => {
+      equal([of(id).status, of(id).singleDateDroppedRowCount, of(id).singleDateDroppedLines], [status, undefined, undefined], `${label}：没有去掉`);
       equal(detailOf(id), ALL, `${label}：明细全部保留`);
       equal(seedsOf(key).map((item) => item.slice(0, 2)), expectedSeeds, `${label}：余额`);
     };
     const UNFILTERED = [[D30, 1000], [D01, 1015], [D02, 1085]];
-    expectKept('off', '丁', UNFILTERED, '② 未勾选（与改动前一样，见 backlog B220）');
+    // v3.2.38（B220）：夹带的 1201 只有 1015，已有的 1500 不会被静默覆盖，确认后才写入
+    ['off', 'filterOff'].forEach((id) => {
+      const { status, reason, conflicts, seeds } = result.imports[id].asked;
+      equal([status, reason, conflicts, seeds], ['manual-balance-required', 'source', [[D01, 1500, 1015]], [[D30, 1000], [D01, 1500]]],
+        `② ${id}：夹带的旧日期与已有余额不同，先确认再覆盖`);
+    });
+    expectKept('off', '丁', UNFILTERED, '② 未勾选，确认覆盖后', 'warning');
     expectKept('notDone', '戊', UNFILTERED, '② 1201 没做过');
     expectKept('carried', '己', UNFILTERED, '② 1201 是自动结转');
-    expectKept('filterOff', '庚', UNFILTERED, '② 「过滤账单」没勾');
+    expectKept('filterOff', '庚', UNFILTERED, '② 「过滤账单」没勾，确认覆盖后', 'warning');
 
     expectFiltered('rulesFirst', '辛', '通过发生额计算', '③ 先按规则过滤，再判断最晚一天');
     expectFiltered('mappingSingle', '壬', '通过发生额计算', '③ 按文件名映射（单模板）');
@@ -519,10 +525,19 @@ function child() {
           if (result.status === 'duplicate-review') {
             result = await call('files.importFile', { duplicateReviewContextId: result.contextId });
           }
-          if (result.status === 'manual-balance-required' && !step.leaveWaiting) result = await call('files.saveBalanceSeed', step.balance);
+          let asked = null;
+          if (step.confirmSource) {
+            const { reason, sourceConflicts } = result.manualBalancePrompt;
+            asked = {
+              status: result.status, reason, conflicts: sourceConflicts.map((item) => [item.billDate, item.existingBalance, item.balance]),
+              seeds: JSON.parse(fs.readFileSync(path.join(storageRoot, 'balance-seeds', `${step.bankName}.json`), 'utf8')).map((item) => [item.billDate, item.endBalance])
+            };
+            result = await call('files.saveBalanceSeed', { confirmBalanceSourceKeys: sourceConflicts.map((item) => item.key) });
+          } else if (result.status === 'manual-balance-required' && !step.leaveWaiting) result = await call('files.saveBalanceSeed', step.balance);
           failLog = false;
           const thenBalance = step.thenBalance ? await call('files.saveBalanceSeed', step.thenBalance) : null;
           state.imports[step.id] = {
+            asked,
             thenBalance,
             first: {
               status: first.status, droppedRowCount: first.droppedRowCount,
@@ -531,7 +546,7 @@ function child() {
             result
           };
           savePath = path.join(plan.exported, `${step.id}.xlsx`);
-          if (result.status === 'success') await call('files.exportDetail', 'current');
+          if (['success', 'warning'].includes(result.status)) await call('files.exportDetail', 'current');
         }
 
         const checkedOf = async (templateId) => (await call('templates.getMappings', templateId)).template.preprocessSingleDateFilter;

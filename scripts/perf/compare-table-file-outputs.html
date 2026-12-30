@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<!--
+  表格文件数据处理：比较两次运行的输出文件夹（例如旧版本与新版本各跑一次同一批文件）。
+  给使用者在 Windows 上用：不装任何东西，用 Edge 或 Chrome 打开本文件，选两个文件夹即可。只在本机读取，不联网、不改动文件。
+  xlsx 只读 ZIP 目录里各条目的校验值与大小，不解压；docProps/core.xml 里有创建时间，不比。其余文件逐字节比较。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>比较两次运行的输出</title>
+<style>
+  :root { color-scheme: light dark; --line: #d5d9e2; --muted: #5b6474; --good: #1c7a45; --bad: #b3261e; --accent: #2449c5; }
+  @media (prefers-color-scheme: dark) { :root { --line: #3a4150; --muted: #a3acbd; --good: #6fd19a; --bad: #ff9a92; --accent: #8fa8ff; } }
+  body { max-width: 860px; margin: 40px auto; padding: 0 20px; font: 15px/1.7 system-ui, "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { margin: 0 0 20px; color: var(--muted); }
+  .folder { display: grid; grid-template-columns: 11em 1fr; align-items: center; gap: 4px 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .folder label { font-weight: 600; }
+  .folder output { grid-column: 2; color: var(--muted); overflow-wrap: anywhere; }
+  .folder output:empty { display: none; }
+  button { margin: 16px 0; padding: 8px 28px; font: inherit; font-weight: 600; color: #fff; background: #2449c5; border: 0; border-radius: 8px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #summary { font-size: 17px; font-weight: 600; min-height: 1.7em; overflow-wrap: anywhere; }
+  .good { color: var(--good); }
+  .bad { color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+  th, td { padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+  td:nth-child(2) { white-space: nowrap; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>比较两次运行的输出</h1>
+<p>选同一批文件跑两次得到的两个输出文件夹。只在本机读取，不上传，也不改动文件。<br>浏览器问“是否上传”时，指的是让本页读取这些文件。</p>
+<div class="folder"><label for="left">旧版本的输出文件夹</label><input type="file" id="left" webkitdirectory><output id="leftNote"></output></div>
+<div class="folder"><label for="right">新版本的输出文件夹</label><input type="file" id="right" webkitdirectory><output id="rightNote"></output></div>
+<button type="button" id="start" disabled>开始比较</button>
+<div id="summary" role="status"></div>
+<table id="result" hidden><thead><tr><th>文件</th><th>结果</th><th>说明</th></tr></thead><tbody></tbody></table>
+<script>
+'use strict';
+
+const BLOCK_BYTES = 8 * 1024 * 1024;
+const IGNORED_ENTRY = 'docProps/core.xml';
+const isOutputFile = (name) => !/^(~\$|\.)|^(thumbs\.db|desktop\.ini)$/i.test(name);
+const viewOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+// source：{ size, modified, read(start, end) → Promise<Uint8Array> }，modified 为修改时间。返回 条目名 → { crc, size }，size 为解压后的字节数。
+async function readZipEntries(source) {
+  const broken = () => new Error('不是完整的 xlsx 文件');
+  const tail = viewOf(await source.read(Math.max(0, source.size - 65557), source.size));
+  let end = tail.byteLength - 22;
+  while (end >= 0 && !(tail.getUint32(end, true) === 0x06054b50 && end + 22 + tail.getUint16(end + 20, true) === tail.byteLength)) end -= 1;
+  if (end < 0) throw broken();
+  let length = tail.getUint32(end + 12, true);
+  let start = tail.getUint32(end + 16, true);
+  if (end >= 20 && tail.getUint32(end - 20, true) === 0x07064b50) {
+    // 超过 4 GB 的文件：长度与位置记在 ZIP64 记录里。
+    const at = Number(tail.getBigUint64(end - 12, true));
+    const record = viewOf(await source.read(at, at + 56));
+    if (record.byteLength < 56 || record.getUint32(0, true) !== 0x06064b50) throw broken();
+    length = Number(record.getBigUint64(40, true));
+    start = Number(record.getBigUint64(48, true));
+  }
+  const bytes = await source.read(start, start + length);
+  const view = viewOf(bytes);
+  const entries = new Map();
+  for (let at = 0; at < bytes.length;) {
+    if (at + 46 > bytes.length || view.getUint32(at, true) !== 0x02014b50) throw broken();
+    const nameEnd = at + 46 + view.getUint16(at + 28, true);
+    const extraEnd = nameEnd + view.getUint16(at + 30, true);
+    let size = view.getUint32(at + 24, true);
+    for (let extra = nameEnd; size === 0xffffffff && extra + 4 <= extraEnd; extra += 4 + view.getUint16(extra + 2, true)) {
+      if (view.getUint16(extra, true) === 1) { size = Number(view.getBigUint64(extra + 4, true)); break; }
+    }
+    entries.set(new TextDecoder().decode(bytes.subarray(at + 46, nameEnd)), { crc: view.getUint32(at + 16, true), size });
+    at = extraEnd + view.getUint16(at + 32, true);
+  }
+  if (entries.size === 0) throw broken();
+  return entries;
+}
+
+async function compareWorkbooks(left, right) {
+  const [before, after] = await Promise.all([readZipEntries(left), readZipEntries(right)]);
+  const names = [...new Set([...before.keys(), ...after.keys()])].filter((name) => name !== IGNORED_ENTRY).sort();
+  const different = names.filter((name) => {
+    const [a, b] = [before.get(name), after.get(name)];
+    return !a || !b || a.crc !== b.crc || a.size !== b.size;
+  });
+  const sheetCount = names.filter((name) => /^xl\/worksheets\/[^/]+\.xml$/.test(name)).length;
+  if (different.length === 0) return { same: true, note: `${sheetCount} 张工作表` };
+  return { same: false, note: `不同的部分：${different.slice(0, 10).join('、')}${different.length > 10 ? ` 等 ${different.length} 处` : ''}` };
+}
+
+async function compareBytes(left, right, onRead) {
+  const shared = Math.min(left.size, right.size);
+  let line = 1;
+  for (let start = 0; start < shared; start += BLOCK_BYTES) {
+    const end = Math.min(shared, start + BLOCK_BYTES);
+    const [a, b] = await Promise.all([left.read(start, end), right.read(start, end)]);
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index] !== b[index]) return { same: false, note: `从第 ${line} 行开始不同` };
+      if (a[index] === 10) line += 1;
+    }
+    onRead(end - start);
+  }
+  return left.size === right.size ? { same: true, note: `${line} 行` } : { same: false, note: `前面都相同，从第 ${line} 行起只有一边有内容` };
+}
+
+/**
+ * left、right：文件名 → source。逐个文件比较，返回 [{ name, same, note }]；onProgress(文件名, 已读字节数) 只供显示。
+ */
+async function compareFolders(left, right, onProgress = () => {}) {
+  const names = [...new Set([...left.keys(), ...right.keys()])].filter(isOutputFile).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const results = [];
+  for (const name of names) {
+    const [a, b] = [left.get(name), right.get(name)];
+    if (!a || !b) { results.push({ name, same: false, note: a ? '新版本的文件夹里没有' : '旧版本的文件夹里没有' }); continue; }
+    onProgress(name, 0);
+    try {
+      let read = 0;
+      const result = /\.xlsx$/i.test(name) ? await compareWorkbooks(a, b) : await compareBytes(a, b, (bytes) => { read += bytes; onProgress(name, read); });
+      results.push({ name, ...result });
+    } catch (error) {
+      results.push({ name, same: false, note: `读不了：${error.message}` });
+    }
+  }
+  return results;
+}
+
+// 两边误选了同一个文件夹（或它的拷贝）：比出来当然全都相同，说明不了什么。两次运行写出的文件，修改时间不会一个个都一样。
+const isSameFolder = (left, right) => left.size === right.size
+  && [...left].every(([name, { size, modified }]) => right.has(name) && right.get(name).size === size && right.get(name).modified === modified);
+
+const totalSize = (files) => [...files].reduce((sum, [name, { size }]) => sum + (isOutputFile(name) ? size : 0), 0);
+const formatSize = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`);
+
+function summarize(left, right, results) {
+  const different = results.filter(({ same }) => !same).length;
+  const [before, after] = [totalSize(left), totalSize(right)];
+  const change = before > 0 ? `，${after >= before ? '+' : ''}${((after / before - 1) * 100).toFixed(1)}%` : '';
+  const sizes = `合计大小 ${formatSize(before)} → ${formatSize(after)}${change}`;
+  if (results.length === 0) return { same: false, text: '两个文件夹里都没有可以比较的文件' };
+  return different === 0
+    ? { same: true, text: `内容全部相同：${results.length} 个文件。${sizes}` }
+    : { same: false, text: `有 ${different} 个文件不同（共 ${results.length} 个）。${sizes}` };
+}
+
+if (typeof module !== 'undefined') module.exports = { compareFolders, isSameFolder, readZipEntries, summarize };
+else {
+  const byId = (id) => document.getElementById(id);
+  const chosen = { left: null, right: null };
+
+  // 只比文件夹里直接放着的文件，不管子文件夹。
+  const pick = (side) => {
+    const direct = [...byId(side).files].filter((file) => file.webkitRelativePath.split('/').length === 2);
+    const files = new Map(direct.map((file) => [file.name, {
+      size: file.size, modified: file.lastModified, read: async (start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer())
+    }]));
+    chosen[side] = files.size > 0 ? files : null;
+    byId(`${side}Note`).textContent = files.size > 0 ? `${direct[0].webkitRelativePath.split('/')[0]}（${[...files.keys()].filter(isOutputFile).length} 个文件）` : '这个文件夹里没有文件';
+    byId('start').disabled = !chosen.left || !chosen.right;
+  };
+
+  const start = async () => {
+    const { left, right } = chosen;
+    byId('result').hidden = true;
+    byId('summary').className = 'bad';
+    byId('summary').textContent = isSameFolder(left, right) ? '两边选的是同一个文件夹，请重新选择' : '';
+    if (byId('summary').textContent) return;
+    byId('start').disabled = true;
+    byId('summary').className = '';
+    const results = await compareFolders(left, right, (name, read) => {
+      byId('summary').textContent = `正在比较 ${name}${read > 0 ? `，已读 ${formatSize(read)}` : ''}…`;
+    });
+    const { same, text } = summarize(left, right, results);
+    byId('summary').textContent = text;
+    byId('summary').className = same ? 'good' : 'bad';
+    byId('result').tBodies[0].replaceChildren(...results.map((result) => {
+      const row = document.createElement('tr');
+      const cells = [result.name, result.same ? '相同' : '不同', result.note].map((value) => {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        return cell;
+      });
+      cells[1].className = result.same ? 'good' : 'bad';
+      row.append(...cells);
+      return row;
+    }));
+    byId('result').hidden = false;
+    byId('start').disabled = false;
+  };
+
+  byId('left').addEventListener('change', () => pick('left'));
+  byId('right').addEventListener('change', () => pick('right'));
+  byId('start').addEventListener('click', start);
+}
+</script>
+</body>
+</html>

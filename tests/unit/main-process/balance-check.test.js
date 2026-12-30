@@ -732,6 +732,25 @@ test('按币种取大账号：币种没有维护大账号的行记为无法校�
   assert.deepEqual(rows.map((row) => row.invalidReason), ['', '币种「EUR」未在模板【映射管理】中维护对应的大账号']);
 });
 
+// v3.2.38「需要币种映射」
+test('币种写法没有配置：记为无法校验，原因指向【映射设置】；账号由币种决定时不另写缺账号，也不去找所属地区', () => {
+  const owners = [];
+  const rows = extractBalanceStatementRows({
+    mappedRows: mapped([
+      statementRow('2026-11-27', 'M050', 'USD', 1), statementRow('2026-11-27', 'M050', 'CA', 2), statementRow('2026-11-27', '', 'CA', 3)
+    ], null, {
+      issues: [3, 4].map((rowNumber) => ({ type: 'currency-value-unmapped', rowNumber, rawValue: 'CA' }))
+    }),
+    ownerName: 'CITI-GB',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD', 'EUR'],
+    resolveOwner: (merchantId, currency) => { owners.push([merchantId, currency]); return { ownerName: 'CITI-GB' }; }
+  });
+  const reason = '币种「CA」没有在模板「需要币种映射」的【映射设置】中配置，也不是币种代码';
+  assert.deepEqual(rows.map((row) => row.invalidReason), ['', reason, reason]);
+  assert.deepEqual(owners, [['M050', 'USD']]);
+});
+
 test('余额文件名只有大小写不同的两个渠道在同一批里：都记为无法校验，不写进任何一个文件', (t) => {
   const storageRoot = createStorage(t);
   const rows = [

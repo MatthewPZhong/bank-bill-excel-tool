@@ -216,7 +216,7 @@ function parent() {
       steps.push({ id: 'htmlBalance', files: [files[0], files[1], htmlPath] });
     }
 
-    // ⑰ 后一段表头多了一列「手续费」：按前一段的列位置会把手续费当余额
+    // ⑰ 后一段表头多了一列「手续费」：v3.2.38 起制作时整份不导入（此前照常生成，只是不核对余额）
     dualGroup('巳');
     {
       const files = three('巳');
@@ -227,6 +227,9 @@ function parent() {
         [D01, 'USD', 50, '', 1100, 1120, '换汇', ''], [D01, 'USD', '', 20, 1100, 9999, '换汇', '']]), 'Sheet1');
       XLSX.writeFile(workbook, files[2]);
       steps.push({ id: 'headerLayout', files });
+      // 两段表头相同、段间有写着两个模板列名的说明行：照常生成；核对时分不清它是不是另一段表头，不核对
+      steps.push({ id: 'labelRow', files: [files[0], files[1],
+        writeSource('巳', '全', [FULL[0], FULL[1], ['币种', 'USD', '类型', '对公'], headers, FULL[2], FULL[3]], '巳全-说明.xlsx')] });
     }
     // ⑱ 当天最后一笔的余额是 Excel 错误值：有内容但读不出，不当成没有余额去判不一致
     dualGroup('午');
@@ -461,9 +464,14 @@ function parent() {
     check(/未比余额（银行文件这一天有余额的写法无法确认）/.test(reportOf('htmlBalance')), '⑯ 报错文件写明原因', reportOf('htmlBalance'));
 
     // ⑰ 后一段表头变了列
-    equal(of('headerLayout').status, 'warning', '⑰ 后一段表头多了一列：生成照常，状态为有提示');
-    check(/余额校验未能进行/.test(of('headerLayout').message), '⑰ 提示余额校验未能进行（不按前一段的列位置去比）', of('headerLayout').message);
-    check(/银行文件「巳全\.xlsx」第 4 行像是另一段表头/.test(reportOf('headerLayout')), '⑰ 报错文件写明是哪一行', reportOf('headerLayout'));
+    equal(of('headerLayout').status, 'error', '⑰ 后一段表头多了一列：整份不导入');
+    check(/账单「巳全\.xlsx」有一段读不准，整份没有导入：第 4 行像另一段表头、下面还有交易，与第 1 行的表头比，多了「手续费」/.test(of('headerLayout').message),
+      '⑰ 写明是哪一行、差在哪里', of('headerLayout').message);
+    equal(of('labelRow').status, 'warning', '⑰ 段间有写着列名的说明行：生成照常，状态为有提示');
+    check(/余额校验未能进行/.test(of('labelRow').message), '⑰ 提示余额校验未能进行', of('labelRow').message);
+    check(/银行文件「巳全-说明\.xlsx」第 4 行像是另一段表头/.test(reportOf('labelRow')), '⑰ 报错文件写明是哪一行', reportOf('labelRow'));
+    equal(detailOf('labelRow'), ALL_DETAIL, '⑰ 明细不受影响');
+    equal(seedsOf('巳'), [[D30, 1000, '人工录入'], [D01, 1100, '通过发生额计算']], '⑰ 余额管理只有照常生成的那一次');
 
     // ⑱ 余额是 Excel 错误值
     equal(of('errorBalance').status, 'warning', '⑱ 当天最后一笔的余额是 #N/A：状态为有提示');

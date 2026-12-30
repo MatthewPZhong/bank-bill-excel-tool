@@ -172,7 +172,8 @@ const UNREADABLE_FIELD_LABELS = Object.freeze({ MerchantId: '账号', Currency: 
 // 映射后的行（mappedRows[0] 为目标字段表头，其后每行与 rowMetas 同序）→ 余额账单行。
 // 四个字段全空的行（空白行、表尾说明等映射后无内容的行）不计入；其余有问题的行保留并注明原因，不静默丢弃：
 // 缺字段、源单元格无法确认（Excel 错误值、没有结果的公式、编码有损、文本型工作簿里拿不到原文的数值）、日期无效、
-// 余额写法无法确认或位数存不下、币种不是币种映射表里的代码、按币种取大账号时币种没有维护大账号、长数字无法核对原值。
+// 余额写法无法确认或位数存不下、币种不是币种映射表里的代码、按币种取大账号时币种没有维护大账号、长数字无法核对原值、
+// 勾选「需要币种映射」时币种写法没有配置（v3.2.38；账号由币种决定的，缺账号也是同一个原因，不另写）。
 // currencyCodes：币种映射表的英文代码；传入时币种须是其中之一（不区分大小写），并统一成大写代码。
 // resolveOwner（可选，v3.2.31）：模板与别的地区共用时按账号 + 币种给出所属的输出名称 { ownerName } 或原因 { reason }；
 //   给出原因的行无法校验（不比对、不补入），不默认归到模板自己的地区。
@@ -216,6 +217,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     const resolvedBalance = balanceText ? resolveStatementBalance(sourceBalance) : { value: null, reason: '' };
     const balance = resolvedBalance.value;
     const issueTypes = rowIssues.get(rowNumber) || new Set();
+    const currencyUnconfigured = issueTypes.has('currency-value-unmapped');
     const reasons = [];
     unreadableByField.forEach((reason, field) => reasons.push(`${UNREADABLE_FIELD_LABELS[field]}无法确认：${reason}`));
     if (!merchantId && !unreadableByField.has('MerchantId')) {
@@ -227,7 +229,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
         reasons.push(currency
           ? `网银账单账户号的币种「${quoteOriginal(currency)}」没有在模板【账户映射】中维护`
           : '币种为空，无法按账户映射的币种确定清结算账号');
-      } else {
+      } else if (!currencyUnconfigured) {
         reasons.push('缺账号');
       }
     }
@@ -250,6 +252,9 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     if (!unreadableByField.has('Currency')) {
       if (!currency) {
         reasons.push('缺币种');
+      } else if (currencyUnconfigured) {
+        keyConfirmed = false;
+        reasons.push(`币种「${quoteOriginal(currency)}」没有在模板「需要币种映射」的【映射设置】中配置，也不是币种代码`);
       } else if (issueTypes.has('currency-unmapped')) {
         keyConfirmed = false;
         reasons.push(`币种「${quoteOriginal(currency)}」未在币种映射表中匹配到唯一币种`);
@@ -271,7 +276,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
       else reasons.push(`余额写法无法确认（原文「${quoteOriginal(balanceText)}」）`);
     }
 
-    const owner = resolveOwner && merchantId && currency ? resolveOwner(merchantId, currency) : null;
+    const owner = resolveOwner && merchantId && currency && !currencyUnconfigured ? resolveOwner(merchantId, currency) : null;
     if (owner && owner.reason) reasons.push(owner.reason);
 
     result.push({

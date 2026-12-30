@@ -16,7 +16,18 @@ function escapeCsvField(value) {
   return NEEDS_QUOTE.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-function createCsvWriter({ savePath, headers }) {
+// 一行的文字，含行尾换行。
+function formatCsvLine(values) {
+  let line = '';
+  for (let index = 0; index < values.length; index += 1) {
+    if (index > 0) line += ',';
+    line += escapeCsvField(values[index]);
+  }
+  return `${line}\r\n`;
+}
+
+// onWriteFailure(error)：写盘失败时马上通知一次；之后各操作照样抛出这个错误。
+function createCsvWriter({ savePath, headers, onWriteFailure = () => {} }) {
   if (!savePath) throw new Error('未提供 csv 输出路径');
   if (!Array.isArray(headers) || headers.length === 0) throw new Error('未提供 csv 表头');
   fs.mkdirSync(path.dirname(savePath), { recursive: true });
@@ -35,7 +46,12 @@ function createCsvWriter({ savePath, headers }) {
       if (failed || stream.writableLength <= waiter.limit) { waiters.delete(waiter); waiter.resolve(); }
     }
   };
-  stream.on('error', (error) => { failed = failed || error; settle(); });
+  // 写盘失败时先回调，文件流关闭之后才发出 'error'；中间这段时间也不能当成已经写好。
+  const onWritten = (error) => {
+    if (error && !failed) { failed = error; onWriteFailure(error); }
+    settle();
+  };
+  stream.on('error', onWritten);
   stream.on('drain', settle);
 
   function flush() {
@@ -43,33 +59,40 @@ function createCsvWriter({ savePath, headers }) {
     const chunk = Buffer.from(buffered, 'utf8');
     buffered = '';
     byteSize += chunk.length;
-    stream.write(chunk, settle);
+    stream.write(chunk, onWritten);
   }
   function writeLine(values) {
-    let line = '';
-    for (let index = 0; index < values.length; index += 1) {
-      if (index > 0) line += ',';
-      line += escapeCsvField(values[index]);
-    }
-    buffered += `${line}\r\n`;
+    buffered += formatCsvLine(values);
     if (buffered.length >= CHUNK_CHARS) flush();
+  }
+  function assertWritable() {
+    if (failed) throw failed;
+    if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
   }
   writeLine(headers);
 
   return {
     // values：与表头等长的文本数组。
     emitRow(values) {
-      if (failed) throw failed;
-      if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
+      assertWritable();
       writeLine(values);
       dataRowCount += 1;
     },
+    // 别的线程已经排好的 rowCount 行（formatCsvLine 的结果首尾相接，UTF-8 字节）。
+    emitBlock(bytes, rowCount) {
+      assertWritable();
+      flush();
+      byteSize += bytes.length;
+      stream.write(bytes, onWritten);
+      dataRowCount += rowCount;
+    },
     get dataRowCount() { return dataRowCount; },
     get pendingOutputBytes() { return stream.writableLength; },
-    waitOutputBelow(limit) {
+    // 写盘失败时抛出该错误。
+    async waitOutputBelow(limit) {
       flush();
-      if (failed || stream.writableLength <= limit) return Promise.resolve();
-      return new Promise((resolve) => waiters.add({ limit, resolve }));
+      if (!failed && stream.writableLength > limit) await new Promise((resolve) => { waiters.add({ limit, resolve }); });
+      if (failed) throw failed;
     },
     async commit() {
       if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
@@ -92,7 +115,8 @@ function createCsvWriter({ savePath, headers }) {
       if (state === 'aborted') return;
       const wasCommitted = state === 'committed';
       state = 'aborted';
-      if (!wasCommitted && !stream.destroyed) {
+      // 等句柄真的关上再删：写盘失败之后，文件流先算作已销毁，过一会儿才关上，Windows 上还开着的文件删不掉。
+      if (!wasCommitted && !stream.closed) {
         await new Promise((resolve) => { stream.once('close', resolve); stream.destroy(); });
       }
       if (created) await fs.promises.rm(savePath, { force: true });
@@ -100,4 +124,4 @@ function createCsvWriter({ savePath, headers }) {
   };
 }
 
-module.exports = { createCsvWriter, escapeCsvField };
+module.exports = { createCsvWriter, escapeCsvField, formatCsvLine };
