@@ -7,7 +7,8 @@
 //     提示去【映射设置】，没有维护大账号的币种提示去【映射管理】，两份文件的问题一次列出。
 //   MerchantId「取清结算系统银行账户信息表」：币种由所选大账号决定时不受影响；勾选「币种取自账单内容」、共用地区时按换后的币种找账号。
 //   Billflow：US / MX 的任务成功；含 CA 的任务失败且没有产物。
-//   没有勾选的合并明细账单（B403）：手续费的币种为空、由「缺币种时填」补成另一种币种时整份不生成，界面与 Billflow 都一样；币种相同的照常求净额。
+//   没有勾选的合并明细账单（B403、B413）：要合并的两行实际输出的币种写法不同时整份不生成（一边由「缺币种时填」或所选大账号补成 MXN、
+//     另一边写的是 USD 或 US），界面与 Billflow 都一样；写法相同的照常求净额。勾选并配置 US 后，与 MXN 的仍拒绝，与 USD 的照常合并。
 //   模板包：v20 往返一致；包里没有设置的覆盖导入后清空；高于支持版本的整包拒绝。
 //
 // 用法：node scripts/integration/statement-currency-value-mapping.js
@@ -35,7 +36,9 @@ const HEADERS = {
   ONE: ['Txn Time', 'Region', 'Paid In', 'Paid Out'],
   ROW: ['Post Time', 'Region Code', 'Money In', 'Money Out'],
   SHR: ['Entry Time', 'Area', 'Inflow', 'Outflow'],
-  MRG: ['Settle Time', 'Acct No', 'Ccy', 'Amount In', 'Fee Ccy', 'Fee']
+  MRG: ['Settle Time', 'Acct No', 'Ccy', 'Amount In', 'Fee Ccy', 'Fee'],
+  MRA: ['Booked At', 'Ccy', 'Amount In', 'Fee Ccy', 'Fee'],
+  MRB: ['Posted At', 'Ccy', 'Amount In', 'Fee Ccy', 'Fee']
 };
 // 每个用途一家银行，余额互不影响；同一银行的美元、比索账户分开
 const ACCOUNTS = {
@@ -47,11 +50,16 @@ const ACCOUNTS = {
   ROW: '6306000000000001',
   SHR_USD: '6307000000000001', SHR_MXN: '6307000000000002',
   // 账户映射「缺币种时填」分别是 MXN、USD
-  MRG_MXN: '6308000000000001', MRG_USD: '6308000000000002'
+  MRG_MXN: '6308000000000001', MRG_USD: '6308000000000002',
+  MRA: '6309000000000001',
+  // 两个账户、币种不同：账单里没有写账号时进确认页
+  MRB_MXN: '6310000000000001', MRB_USD: '6310000000000002'
 };
 const SHARED_ID = '88004321';
 const PAIRS = [{ source: 'US', currency: 'USD' }, { source: 'MX', currency: 'MXN' }];
 const CONFIG = { enabled: true, pairs: PAIRS };
+// 币种列选错时读到的写法：不能进活动日志与 Billflow 回执
+const PAYEE_NAME = '测试贸易有限公司';
 
 let passed = 0;
 function check(condition, label, detail) {
@@ -118,7 +126,7 @@ function parent() {
     const ids = {
       CUR: create('CUR', 'CUR-US'), ONL: create('ONL', 'ONL-US'), SPL: create('SPL', 'SPL-US'), ONE: create('ONE', 'ONE-US'),
       ROW: create('ROW', 'ROW-US'), SHR: create('SHR', 'SHR-US'), DUA: create('DUA', 'DUA-US'), DUB: create('DUB', 'DUA-US-全量'), DUC: create('DUC', 'DUA-US-余额'),
-      MRG: create('MRG', 'MRG-US')
+      MRG: create('MRG', 'MRG-US'), MRA: create('MRA', 'MRA-US'), MRB: create('MRB', 'MRB-US')
     };
     const channelId = database.saveMappings(ids.DUA, [map('BillDate', '记账时间')], [], [], undefined, null, {
       channelAssignment: { mode: 'create' }
@@ -128,10 +136,13 @@ function parent() {
     database.saveBillSplitRow(ids.SPL, { seqNo: 1, currencySourceField: 'Ctry', creditSourceField: 'In', debitSourceField: '', amountSourceField: '', rowStatus: 'completed' });
     database.saveBillSplitRow(ids.SPL, { seqNo: 2, currencySourceField: 'Ctry', creditSourceField: '', debitSourceField: 'Out', amountSourceField: '', rowStatus: 'completed' });
     // 收入与手续费合并成一笔，各自取币种列；手续费的币种列为空时用账户映射的「缺币种时填」
-    database.saveBillSplitRowCount(ids.MRG, 2);
-    database.saveBillSplitRow(ids.MRG, { seqNo: 1, currencySourceField: 'Ccy', creditSourceField: 'Amount In', debitSourceField: '', amountSourceField: '', rowStatus: 'completed' });
-    database.saveBillSplitRow(ids.MRG, { seqNo: 2, currencySourceField: 'Fee Ccy', creditSourceField: '', debitSourceField: 'Fee', amountSourceField: '', rowStatus: 'completed' });
-    database.saveBillSplitMergeGroup(ids.MRG, [1, 2]);
+    //   MRA、MRB 的账号取银行账户信息表：为空的币种要等选定大账号以后才补上
+    [ids.MRG, ids.MRA, ids.MRB].forEach((id) => {
+      database.saveBillSplitRowCount(id, 2);
+      database.saveBillSplitRow(id, { seqNo: 1, currencySourceField: 'Ccy', creditSourceField: 'Amount In', debitSourceField: '', amountSourceField: '', rowStatus: 'completed' });
+      database.saveBillSplitRow(id, { seqNo: 2, currencySourceField: 'Fee Ccy', creditSourceField: '', debitSourceField: 'Fee', amountSourceField: '', rowStatus: 'completed' });
+      database.saveBillSplitMergeGroup(id, [1, 2]);
+    });
     database.saveAccountMappings(ids.MRG, ['MXN', 'USD'].map((currency) => (
       { bankAccountId: ACCOUNTS[`MRG_${currency}`], clearingAccountId: ACCOUNTS[`MRG_${currency}`], noCurrency: true, currency }
     )));
@@ -140,7 +151,7 @@ function parent() {
       { bankAccountId: SHARED_ID, billCurrency: 'USD', clearingAccountId: ACCOUNTS.SHR_USD },
       { bankAccountId: SHARED_ID, billCurrency: 'MXN', clearingAccountId: ACCOUNTS.SHR_MXN }
     ]);
-    database.replaceAutomationInstitutionBindings(['CUR', 'MRG'].map((key) => ({ institutionCode: key, ownerKind: 'template', ownerId: ids[key] })));
+    database.replaceAutomationInstitutionBindings(['CUR', 'MRG', 'MRB'].map((key) => ({ institutionCode: key, ownerKind: 'template', ownerId: ids[key] })));
     database.close();
 
     const mappingsOf = (key, merchantId, extra = []) => {
@@ -154,6 +165,9 @@ function parent() {
     const curMappings = mappingsOf('CUR', '账号');
     const splitMappings = [
       map('BillDate', 'Value Time'), map('MerchantId', CURRENCY_ONLY), map('Balance', '通过发生额计算'), map('是否拆分/合并明细账单', '是')
+    ];
+    const mergeMappings = (date, merchantId) => [
+      map('BillDate', date), map('MerchantId', merchantId), map('Balance', '通过发生额计算'), map('是否拆分/合并明细账单', '是')
     ];
     const pairOf = (usd, mxn) => [{ currency: 'USD', merchantId: usd }, { currency: 'MXN', merchantId: mxn }];
     const save = (id, templateId, mappings, extra = {}) => ({ op: 'call', id, api: 'templates.saveMappings', args: [{
@@ -170,7 +184,8 @@ function parent() {
       ['DUA', 'US', ACCOUNTS.DUA_USD, 'USD'], ['DUA', 'US', ACCOUNTS.DUA_MXN, 'MXN'],
       ['ONE', 'US', ACCOUNTS.ONE, 'USD'], ['ROW', 'US', ACCOUNTS.ROW, 'USD'], ['ROW', 'US', ACCOUNTS.ROW, 'MXN'],
       ['SHR', 'US', ACCOUNTS.SHR_USD, 'USD'], ['SHR', 'MX', ACCOUNTS.SHR_MXN, 'MXN'],
-      ['MRG', 'US', ACCOUNTS.MRG_MXN, 'USD'], ['MRG', 'US', ACCOUNTS.MRG_MXN, 'MXN'], ['MRG', 'US', ACCOUNTS.MRG_USD, 'USD']
+      ['MRG', 'US', ACCOUNTS.MRG_MXN, 'USD'], ['MRG', 'US', ACCOUNTS.MRG_MXN, 'MXN'], ['MRG', 'US', ACCOUNTS.MRG_USD, 'USD'],
+      ['MRA', 'US', ACCOUNTS.MRA, 'MXN'], ['MRB', 'US', ACCOUNTS.MRB_MXN, 'MXN'], ['MRB', 'US', ACCOUNTS.MRB_USD, 'USD']
     ].map(([bankName, location, account, currency]) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: '客资', 账户状态: '正常', 是否参与对账: '是'
     })[header] ?? ''))]);
@@ -186,6 +201,8 @@ function parent() {
     seed('ONE-US', ACCOUNTS.ONE, 'USD', 1000);
     seed('MRG-US', ACCOUNTS.MRG_MXN, 'USD', 1000);
     seed('MRG-US', ACCOUNTS.MRG_USD, 'USD', 1000);
+    seed('MRA-US', ACCOUNTS.MRA, 'MXN', 1000);
+    seed('MRB-US', ACCOUNTS.MRB_USD, 'USD', 1000);
     seed('SHR-US', ACCOUNTS.SHR_USD, 'USD', 1000);
     seed('SHR-MX', ACCOUNTS.SHR_MXN, 'MXN', 2000);
 
@@ -225,7 +242,18 @@ function parent() {
       shr: writeSource(`SHR_${SHARED_ID}.xlsx`, [HEADERS.SHR, [at('02'), 'US', 10, ''], [at('02'), 'MX', '', 4]]),
       // 手续费写了币种、或补上的币种与收入相同：照常合并；第 3 行手续费的币种补成 MXN，与收入不同
       mrg: writeSource('MRG-daily.xlsx', [HEADERS.MRG, [at('02'), ACCOUNTS.MRG_MXN, 'USD', 100, 'USD', 5], [at('02'), ACCOUNTS.MRG_USD, 'USD', 100, '', 5]]),
-      mrgMismatch: writeSource('MRG-mix.xlsx', [HEADERS.MRG, [at('03'), ACCOUNTS.MRG_USD, 'USD', 10, '', 1], [at('03'), ACCOUNTS.MRG_MXN, 'USD', 100, '', 5]])
+      mrgMismatch: writeSource('MRG-mix.xlsx', [HEADERS.MRG, [at('08'), ACCOUNTS.MRG_USD, 'USD', 10, '', 1], [at('08'), ACCOUNTS.MRG_MXN, 'USD', 100, '', 5]]),
+      // 收入的币种为空、手续费写 US：第 3 行收入补成 MXN；另一份补成 USD，软件不知道 US 就是 USD
+      mrgWriting: writeSource('MRG-us.xlsx', [HEADERS.MRG, [at('08'), ACCOUNTS.MRG_USD, '', 10, 'USD', 1], [at('08'), ACCOUNTS.MRG_MXN, '', 100, 'US', 5]]),
+      mrgSameCurrency: writeSource('MRG-usd.xlsx', [HEADERS.MRG, [at('03'), ACCOUNTS.MRG_USD, '', 100, 'US', 5]]),
+      mrgName: writeSource('MRG-name.xlsx', [HEADERS.MRG, [at('08'), ACCOUNTS.MRG_MXN, '', 100, PAYEE_NAME, 5]]),
+      mra: writeSource('MRA-daily.xlsx', [['Account Number', ACCOUNTS.MRA], HEADERS.MRA, [at('02'), '', 100, 'MXN', 5]]),
+      mraWriting: writeSource('MRA-us.xlsx', [['Account Number', ACCOUNTS.MRA], HEADERS.MRA, [at('08'), '', 100, 'US', 5]]),
+      // 一次导入两份：第二份的第 3 行手续费写 US；文件名里写着账号的那份不进确认页
+      mrb: [writeSource('MRB-a.xlsx', [HEADERS.MRB, [at('02'), '', 100, 'USD', 5]]), writeSource('MRB-b.xlsx', [HEADERS.MRB, [at('02'), '', 10, 'USD', 1], [at('02'), 'usd', 20, '', 2]])],
+      mrbWriting: [writeSource('MRB-c.xlsx', [HEADERS.MRB, [at('08'), '', 100, 'USD', 5]]), writeSource('MRB-us.xlsx', [HEADERS.MRB, [at('08'), '', 10, 'USD', 1], [at('08'), '', 100, 'US', 5]])],
+      mrbNamed: writeSource(`MRB_${ACCOUNTS.MRB_MXN}.xlsx`, [HEADERS.MRB, [at('08'), '', 5, 'US', 5]]),
+      mrbOn: writeSource('MRB-on.xlsx', [HEADERS.MRB, [at('03'), '', 100, 'US', 5]])
     };
 
     // ===== Billflow 任务（都是 12-02；失败的先投递） =====
@@ -244,6 +272,9 @@ function parent() {
     const tasks = {
       unmapped: stageTask('unmapped', 'Daily-ca.xlsx', [HEADERS.CUR, ...curRows('02'), [at('02'), ACCOUNTS.CUR, 'CA', 7, '']]),
       merged: stageTask('merged', 'Daily-mrg.xlsx', [HEADERS.MRG, [at('02'), ACCOUNTS.MRG_MXN, 'USD', 100, '', 5]], 'MRG'),
+      mergedWriting: stageTask('mergedWriting', 'Daily-mrg-us.xlsx', [HEADERS.MRG, [at('02'), ACCOUNTS.MRG_MXN, '', 100, 'US', 5]], 'MRG'),
+      mergedName: stageTask('mergedName', 'Daily-mrg-name.xlsx', [HEADERS.MRG, [at('02'), ACCOUNTS.MRG_MXN, '', 100, PAYEE_NAME, 5]], 'MRG'),
+      mergedNamed: stageTask('mergedNamed', `MRB_${ACCOUNTS.MRB_MXN}.xlsx`, [HEADERS.MRB, [at('02'), '', 100, 'US', 5]], 'MRB'),
       mapped: stageTask('mapped', 'Daily.xlsx', [HEADERS.CUR, ...curRows('02')])
     };
 
@@ -251,7 +282,10 @@ function parent() {
     const futureBundlePath = path.join(temp, 'future.json');
     const strippedBundlePath = path.join(temp, 'stripped.json');
     const balanceCheckPath = path.join(temp, 'balance-check.xlsx');
-    const importOf = (id, file, templateId) => ({ op: 'import', id, files: [file].flat(), templateId });
+    // pick：进了确认页时，每份文件都选这个账户
+    const importOf = (id, file, templateId, pick = null) => ({ op: 'import', id, files: [file].flat(), templateId, pick });
+    const pickOf = (currency) => ({ merchantId: ACCOUNTS[`MRB_${currency}`], currency });
+    const mrbMappings = [...mergeMappings('Posted At', ACCOUNT_TABLE), map('优先识读文件名/sheet名', '是')];
     const ops = [
       { op: 'files', files: [accountFile] },
       { op: 'call', id: 'pick', api: 'bankAccounts.pickImportFile', args: [] },
@@ -282,9 +316,9 @@ function parent() {
       save('saveOne', ids.ONE, mappingsOf('ONE', ACCOUNT_TABLE)),
       save('saveRow', ids.ROW, mappingsOf('ROW', ACCOUNT_TABLE, [map('优先识读文件名/sheet名', '是'), map('币种取自账单内容', '是')])),
       save('saveShr', ids.SHR, mappingsOf('SHR', ACCOUNT_TABLE, [map('优先识读文件名/sheet名', '是'), map('币种取自账单内容', '是')]), { sharedLocations: ['MX'] }),
-      save('saveMrg', ids.MRG, [
-        map('BillDate', 'Settle Time'), map('MerchantId', 'Acct No'), map('Balance', '通过发生额计算'), map('是否拆分/合并明细账单', '是')
-      ], { currencyValueMappingConfig: null }),
+      save('saveMrg', ids.MRG, mergeMappings('Settle Time', 'Acct No'), { currencyValueMappingConfig: null }),
+      save('saveMra', ids.MRA, mergeMappings('Booked At', ACCOUNT_TABLE), { currencyValueMappingConfig: null }),
+      save('saveMrb', ids.MRB, mrbMappings, { currencyValueMappingConfig: null }),
       // Billflow
       { op: 'call', id: 'enable', api: 'automation.setEnabled', args: [true] },
       ...Object.values(tasks).map((folder) => ({ op: 'deliver', folder })),
@@ -314,7 +348,22 @@ function parent() {
       importOf('shr', files.shr, ids.SHR),
       // 没有勾选「需要币种映射」的合并明细账单
       importOf('mrg', files.mrg, ids.MRG),
-      importOf('mrgMismatch', files.mrgMismatch, ids.MRG),
+      ...['mrgMismatch', 'mrgWriting', 'mrgSameCurrency', 'mrgName'].map((id) => importOf(id, files[id], ids.MRG)),
+      importOf('mra', files.mra, ids.MRA),
+      importOf('mraWriting', files.mraWriting, ids.MRA),
+      // 在确认页选大账号、按文件名识别大账号：选定以后不重新读取账单。被拒绝的不算导入过，同样两份可以再导入
+      importOf('mrbOther', files.mrb, ids.MRB, pickOf('MXN')),
+      importOf('mrb', files.mrb, ids.MRB, pickOf('USD')),
+      importOf('mrbWriting', files.mrbWriting, ids.MRB, pickOf('USD')),
+      importOf('mrbNamed', files.mrbNamed, ids.MRB),
+      // 勾选并配置 US 后，同样两份账单重新导入
+      save('saveMrgOn', ids.MRG, mergeMappings('Settle Time', 'Acct No')),
+      importOf('mrgWritingOn', files.mrgWriting, ids.MRG),
+      importOf('mrgSameCurrencyOn', files.mrgSameCurrency, ids.MRG),
+      // 开了「重复账单过滤」时，写入所选账户与核对在开始生成之前
+      save('saveMrbOn', ids.MRB, [...mrbMappings, map('重复账单过滤', '是')]),
+      importOf('mrbOnOther', files.mrbOn, ids.MRB, pickOf('MXN')),
+      importOf('mrbOn', files.mrbOn, ids.MRB, pickOf('USD')),
       { op: 'exports', id: 'exports' },
       // 模板包：导出后改掉设置，再导入恢复；去掉设置的包覆盖导入后清空
       { op: 'savePath', filePath: bundlePath },
@@ -362,7 +411,7 @@ function parent() {
     check(/映射币种「USX」不在币种映射表中/.test(state.saveUnknown.message), '映射币种不在币种映射表里', state.saveUnknown);
     check(/账单币种「us」重复（第 1、3 行）/.test(state.saveDuplicate.message), '同一写法重复（不分大小写）', state.saveDuplicate);
     equal([state.rejected.template.currencyValueMappingConfig, state.rejected.dateFormat], [null, 'auto'], '被拒绝的保存没有写入任何设置');
-    ['saveOff', 'saveCur', 'saveCurAgain', 'saveOnl', 'saveSpl', 'saveDua', 'saveDub', 'saveDuc', 'saveOne', 'saveRow', 'saveShr', 'saveMrg', 'changeCur']
+    ['saveOff', 'saveCur', 'saveCurAgain', 'saveOnl', 'saveSpl', 'saveDua', 'saveDub', 'saveDuc', 'saveOne', 'saveRow', 'saveShr', 'saveMrg', 'saveMra', 'saveMrb', 'saveMrgOn', 'saveMrbOn', 'changeCur']
       .forEach((id) => equal(state[id].status, 'success', `${id} ${state[id].message || ''}`));
     equal([state.curMappings.template.currencyValueMappingConfig, state.curMappings.dateFormat], [CONFIG, 'YMDHMS'], '设置随映射保存，之后不带这两项的保存不会清掉');
 
@@ -435,21 +484,62 @@ function parent() {
     check(shared.some((row) => row[1] === ACCOUNTS.SHR_USD && row[2] === 'USD') && shared.some((row) => row[1] === ACCOUNTS.SHR_MXN && row[2] === 'MXN')
       && shared.every((row) => ['USD', 'MXN'].includes(row[2])), '共用地区：账户号 + 换后的币种对应各地区的账号', shared);
 
-    // ===== 没有勾选「需要币种映射」的合并明细账单（B403） =====
+    // ===== 没有勾选「需要币种映射」的合并明细账单（B403、B413） =====
     equal(state.mrg.status, 'success', `合并明细账单：币种相同时照常合并 ${state.mrg.message || ''}`);
     equal(detailRows(exportOf('MRG', 'COMMON', '2026-12-02')), [['2026-12-02', ACCOUNTS.MRG_MXN, 'USD', 95, 0], ['2026-12-02', ACCOUNTS.MRG_USD, 'USD', 95, 0]],
       '合并明细账单：手续费写了币种、或「缺币种时填」与收入相同，求净额');
     equal(balanceRows(exportOf('MRG', 'BALANCE', '2026-12-02')), [[ACCOUNTS.MRG_MXN, 'USD', 1095], [ACCOUNTS.MRG_USD, 'USD', 1095]], '合并明细账单：余额');
     check(state.mrgMismatch.status === 'error' && /第 3 行的币种有 USD、MXN/.test(state.mrgMismatch.message) && /缺币种时填/.test(state.mrgMismatch.message),
       '合并明细账单：手续费的币种补成另一种时整份不生成，写明行号、币种与去哪里核对', state.mrgMismatch);
+    const mergeDetail = (id) => [state[id].status, state[id].errorCode, state[id].detailLines];
+    const mergeLine = (file, line, base, fee) => `文件「${file}」第 ${line} 行：账单序号 1 没有读到币种，用的是 ${base}；账单序号 2 的币种为 ${fee}`;
+    equal(mergeDetail('mrgWriting'), ['error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRG-us.xlsx', 3, 'MXN', 'US')]],
+      '收入的币种补成 MXN、手续费写 US：整份不生成，明细写明哪一行的币种是补上的');
+    check(/第 3 行的币种有 MXN、US/.test(state.mrgWriting.message) && /勾选「需要币种映射」/.test(state.mrgWriting.message), '同上：提示去勾选「需要币种映射」', state.mrgWriting.message);
+    equal(mergeDetail('mrgSameCurrency'), ['error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRG-usd.xlsx', 2, 'USD', 'US')]], '收入的币种补成 USD、手续费写 US：没有配置之前同样不生成');
+    equal(mergeDetail('mrgName'), ['error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRG-name.xlsx', 2, 'MXN', PAYEE_NAME)]], '币种列读到户名：不生成，弹窗的明细照原文列出');
+    check(!state.mrgName.message.includes(PAYEE_NAME), '币种列读到户名：摘要不含户名', state.mrgName.message);
+    equal(state.mra.status, 'success', `合并明细账单，账号取银行账户信息表 ${state.mra.message || ''}`);
+    equal(detailRows(exportOf('MRA', 'COMMON', '2026-12-02')), [['2026-12-02', ACCOUNTS.MRA, 'MXN', 95, 0]], '为空的币种用所选大账号的，与手续费相同时求净额');
+    equal(mergeDetail('mraWriting'), ['error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRA-us.xlsx', 3, 'MXN', 'US')]], '选定大账号后才补上的币种与手续费的写法不同：同样不生成');
+    check(state.mrgWritingOn.status === 'error' && /第 3 行的币种有 MXN、USD/.test(state.mrgWritingOn.message) && !/勾选「需要币种映射」/.test(state.mrgWritingOn.message),
+      '勾选并配置 US 后：MXN 与 USD 仍不生成，不再提示去勾选', state.mrgWritingOn);
+    equal(state.mrgSameCurrencyOn.status, 'success', `勾选并配置 US 后：US 就是 USD，照常合并 ${state.mrgSameCurrencyOn.message || ''}`);
+    equal(detailRows(exportOf('MRG', 'COMMON', '2026-12-03')), [['2026-12-03', ACCOUNTS.MRG_USD, 'USD', 95, 0]], '勾选并配置 US 后：明细为 USD 净额');
+
+    // 选定大账号以后不重新读取的几条路：确认页手动选、按文件名识别；一次导入的两份都要核对
+    equal([state.mrb.status, state.mrb.picked], ['success', true], `在确认页选美元账户：手续费写 USD 的照常合并 ${state.mrb.message || ''}`);
+    equal(detailRows(exportOf('MRB', 'COMMON', '2026-12-02')), [95, 9, 18].map((amount) => ['2026-12-02', ACCOUNTS.MRB_USD, 'USD', amount, 0]), '在确认页选美元账户：明细');
+    equal(balanceRows(exportOf('MRB', 'BALANCE', '2026-12-02')), [[ACCOUNTS.MRB_USD, 'USD', 1122]], '在确认页选美元账户：余额');
+    equal([state.mrbOther.picked, ...mergeDetail('mrbOther')], [true, 'error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRB-a.xlsx', 2, 'MXN', 'USD')]],
+      '同样两份在确认页选比索账户：收入补成 MXN、手续费是 USD，整批不生成');
+    equal([state.mrbWriting.picked, ...mergeDetail('mrbWriting')], [true, 'error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRB-us.xlsx', 3, 'USD', 'US')]],
+      '在确认页选美元账户、第二份手续费写 US：没有配置之前整批不生成');
+    check(/勾选「需要币种映射」/.test(state.mrbWriting.message), '同上：提示去勾选「需要币种映射」', state.mrbWriting.message);
+    equal([state.mrbNamed.picked, ...mergeDetail('mrbNamed')], [false, 'error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine(path.basename(files.mrbNamed), 2, 'MXN', 'US')]],
+      '按文件名识别出比索账户、手续费写 US、净额为 0：同样不生成');
+    equal([state.mrbOnOther.picked, state.mrbOnOther.preservesSession, ...mergeDetail('mrbOnOther')], [true, true, 'error', 'BILL_MERGE_CURRENCY_MISMATCH', [mergeLine('MRB-on.xlsx', 2, 'MXN', 'USD')]],
+      '勾选并配置 US 后选比索账户：没有开始生成就拒绝，明细照样带回');
+    equal([state.mrbOn.status, state.mrbOn.picked], ['success', true], `勾选并配置 US 后选美元账户：照常合并 ${state.mrbOn.message || ''}`);
+    equal(detailRows(exportOf('MRB', 'COMMON', '2026-12-03')), [['2026-12-03', ACCOUNTS.MRB_USD, 'USD', 95, 0]], '勾选并配置 US 后选美元账户：明细');
 
     // ===== Billflow =====
     const mergedTask = readResult(tasks.merged);
     equal([mergedTask.status, fs.readdirSync(outbox(tasks.merged))], ['error', ['result.json']], 'Billflow 合并明细账单币种不同：判失败，没有产物');
     check(/第 2 行的币种有 USD、MXN/.test(mergedTask.message), 'Billflow 合并明细账单币种不同：写明行号与币种', mergedTask.message);
+    const [mergedWriting, mergedName, mergedNamed] = [tasks.mergedWriting, tasks.mergedName, tasks.mergedNamed].map((folder) => {
+      const taskResult = readResult(folder);
+      equal([taskResult.status, fs.readdirSync(outbox(folder))], ['error', ['result.json']], `Billflow 合并明细账单 ${folder}：判失败，没有产物`);
+      return taskResult.message;
+    });
+    check(/第 2 行的币种有 MXN、US/.test(mergedWriting), 'Billflow 收入的币种补成 MXN、手续费写 US：写明行号与币种', mergedWriting);
+    check(/第 2 行的币种写法不同/.test(mergedName) && !mergedName.includes(PAYEE_NAME), 'Billflow 币种列读到户名：回执不含户名', mergedName);
+    check(/第 2 行的币种有 MXN、US/.test(mergedNamed) && !mergedNamed.includes(ACCOUNTS.MRB_MXN), 'Billflow 按文件名识别出大账号的同样核对，回执不含完整账号', mergedNamed);
     const failed = readResult(tasks.unmapped);
     equal([failed.status, fs.readdirSync(outbox(tasks.unmapped))], ['error', ['result.json']], 'Billflow 含 CA：判失败，没有产物');
-    check(/【映射设置】/.test(failed.message) && !failed.message.includes(ACCOUNTS.CUR), 'Billflow 含 CA：原因指向【映射设置】，不含完整账号', failed.message);
+    // 对接文档写明：回执只说有几行，写法与行号在本机的报错文件里
+    check(/有 1 行明细的币种写法没有在.*【映射设置】/.test(failed.message) && !/CA|第 \d+ 行/.test(failed.message) && !failed.message.includes(ACCOUNTS.CUR),
+      'Billflow 含 CA：原因指向【映射设置】，写明有几行，不含完整账号', failed.message);
     const mapped = readResult(tasks.mapped);
     equal([mapped.status, mapped.files.map((file) => [file.billType, file.rows])], ['ok', [['TRANSACTION', 5], ['BALANCE', 2]]], `Billflow US / MX ${mapped.message || ''}`);
     equal(detailRows(outbox(tasks.mapped, mapped.files[0].name)), curExpected('2026-12-02'), 'Billflow：明细');
@@ -472,12 +562,13 @@ function parent() {
     equal(settingsOf(state.strippedTemplates), ['auto', null], '包里没有设置：覆盖导入后清空，不留旧的币种映射');
 
     // ===== 没有生成的账单、日志 =====
-    equal(state.exports.filter((file) => /-2026-12-07\.xlsx$/.test(file) || /(ONL|SPL|ROW|MRG)-US.*-2026-12-03\.xlsx$/.test(file)), [], '被拒绝的账单没有生成');
-    equal(['CUR', 'ONL', 'SPL', 'ROW'].flatMap((bank) => readBalanceSeedRecords(storageRoot, bank)).filter((record) => !['USD', 'MXN'].includes(record.currency)), [],
+    equal(state.exports.filter((file) => /-2026-12-0[78]\.xlsx$/.test(file) || /(ONL|SPL|ROW)-US.*-2026-12-03\.xlsx$/.test(file)), [], '被拒绝的账单没有生成');
+    equal(['CUR', 'ONL', 'SPL', 'ROW', 'MRG', 'MRA', 'MRB'].flatMap((bank) => readBalanceSeedRecords(storageRoot, bank)).filter((record) => !['USD', 'MXN'].includes(record.currency)), [],
       '余额管理里没有以 US、MX、CA 记的余额');
     const logs = listFiles(path.join(storageRoot, 'logs')).map((file) => fs.readFileSync(file, 'utf8')).join('\n');
     check(/模板币种映射已修改/.test(logs) && /US→USD、MX→MXN/.test(logs), '日志写出币种映射的变化');
     equal(Object.values(ACCOUNTS).filter((account) => logs.split('\n').some((entry) => /币种写法|映射设置/.test(entry) && entry.includes(account))), [], '币种写法的日志不含完整账号');
+    check(!logs.includes(PAYEE_NAME) && /账单序号 2 的币种为（8 个字）/.test(logs), '币种列读到户名：活动日志只写字数');
 
     console.log(`==== ${passed}/${passed} PASS ====`);
   } finally {
@@ -529,14 +620,24 @@ function child() {
         files: async ({ files }) => { openPaths = files; },
         savePath: async ({ filePath }) => { savePath = filePath; },
         call: async ({ id, api, args }) => { state[id] = await call(api, resolveRefs(args)); },
-        // 同界面：重复账单提醒按提示继续；按文件名识别出大账号（autoAssign）时不进确认页，直接按识别结果完成
-        import: async ({ id, files, templateId }) => {
+        // 同界面：重复账单提醒按提示继续；按文件名识别出大账号（autoAssign）时不进确认页，直接按识别结果完成；
+        //   否则按 pick 在确认页选账户（picked 记下是否真的进了确认页）
+        import: async ({ id, files, templateId, pick }) => {
           openPaths = files;
           let current = await call('files.importFile', [templateId]);
           if (current.status === 'duplicate-review') current = await call('files.importFile', [{ duplicateReviewContextId: current.contextId }]);
-          state[id] = current.status === 'select-big-account' && current.autoAssign
-            ? await call('files.completeBigAccountSelection', [{ contextId: current.contextId, useRecognizedAssignments: true }])
-            : current;
+          if (current.status !== 'select-big-account') {
+            state[id] = current;
+            return;
+          }
+          const picked = Boolean(pick) && !current.autoAssign;
+          state[id] = {
+            ...await call('files.completeBigAccountSelection', [{
+              contextId: current.contextId,
+              ...(picked ? { assignments: current.rows.map(({ index }) => ({ index, ...pick })) } : { useRecognizedAssignments: true })
+            }]),
+            picked
+          };
         },
         exports: async ({ id }) => {
           state[id] = listFiles(path.join(storageRoot, 'exports')).map((file) => path.relative(storageRoot, file));

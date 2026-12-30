@@ -169,6 +169,11 @@ const {
   validateCurrencyValueMappingConfig
 } = require('./file-service/currency-value-mapping');
 const {
+  assertMergeCurrencyWithBigAccount,
+  createMergeCurrencyMismatchError,
+  hasMergeCurrencyMismatch
+} = require('./file-service/merge-currency');
+const {
   assertBalanceRecordsWritable,
   prepareWorkbookTextForWrite,
   worksheetCellTextLength,
@@ -538,6 +543,8 @@ function buildMappedRows({
   const hasUnconfiguredCurrency = (row, currency) => currency !== '' && hasStatementCurrency(row) && !tableCurrencyCodes.has(currency.toUpperCase());
   // 拆分 / 合并账单里因币种写法没有配置而不能合并的子行：[{ currency, rowNumber }]，整份读完后与其他行一起报
   const unconfiguredMergeCurrencies = [];
+  // 要等选定大账号以后才能核对币种的合并组：第几段表头 → 写法 → 合并组
+  const deferredMergeCurrencyChecks = new Map();
   // 明细行的 MerchantId 是占位值时，它按币种换出的清结算账号（换不出为空串）；不是占位值时返回 null
   const resolvePlaceholderAccount = (row, currency) => {
     const pending = accountMappingByPlaceholder.get(row[orderedTargetFields.indexOf('MerchantId')]);
@@ -554,7 +561,8 @@ function buildMappedRows({
     ? accountPlaceholder(normalizeCell(selectedBigAccount.merchantId), selectedBigAccount.accountMapping)
     : normalizeCell(selectedBigAccount?.merchantId);
   const selectedCurrency = normalizeCell(selectedBigAccount?.currency);
-  // 大账号由用户选定的模板还没有选定账号时（先读取、再选账号）：各行的币种随后换成所选大账号的币种，账单里怎么写都不影响结果
+  // 大账号由用户选定的模板还没有选定账号时（先读取、再选账号）：各行的币种随后换成所选大账号的币种，账单里怎么写都不影响结果。
+  //   拆分 / 合并明细里要合并的几行例外，见 deferMergeCurrencyCheck
   const currencyDecidedByBigAccount = !selectedMerchantId && !rowCurrencyFromContent
     && normalizeMappingTokens(mappingByField.MerchantId)[0] === `${FIXED_FIELD_VALUE_PREFIX}__MULTI_BIG_ACCOUNT__`;
   const amountSplitEnabled = Boolean(amountSplitByField && amountSplitByField.enabled);
@@ -581,10 +589,6 @@ function buildMappedRows({
   const billSplitRows = billSplitEnabled && Array.isArray(billSplitMerge.billSplitRows)
     ? billSplitMerge.billSplitRows.filter((r) => r && r.rowStatus === 'completed')
     : [];
-  // 合并时核对币种用的代码：开了拆分的模板平时不加载币种映射表，main.js 在有合并组时随拆分设置下发；没有给出时取 currencyMappings 的代码
-  const mergeCurrencyCodes = billSplitEnabled && Array.isArray(billSplitMerge.currencyCodes)
-    ? new Set(billSplitMerge.currencyCodes)
-    : tableCurrencyCodes;
   // 拆分设置的第一行；与它合并的行算同一条（合并组的编号是组内最小的序号）
   const billSplitSlotOf = (row) => Number(row.mergedGroupSeq ?? row.seqNo);
   const billSplitLeadRow = billSplitRows.reduce((lead, row) => (!lead || billSplitSlotOf(row) < billSplitSlotOf(lead) ? row : lead), null);
@@ -2352,18 +2356,42 @@ function buildMappedRows({
     const currencyIndex = orderedTargetFields.indexOf('Currency');
     return groupRows
       .filter((member) => !isZeroOrBlankAmount(member.creditAmount) || !isZeroOrBlankAmount(member.debitAmount))
-      .map(({ rowArray, currency }) => ({ rowArray, currency: normalizeCell(currencyIndex < 0 ? currency : rowArray[currencyIndex]) }));
+      .map(({ seqNo, rowArray, currency }) => ({
+        seqNo, rowArray, isRead: normalizeCell(currency) !== '', currency: normalizeCell(currencyIndex < 0 ? currency : rowArray[currencyIndex])
+      }));
   }
 
-  // currencies：要求相同的币种（大写），有两种以上时整份不生成
-  function assertSameMergeCurrency(currencies, sourceRowNumber) {
-    const distinct = Array.from(new Set(currencies));
-    if (distinct.length < 2) return;
-    throw new FileValidationError(
-      'BILL_MERGE_CURRENCY_MISMATCH',
-      `合并账单的 Currency 不一致，无法合并：第 ${sourceRowNumber} 行的币种有 ${distinct.join('、')}。`
-        + '拆分行没有读到币种时，用的是所选大账号或账户映射「缺币种时填」的币种；请核对原始账单的币种列、账户映射和拆分合并设置'
-    );
+  // 合并组的内容，格式见 file-service/merge-currency.js
+  function describeMergeGroup(groupRows) {
+    return {
+      inputFilePath,
+      rowNumber: groupRows[0].sourceRowNumber,
+      mapsCurrencyValues: Boolean(currencyValueLookup),
+      members: mergeMembersOf(groupRows).map(({ rowArray, ...member }) => ({
+        ...member,
+        text: maskRestoredLongIntegers(member.currency),
+        isUnconfigured: Boolean(currencyValueLookup) && hasUnconfiguredCurrency(rowArray, member.currency)
+      }))
+    };
+  }
+
+  function assertSameMergeCurrency(groupRows) {
+    if (hasMergeCurrencyMismatch(mergeMembersOf(groupRows))) throw createMergeCurrencyMismatchError(describeMergeGroup(groupRows));
+  }
+
+  // 还没有选定大账号：有的子行读到了币种、有的没有读到时，要等选定以后才能核对，先记下来（见 assertMergeCurrencyWithBigAccount）。
+  //   净额为 0、不输出的组也记。所选币种最多与一种写法相同，每段表头记下两种写法各自的第一组就足以判断（币种列选错时每行都可能不同）
+  function deferMergeCurrencyCheck(groupRows) {
+    const members = mergeMembersOf(groupRows);
+    const read = members.find((member) => member.isRead);
+    if (!read || members.every((member) => member.isRead) || !orderedTargetFields.includes('Currency')) return;
+    const nextBreakIndex = headerBreaks.findIndex((breakRowNumber) => breakRowNumber > groupRows[0].sourceRowNumber);
+    const segment = nextBreakIndex < 0 ? headerBreaks.length : nextBreakIndex;
+    const noted = deferredMergeCurrencyChecks.get(segment) || new Map();
+    const writing = read.currency.toUpperCase();
+    if (noted.size > 1 || noted.has(writing)) return;
+    noted.set(writing, { ...describeMergeGroup(groupRows), segment });
+    deferredMergeCurrencyChecks.set(segment, noted);
   }
 
   function applyBillSplitMergeForRow(expandedRows) {
@@ -2428,7 +2456,7 @@ function buildMappedRows({
           unconfigured.forEach((currency) => unconfiguredMergeCurrencies.push({ currency, rowNumber: groupRows[0].sourceRowNumber }));
           return;
         }
-        assertSameMergeCurrency(members.map((member) => member.currency.toUpperCase()).filter(Boolean), groupRows[0].sourceRowNumber);
+        assertSameMergeCurrency(groupRows);
       }
 
       // 「币种取自账单内容」（Codex 审查第 2、3 轮 P1 ⚠️ 资金口径）：在求净额、丢弃 0 净额组之前，按各子行实际输出的币种
@@ -2466,22 +2494,13 @@ function buildMappedRows({
       const distinctCurrencies = new Set(
         groupRows.map((r) => normalizeCell(r.currency)).filter((c) => c !== '')
       );
-      if (distinctCurrencies.size > 1) {
-        throw new FileValidationError(
-          'BILL_MERGE_CURRENCY_MISMATCH',
-          '合并账单的 Currency 不一致，无法合并'
-        );
-      }
+      if (distinctCurrencies.size > 1) throw createMergeCurrencyMismatchError(describeMergeGroup(groupRows));
 
-      // v3.2.38（B403）⚠️ 资金口径：没有勾选「需要币种映射」时，上面只比拆分行读到的币种，有一行没读到就看不出来，会把 100 USD 与
-      //   补成 MXN 的 5 抵成 95 USD。实际输出的币种里有两种以上币种映射表里的代码时不合并（用户决定，2026-12-29）；
-      //   有一边不是代码的照旧合并：US 与 USD 是不是同一种，没有【映射设置】就无从知道
-      if (!currencyValueLookup && !currencyDecidedByBigAccount) {
-        assertSameMergeCurrency(
-          mergeMembersOf(groupRows).map((member) => member.currency.toUpperCase()).filter((currency) => mergeCurrencyCodes.has(currency)),
-          groupRows[0].sourceRowNumber
-        );
-      }
+      // v3.2.38（B403、B413）⚠️ 资金口径：没有勾选「需要币种映射」时，上面只比拆分行读到的币种，有一行没读到就看不出来，会把 100 USD
+      //   与补成 MXN 的 5 抵成 95 USD。实际输出的币种写法不同就不合并，一边不是币种代码的也一样（用户决定，2026-12-29）：US 是不是
+      //   USD，没有【映射设置】就无从知道，抵错以后明细里只剩另一边的币种。还没有选定大账号时，勾选与否都留到选定以后核对
+      if (currencyDecidedByBigAccount) deferMergeCurrencyCheck(groupRows);
+      else if (!currencyValueLookup) assertSameMergeCurrency(groupRows);
 
       // Sum
       const sumCredit = groupRows.reduce((acc, r) => acc + (parseNumericValue(r.creditAmount) || 0), 0);
@@ -3489,6 +3508,9 @@ function buildMappedRows({
   mappedRows.issues = issues;
   mappedRows.rowMetas = rowMetas;
   mappedRows.headerBreaks = headerBreaks;
+  if (deferredMergeCurrencyChecks.size) {
+    mappedRows.mergeCurrencyChecks = Array.from(deferredMergeCurrencyChecks.values()).flatMap((noted) => Array.from(noted.values()));
+  }
   // release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：余额账单的表头行（含分段重复的表头）在模板列范围内有逐格标记（读取时解码
   //   有误等）：表头按读错的文本匹配到了模板，可能是另一个渠道的模板（「REF_x4E2D_」读成「REF-」），由调用方整份拒绝。不可枚举
   if (balanceStatement) {
@@ -4101,6 +4123,7 @@ function transformFileToWorkbook({
 
 module.exports = {
   appendCurrencyBigAccountIssues,
+  assertMergeCurrencyWithBigAccount,
   CURRENCY_VALUE_MAPPING_LABEL,
   normalizeCurrencyValueMappingConfig,
   validateCurrencyValueMappingConfig,

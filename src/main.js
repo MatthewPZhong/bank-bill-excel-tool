@@ -594,6 +594,7 @@ const {
 } = require('./backend/balance-adjustment-store');
 const {
   appendCurrencyBigAccountIssues,
+  assertMergeCurrencyWithBigAccount,
   calculateEndingBalanceFromAmounts,
   buildDetailExportRows,
   buildExpectedHeaderCandidates,
@@ -4286,6 +4287,10 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     blocks.forEach((block) => {
       const assignment = assignmentByRowIndex.get(globalBlockIndex);
       const accountMapping = assignment ? accountMappingOf(entry, assignment.merchantId) : null;
+      // v3.2.38 ⚠️ 资金口径：合并明细里没有读到币种的子行，这时才补上所选大账号的币种，与读到的写法不同就整份不生成
+      if (assignment && nextRows.mergeCurrencyChecks) {
+        assertMergeCurrencyWithBigAccount(nextRows.mergeCurrencyChecks, { segment: block.blockOrdinal, currency: assignment.currency });
+      }
 
       for (let i = block.startIndex; i <= block.endIndex && i < dataRows.length; i++) {
         keepIndices.add(i);
@@ -4542,12 +4547,12 @@ function createErrorResult({
 
 // 须把文件 / 账户 / 行号等明细带回界面弹窗列出的导入错误，直接导入、按文件名映射、选择大账号三个入口共用：
 //   v3.2.16 币种未维护大账号（spec D1）；v3.2.21 渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId；v3.2.35「存在Pending账单」；
-//   v3.2.38 币种写法没有在【映射设置】中配置
+//   v3.2.38 币种写法没有在【映射设置】中配置、要合并的子行币种写法不同
 function isDetailedImportErrorCode(errorCode) {
   const code = String(errorCode || '');
   return code.startsWith('CURRENCY_BIG_ACCOUNT_') || code.startsWith('PENDING_BILL_') || [
     'CHANNEL_BALANCE_MODE_MISMATCH', 'CHANNEL_BALANCE_ROWS_INCOMPLETE', 'ROW_CURRENCY_NOT_MAINTAINED', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION',
-    'CURRENCY_VALUE_UNMAPPED'
+    'CURRENCY_VALUE_UNMAPPED', 'BILL_MERGE_CURRENCY_MISMATCH'
   ].includes(code);
 }
 
@@ -14551,17 +14556,6 @@ function buildStatementGenerationConfig({
     currencyMappings = readCurrencyMappingTable();
   }
   const currencyValueMapping = usesCurrencyValueMapping ? buildCurrencyValueMappingConfig(template, currencyMappings) : null;
-  const readCurrencyCodes = () => (currencyMappings.length ? currencyMappings : readCurrencyMappingTable())
-    .map((mapping) => normalizeCell(mapping && mapping.englishCode).toUpperCase())
-    .filter(Boolean);
-  // v3.2.38（B403）⚠️ 资金口径：合并拆分行时按币种代码核对各行输出的币种。随拆分设置单独下发代码，不改 currencyMappings：
-  //   后者还决定币种名称的认法，平时不加载映射表的模板不能因此变化
-  if (billSplitMergeConfig.enabled && billSplitMergeConfig.billSplitRows.some((row) => row.mergedGroupSeq !== null)) {
-    if (!fs.existsSync(getCurrencyMappingTablePath())) {
-      throw new FileValidationError('FILE_READ', '未找到币种映射表，请确认文件已放入 assets 目录');
-    }
-    billSplitMergeConfig.currencyCodes = readCurrencyCodes();
-  }
   // v3.2.18：模板【更新】后映射仍引用已删除的字段时拒绝生成（否则该列静默输出空值），在读取文件与写出之前拦截。
   templateHeaderUpdateTools.assertTemplateFieldReferencesAvailable(template, {
     mappings: selectedMappings,
@@ -14588,7 +14582,12 @@ function buildStatementGenerationConfig({
   //   （固定币种、所选大账号时同样加载）；映射表缺失时由回填模块用内置常见代码。
   let crossSheetBackfillCurrencyCodes = null;
   if (crossSheetBackfillRule && crossSheetBackfillRule.matchMode === 'amount') {
-    crossSheetBackfillCurrencyCodes = currencyMappings.length || fs.existsSync(getCurrencyMappingTablePath()) ? readCurrencyCodes() : [];
+    const tableMappings = currencyMappings.length || !fs.existsSync(getCurrencyMappingTablePath())
+      ? currencyMappings
+      : readCurrencyMappingTable();
+    crossSheetBackfillCurrencyCodes = tableMappings
+      .map((mapping) => normalizeCell(mapping && mapping.englishCode).toUpperCase())
+      .filter(Boolean);
   }
   const pendingBillConfig = buildPendingBillConfig(template, selectedMappings, {
     balanceCalculated: mappingByTargetField.Balance === BALANCE_CALCULATED_OPTION
@@ -22972,7 +22971,8 @@ function registerFileHandlers() {
                 : '大账号选择无效，请重新选择',
               errorCode: error && error.code
                 ? error.code
-                : 'BIG_ACCOUNT_SELECTION_INVALID'
+                : 'BIG_ACCOUNT_SELECTION_INVALID',
+              detailLines: error && error.detailLines
             })
           };
         }

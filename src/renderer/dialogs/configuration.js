@@ -2649,7 +2649,7 @@
       const code = String(result && result.errorCode || '');
       return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
         || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE'
-        || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION' || code === 'CURRENCY_VALUE_UNMAPPED')
+        || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION' || code === 'CURRENCY_VALUE_UNMAPPED' || code === 'BILL_MERGE_CURRENCY_MISMATCH')
         && Array.isArray(result.detailLines)
         && result.detailLines.length > 0;
     }
@@ -2664,7 +2664,7 @@
     // 未开始的拒绝只弹提示。v3.2.21：渠道同一账户命中余额方式不同的子模板（完成大账号选择时才确定账号）时一并逐账户列出；
     //   明细含账号，此时不写入活动日志
     function createNotStartedImportAlert(result) {
-      const lines = result && result.errorCode === 'CHANNEL_BALANCE_MODE_MISMATCH' && Array.isArray(result.detailLines)
+      const lines = result && ['CHANNEL_BALANCE_MODE_MISMATCH', 'BILL_MERGE_CURRENCY_MISMATCH'].includes(result.errorCode) && Array.isArray(result.detailLines)
         ? result.detailLines
         : [];
       const html = [result && result.message || '本次导入未开始，请重新导入文件', ...lines]

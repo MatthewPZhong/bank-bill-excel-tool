@@ -3,7 +3,7 @@
 // v3.2.38「需要币种映射」（spec：changes/v3.2.38/feat/statement-date-account-currency/spec.md §5）⚠️ 资金口径：
 //   - 账单里的写法（US、MX）先按【映射设置】换成币种代码，再按币种找账号；拆分行、跨 Sheet 回填同一口径；
 //   - 没有配置、也不是币种代码的写法整份不生成，列出写法和行号；没有发生额的行、合计行不算；
-//   - 币种由所选大账号决定、或写死在映射里时不受影响；没有勾选时与此前相同，只有合并明细多核对一项（B403）。
+//   - 币种由所选大账号决定、或写死在映射里时不受影响；没有勾选时与此前相同，只有合并明细多核对一项（B403、B413）。
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -14,6 +14,7 @@ const XLSX = require('xlsx');
 
 const {
   MERCHANT_ID_CURRENCY_ONLY_MARKER,
+  assertMergeCurrencyWithBigAccount,
   buildFeatureFilterToken,
   buildLogicValueToken,
   buildMappedRows,
@@ -352,13 +353,15 @@ test('账户映射按币种维护：按换后的币种取清结算账号；「�
 const SPLIT_HEADER = ['日期', '账户', '币种', '收入', '手续费币种', '手续费'];
 // 第一个参数为文件路径时读现成的文件，rows 不用
 const MERGE_HINT = '拆分行没有读到币种时，用的是所选大账号或账户映射「缺币种时填」的币种；请核对原始账单的币种列、账户映射和拆分合并设置';
-function mapSplit(t, rows, { merged = false, feeCurrency = '手续费币种', billSplit = {}, ...options } = {}) {
+// 没有勾选「需要币种映射」时多一句怎么处理
+const MERGE_HINT_OFF = `${MERGE_HINT}。同一种币种的写法不同时（如 US 与 USD），请在映射关系管理勾选「需要币种映射」，把账单里的写法换成币种代码`;
+function mapSplitFile(t, rows, { merged = false, feeCurrency = '手续费币种', billSplit = {}, ...options } = {}) {
   const filePath = typeof t === 'string' ? t : writeXlsx(t, 'split.xlsx', [SPLIT_HEADER, ...rows.map((row) => ['2026-12-28', 'A1', ...row])]);
   const splitRow = (seqNo, overrides) => ({
     seqNo, rowStatus: 'completed', currencySourceField: '', creditSourceField: '', debitSourceField: '', amountSourceField: '',
     mergedGroupSeq: merged ? 1 : null, isFeeBill: false, ...overrides
   });
-  const mapped = mapFile(filePath, {
+  return mapFile(filePath, {
     expectedSourceHeaders: SPLIT_HEADER,
     billSplitMerge: {
       enabled: true, reuseModuleMapping: true, billSplitMappingByTargetField: {},
@@ -371,7 +374,9 @@ function mapSplit(t, rows, { merged = false, feeCurrency = '手续费币种', bi
     },
     ...options
   });
-  return mapped.slice(1).map((row) => row.slice(2));
+}
+function mapSplit(...args) {
+  return mapSplitFile(...args).slice(1).map((row) => row.slice(2));
 }
 
 test('拆分明细账单：每条拆分行按同一口径换币种；写死的手续费币种不换', (t) => {
@@ -428,46 +433,128 @@ test('合并明细账单：按各子行实际输出的币种核对，拆分行�
   assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], { merged: true, mappingByField: { Currency: '' } }), [['USD', '95', '']]);
 });
 
-// B403 ⚠️ 资金口径（用户决定，2026-12-29）：没有勾选时，只在两边都是币种映射表里的代码、又不相同时整份拒绝；有一边不是代码的照旧合并
-test('合并明细账单：没有勾选时，拆分行没有读到币种的按实际输出的币种核对，两边是不同的币种代码才拒绝', (t) => {
-  const mismatch = (row, currencies) => (error) => error.code === 'BILL_MERGE_CURRENCY_MISMATCH'
-    && error.message === `合并账单的 Currency 不一致，无法合并：第 ${row} 行的币种有 ${currencies}。${MERGE_HINT}`;
+// B403、B413 ⚠️ 资金口径（用户决定，2026-12-29）：没有勾选时同样按各子行实际输出的币种核对，写法不同就整份拒绝。
+//   一边是代码、另一边写的是 US 也拒绝：软件不知道 US 是不是 USD，抵错以后明细里已经看不到 US
+test('合并明细账单：没有勾选时，要合并的子行实际输出的币种写法不同就整份拒绝，一边不是币种代码的也一样', (t) => {
+  const mismatch = (row, currencies, detail) => (error) => {
+    assert.equal(error.code, 'BILL_MERGE_CURRENCY_MISMATCH');
+    assert.equal(error.message, `合并账单的 Currency 不一致，无法合并：第 ${row} 行的币种有 ${currencies}。${MERGE_HINT_OFF}`);
+    if (detail) assert.deepEqual([error.detailLines, error.logDetailLines], [[`文件「split.xlsx」第 ${row} 行：${detail}`], [`文件「split.xlsx」第 ${row} 行：${detail}`]]);
+    return true;
+  };
   const off = (currency, extra = {}) => ({
     merged: true, currencyValueMapping: null, mappingByField: { Currency: '' },
     accountMappingByBankId: { A1: { clearingAccountId: 'C-A1', noCurrency: true, currency } }, ...extra
   });
   // 手续费的币种为空、补成 MXN：此前抵成 95 USD。代表行补上币种的、净额恰好为 0 的（此前整组丢弃）同样拒绝
-  assert.throws(() => mapSplit(t, [['USD', 100, 'USD', 5], ['USD', 100, '', 5]], off('MXN')), mismatch(3, 'USD、MXN'));
-  assert.throws(() => mapSplit(t, [['', 100, 'USD', 5]], off('MXN')), mismatch(2, 'MXN、USD'));
+  assert.throws(() => mapSplit(t, [['USD', 100, 'USD', 5], ['USD', 100, '', 5]], off('MXN')),
+    mismatch(3, 'USD、MXN', '账单序号 1 的币种为 USD；账单序号 2 没有读到币种，用的是 MXN'));
+  assert.throws(() => mapSplit(t, [['', 100, 'USD', 5]], off('MXN')), mismatch(2, 'MXN、USD', '账单序号 1 没有读到币种，用的是 MXN；账单序号 2 的币种为 USD'));
   assert.throws(() => mapSplit(t, [['USD', 5, '', 5]], off('MXN')), mismatch(2, 'USD、MXN'));
-  assert.throws(() => mapSplit(t, [['usd', 100, '', 5]], off('MXN')), mismatch(2, 'USD、MXN'));
+  // 一边写的不是币种代码：收入补成 MXN、手续费写 US 时此前抵成 95 MXN，结果里看不出来；反过来的、其实是同一种的也先拒绝
+  assert.throws(() => mapSplit(t, [['', 100, 'US', 5]], off('MXN')), mismatch(2, 'MXN、US', '账单序号 1 没有读到币种，用的是 MXN；账单序号 2 的币种为 US'));
+  assert.throws(() => mapSplit(t, [['', 100, 'US', 5]], off('USD')), mismatch(2, 'USD、US'));
+  assert.throws(() => mapSplit(t, [['US', 100, '', 5]], off('MXN')), mismatch(2, 'US、MXN'));
+  assert.throws(() => mapSplit(t, [['US', 5, '', 5]], off('USD')), mismatch(2, 'US、USD'));
+  assert.throws(() => mapSplit(t, [['CNY', 100, '', 5]], off('RMB')), mismatch(2, 'CNY、RMB'));
+  // 两边都从账单里读到、写法不同：此前就拒绝，提示同样写明行号与怎么处理
+  assert.throws(() => mapSplit(t, [['US', 100, 'USD', 5]], off('')), mismatch(2, 'US、USD', '账单序号 1 的币种为 US；账单序号 2 的币种为 USD'));
   // 底稿的币种来自主映射、所选大账号的也算
   assert.throws(() => mapSplit(t, [['USD', 100, '', 5]], off('', { mappingByField: { Currency: '__FIXED__:EUR' } })), mismatch(2, 'USD、EUR'));
   const picked = { mappingByField: { MerchantId: SELF_INPUT, Currency: '' }, selectedBigAccount: { merchantId: 'C-A1', currency: 'MXN' } };
-  assert.throws(() => mapSplit(t, [['USD', 100, '', 5]], off('', picked)), mismatch(2, 'USD、MXN'));
+  assert.throws(() => mapSplit(t, [['', 100, 'US', 5]], off('', picked)), mismatch(2, 'MXN、US'));
+  // 开了拆分的模板平时不加载币种映射表：核对不依赖它
+  assert.throws(() => mapSplit(t, [['', 100, 'US', 5]], off('MXN', { currencyMappings: [] })), mismatch(2, 'MXN、US'));
 
-  // 币种相同（不分大小写）、手续费为 0 不输出、不合并的，照旧
+  // 写法相同（不分大小写）、手续费为 0 不输出、不合并的，照旧
   assert.deepEqual(mapSplit(t, [['USD', 100, '', 5]], off('USD')), [['USD', '95', '']]);
   assert.deepEqual(mapSplit(t, [['usd', 100, '', 5]], off('USD')), [['usd', '95', '']]);
-  assert.deepEqual(mapSplit(t, [['USD', 100, '', 0]], off('MXN')), [['USD', '100', '']]);
-  assert.deepEqual(mapSplit(t, [['USD', 100, '', 5]], off('MXN', { merged: false })), [['USD', '100', ''], ['MXN', '', '5']]);
-  // 有一边不是币种代码：US 是不是 USD 软件不知道，照旧合并；两边都没有币种的也照旧
-  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], off('USD')), [['US', '95', '']]);
-  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], off('MXN')), [['US', '95', '']]);
-  assert.deepEqual(mapSplit(t, [['CNY', 100, '', 5]], off('RMB')), [['CNY', '95', '']]);
+  assert.deepEqual(mapSplit(t, [['US', 100, 'US', 5]], off('MXN')), [['US', '95', '']]);
+  assert.deepEqual(mapSplit(t, [['', 100, 'US', 0]], off('MXN')), [['MXN', '100', '']]);
+  assert.deepEqual(mapSplit(t, [['', 100, 'US', 5]], off('MXN', { merged: false })), [['MXN', '100', ''], ['US', '', '5']]);
+  // 有一边没有币种、也没有补上的不比：没有写法可以说它不同
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], off('')), [['US', '95', '']]);
   assert.deepEqual(mapSplit(t, [['', 100, '', 5]], off('')), [['', '95', '']]);
-  // 大账号还没有选定：币种随后换成所选大账号的，先不核对
+  // 大账号还没有选定：币种随后换成所选大账号的，读取时不拒绝，选定以后再核对（见下一条）
   assert.deepEqual(mapSplit(t, [['USD', 100, '', 5]], off('', { mappingByField: { MerchantId: SELF_INPUT, Currency: '__FIXED__:EUR' } })), [['USD', '95', '']]);
 });
 
-// 开了拆分的模板平时不加载币种映射表（currencyMappings 为空），代码清单由 main.js 随拆分设置下发
-test('合并明细账单：没有勾选时，核对用的币种代码由拆分设置带来，不要求 currencyMappings', (t) => {
-  const run = (billSplit) => mapSplit(t, [['USD', 100, '', 5]], {
-    merged: true, currencyValueMapping: null, currencyMappings: [], mappingByField: { Currency: '' }, billSplit,
-    accountMappingByBankId: { A1: { clearingAccountId: 'C-A1', noCurrency: true, currency: 'MXN' } }
-  });
-  assert.throws(() => run({ currencyCodes: CODES }), (error) => error.code === 'BILL_MERGE_CURRENCY_MISMATCH');
-  assert.deepEqual(run({ currencyCodes: ['USD'] }), [['USD', '95', '']]);
+// ⚠️ 资金口径：要在确认页选大账号的账单先读取、合并，选定以后只改写已经合并的行，不重新读取。为空的币种这时才补上，
+//   所以读取时把一边读到、一边没读到币种的合并组记下来，写入账号时核对；漏了这一步，100 与 5 US 会抵成 95 MXN
+test('合并明细账单：读取时还没有选定大账号的，选定以后按所选币种核对；勾选与否相同', (t) => {
+  const undecided = { merged: true, currencyValueMapping: null, mappingByField: { MerchantId: SELF_INPUT, Currency: '' } };
+  const checksOf = (rows, options = {}) => mapSplitFile(t, rows, { ...undecided, ...options }).mergeCurrencyChecks;
+  const select = (checks, currency, segment = 0) => () => assertMergeCurrencyWithBigAccount(checks, { segment, currency });
+  const mismatch = (row, currencies, hint, detail) => (error) => {
+    assert.equal(error.code, 'BILL_MERGE_CURRENCY_MISMATCH');
+    assert.equal(error.message, `合并账单的 Currency 不一致，无法合并：第 ${row} 行的${currencies}。${hint}`);
+    if (detail) assert.deepEqual(error.detailLines, [`文件「split.xlsx」第 ${row} 行：${detail}`]);
+    return true;
+  };
+
+  const writing = checksOf([['', 100, 'US', 5]]);
+  assert.throws(select(writing, 'MXN'), mismatch(2, '币种有 MXN、US', MERGE_HINT_OFF, '账单序号 1 没有读到币种，用的是 MXN；账单序号 2 的币种为 US'));
+  assert.throws(select(writing, 'USD'), mismatch(2, '币种有 USD、US', MERGE_HINT_OFF));
+  const code = checksOf([['usd', 100, '', 5]]);
+  assert.throws(select(code, 'MXN'), mismatch(2, '币种有 usd、MXN', MERGE_HINT_OFF, '账单序号 1 的币种为 usd；账单序号 2 没有读到币种，用的是 MXN'));
+  assert.doesNotThrow(select(code, 'USD'));
+  // 指出的是第一处不同；净额为 0、不输出的一组也核对
+  assert.throws(select(checksOf([['', 9, 'USD', 5], ['', 9, 'USD', 5], ['', 5, 'US', 5]]), 'USD'), mismatch(4, '币种有 USD、US', MERGE_HINT_OFF));
+  // 主映射的币种随后会被所选大账号的换掉，不拿它比
+  const based = checksOf([['USD', 100, '', 5]], { mappingByField: { MerchantId: SELF_INPUT, Currency: '__FIXED__:EUR' } });
+  assert.doesNotThrow(select(based, 'USD'));
+  assert.throws(select(based, 'EUR'), mismatch(2, '币种有 USD、EUR', MERGE_HINT_OFF));
+  // 写法不像币种代码的，摘要与日志不写原文
+  const name = checksOf([['', 100, '张三', 5]]);
+  assert.throws(select(name, 'USD'), mismatch(2, '币种写法不同', MERGE_HINT_OFF, '账单序号 1 没有读到币种，用的是 USD；账单序号 2 的币种为 张三'));
+  assert.throws(select(name, 'USD'), (error) => error.logDetailLines[0].endsWith('账单序号 2 的币种为（2 个字）'));
+
+  // 勾选以后按换后的币种核对；没有配置的写法提示去【映射设置】
+  const on = { currencyValueMapping: { templateName: 'T', pairs: PAIRS } };
+  assert.doesNotThrow(select(checksOf([['', 100, 'US', 5]], on), 'USD'));
+  assert.throws(select(checksOf([['', 100, 'US', 5]], on), 'MXN'), mismatch(2, '币种有 MXN、USD', MERGE_HINT));
+  assert.throws(select(checksOf([['', 100, 'CA', 5]], on), 'USD'), mismatch(2, '币种有 USD、CA', `${MERGE_HINT}。没有配置的写法，请在「需要币种映射」的【映射设置】里补充`));
+
+  // 两边都读到、都没有读到、手续费为 0、不合并的：选哪个大账号都不影响，不记
+  assert.deepEqual([[['US', 100, 'US', 5]], [['', 100, '', 5]], [['', 100, 'US', 0]]].map((rows) => checksOf(rows)), [undefined, undefined, undefined]);
+  assert.equal(checksOf([['', 100, 'US', 5]], { merged: false }), undefined);
+  // 已经选定大账号、币种取自账单内容的在读取时就核对完了
+  assert.equal(checksOf([['', 100, 'MXN', 5]], { selectedBigAccount: { merchantId: 'C-A1', currency: 'MXN' } }), undefined);
+  // 币种列选错时每行写法都不同：只记两种，选哪个币种仍然拒绝
+  const many = checksOf(['R1', 'R2', 'R3', 'R4'].map((currency) => ['', 100, currency, 5]));
+  assert.equal(many.length, 2);
+  assert.throws(select(many, 'R1'), mismatch(3, '币种写法不同', MERGE_HINT_OFF));
+  assert.throws(select(many, 'R4'), mismatch(2, '币种写法不同', MERGE_HINT_OFF));
+
+  // 一份文件有几段表头时各段分别选大账号：按段核对
+  const row = (currency) => ['2026-12-28', 'A1', '', 100, currency, 5];
+  const segmented = writeXlsx(t, 'split.xlsx', [SPLIT_HEADER, row('USD'), row('USD'), SPLIT_HEADER, row('MXN')]);
+  const segments = mapSplitFile(segmented, null, undecided).mergeCurrencyChecks;
+  assert.deepEqual(segments.map(({ segment, rowNumber }) => [segment, rowNumber]), [[0, 2], [1, 5]]);
+  [['USD', 0], ['MXN', 1]].forEach(([currency, segment]) => assert.doesNotThrow(select(segments, currency, segment)));
+  assert.throws(select(segments, 'MXN', 0), mismatch(2, '币种有 MXN、USD', MERGE_HINT_OFF));
+  assert.throws(select(segments, 'USD', 1), mismatch(5, '币种有 USD、MXN', MERGE_HINT_OFF));
+});
+
+// 币种列选错时，写法可能是账号、户名：摘要会写进活动日志与 Billflow 回执，只写几个字母的写法；原文只在弹窗与报错文件的明细里
+test('合并明细账单：币种写法不同的提示，摘要与活动日志不写出不像币种代码的写法', (t) => {
+  const run = (currency, fallback = 'CNY') => {
+    try {
+      mapSplit(t, [['', 100, currency, 5]], {
+        merged: true, currencyValueMapping: null, mappingByField: { Currency: '' },
+        accountMappingByBankId: { A1: { clearingAccountId: 'C-A1', noCurrency: true, currency: fallback } }
+      });
+    } catch (error) {
+      return error;
+    }
+    return assert.fail('没有拒绝');
+  };
+  for (const [writing, count] of [['人民币', 3], ['张三', 2], ['US DOLLAR', 9], ['6222000011112222', 16]]) {
+    const error = run(writing);
+    assert.equal(error.message, `合并账单的 Currency 不一致，无法合并：第 2 行的币种写法不同。${MERGE_HINT_OFF}`);
+    assert.deepEqual(error.detailLines, [`文件「split.xlsx」第 2 行：账单序号 1 没有读到币种，用的是 CNY；账单序号 2 的币种为 ${writing}`]);
+    assert.deepEqual(error.logDetailLines, [`文件「split.xlsx」第 2 行：账单序号 1 没有读到币种，用的是 CNY；账单序号 2 的币种为（${count} 个字）`]);
+  }
 });
 
 test('跨 Sheet 回填：本表币种换后与账户「缺币种时填」一致时才回填，不一致按冲突跳过', (t) => {

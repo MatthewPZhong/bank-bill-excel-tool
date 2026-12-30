@@ -11,13 +11,15 @@
 | --- | --- |
 | `src/backend/file-service/currency-value-mapping.js`（新增） | 纯函数：设置的规范化、校验、查找与单格取值。保存、模板包导入、生成三处共用 |
 | `src/backend/file-service/currency-big-account.js` | 原「币种没有维护大账号」的归组、跨文件汇总与报错；没有配置的写法走同一套，用 `kind: 'currency-value'` 区分 |
+| `src/backend/file-service/merge-currency.js`（新增） | 纯函数：合并组的币种核对与报错；读取时还没有选定大账号的，写入账号时补做 |
 | `src/backend/file-service.js` | `buildMappedRows` 的取值与拦截 |
 | `src/backend/file-service/{normalizers,readers,variable-headers,cross-sheet-backfill-writer}.js` | 14 位日期的解析，变动表头核对、回填写出时的日期顺序；文本型 `.xls` 的单元格原文 |
 | `src/backend/database/statement-account-source.js`、`src/backend/database.js` | 银行内部户归入可用账户，另带只含客资账户的候选 |
 | `src/backend/database/{migrations,utils,template-repository}.js` | `templates.currency_value_mapping_json` 的迁移、读写、模板包条目 |
 | `src/main-process/statement-account-check.js`、`opened-big-account-recognition.js` | 账户不能用时的提示；多个候选时按内容识别的规则（只改注释） |
 | `src/main-process/balance-check/{index,dual-template-check}.js` | 余额校验与自动核对里没有配置的写法 |
-| `src/main.js` | 接线：日期选项、两条导入路径的候选数量、生成配置、保存校验、日志、模板包 v20；自动选模板时被拦下的模板也参加比较 |
+| `src/main-process/statement-session.js` | 复制明细行时带上待核对的合并组 |
+| `src/main.js` | 接线：日期选项、两条导入路径的候选数量、生成配置、保存校验、日志、模板包 v20；自动选模板时被拦下的模板也参加比较；写入所选大账号时核对合并组 |
 | `src/renderer/dialogs/configuration.js`、`src/renderer/controllers/statement.js`、`src/styles-gemini-extra.css` | 勾选行、【映射设置】弹窗、日期选项、报错弹窗列出明细 |
 
 没有新增 IPC：设置随 `template:save-mappings` 的 `currencyValueMappingConfig` 提交，随模板摘要返回。
@@ -73,23 +75,29 @@
 | 「存在Pending账单」没有发生额、但命中判定规则的行（`pendingBill.matched`） | 拦。处理计划按币种分组，认不出的写法自成一组，与同批另一个状态对不上，不报终态冲突 |
 | 「存在Pending账单」的占位行（拆分第一行没有金额、其他行照常输出，收入写 0） | 拦。Pending 记录的键含币种，CA 写进键里，补上映射后认不出是同一笔，取消时不冲销 |
 | 主映射、拆分行写死的币种，所选大账号的币种，账户映射「缺币种时填」补上的 | 不算账单里的写法，不拦。来源按行标记（`rowsWithPresetCurrency`、`rowsWithFilledCurrency`），随底稿传给拆分行、合并行、占位行；不按文字豁免，同名的写法可能来自账单 |
-| MerchantId 取账户表、还没有选定大账号（`currencyDecidedByBigAccount`） | 不核对，币种随后换成所选大账号的币种 |
+| MerchantId 取账户表、还没有选定大账号（`currencyDecidedByBigAccount`） | 不核对，币种随后换成所选大账号的币种。合并明细例外：没有读到币种的子行要等选定以后才补上，先记下来再核对（§4.4） |
 | 合并组里各行写法不同、其中有没有配置的 | 记下写法与源行号，整份读完后一起报；净额为 0 的组也报，不当作 0 丢弃 |
 | 合并组里各行实际输出的币种不同 | `BILL_MERGE_CURRENCY_MISMATCH`，写明行号与币种。原有检查只看拆分行读到的币种，看不到底稿或「缺币种时填」补上的 |
 | 余额账单、明细+余额账单的自动核对 | 不整份拒绝：记 `currency-value-unmapped` 提示与 `rowMetas[].currencyValueUnmapped`。自动核对里只有余额的这类行，按账号 + 日期记在 `unconfiguredBalanceDays`，只影响当天这个账号 |
 
 - 同一份文件里还有“没有维护大账号”的行时合并成一个错误，明细逐条写明去哪一处补。多个文件沿用 `mapEachCollectingCurrencyBigAccountIssues`，先全部处理完再报。
-- 错误码 `CURRENCY_VALUE_UNMAPPED`，`isDetailedImportErrorCode` 与界面两处同名判断都登记，弹窗列出明细。
-- 币种列映射错时，写法可能是账号或户名。`logDetailLines` 只写 4 个以内的英文字母，其余写字数。
+- 错误码 `CURRENCY_VALUE_UNMAPPED`、`BILL_MERGE_CURRENCY_MISMATCH` 在 `isDetailedImportErrorCode` 与界面两处（`hasAlertableErrorDetails`、`statementErrorDetailsAlerted`）都登记，弹窗列出明细。
+- 币种列映射错时，写法可能是账号或户名。`logDetailLines` 只写 4 个以内的英文字母，其余写字数。错误摘要会进活动日志与 Billflow 回执，同样不写原文。
 
-### 4.4 没有勾选时的合并核对（B403）
+### 4.4 没有勾选时的合并核对（B403、B413）
 
-- 位置：`applyBillSplitMergeForRow` 里原有的“拆分行读到的币种要一致”之后。`mergeMembersOf` 取有发生额的子行与实际输出的币种，其中属于 `mergeCurrencyCodes` 的有两种以上时，由 `assertSameMergeCurrency` 抛 `BILL_MERGE_CURRENCY_MISMATCH`。勾选时的核对用同一组函数，要求更严：不是代码的也要相同。
+- 位置：`applyBillSplitMergeForRow` 里原有的“拆分行读到的币种要一致”之后。`mergeMembersOf` 取有发生额的子行与实际输出的币种，`assertSameMergeCurrency` 发现非空的写法（转大写后）有两种以上，就抛 `BILL_MERGE_CURRENCY_MISMATCH`。判断与报错都在 `merge-currency.js`。勾选时的核对用同一个函数，规则相同，只是提示里没有“去勾选”那一句。
+- 原有检查的判断不变：只比读到的，区分大小写，`usd` 与 `USD` 仍拒绝，还没有选定大账号时也核对。报错改用同一个 `createMergeCurrencyMismatchError`，补上了行号与处理办法。
 - 放在后面，是让「币种取自账单内容」（`ROW_CURRENCY_MERGE_UNRESOLVED`）、`mapsAccountByCurrency`（`ROW_ACCOUNT_MERGE_UNRESOLVED`）各自的核对先判断，报错不变。它们都通过时，这里不会再拦。
-- 代码清单：开了拆分的模板，主映射的 Currency 会清空；没有用到其他币种功能时，`buildStatementGenerationConfig` 不加载币种映射表，`currencyMappings` 为空。有合并组时另外带上 `billSplitMerge.currencyCodes`，读不到映射表就拒绝生成。没有改为一律加载 `currencyMappings`：它还决定币种名称的认法与跨 Sheet 回填的币种核对，会牵动别的结果。
-- `currencyDecidedByBigAccount`（还没有选定大账号）时不核对。选定之后，拆分账单会带着大账号重新读取，这时底稿是大账号的币种，照常核对。
+- 不查币种映射表：是不是币种代码不影响判断。B403 最初只在两边都是代码时拒绝，要随拆分设置另外下发代码清单；B413 改成写法不同就拒绝以后不再需要，已去掉，`buildStatementGenerationConfig` 加载币种映射表的条件与 v3.2.37 相同。
+- 还没有选定大账号时（`currencyDecidedByBigAccount`），没有读到的币种要等选定以后才补上，读取时核对不了。勾选与否都分两步：
+  - 读取：`deferMergeCurrencyCheck` 把“有的子行读到币种、有的没有读到”的合并组记在明细行的 `mergeCurrencyChecks`，净额为 0 的也记。所选币种最多与一种写法相同，所以每段表头只记两种写法各自的第一组；币种列选错时每行写法都不同，不会越记越多。
+  - 选定以后：自动确定唯一账户的，拆分账单会带着大账号重新读取，读取时就核对。其余的只改写已经合并好的行，不重新读取，由 `applyBigAccountAssignmentsToFileEntries` 按段调用 `assertMergeCurrencyWithBigAccount`：确认页手动选，一次导入多份或一份有几段，按文件名 / Sheet 名识别，Billflow。拆分账单不重新读取就写入账号的，只有这一个入口。
+  - 开了「重复账单过滤」时，写入账号在开始生成之前，`completeBigAccountSelectionHandler` 的报错与 `createNotStartedImportAlert` 因此也带上明细。
+  - 有几段表头、其中一段没有明细可输出时，确认页不列这一段，没有账户可补，不核对。
+  - 休眠的 `statement-worker/session-state.js` 里有一份旧的写入逻辑，没有接入主进程，不含这项核对，也不含 v3.2.31 以来按币种换账号等口径。启用之前要整体对齐（B158）。
 - 合计行在合并之前已经剔除，不会误拦。
-- 没有覆盖的：有一边不是代码时照旧合并，输出代表行（序号最小）的币种。代表行是补上的代码、另一行写的是 `US` 时没有提示，Billflow 的 `assertDetailTransactions` 只看合并后的币种，也通过（B413）。
+- 一边没有币种、也没有补上的不比：没有写法可比，手续费行不选币种列的模板很常见（spec §7 第 6 条）。
 
 ### 4.5 界面
 
@@ -118,7 +126,8 @@
 | Important | 文本型 `.xls` 的 `1E3` 读成 1000 | ⚠️ 资金红线，请人工复核。正好另配了 1000 时记到别的币种和大账号 | 已修，有单测 |
 | Important | 月度余额不列内部户，而另一个地区也列不到它 | ⚠️ 资金红线，请人工复核。余额整个漏掉，不进“缺失” | 已修，有单测与差分 |
 | Minor | MerchantId 取账户表时映射不起作用 | 币种由所选大账号覆盖整段 | Tips、手册写明须同时勾选「币种取自账单内容」 |
-| Important | 没有勾选映射的合并明细账单，不看「缺币种时填」补上的币种 | ⚠️ 资金红线，请人工复核。v3.2.37 就有：USD 100 与补成 MXN 的 5 抵成 95 USD，没有提示 | 用户确认口径后已修（§4.4），有单测、集成与差分。补上的币种与另一行不同、原来能生成的账单，现在整份拒绝；以前生成的须人工核对 |
+| Important | 合并明细账单选定大账号以后才补上的币种，读取时核对不了，选定以后又不重新读取 | ⚠️ 资金红线，请人工复核。勾选与否都漏：收入的币种为空、手续费写 US，在确认页选 MXN 账户后抵成 95 MXN，没有提示 | 修 B413 时发现并修好（§4.4），有单测、集成与随机对比 |
+| Important | 没有勾选映射的合并明细账单，不看「缺币种时填」补上的币种 | ⚠️ 资金红线，请人工复核。v3.2.37 就有：USD 100 与补成 MXN 的 5 抵成 95 USD，没有提示 | 用户确认口径后已修（§4.4），一边不是币种代码、写法不同的同样拒绝，有单测、集成与差分。补上的币种与另一行不同、原来能生成的账单，现在整份拒绝；以前生成的须人工核对 |
 
 核实没有问题：费用行的「字段映射特殊处理」不能覆盖 Currency；跨 Sheet 回填遇到没有配置的写法按冲突跳过或整份拦下；按文件名识别用换算后的币种核对，账单写 US、文件名写 USD 不冲突。
 
@@ -130,10 +139,15 @@
   - 第 1 轮：8 条 P1、2 条 P2、1 条 P3。逐条复现后处理；其中「直接识别到大账号时，拆分行没有配置的写法会被拦下」是有意保留的现有行为，只补说明。
   - 第 2 轮：6 条 P1、2 条 P2、1 条 P3，全部复现并修复，新增的单测在修复前的代码上都失败。
   - v3.2.37 就有、本次没有加重的 4 条：两种变动表头漏读一并修好，另两条登记 B403（其后按用户确认的口径修好，§4.4）、B406。
-  - **第 2 轮的修复、其后 B403 的修复都没有再审**，合入 release 前的集成审查要覆盖：变动表头、自动选模板、文本型 `.xls` 的币种、月度余额内部户、合并明细账单的币种核对。
+  - **第 2 轮的修复、其后 B403 与 B413 的修复都没有再审**，合入 release 前的集成审查要覆盖：变动表头、自动选模板、文本型 `.xls` 的币种、月度余额内部户、合并明细账单的币种核对。
 - 差分（随机账单，交易的真相已知；第 2 轮修复定稿后）：
   - 没用新设置，与 v3.2.37 对比：18,000 组逐字相同（15,996 组生成，2,004 组拒绝）。这是修 B403 之前的结果，合并明细账单之后的变化见下一条。
-  - 没有勾选时的合并核对（B403）：拆分合并账单 514,639 组，设置按 `main.js` 实际下发的来。让 v3.2.37 逐条单独输出每个拆分行，以它实际输出的币种为准。组内有两种代码的 61,252 组，v3.2.37 直接相抵，现在都整份拒绝且行号正确；310,425 组逐字相同；134,949 组两版的拒绝原因相同；8,013 组两版都拒绝，现在先报币种不同。没有不符。故意不下发代码清单时，脚本能发现漏拦。
+  - 没有勾选时的合并核对（B403、B413）：拆分合并账单 418,747 组。让 v3.2.37 逐条单独输出每个拆分行，以它实际输出的币种为准，组内写法不同就必须拒绝，否则须与 v3.2.37 逐字相同。没有不符：
+    - 223,206 组两版逐字相同，41,483 组两版的拒绝原因相同，77,388 组两版都因币种不同拒绝、现在另写明行号。
+    - 76,670 组 v3.2.37 直接相抵，现在整份拒绝；其中 36,461 组只因一边不是币种代码而拒绝，781 组净额为 0、原来整份没有明细。
+    - 另有 140,004 组勾选「需要币种映射」的，与修 B413 之前的代码结果相同。
+    - 币种列混入户名、中文名称时，摘要与活动日志里都没有原文。故意改成漏拦、误拦、摘要带出原文的三份代码，脚本都能发现。
+  - 选定大账号以后的核对：594,359 份随机账单（1～3 段表头，勾选与否都有）。先读取再写入所选账户、带着该账户重新读取、按规则独立推算，拒绝结论都相同，写入后的明细与推算的净额相同。没有勾选的 369,473 份，读取这一步与 v3.2.37 逐行相同。逐处撤掉这次的六处改动，单测、集成或界面夹具都会失败。
   - US、MX 等写法换算，与直接写代码对比：12,000 组没有不符，没有一组输出了没有配置的写法。
   - 文本型 `.xls` 与同样内容的 CSV 对比（币种含 `1E3`、`01`、`50%`、`12/28` 等，表头位置随机）：20,000 组的明细、拦下的写法与行号相同。只有 16 位以上的数字在提示里写成位数（v3.2.21 的脱敏规则）。
   - 变动表头分段：24,000 组没有误拦。v3.2.37 漏读的 365 组现在都拒绝；另有 168 组两个版本都漏读，都是 B380 登记的情形（少的是日期列 140 组，14 位日期没有选选项 28 组）。
@@ -150,11 +164,12 @@
 - 全量单测（2026-12-29，第 2 轮修复定稿后，分 4 片）：12,601 条里 12,594 条通过，跳过的 3 条只在 Windows 上运行。另 4 条限时用例（`pending-bill-plan`、`paired-parser-e07-c`）在三个会话同时跑检查时超时，单独复跑都通过。
 - 全量集成（2026-12-29，第 2 轮修复定稿后，并发 4）：123 个脚本、5,554 条用例全部通过，其中界面夹具 861 条、`statement-currency-value-mapping.js` 74 条、`statement-variable-header.js` 72 条；`rules/integration-test-policy.md` 第七节已回写。第一次跑时 `toolbox-csv-admission.js` 失败，当时其他会话也在跑测试；单独复跑两次与整体重跑都通过。
 - `npm run lint`、`npm run smoke`、`npm run check:architecture` 通过（2026-12-29，第 2 轮修复定稿后）。
-- 修 B403 之后（2026-12-29，最终内容）：
-  - 全量单测（分 4 片）12,603 条里 12,600 条通过，跳过的 3 条只在 Windows 上运行。
-  - 全量集成（并发 6）123 个脚本、5,561 条用例全部通过，其中 `statement-currency-value-mapping.js` 81 条；第七节已回写。
+- 修 B403、B413 之后（2026-12-29，最终内容）：
+  - 全量单测（分 4 片）12,605 条里 12,602 条通过，跳过的 3 条只在 Windows 上运行。
+  - 全量集成（并发 6）123 个脚本、5,594 条用例全部通过，其中 `statement-currency-value-mapping.js` 113 条、界面夹具 862 条；第七节已回写。
   - `npm run lint`、`npm run smoke`、`npm run check:architecture` 通过。
   - 新增的单测与集成用例在修复前的代码上都失败，真实应用返回“明细账单可导出，余额账单可导出”。
+  - 真实应用界面（临时数据目录、虚构账户与账单，自动确定账户）：写法不同时弹窗列出是哪一行、哪一份账单用的是补上的币种，不能导出；勾选并配置 US 后，补成 USD 的可以导出，补成 MXN 的仍拒绝。确认页选定账户的弹窗由界面夹具覆盖，没有在真实应用界面上点过。
 - 未验证：真实账单、真实账户表、Windows（B393）。
 
 ## 8. 合入 release/v3.2.38 时的接缝（B395）
