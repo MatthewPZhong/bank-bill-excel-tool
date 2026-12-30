@@ -57,7 +57,8 @@ const {
   odsSheetNameEntries,
   loadEnumValues,
   readRows,
-  readRowsWithMetadata
+  readRowsWithMetadata,
+  readTextWorkbookRows
 } = require('./file-service/readers');
 const {
   PENDING_BILL_LABEL,
@@ -70,6 +71,7 @@ const {
   validatePendingBillConfig
 } = require('./file-service/pending-bill');
 const { hasPendingBill } = require('./file-service/pending-bill-plan');
+const { digestMappedSourceRows } = require('./file-service/source-row-digests');
 const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
@@ -360,6 +362,9 @@ function buildMappedRows({
   // v3.2.35：「存在Pending账单」的设置（main.js 只在勾选且设置有效时下发，否则为 null）——每个源行的状态、识别值与源行引用
   //   写入 rowMetas[i].pendingBill（同一源行拆出的多行共用一个对象），由 pending-bill-plan.js 处理后去掉。不改映射结果。
   pendingBillConfig = null,
+  // v3.2.38：余额记录写明来自哪些文件——为 true 时结果带 sourceFiles（[{ name, sha256, rowDigests }]，rowDigests 为各源行的
+  //   内容指纹，见 source-row-digests.js）。不改映射结果
+  trackSourceFile = false,
   // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
   //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
   //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
@@ -410,6 +415,7 @@ function buildMappedRows({
     // v3.2.37「模板表头字段不固定」：各段表头里变动列的实际文字（未按变动列匹配时没有），供调用方写日志
     variableHeaderSegments: sourceVariableHeaderSegments = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
+    outsideCells: sourceOutsideCells = null,
     longIntegerReadValues: sourceLongIntegerReadValues = null,
     columnOffset: sourceColumnOffset = 0,
     // v3.2.21：工作簿日期系统（1904 工作簿的日期序号加 1462 天换算）；CSV 等没有日期系统的按 1900（原行为）
@@ -452,6 +458,7 @@ function buildMappedRows({
       ...(balanceStatement || keepInvalidBillDateRows ? {} : { includeSheetRows: true }),
       ...(currencyValueMapping ? { inferredCellText: true } : {}),
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
+      ...(trackSourceFile ? { includeOutsideCells: true } : {}),
       ...(rawSourceTextField ? { includeHeaderRows: true } : {}),
       ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
       // v3.2.35「存在Pending账单」：原生工作簿的公式、错误值标记，用来核对识别字段的原值（见 classifyPendingBillRow）
@@ -3943,6 +3950,15 @@ function buildMappedRows({
     Object.defineProperty(mappedRows, 'variableHeaderSegments', { value: sourceVariableHeaderSegments, enumerable: false });
   }
 
+  // 源文件的内容指纹，在同一读取守卫内计算：导入确认后文件有变化时与读取一样拒绝
+  const readSourceFingerprint = () => {
+    const readGuard = readOptions && readOptions.readGuard;
+    const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(inputFilePath) : undefined;
+    const fingerprint = computeFileFingerprint(inputFilePath);
+    if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, inputFilePath);
+    return fingerprint;
+  };
+
   if (crossSheetBackfill.enabled) {
     // v3.2.21：跨 Sheet 回填统计（导入提示）与补丁（导出明细时写出回填后的原始账单，见 cross-sheet-backfill-writer.js）
     // skippedTransactionRowNumbers：因未能回填而跳过、但带发生额（即本会作为交易行）的源行号。多账户分段文件识别下一段
@@ -3961,11 +3977,7 @@ function buildMappedRows({
     mappedRows.crossSheetBackfillPatches = crossSheetBackfill.patches;
     if (crossSheetBackfill.patches.length) {
       // 写出回填后的原始账单所需：主表名、物理列偏移、模板日期顺序，以及源文件指纹（导出前重算，不一致时不写出）。
-      //   指纹在同一读取守卫内计算：导入确认后文件有变化时与读取一样拒绝。
-      const readGuard = readOptions && readOptions.readGuard;
-      const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(inputFilePath) : undefined;
-      const fingerprint = computeFileFingerprint(inputFilePath);
-      if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, inputFilePath);
+      const fingerprint = readSourceFingerprint();
       mappedRows.crossSheetBackfillSource = {
         mainSheetName: (Array.isArray(workbookSheetNames) ? workbookSheetNames : listSheetNames(inputFilePath))[0] || '',
         columnOffset: sourceColumnOffset,
@@ -3974,6 +3986,34 @@ function buildMappedRows({
         sha256: fingerprint.sha256
       };
     }
+  }
+
+  if (trackSourceFile) {
+    const { identityColumns, stateColumns } = pendingBillClassifier || { identityColumns: [], stateColumns: [] };
+    // 按来源表填上了流水号等单元格的行；回填时跳过的行仍是原内容
+    const backfilledRows = new Map(crossSheetBackfill.enabled
+      ? crossSheetBackfill.rowNumbers.map((rowNumber, index) => [rowNumber, crossSheetBackfill.rows[index]])
+      : []);
+    mappedRows.sourceFiles = [{
+      name: path.basename(String(inputFilePath || '')),
+      sha256: readSourceFingerprint().sha256,
+      rowDigests: digestMappedSourceRows({
+        mappedRows,
+        rows,
+        rowNumbers,
+        sourceRows: sourceRows.map((cells, index) => backfilledRows.get(sourceRowNumbers[index]) || cells),
+        sourceRowNumbers,
+        headerBreaks,
+        outsideCells: sourceOutsideCells,
+        // .csv 读到的已是原文
+        textRows: textInferredValues && path.extname(inputFilePath).toLowerCase() !== '.csv'
+          ? readTextWorkbookRows(inputFilePath, { ...readOptions })
+          : null,
+        columnOffset: sourceColumnOffset,
+        keepColumns: new Set(sourceHeaders.map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1)).concat(identityColumns)),
+        stateColumns
+      })
+    }];
   }
 
   return mappedRows;

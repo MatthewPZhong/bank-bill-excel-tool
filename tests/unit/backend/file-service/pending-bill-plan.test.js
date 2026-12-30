@@ -89,6 +89,11 @@ function createWorld() {
   return {
     importFiles,
     done,
+    // 同一会话【导出全部】的各行来自哪个文件：流水号与文件名（v3.2.38）
+    exportedSources: () => {
+      const merged = mergeMappedDetailRows(session.map((entry) => entry.detailRows));
+      return merged.slice(1).map((row, index) => [row[6], merged.rowMetas[index].sourceFile && merged.rowMetas[index].sourceFile.name]);
+    },
     // 同一会话【导出全部】：流水号与净额
     exportAll: () => mergeMappedDetailRows(session.map((entry) => entry.detailRows)).slice(1).map((row) => [row[6], row[3], Number(row[4] || 0) - Number(row[5] || 0)]),
     get records() { return records; },
@@ -1295,6 +1300,20 @@ test('同一会话【导出全部】：金额更正过的一笔，写着更正�
   back.importFiles([file([bill(D1, 'X', '140', '', 'pending')], { filePath: '/d.xlsx' })]);
   back.importFiles([file([paid(D3, 'P3')], { filePath: '/d.xlsx' })], { cover: true });
   assert.deepEqual(back.exportAll(), [['X', 'USD', 140], ['P2', 'USD', 5], ['P3', 'USD', 5]]);
+});
+
+test('同一会话【导出全部】：换成更正后内容的那一行说不清来自哪个文件，其余的行仍指向各自的文件（v3.2.38 当天余额的来源）', () => {
+  const world = createWorld();
+  const importTracked = (filePath, bills, options) => {
+    const entry = file(bills, { filePath });
+    entry.detailRows.sourceFiles = [{ name: path.basename(filePath) }];
+    world.importFiles([entry], options);
+  };
+  importTracked('/a.xlsx', [bill(D1, 'X', '100', '', 'pending'), paid(D1, 'Y')]);
+  importTracked('/b.xlsx', [bill(D1, 'X', '120', '', 'pending')]);
+  importTracked('/b.xlsx', [paid(D2, 'Z')], { cover: true });
+  assert.deepEqual(world.exportAll(), [['X', 'USD', 120], ['Y', 'USD', 5], ['Z', 'USD', 5]]);
+  assert.deepEqual(world.exportedSources(), [['X', null], ['Y', 'a.xlsx'], ['Z', 'b.xlsx']]);
 });
 
 test('同一会话【导出全部】：一次覆盖几份文件，已取消的一笔不会从被隐藏的旧内容里带回来', () => {

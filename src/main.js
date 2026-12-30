@@ -691,6 +691,7 @@ const {
   appendStatementSessionImport,
   buildStatementFileEntry,
   cloneRowsWithMetadata,
+  collectSourceFiles,
   getOrCreateStatementImportSession,
   getStatementSessionEntries,
   mergeMappedDetailRows,
@@ -702,12 +703,15 @@ const {
   createStatementGenerationHelpers,
   selectBalanceAccountRows
 } = require('./main-process/statement-generation');
+const { UNCOUNTED_ROWS_REMEDIES } = require('./main-process/statement-balance-sources');
 const { createStatementOutputJournal, isStatementOutputsRestored } = require('./main-process/statement-output-rollback');
 const {
   DUPLICATE_REVIEW_STATUS,
   buildDropPlanSummary: buildDuplicateDropPlanSummary,
   createStatementDuplicateReview,
-  hasSourceRowKeys: hasDuplicateRowKeys
+  formatLoggedCurrency,
+  hasSourceRowKeys: hasDuplicateRowKeys,
+  maskAccountNumber
 } = require('./main-process/statement-duplicate-review');
 const {
   createGarbledRuleValueError,
@@ -2261,7 +2265,21 @@ function rememberAcknowledgedBalanceGaps({ session, importContext, gapKeys }) {
   return true;
 }
 
+// 当天余额“确认覆盖”只在这一次导入或导出之内有效（v3.2.38）：记在当时的导入上下文上（还有别的待确认时接着用），补录通道
+//   重新生成时才生效。下一次导入、导出重新核对，不沿用
+let confirmedBalanceSourceKeys = null;
+
+function withConfirmedBalanceSources(importContext, regenerate) {
+  confirmedBalanceSourceKeys = importContext.confirmedBalanceSourceKeys || null;
+  try {
+    return regenerate();
+  } finally {
+    confirmedBalanceSourceKeys = null;
+  }
+}
+
 function hasAcknowledgedBalanceGap(key) {
+  if (confirmedBalanceSourceKeys && confirmedBalanceSourceKeys.has(key)) return true;
   if (lastFileImportContext && lastFileImportContext.acknowledgedBalanceGapKeys instanceof Set
       && lastFileImportContext.acknowledgedBalanceGapKeys.has(key)) {
     return true;
@@ -2324,6 +2342,44 @@ function formatBalanceSeedReplaceLine(replacement) {
   return `银行账号：${replacement.merchantId}，币种：${replacement.currency || '(空)'}，账单日期：${replacement.billDate}，`
     + `${describeOriginalValueSeedSource([replacement.generationMethod])}余额：${formatBalanceAmount(replacement.manualBalance)}，${balanceLabel}：${formatBalanceAmount(replacement.balance)}，`
     + `差额：${formatBalanceAmount(replacement.difference, { signed: true })}${written}`;
+}
+
+// 已有余额与这次的余额各来自哪些文件（v3.2.38），弹窗与报错文件共用
+function describeBalanceSourceConflict(conflict) {
+  const listNames = (names) => names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 份` : '');
+  const { existingFileNames, missingFileNames, fileNames, uncountedFiles } = conflict;
+  const existingFrom = existingFileNames.length ? `来自 ${listNames(existingFileNames)}` : '没有记录来自哪些文件，可能是升级前生成的';
+  const sameName = missingFileNames.some((name) => fileNames.includes(name));
+  const missingNote = sameName || (missingFileNames.length && missingFileNames.length < existingFileNames.length)
+    ? `；没有包含 ${listNames(missingFileNames)} 的交易${sameName ? '（文件名相同，内容不同）' : ''}`
+    : '';
+  const uncountedNote = uncountedFiles.map((item) => (
+    `；${listNames(item.fileNames)} 当天有明细被「${item.setting}」去掉，没有计入，要计入请${UNCOUNTED_ROWS_REMEDIES[item.setting]}，再一起导入`
+  )).join('');
+  const balance = `${conflict.balance === null ? '无法算出' : formatBalanceAmount(conflict.balance)}${fileNames.length ? `（来自 ${listNames(fileNames)}）` : ''}`;
+  return `已有余额 ${formatBalanceAmount(conflict.existingBalance)}（${existingFrom}），本次余额 ${balance}${missingNote}${uncountedNote}`;
+}
+
+function formatBalanceSourceConflictLine(conflict) {
+  return `银行账号：${conflict.merchantId}，币种：${conflict.currency || '(空)'}，账单日期：${conflict.billDate}，${describeBalanceSourceConflict(conflict)}`;
+}
+
+// 写进活动日志的版本：账户号只留末 4 位，不写金额与文件名
+function formatBalanceSourceConflictLogLine({ merchantId, currency, billDate, existingFileNames, missingFileNames, fileNames, uncountedFiles }) {
+  const countOf = (names) => (names.length ? `来自 ${names.length} 份文件` : '没有记录来自哪些文件');
+  const currencyCode = formatLoggedCurrency(currency);
+  return `账户号：${maskAccountNumber(merchantId)}${currencyCode ? `（${currencyCode}）` : ''}，账单日期：${billDate}，`
+    + `已有余额${countOf(existingFileNames)}，本次余额${countOf(fileNames)}`
+    + (missingFileNames.length ? `，没有包含 ${missingFileNames.length} 份文件的交易` : '')
+    + uncountedFiles.map((item) => `，${item.fileNames.length} 份文件当天有明细被「${item.setting}」去掉，没有计入`).join('');
+}
+
+// 模板名、渠道名可能就是账号
+function balanceSourceLogDetails(templateName, conflicts) {
+  return [
+    `模板名：${maskAccountLikeTextForLog(templateName, conflicts.map((conflict) => conflict.merchantId))}`,
+    ...conflicts.map(formatBalanceSourceConflictLogLine)
+  ];
 }
 
 function formatBalanceGapLine(gap) {
@@ -2623,6 +2679,42 @@ function buildManualBalanceRequiredResult(prompt, generatedFiles) {
     errorReportReady: false,
     manualBalancePromptReady: true,
     manualBalancePrompt: normalizedPrompt ? { ...normalizedPrompt } : null
+  };
+}
+
+// 当天的余额已由别的账单算出、这次的账单没有包含那些交易（v3.2.38）：覆盖前复用补录通道确认，prompt 列出全部账户日期。
+//   detail 为弹窗里的逐项说明
+function buildBalanceSourceConfirmResult(conflicts, generatedFiles) {
+  clearLastErrorReport();
+  lastPendingBalanceSeedConfirmation = null;
+  const sourceConflicts = conflicts.map((conflict) => ({ ...conflict, detail: describeBalanceSourceConflict(conflict) }));
+  const [first] = sourceConflicts;
+  const prompt = {
+    reason: 'source',
+    templateName: first.templateName,
+    bankName: first.bankName,
+    merchantId: first.merchantId,
+    currency: first.currency,
+    targetBillDate: first.billDate,
+    sourceConflicts
+  };
+  lastManualBalancePrompt = prompt;
+  appendActivityLogEntry({
+    level: 'info',
+    message: '当天已有余额，本次账单可能没有包含当天的全部交易，等待重选或确认覆盖',
+    details: balanceSourceLogDetails(first.templateName, sourceConflicts)
+  });
+
+  return {
+    status: 'manual-balance-required',
+    message: `当天已有余额，这次的账单可能没有包含当天的全部交易（${sourceConflicts.length} 处），请返回重选或确认覆盖`,
+    detailReady: Boolean(generatedFiles?.detail),
+    balanceReady: false,
+    // 分几次导入的都在会话里：仍可选择导出所有批次文件的余额，按全部文件一起计算
+    allBalanceReady: shouldPromptForExportScope(getCurrentStatementSession()),
+    errorReportReady: false,
+    manualBalancePromptReady: true,
+    manualBalancePrompt: { ...prompt, sourceConflicts: sourceConflicts.map((conflict) => ({ ...conflict })) }
   };
 }
 
@@ -4390,6 +4482,9 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (nextRows.singleDateFilter) filteredRows.singleDateFilter = nextRows.singleDateFilter;
     // v3.2.35：「存在Pending账单」的映射信息，分配大账号之后才处理
     if (nextRows.pendingBill) filteredRows.pendingBill = nextRows.pendingBill;
+    // v3.2.38：来自哪些文件与处理时去掉的行，写余额记录时用
+    if (nextRows.sourceFiles) filteredRows.sourceFiles = nextRows.sourceFiles;
+    if (nextRows.droppedSourceRows) filteredRows.droppedSourceRows = nextRows.droppedSourceRows;
 
     return {
       filePath: entry.filePath,
@@ -4708,7 +4803,8 @@ function createWarningResult({
     level: 'warning',
     message: `${step}告警`,
     details: [
-      `模板名：${templateName || context.templateName || context.moduleName || 'N/A'}`,
+      // 模板名、渠道名可能就是账号
+      `模板名：${maskAccountLikeTextForLog(templateName || context.templateName || context.moduleName || 'N/A')}`,
       `告警摘要：${message}`,
       ...(Array.isArray(logDetailLines) ? logDetailLines : detailLines)
     ]
@@ -5642,6 +5738,9 @@ function buildImportWarningDetailLines(warnings, { forLog = false } = {}) {
   const confirmedBalanceSeedReplacements = warnings
     .filter((warning) => warning.type === 'balance-seed-replace-confirmed')
     .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []));
+  const confirmedBalanceSourceConflicts = warnings
+    .filter((warning) => warning.type === 'balance-source-confirmed')
+    .flatMap((warning) => warning.sourceConflicts);
   // v3.2.27：明细+余额账单模板的自动核对结论（活动日志用脱敏后的版本：账号只写位数，不写金额）
   const dualTemplateCheckWarnings = warnings.filter((warning) => warning.type === 'dual-template-check');
   // v3.2.38：没有勾选「原始账单为CP932 编码」、csv 又不是 UTF-8（每份文件一条，行号最多带前 10 个，见 buildMappedRows）
@@ -5820,6 +5919,13 @@ function buildImportWarningDetailLines(warnings, { forLog = false } = {}) {
     confirmedBalanceSeedReplacements.forEach((replacement) => detailLines.push(formatBalanceSeedReplaceLine(replacement)));
   }
 
+  if (confirmedBalanceSourceConflicts.length) {
+    detailLines.push('以下账单日已有余额，本次账单可能没有包含当天的全部交易，已确认只按本次账单计算并覆盖：');
+    confirmedBalanceSourceConflicts.forEach((conflict) => (
+      detailLines.push(forLog ? formatBalanceSourceConflictLogLine(conflict) : formatBalanceSourceConflictLine(conflict))
+    ));
+  }
+
   dualTemplateCheckWarnings.forEach((warning) => {
     const lines = forLog ? warning.logDetailLines : warning.detailLines;
     (Array.isArray(lines) ? lines : []).forEach((line) => detailLines.push(line));
@@ -5845,6 +5951,9 @@ function buildImportWarningMessage({ warnings, balanceReady, balanceRequested })
   const confirmedBalanceSeedReplaceCount = warnings
     .filter((warning) => warning.type === 'balance-seed-replace-confirmed')
     .reduce((sum, warning) => sum + (Array.isArray(warning.replacements) ? warning.replacements.length : 0), 0);
+  const confirmedBalanceSourceCount = warnings
+    .filter((warning) => warning.type === 'balance-source-confirmed')
+    .reduce((sum, warning) => sum + warning.sourceConflicts.length, 0);
   const exportParts = ['明细账单可导出'];
 
   if (balanceReady) {
@@ -5910,6 +6019,10 @@ function buildImportWarningMessage({ warnings, balanceReady, balanceRequested })
         .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []))
         .map((replacement) => replacement && replacement.generationMethod)
     )}余额已按本次余额替换`);
+  }
+
+  if (confirmedBalanceSourceCount > 0) {
+    warningParts.push(`${confirmedBalanceSourceCount}处当天已有的余额已按本次账单覆盖`);
   }
 
   // v3.2.27：明细+余额账单模板的自动核对结论
@@ -6426,7 +6539,8 @@ function buildFieldIndexMap(headerRow) {
   return fieldIndexMap;
 }
 
-function storeGeneratedBalanceSeeds({ templateName, seedRecords = [] }) {
+// onStored：每写成一条就回调，写到一半失败时据此知道哪几条已经写进去
+function storeGeneratedBalanceSeeds({ templateName, seedRecords = [], onStored = () => {} }) {
   if (!Array.isArray(seedRecords) || !seedRecords.length) {
     return;
   }
@@ -6441,8 +6555,10 @@ function storeGeneratedBalanceSeeds({ templateName, seedRecords = [] }) {
       billDate: record.billDate,
       endBalance: record.endBalance,
       generationMethod: record.generationMethod,
+      sourceFiles: record.sourceFiles,
       overwrite: true
     });
+    onStored(record);
   });
 }
 
@@ -15199,6 +15315,8 @@ function buildMappedRowsForFile({
     duplicateRowKeys: Boolean(config.duplicateRowFilterEnabled),
     singleDateFilter: () => isSingleDateFilterUsedInGroup(config, batchTemplateIds),
     pendingBillConfig: config.pendingBillConfig || null,
+    // 不出余额的模板也记：之后改为出余额时，导出所有批次会用到现在导入的条目
+    trackSourceFile: true,
     dateParseOrder: config.dateParseOrder,
     readOptions: {
       ...statementSourceReadOptions(config.template, inputFilePath),
@@ -15372,9 +15490,9 @@ function rememberDualTemplateSourceFile(inputFilePath, template) {
   }
 }
 
-// 本次生成还要等补录余额、确认断档 / 余额不一致 / 替换人工补录：这一次的提示不会展示，确认后会重新生成并核对
+// 本次生成还要等补录余额、确认断档 / 余额不一致 / 替换人工补录 / 覆盖当天已有余额：这一次的提示不会展示，确认后会重新生成并核对
 const DUAL_TEMPLATE_CHECK_PENDING_WARNING_TYPES = new Set([
-  'balance-seed-required', 'balance-gap-confirm', 'balance-mismatch-confirm', 'balance-seed-replace-confirm'
+  'balance-seed-required', 'balance-source-confirm', 'balance-gap-confirm', 'balance-mismatch-confirm', 'balance-seed-replace-confirm'
 ]);
 
 // 银行侧：与制作网银账单读这份文件完全相同（同一份生成配置），只有三点不同——不套「过滤账单」规则（也不做重复账单过滤、
@@ -16043,6 +16161,7 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
   buildImportWarningDetailLines,
   buildImportWarningMessage,
   buildManualBalanceRequiredResult,
+  buildBalanceSourceConfirmResult,
   buildBalanceGapConfirmResult,
   buildBalanceMismatchConfirmResult,
   buildBalanceSeedReplaceConfirmResult,
@@ -16137,8 +16256,8 @@ function assertRememberedContextRowCurrencies(context) {
 
 // balancePlan：同一阶段已用 resolveEntryBalancePlan 校验过的方案（null 表示不需要按账户分方式），给出时不再重复解析。
 // issueLineBudget：多组规划时整批共用的缺字段逐行诊断额度（见 resolveEntryBalancePlan）。
-function buildPreparedStatementBatchFromEntries({ config, fileEntries = [], balancePlan, issueLineBudget }) {
-  const preparedBatch = statementGenerationHelpers.buildPreparedStatementBatchFromEntries({ config, fileEntries });
+function buildPreparedStatementBatchFromEntries({ config, fileEntries = [], balancePlan, issueLineBudget, importSourceFiles = null }) {
+  const preparedBatch = statementGenerationHelpers.buildPreparedStatementBatchFromEntries({ config, fileEntries, importSourceFiles });
   return applyEntryBalanceModes({ config, fileEntries, preparedBatch, balancePlan, issueLineBudget });
 }
 
@@ -16779,7 +16898,7 @@ function buildChannelBalanceModeMismatchError(conflictGroups) {
     ? groups.flatMap((item) => item.lines.map((line) => `渠道「${item.channelName}」${line}`))
     : groups.flatMap((item) => item.lines);
   // 不建议分开导入（release 审查）：同一账户同一天的交易拆成两批时，后一批只查目标日之前的种子、按前一日余额重算，
-  //   再覆盖前一批写入的当日余额，两份交易不会累加
+  //   两份交易不会累加，只能返回重选或覆盖前一批写入的当日余额（v3.2.38 起覆盖前先确认）
   const error = new FileValidationError(
     'CHANNEL_BALANCE_MODE_MISMATCH',
     `渠道${channelNames.map((name) => `「${name}」`).join('、')}下同一账户命中了余额方式不同的子模板，无法生成余额，请在映射关系管理中统一这些子模板的余额方式后整批重新导入`,
@@ -16978,7 +17097,9 @@ function buildStatementOutputPathConflictError(detailLines) {
 // 按文件名映射补录后重新生成余额前的分组规划：只读会话和模板配置，不写文件、不读种子。
 //   补录在写入种子、登记断档之前用它核对各组实际输出文件名，再把同一份规划交给重新生成。
 function planVirtualTemplateBalanceRegeneration(session, scope = 'all') {
-  const generationGroups = groupStatementEntriesForGeneration(getStatementSessionEntries(session, scope), { byLocation: true });
+  const scopeEntries = getStatementSessionEntries(session, scope);
+  const importSourceFiles = collectSourceFiles(scopeEntries);
+  const generationGroups = groupStatementEntriesForGeneration(scopeEntries, { byLocation: true });
   const groupPlans = [];
   const skippedGroups = [];
   const balanceModeConflictGroups = [];
@@ -17013,7 +17134,8 @@ function planVirtualTemplateBalanceRegeneration(session, scope = 'all') {
       const groupPreparedBatch = buildPreparedStatementBatchFromEntries({
         config: groupGenConfig,
         fileEntries: groupEntries,
-        issueLineBudget
+        issueLineBudget,
+        importSourceFiles
       });
       // 写出前的检查（收支同时有值、账单日期等）在任何组写出余额与种子之前做完
       assertStatementBatchWritable({ config: groupGenConfig, preparedBatch: groupPreparedBatch, includeBalance: true, unwritableText });
@@ -17089,6 +17211,11 @@ function regenerateVirtualTemplateBalanceFromSession(
   const seedWarning = extractManualBalancePromptWarning(allWarnings);
   if (seedWarning) {
     return { needsSeed: true, prompt: seedWarning.prompt, warnings: allWarnings };
+  }
+  // 当天的余额已由别的账单算出（v3.2.38）：先于断档、不一致处理，选全账单后那些可能就没有了。
+  const balanceSourceConflicts = statementGenerationHelpers.extractBalanceSourceConfirmItems(allWarnings);
+  if (balanceSourceConflicts.length) {
+    return { needsSeed: true, sourceConflicts: balanceSourceConflicts, warnings: allWarnings };
   }
   // 任一模板组有待确认断档时不合并部分余额，统一询问。
   const balanceGaps = statementGenerationHelpers.extractBalanceGapConfirmGaps(allWarnings);
@@ -17387,7 +17514,7 @@ function generateMultiTemplateGroupFiles({
       //   「存在Pending账单」处理后没有交易的组可能还剩期初余额这类说明行，同样算没有明细
       const isEmptied = emptiedEntries && groupEntries.every((entry) => emptiedEntries.has(entry.splitSource || entry));
       if (skipsEmptyGroups && (groupPreparedBatch.detailRows.length <= 1 || isEmptied) && !isAllTransactionsSkippedByBackfill(effectiveEntries)) {
-        emptyGroupPlans.push({ groupConfig, groupPreparedBatch });
+        emptyGroupPlans.push({ groupConfig, effectiveEntries, groupPreparedBatch });
         continue;
       }
       // 写出前的检查（收支同时有值、账单日期等）在任何组写出、移除旧会话条目之前做完
@@ -17462,6 +17589,13 @@ function generateMultiTemplateGroupFiles({
     allWarnings.push({ type: 'balance-generate-failed', message: `「${groupConfig.outputName}」的文件没有交易明细`, withoutTransactions: true });
   });
   assertNoCollectedUnwritableText(unwritableText);
+
+  // v3.2.38：这次导入的全部文件，各组核对当天已有余额的来源时用。账号确定后从原文件重建的条目，来源也换成了重建时读的那一份，
+  //   所以等各组的条目都定下来再收集
+  const importSourceFiles = collectSourceFiles([
+    ...[...groupPlans, ...emptyGroupPlans].flatMap((plan) => plan.effectiveEntries), ...(emptiedEntries || [])
+  ]);
+  groupPlans.forEach(({ groupPreparedBatch }) => { groupPreparedBatch.importSourceFiles = importSourceFiles; });
 
   // 所有组先完成 source-stable 解析，再进入 session/输出副作用。
   // v3.2.15（release 复审）：进入副作用前，按各组实际生成用的配置整批核对输出名称。等待确认期间配置可能已变化，
@@ -17550,7 +17684,7 @@ function generateMultiTemplateGroupFiles({
     // 任一模板组还需补录或确认断档时不合并、不缓存余额：汇总只含已算出的组，文件名却按全部模板计数。
     // 已算出的组照常写出各自的余额文件和计算种子，补录或不补录后按全部模板组重算（断档 spec §4.2 第 1 条）。
     balancePending = allWarnings.some(
-      (w) => w.type === 'balance-seed-required' || w.type === 'balance-gap-confirm'
+      (w) => w.type === 'balance-seed-required' || w.type === 'balance-source-confirm' || w.type === 'balance-gap-confirm'
         || w.type === 'balance-mismatch-confirm' || w.type === 'balance-seed-replace-confirm'
     );
     const mergeableBalancePaths = balancePending || externalOutputJournal ? [] : allBalancePaths;
@@ -18489,6 +18623,7 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
     // v1.5.2：虚拟 ID 按生成分组（v3.2.15 起渠道合为一组），每组用组配置生成，最后合并
     if (isVirtualTemplate) {
       const allEntries = getStatementSessionEntries(session, 'all');
+      const importSourceFiles = collectSourceFiles(allEntries);
       const generationGroups = groupStatementEntriesForGeneration(allEntries, { byLocation: true });
       // v3.2.15：导入后若经模板包等途径使普通模板与渠道同名，导出全部同样阻断。
       const outputNameConflicts = findGenerationGroupOutputNameConflicts(generationGroups);
@@ -18591,7 +18726,8 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
         const groupPreparedBatch = buildPreparedStatementBatchFromEntries({
           config: groupGenConfig,
           fileEntries: groupEntries,
-          balancePlan
+          balancePlan,
+          importSourceFiles
         });
 
         if (kind === 'balance') {
@@ -18634,11 +18770,12 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
       if (kind === 'balance') {
         const allGroupWarnings = perGroupPaths.flatMap((g) => g.warnings || []);
         const manualBalanceWarning = extractManualBalancePromptWarning(allGroupWarnings);
+        const balanceSourceConflicts = statementGenerationHelpers.extractBalanceSourceConfirmItems(allGroupWarnings);
         const balanceGaps = statementGenerationHelpers.extractBalanceGapConfirmGaps(allGroupWarnings);
         const balanceMismatches = statementGenerationHelpers.extractBalanceMismatchConfirmItems(allGroupWarnings);
         const balanceSeedReplacements = statementGenerationHelpers.extractBalanceSeedReplaceConfirmItems(allGroupWarnings);
-        if ((manualBalanceWarning || balanceGaps.length || balanceMismatches.length || balanceSeedReplacements.length)
-            && lastGroupTemplateConfig) {
+        if ((manualBalanceWarning || balanceSourceConflicts.length || balanceGaps.length || balanceMismatches.length
+            || balanceSeedReplacements.length) && lastGroupTemplateConfig) {
           // 循环里逐组记下的是单模板上下文；补录或不补录后须按全部模板组重算，否则只剩最后一组。
           rememberLastFileImportContext(createGenerationContext({
             templateId: FILENAME_MAPPING_TEMPLATE_ID,
@@ -18657,6 +18794,9 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
             detail: null,
             balanceRequested: true
           });
+        }
+        if (balanceSourceConflicts.length) {
+          return buildBalanceSourceConfirmResult(balanceSourceConflicts, { balance: null, detail: null });
         }
         if (balanceGaps.length) {
           return buildBalanceGapConfirmResult(balanceGaps, { balance: null, detail: null });
@@ -18798,6 +18938,10 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
         if (manualBalanceWarning) {
           return buildManualBalanceRequiredResult(manualBalanceWarning.prompt, generatedFiles);
         }
+        const balanceSourceConflicts = statementGenerationHelpers.extractBalanceSourceConfirmItems(generatedFiles.warnings);
+        if (balanceSourceConflicts.length) {
+          return buildBalanceSourceConfirmResult(balanceSourceConflicts, generatedFiles);
+        }
         const balanceGaps = statementGenerationHelpers.extractBalanceGapConfirmGaps(generatedFiles.warnings);
         if (balanceGaps.length) {
           return buildBalanceGapConfirmResult(balanceGaps, generatedFiles);
@@ -18840,9 +18984,9 @@ async function exportStatementByScope(kind, scope = 'auto', savePath) {
 }
 
 // v3.2.16（Codex 审查）：导出全部余额重新生成时，本次重算中已接受的风险——断档未补录、已确认的余额不一致、
-// 已确认替换人工补录——随导出结果告警并可导出报错文件，不只提示“文件导出成功”。
+// 已确认替换人工补录、已确认覆盖当天余额——随导出结果告警并可导出报错文件，不只提示“文件导出成功”。
 function withAcceptedBalanceRiskWarnings(exportResult, warnings, templateName, leadMessage = '文件导出成功') {
-  const acceptedTypes = ['balance-gap-skipped', 'balance-mismatch-confirmed', 'balance-seed-replace-confirmed'];
+  const acceptedTypes = ['balance-gap-skipped', 'balance-mismatch-confirmed', 'balance-seed-replace-confirmed', 'balance-source-confirmed'];
   const accepted = (Array.isArray(warnings) ? warnings : [])
     .filter((warning) => warning && acceptedTypes.includes(warning.type));
   if (!exportResult || exportResult.status !== 'success' || !accepted.length) return exportResult;
@@ -18856,13 +19000,15 @@ function withAcceptedBalanceRiskWarnings(exportResult, warnings, templateName, l
       accepted.filter((warning) => warning.type === 'balance-seed-replace-confirmed')
         .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []))
         .map((replacement) => replacement && replacement.generationMethod)
-    )}余额已按本次余额替换`]
+    )}余额已按本次余额替换`],
+    [countOf('balance-source-confirmed', 'sourceConflicts'), (count) => `${count}处当天已有的余额已按本次账单覆盖`]
   ].filter(([count]) => count > 0).map(([count, text]) => text(count));
   const warningResult = createWarningResult({
     step: '导出余额账单',
     message: `${leadMessage}，${parts.join('，')}，请点击状态框导出报错文件`,
     balanceReady: true,
     detailLines: buildImportWarningDetailLines(accepted),
+    logDetailLines: buildImportWarningDetailLines(accepted, { forLog: true }),
     context: { templateName, filePath: exportResult.filePath },
     errorCode: 'EXPORT_BALANCE_WARNING',
     templateName
@@ -23597,10 +23743,13 @@ function registerFileHandlers() {
       const confirmBalanceSeedReplaceKeys = Array.isArray(prepared && prepared.confirmBalanceSeedReplaceKeys)
         ? prepared.confirmBalanceSeedReplaceKeys
         : null;
+      const confirmBalanceSourceKeys = Array.isArray(prepared && prepared.confirmBalanceSourceKeys)
+        ? prepared.confirmBalanceSourceKeys
+        : null;
       const importContext = prepared && prepared.importContext
         ? { ...prepared.importContext, inputFilePaths }
         : null;
-      if ((!plan && !skipBalanceGapKeys && !confirmBalanceMismatchKeys && !confirmBalanceSeedReplaceKeys)
+      if ((!plan && !skipBalanceGapKeys && !confirmBalanceMismatchKeys && !confirmBalanceSeedReplaceKeys && !confirmBalanceSourceKeys)
           || !pendingPrompt || !importContext
           || (plan && plan.existingIndex >= 0 && prepared.confirmedOverwrite !== true)) {
         throw new TypeError('余额补录 execute 缺少已确认的准备计划');
@@ -23680,6 +23829,16 @@ function registerFileHandlers() {
               ...(prepared.confirmedBalanceSeedReplacements || []).map(formatBalanceSeedReplaceLine)
             ]
           });
+        } else if (confirmBalanceSourceKeys) {
+          // 登记后重算，当天的余额只按本次的账单计算并覆盖已有的。不记在会话上：只在这次操作内有效（见 withConfirmedBalanceSources）
+          prepared.importContext.confirmedBalanceSourceKeys = new Set([
+            ...(prepared.importContext.confirmedBalanceSourceKeys || []), ...confirmBalanceSourceKeys
+          ]);
+          appendActivityLogEntry({
+            level: 'warning',
+            message: '当天已有余额，本次账单可能没有包含当天的全部交易，已确认只按本次账单计算并覆盖',
+            details: balanceSourceLogDetails(pendingPrompt.templateName, prepared.confirmedBalanceSourceConflicts)
+          });
         } else {
           writeManualBalanceSeedPlan(plan);
           const seedTemplateName = plan.record.templateName;
@@ -23712,12 +23871,17 @@ function registerFileHandlers() {
         );
         // v1.5.2：虚拟 ID 下走多模板重新生成（避免用单组 importContext 产出不完整余额）
         if (isFilenameMappingMode(importContext.templateId) && session) {
-          const regenResult = regenerateVirtualTemplateBalanceFromSession(
+          const regenResult = withConfirmedBalanceSources(prepared.importContext, () => regenerateVirtualTemplateBalanceFromSession(
             session,
             importContext.scope || 'current',
             regenerationPlan || undefined
-          );
+          ));
+          // v3.2.38：确认覆盖的渠道已写入、别的渠道还有待处理的：重算时它不再是冲突，先记在这次操作上，处理完一并提示
+          const writtenOverwrites = prepared.importContext.writtenBalanceOverwrites || [];
           if (regenResult.needsSeed) {
+            prepared.importContext.writtenBalanceOverwrites = writtenOverwrites.concat(
+              regenResult.warnings.filter((warning) => warning.type === 'balance-source-confirmed')
+            );
             const pendingFiles = {
               warnings: regenResult.warnings,
               balance: null,
@@ -23729,7 +23893,8 @@ function registerFileHandlers() {
               withDuplicateDropped(result),
               regenResult.warnings
             );
-            // 还有其他 group 需要补录、确认断档或确认余额不一致 → 返回下一个 prompt
+            // 还有其他 group 需要补录或确认 → 返回下一个 prompt
+            if (regenResult.sourceConflicts) return withPendingNotes(buildBalanceSourceConfirmResult(regenResult.sourceConflicts, pendingFiles));
             if (regenResult.gaps) return withPendingNotes(buildBalanceGapConfirmResult(regenResult.gaps, pendingFiles));
             if (regenResult.mismatches) return withPendingNotes(buildBalanceMismatchConfirmResult(regenResult.mismatches, pendingFiles));
             if (regenResult.replacements) {
@@ -23737,7 +23902,9 @@ function registerFileHandlers() {
             }
             return withPendingNotes(buildManualBalanceRequiredResult(regenResult.prompt, pendingFiles));
           }
-          const generatedFiles = regenResult.generatedFiles;
+          const generatedFiles = {
+            ...regenResult.generatedFiles, warnings: writtenOverwrites.concat(regenResult.generatedFiles.warnings)
+          };
           if (importContext.scope === 'all') {
             // 任一模板组余额生成失败时不缓存缺组的“全部”余额：再次导出全部时重新生成并按失败组阻断。
             const hasFailedGroup = (generatedFiles.warnings || [])
@@ -23754,7 +23921,7 @@ function registerFileHandlers() {
           });
         }
 
-        const generatedFiles = generateFilesFromRememberedContext(importContext);
+        const generatedFiles = withConfirmedBalanceSources(prepared.importContext, () => generateFilesFromRememberedContext(importContext));
 
         if (importContext.scope === 'all') {
           cacheAllStatementExport('balance', generatedFiles.balance, generatedFiles.warnings);

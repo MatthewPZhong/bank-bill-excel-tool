@@ -565,6 +565,14 @@
   - **不得为结转新增持久化的生成方式取值**：旧版本读到未知取值会当成人工录入，附加值重复叠加。标记只在为 true 且生成方式为 `通过发生额计算` 时读出、写入；记录被生成或修改覆盖后不再带标记。
   - 结转按生成的记录处理：作上一日余额时扣回附加值、不作断档锚点、余额校验比对前扣回附加值。上一日记录的银行原值由 `originalBalanceOf` 取（生成的扣回、人工录入 / 余额账单原样），须与 `statementSeedOriginalBalance`、`comparableSeedBalance` 同口径。
   - 改动时回归 `tests/unit/main-process/billflow-automation/balance-carry-forward.test.js`、`balance-seed-store.test.js`「结转标记」与 `scripts/integration/billflow-automation.js`（余额管理逐条断言）。
+- `sourceFiles`（余额记录的来源，每项 `{ name, sha256, rowCount, rowsDigest }`）/ `createBalanceSourceCheck` — `backend/balance-seed-store.js`、`main-process/statement-balance-sources.js`；`trackSourceFile` / `rowMetas[].sourceFile` / `droppedSourceRows` — `backend/file-service.js`、`main-process/statement-session.js`、`file-service/duplicate-source-rows.js`（v3.2.38）：写明当天余额由哪些文件的哪几行算出，覆盖前据此判断这次的账单有没有包含那些交易，没有就先提示。
+  - ⚠️ 资金口径：一行的指纹由全部单元格（含模板表头范围以外的、「跨 Sheet 回填」填上的；网页表格等取原文）与它计入该账户、该币种、当天的收支得出，状态列不算，序号列只看有没有内容。少取一样，就可能把另一笔交易认作同一笔、不提示就覆盖余额（见 [techdoc](../changes/v3.2.38/fix/statement-same-day-balance/techdoc.md) §2、§8）。
+  - ⚠️ 指纹的取法（`file-service/source-row-digests.js`：上一条的内容、单元格怎样规整、各行求和）改了以后，已有记录与重新下载的账单对不上，会各多提示一次；同一份文件按文件内容认，不受影响。
+  - ⚠️ 新增会重建明细行的步骤时，要把 `sourceFiles`、`droppedSourceRows`、`rowMetas[].sourceFile` 一起带过去。漏带不会报错，只是退回按金额比较：重新导入同一份而上一日余额改过时多提示，来自别的文件而金额碰巧相同时不提示。换成了别的文件内容、说不清来源的行把 `sourceFile` 记为 `null`，不要省略：省略的会在合并时挂到所在条目的文件上。
+  - `droppedSourceRows[].uncounted`：去掉后当天的余额没有计入这些行时，写明是哪个设置去掉的（单一日期过滤；Pending 的旧日期与作废），不算“文件里有”；其余为空。新增去掉源行的规则时要决定属于哪一种，属于前者的还要在 `UNCOUNTED_ROWS_REMEDIES` 写上怎样才能计入，弹窗与 Billflow 回执都按它写。
+  - ⚠️ `importContext.confirmedBalanceSourceKeys` / `withConfirmedBalanceSources` — `main.js`：当天余额“确认覆盖”只在当前这次导入或导出内有效，不要并进会话的 `acknowledgedBalanceGapKeys`。那样之后的导入会沿用旧确认，不提示就覆盖。
+  - `sourceFiles: []`（当天没有取自文件的交易）与没有这一项（来源不明）含义不同，不能互相替代；只写在生成的、不带 `carryForward` 的记录上。
+  - 改动时回归 `statement-balance-sources.test.js`、`source-row-digests.test.js` 与 `scripts/integration/statement-same-day-balance.js`。
 - 关联功能：由发生额倒推期末余额（CLAUDE.md Balance calculation）
 - 变更 review 要点：
   - 算法变化会让所有"通过发生额计算"模式的模板输出数值变化；校验口径变化会改变"账单里的余额"模式的补录 / 不一致确认提示

@@ -56,6 +56,24 @@ function isCarryForwardSeedRecord(record) {
       === BALANCE_SEED_GENERATION_METHODS.calculated;
 }
 
+// v3.2.38：工具生成的记录写明当天余额由哪些文件算出（spec：changes/v3.2.38/fix/statement-same-day-balance/spec.md §5）：
+//   sourceFiles: [{ name, sha256, rowCount, rowsDigest }]，见 main-process/statement-balance-sources.js。旧版本读到会忽略，
+//   改写后消失；人工修改的记录、自动结转的记录不带。[] 表示当天没有取自文件的交易，与没有这一项（来源未知）不同。
+function readSeedSourceFiles(record) {
+  const value = record && record.sourceFiles;
+  const valid = Array.isArray(value) && value.every((item) => item && typeof item === 'object'
+    && typeof item.name === 'string' && /^[0-9a-f]{32}$/.test(item.sha256)
+    && Number.isSafeInteger(item.rowCount) && item.rowCount > 0 && /^[0-9a-f]{16}$/.test(item.rowsDigest));
+  return valid ? value.map(({ name, sha256, rowCount, rowsDigest }) => ({ name, sha256, rowCount, rowsDigest })) : null;
+}
+
+function seedSourceFilesField(record, generationMethod) {
+  const generated = generationMethod === BALANCE_SEED_GENERATION_METHODS.calculated
+    || generationMethod === BALANCE_SEED_GENERATION_METHODS.statement;
+  const sourceFiles = generated && record.carryForward !== true ? readSeedSourceFiles(record) : null;
+  return sourceFiles ? { sourceFiles } : {};
+}
+
 // 余额管理界面显示的生成方式：结转记录显示「自动结转」，其余同 formatBalanceSeedGenerationMethod。
 function formatBalanceSeedRecordMethod(record) {
   if (isCarryForwardSeedRecord(record)) return BALANCE_SEED_CARRY_FORWARD_LABEL;
@@ -123,16 +141,18 @@ function listBalanceSeedBankNames(storageRoot) {
 }
 
 function toBalanceSeedRecord(record) {
+  const generationMethod = normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual;
   return {
     merchantId: normalizeCell(record.merchantId),
     currency: normalizeCell(record.currency),
     billDate: normalizeCell(record.billDate),
     endBalance: parseNumericValue(record.endBalance),
     templateName: normalizeCell(record.templateName),
-    generationMethod: normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
+    generationMethod,
     updatedAt: normalizeCell(record.updatedAt),
     // v3.2.25：自动化无交易结转的标记（读取与无损读取共用；写回时只在生成方式为「通过发生额计算」时保留）
-    ...(record.carryForward === true ? { carryForward: true } : {})
+    ...(record.carryForward === true ? { carryForward: true } : {}),
+    ...seedSourceFilesField(record, generationMethod)
   };
 }
 
@@ -203,7 +223,8 @@ function normalizeBalanceSeedRecords(records) {
       ...(record.carryForward === true
         && (normalizeCell(record.generationMethod || record['生成方式']) === BALANCE_SEED_GENERATION_METHODS.calculated)
         ? { carryForward: true }
-        : {})
+        : {}),
+      ...seedSourceFilesField(record, normalizeCell(record.generationMethod || record['生成方式']))
     }))
     .filter((record) => record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null)
     .sort((left, right) => {
@@ -254,6 +275,8 @@ function upsertBalanceSeedRecord(
     billDate,
     endBalance,
     generationMethod = BALANCE_SEED_GENERATION_METHODS.manual,
+    // 当天余额由哪些文件算出（见 readSeedSourceFiles）；不给出时记录不带来源，已有的随之去掉
+    sourceFiles = null,
     overwrite = false
   }
 ) {
@@ -266,7 +289,8 @@ function upsertBalanceSeedRecord(
     endBalance: parseNumericValue(endBalance),
     templateName: normalizeCell(templateName),
     generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-    updatedAt: new Date().toISOString()
+    updatedAt: new Date().toISOString(),
+    ...(sourceFiles ? { sourceFiles } : {})
   };
   const existingIndex = records.findIndex((record) => {
     return (

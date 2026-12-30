@@ -4615,6 +4615,24 @@ function readWorkbookRows(filePath, options = {}) {
   return rows;
 }
 
+// v3.2.38 账单源行的内容指纹：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）各单元格的原文，不推断类型。
+//   返回 rows[行号 - 1][列下标（A 列为 0）]，没有内容的格为 ''
+function readTextWorkbookRows(filePath, { sheetName, readGuard } = {}) {
+  const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(filePath) : undefined;
+  let workbook;
+  try {
+    workbook = XLSX.readFile(filePath, { cellDates: false, dense: true, raw: true });
+  } catch (error) {
+    throw new FileValidationError('FILE_READ', isMemoryLimitError(error)
+      ? '文件过大，超出处理能力，请拆分后再试' : '文件为空或不可读，请重新导入');
+  } finally {
+    if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, filePath);
+  }
+  const sheet = workbook.Sheets[sheetName || workbook.SheetNames[0]];
+  const rows = Array.isArray(sheet) ? sheet : (sheet && sheet['!data']) || [];
+  return Array.from(rows, (row) => Array.from(row || [], (cell) => (cell && cell.v !== undefined && cell.v !== null ? String(cell.v) : '')));
+}
+
 // 判定是否为内存/容量类错误（大文件全量读触顶）：RangeError（含 Array buffer / string length / array length）
 //   或 message 命中 V8 OOM 关键字。命中 → 回"文件过大"真实文案而非"文件为空或不可读"。
 // v3.2.22 B19：不再把任意 RangeError 判为容量类——小型损坏文件解析时也会抛 RangeError（如 DataView 越界、递归过深），
@@ -4686,9 +4704,13 @@ function collectMatchedRows({
   matchedColumnIndex,
   normalizedExpectedHeaders,
   includeFullRows = false,
-  includeHeaderRows = false
+  includeHeaderRows = false,
+  includeOutsideCells = false
 }) {
   const expectedHeaderCount = normalizedExpectedHeaders.length;
+  // v3.2.38 账单源行的内容指纹：includeOutsideCells 时另给各行在模板表头范围以外的单元格（行号 → 单元格，左边的在前；
+  //   都是空白的行不记）。只要值，不像 includeFullRows 那样按原文核对整张表
+  const outsideCells = includeOutsideCells ? new Map() : null;
   // v3.2.21 跨 Sheet 回填：includeHeaderRows 时另给各分段表头的整行（模板表头范围以外的列也在内），核对规则引用的列是否重名
   const headerRows = includeHeaderRows ? [meaningfulRows[matchedRowIndex].cells.slice()] : null;
   const rows = [];
@@ -4767,6 +4789,11 @@ function collectMatchedRows({
     rows.push(dataCells);
     rowNumbers.push(row.rowNumber);
     longIntegerReadValues.push(readValues);
+    if (outsideCells && index > 0) {
+      const cells = row.displayCells || row.cells;
+      const outside = [...cells.slice(0, matchedColumnIndex), ...cells.slice(matchedColumnIndex + expectedHeaderCount)];
+      if (isRowMeaningful(outside)) outsideCells.set(row.rowNumber, outside);
+    }
     if (fullRows) {
       fullRows.push(fullCellsOf(row));
       fullHeaders.push(currentFullHeader);
@@ -4779,7 +4806,8 @@ function collectMatchedRows({
     headerBreaks,
     ...(longIntegerReadValues.some(Boolean) ? { longIntegerReadValues } : {}),
     ...(fullRows ? { fullRows, fullHeaders } : {}),
-    ...(headerRows ? { headerRows } : {})
+    ...(headerRows ? { headerRows } : {}),
+    ...(outsideCells ? { outsideCells } : {})
   };
   Object.defineProperty(collected, 'summaryBreak', { value: summaryBreak, enumerable: false });
   return collected;
@@ -4830,6 +4858,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     onlyTargetSheet = false, blankUncachedFormulas = false,
     // v3.2.21 跨 Sheet 回填：按表头定位时另给各分段表头的整行（headerRows，第 0 列的物理列下标为 headerColumnOffset）
     includeHeaderRows = false,
+    // v3.2.38：按表头定位时另给模板表头范围以外的单元格（outsideCells，见 collectMatchedRows）
+    includeOutsideCells = false,
     // headerOnly（网银模板读取表头）：只读到第一个有值的行（见 rangeThroughFirstValueRow）
     headerOnly = false,
     // exactSourceText（v3.2.21 B112，网银账单生成）：数据行的长整数换成文件原文、CSV 取 Excel 显示值（见 readWorkbookRowsUnchecked）
@@ -5077,7 +5107,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       matchedColumnIndex,
       normalizedExpectedHeaders,
       includeFullRows,
-      includeHeaderRows
+      includeHeaderRows,
+      includeOutsideCells
     });
     if (includeHeaderRows) matched.headerColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;
     // v3.2.21：rows[i][0]（按表头截取后）对应的 Excel 物理列下标（A 列为 0），跨 Sheet 回填写出原始账单时定位单元格
@@ -5527,6 +5558,7 @@ module.exports = {
   parseCsvText,
   readRows,
   readRowsWithMetadata,
+  readTextWorkbookRows,
   readXlsxSheetMetaLite,
   xlsxContainsTextEscapes,
   // 按需解压 ZIP 条目（导出供单测）

@@ -18,7 +18,7 @@ const { FileValidationError, normalizeCell } = require('./common');
 const { collectSourceRows } = require('./single-date-filter');
 const { cloneDetailRowsWith, dropSourceRows, scanDuplicateSourceRows } = require('./duplicate-source-rows');
 const { isDetailExportAmountRow } = require('./normalizers');
-const { buildPendingBillIdentityKey, buildPendingBillIdentityLabel, PENDING_BILL_RULE_GROUPS } = require('./pending-bill');
+const { buildPendingBillIdentityKey, buildPendingBillIdentityLabel, PENDING_BILL_LABEL, PENDING_BILL_RULE_GROUPS } = require('./pending-bill');
 
 const RECORD_STATUS = Object.freeze({ open: 'open', resolved: 'resolved' });
 const RESOLUTIONS = Object.freeze({
@@ -298,6 +298,7 @@ function planPendingBills({
   const plan = {
     batch: createUid(),
     decided: list.map(() => []),
+    voided: new Set(),
     dropRowNumbers: list.map(() => []),
     settledRowNumbers: list.map(() => new Set()),
     replacements: list.map(() => new Map()),
@@ -344,6 +345,7 @@ function planPendingBills({
     outcome.replaced.forEach(({ fileIndex, sourceRowNumber, rows }) => plan.replacements[fileIndex].set(sourceRowNumber, rows));
     outcome.recordUids.forEach(({ fileIndex, sourceRowNumber, uid }) => plan.recordUids[fileIndex].set(sourceRowNumber, uid));
     fileIndexes.forEach((fileIndex) => { plan.decided[fileIndex] = outcome.decided; });
+    outcome.voided.forEach((token) => plan.voided.add(token));
     outcome.appended.forEach(({ fileIndex, ...item }) => plan.appended[fileIndex].push(item));
     outcome.related.forEach(([left, right]) => {
       if (left === right) return;
@@ -461,7 +463,7 @@ function planScope({ files, recordsByTemplate, siblings, hasBalance, batchStartD
   let liveDays = keptDays;
   for (;;) {
     const outcome = {
-      refusals: createRefusals(), dropped: [], settled: [], represented: new Map(), replaced: [], recordUids: [], appended: [], appendedDays: new Set(), related: [], decided: [],
+      refusals: createRefusals(), dropped: [], settled: [], represented: new Map(), replaced: [], recordUids: [], appended: [], appendedDays: new Set(), related: [], decided: [], voided: [],
       mutations: new Map(), notices: [], unmatched: [], oldDayRows, fileLatest,
       // 未消除的记录按整个渠道统计，已取消勾选的子模板也算
       templateIds: Array.from(templates.keys()).concat(Array.from(disabledTemplateIds).filter(Boolean))
@@ -530,14 +532,19 @@ function throwDisabledTemplates(records) {
   ), { persistedDetailLines: linesOf((record) => `模板编号 ${record.templateId}`) });
 }
 
-// 本批重做了哪些笔的哪一部分（decided），以及哪些文件须一起覆盖（related）。daysByFile：各文件写出明细的 账户 + 日期
+// 本批重做了哪些笔的哪一部分（decided，其中因文件里没有而作废的另记在 voided），以及哪些文件须一起覆盖（related）。
+//   daysByFile：各文件写出明细的 账户 + 日期
 function describeBatch({ planned, outcome, context, bankName, daysByFile }) {
   const decided = new Set();
+  const voided = new Set();
   const decide = (record) => {
     // 改成不计入（取消、作废）的，之前写出的一律不再取
     const withdrawn = !record.billed && !record.reversalDate;
     const add = (rows, kind, billDate) => rows.forEach((row) => {
-      if (withdrawn || context.isRewritten(...accountOfRow(row), billDate) || context.isRedone(bankName, ...accountOfRow(row), billDate)) decided.add(tokenOf(uidOf(record), kind, ...accountOfRow(row)));
+      if (!withdrawn && !context.isRewritten(...accountOfRow(row), billDate) && !context.isRedone(bankName, ...accountOfRow(row), billDate)) return;
+      const token = tokenOf(uidOf(record), kind, ...accountOfRow(row));
+      decided.add(token);
+      if (record.resolution === RESOLUTIONS.void) voided.add(token);
     });
     add(record.outputRows, 'original', record.billDate);
     if (record.reversalDate) add(record.reversalRows, 'reversal', record.reversalDate);
@@ -546,6 +553,7 @@ function describeBatch({ planned, outcome, context, bankName, daysByFile }) {
   planned.forEach(({ records }) => records.filter((record) => record.billed).forEach(decide));
   outcome.mutations.forEach(decide);
   outcome.decided = Array.from(decided);
+  outcome.voided = Array.from(voided);
   // 有已计入记录的那一天由几份文件一起写出，或存下的原账单 / 反向明细只写进其中一份：须一起覆盖。
   //   只覆盖一份时，那天会按只剩这一份重做，另一份里的这一笔会被当成已不在账单里而作废
   const relate = (fileIndex, others) => others.forEach((other) => outcome.related.push([fileIndex, other]));
@@ -1300,13 +1308,17 @@ function applyPendingBillPlan(keptEntries, plan) {
     if (!Array.isArray(detailRows)) return entry;
     const appended = plan.appended[fileIndex] || [];
     if (!pendingInfoOf(entry)) return entry;
-    const drops = new Set(plan.dropRowNumbers[fileIndex]);
+    const oldDayRows = plan.oldDayRows.filter((row) => row.fileIndex === fileIndex);
     const replacements = plan.replacements[fileIndex];
     const recordUids = plan.recordUids[fileIndex];
     const header = detailRows[0] || [];
-    const source = drops.size
-      ? dropSourceRows(detailRows, drops, { keepIssue: (issue) => String(issue.type || '').startsWith('cross-sheet-backfill') })
-      : detailRows;
+    const dropFrom = (rows, rowNumbers, uncounted) => (rowNumbers.length ? dropSourceRows(rows, new Set(rowNumbers), {
+      keepIssue: (issue) => String(issue.type || '').startsWith('cross-sheet-backfill'), uncounted
+    }) : rows);
+    // 旧日期去掉后没有计入；其余去掉的已取消，或同批另一份文件里的同一笔已计入，核对当天余额的来源时仍算文件里有
+    const source = dropFrom(
+      dropFrom(detailRows, oldDayRows.map((row) => row.sourceRowNumber), PENDING_BILL_LABEL), plan.dropRowNumbers[fileIndex], ''
+    );
     const rows = [header];
     const rowMetas = [];
     const replaced = new Set();
@@ -1334,7 +1346,8 @@ function applyPendingBillPlan(keptEntries, plan) {
       }
       if (replaced.has(meta.sourceRowNumber)) return;
       replaced.add(meta.sourceRowNumber);
-      nextRows.forEach((item) => pushRow(objectToRow(header, item), { sourceRowNumber: meta.sourceRowNumber }, uid, 'original'));
+      // sourceFile 为 null：内容取自同批另一份文件，不是这一行原来的，核对当天余额的来源时按说不清处理（v3.2.38）
+      nextRows.forEach((item) => pushRow(objectToRow(header, item), { sourceRowNumber: meta.sourceRowNumber, sourceFile: null }, uid, 'original'));
     });
     appended.forEach((item) => item.rows.forEach((outputRow) => (
       pushRow(objectToRow(header, outputRow), { pendingBillRecord: item.kind }, item.uid, item.kind)
@@ -1344,7 +1357,6 @@ function applyPendingBillPlan(keptEntries, plan) {
     // keptInFilePaths：与这份文件去掉过同一笔的其他文件，之后只覆盖其中一部分会丢失或重复记账，导入时据此拦下
     const keptInFilePaths = plan.relatedFiles[fileIndex].map((index) => String(keptEntries[index] && keptEntries[index].filePath || '')).filter(Boolean);
     next.pendingBill = { processed: true, batch: plan.batch, decided: plan.decided[fileIndex], ...(keptInFilePaths.length ? { keptInFilePaths } : {}) };
-    const oldDayRows = plan.oldDayRows.filter((row) => row.fileIndex === fileIndex);
     const settled = plan.settledRowNumbers[fileIndex];
     if (oldDayRows.length || settled.size) {
       next.singleDateFilter = {
@@ -1355,10 +1367,13 @@ function applyPendingBillPlan(keptEntries, plan) {
     }
     return { ...entry, detailRows: next };
   });
-  // withdrawn：本批重做了、却没有写出的（已取消、已作废）；这次导入的文件之后被覆盖时，更早导入里的这些也要去掉（statement-session.js）
+  // withdrawn：本批重做了、却没有写出的（已取消、已作废）；这次导入的文件之后被覆盖时，更早导入里的这些也要去掉（statement-session.js）。
+  //   voided：其中作废的。更早的文件里仍有这一笔，合并时去掉后没有计入
   nextEntries.forEach((entry, fileIndex) => {
     const withdrawn = pendingInfoOf(keptEntries[fileIndex]) ? plan.decided[fileIndex].filter((token) => !written.has(token)) : [];
+    const voided = withdrawn.filter((token) => plan.voided.has(token));
     if (withdrawn.length) entry.detailRows.pendingBill.withdrawn = withdrawn;
+    if (voided.length) entry.detailRows.pendingBill.voided = voided;
   });
   return nextEntries;
 }

@@ -174,6 +174,7 @@ function createStatementGenerationHelpers(deps) {
     buildImportWarningDetailLines,
     buildImportWarningMessage,
     buildManualBalanceRequiredResult,
+    buildBalanceSourceConfirmResult,
     buildBalanceGapConfirmResult,
     buildBalanceMismatchConfirmResult,
     buildBalanceSeedReplaceConfirmResult,
@@ -567,7 +568,7 @@ function createStatementGenerationHelpers(deps) {
           templateBankName
         );
 
-        // 断档“不补录”与余额不一致“确认继续”共用会话确认集合（键以类型前缀区分）。
+        // 断档“不补录”与余额不一致“确认继续”共用会话确认集合（键以类型前缀区分）；当天余额“确认覆盖”只在补录通道重新生成时有
         const acknowledgedBalanceKeys = typeof getAcknowledgedBalanceGapKeys === 'function'
           ? getAcknowledgedBalanceGapKeys()
           : null;
@@ -588,6 +589,9 @@ function createStatementGenerationHelpers(deps) {
             ? readBalanceSeedRecords(seedStorageRoot, templateBankName)
             : [],
           seenManualBalanceSeeds,
+          importSourceFiles: preparedBatch.importSourceFiles || [],
+          droppedSourceRows: preparedBatch.detailRows.droppedSourceRows || [],
+          acknowledgedBalanceSourceKeys: acknowledgedBalanceKeys,
           filteredDays: preparedBatch.detailRows.singleDateDroppedDays || null,
           resolvePreviousBalanceSeed: ({ bankName, merchantId, currency, targetBillDate, generationMethod }) => (
             findPreviousBalanceSeed(ensureStorageRoot(), {
@@ -608,6 +612,14 @@ function createStatementGenerationHelpers(deps) {
         if (Array.isArray(balanceResult.confirmedBalanceSeedReplacements) && balanceResult.confirmedBalanceSeedReplacements.length) {
           warnings.push({ type: 'balance-seed-replace-confirmed', replacements: balanceResult.confirmedBalanceSeedReplacements });
         }
+        // 当天已有的余额写进去了才算已覆盖（v3.2.38）：没写进去的，余额管理里还是原来的
+        const confirmedSourceConflicts = balanceResult.confirmedBalanceSourceConflicts || [];
+        const noteOverwritten = (sourceConflicts) => {
+          if (sourceConflicts.length) warnings.push({ type: 'balance-source-confirmed', sourceConflicts });
+        };
+        const storedDays = new Set();
+        const dayKeyOf = ({ merchantId, currency, billDate }) => JSON.stringify([merchantId, currency, billDate]);
+        const onStored = (record) => storedDays.add(dayKeyOf(record));
         let balanceOutput;
         try {
           // 路径准备会建导出目录（ensureStorageRoot），与写出同样经下面的异常处理：分组生成时失败整批回滚，
@@ -635,12 +647,14 @@ function createStatementGenerationHelpers(deps) {
             const seedFilePath = getBalanceSeedFilePath(seedStorageRoot, templateBankName);
             seedRecords.forEach((record) => writeThrough(seedFilePath, () => storeGeneratedBalanceSeeds({
               templateName: statementOutputName(config),
-              seedRecords: [record]
+              seedRecords: [record],
+              onStored
             })));
           } else {
             storeGeneratedBalanceSeeds({
               templateName: statementOutputName(config),
-              seedRecords
+              seedRecords,
+              onStored
             });
           }
         } catch (writeError) {
@@ -648,10 +662,13 @@ function createStatementGenerationHelpers(deps) {
           //   按「余额生成失败」告警处理，不整批回滚（spec D3，Codex 第六轮）
           const readFailure = writeError instanceof FileValidationError && writeError.code === 'FILE_READ';
           if (journaled && !readFailure) throw new StatementOutputWriteFailure(writeError);
+          // 不回滚：写到一半失败时，已写进去的几处仍然覆盖了
+          noteOverwritten(confirmedSourceConflicts.filter((conflict) => storedDays.has(dayKeyOf(conflict))));
           throw writeError;
         }
         // 已确认替换的人工补录写入后不再按它比对：用户已同意替换（D11）。
         (balanceResult.confirmedBalanceSeedReplacementKeys || []).forEach((key) => seenManualBalanceSeeds.delete(key));
+        noteOverwritten(confirmedSourceConflicts);
 
         result.balance = {
           filePath: balanceOutput.outputFilePath,
@@ -693,6 +710,12 @@ function createStatementGenerationHelpers(deps) {
                     }
                   : {})
               }
+            });
+          } else if (error.code === 'BALANCE_SOURCE_CONFIRM_REQUIRED') {
+            warnings.push({
+              type: 'balance-source-confirm',
+              message: error.message,
+              sourceConflicts: Array.isArray(error.context?.sourceConflicts) ? error.context.sourceConflicts : []
             });
           } else if (error.code === 'BALANCE_GAP_CONFIRM_REQUIRED') {
             warnings.push({
@@ -810,7 +833,9 @@ function createStatementGenerationHelpers(deps) {
     return emptyFiles;
   }
 
-  function buildPreparedStatementBatchFromEntries({ config, fileEntries = [] }) {
+  // importSourceFiles（v3.2.38）：这次导入的全部文件（statement-session.js collectSourceFiles），多模板分组生成时由调用方给出；
+  //   缺省为本批的文件
+  function buildPreparedStatementBatchFromEntries({ config, fileEntries = [], importSourceFiles = null }) {
     if (typeof assertEntryRowCurrencies === 'function') assertEntryRowCurrencies({ config, fileEntries });
     const unmatchedFiles = collectUnmatchedAmountSplitFiles(fileEntries);
     const unmatchedBillSplitFiles = collectUnmatchedBillSplitFiles(fileEntries);
@@ -866,6 +891,7 @@ function createStatementGenerationHelpers(deps) {
       balanceMode: config.balanceMode,
       selectedMerchantId,
       selectedCurrency,
+      importSourceFiles: importSourceFiles || detailRows.sourceFiles || [],
       inputFilePaths: fileEntries.map((entry) => entry.filePath),
       unmatchedAmountSplitFiles: unmatchedFiles,
       unmatchedBillSplitFiles,
@@ -928,6 +954,13 @@ function createStatementGenerationHelpers(deps) {
 
   function extractManualBalancePromptWarning(warnings = []) {
     return warnings.find((warning) => warning.type === 'balance-seed-required') || null;
+  }
+
+  // 多个模板组各自返回的、当天余额已由别的账单算出的账户日期合并成一次确认（在补录之后、断档之前处理，v3.2.38）。
+  function extractBalanceSourceConfirmItems(warnings = []) {
+    return warnings
+      .filter((warning) => warning.type === 'balance-source-confirm')
+      .flatMap((warning) => (Array.isArray(warning.sourceConflicts) ? warning.sourceConflicts : []));
   }
 
   // 多个模板组各自返回的断档合并成一次确认。
@@ -1102,9 +1135,13 @@ function createStatementGenerationHelpers(deps) {
       );
     }
 
+    // 当天余额的来源确认（v3.2.38）先于断档，两者的提示同样处理
+    const balanceSourceConflicts = extractBalanceSourceConfirmItems(generatedFiles.warnings);
     const balanceGaps = extractBalanceGapConfirmGaps(generatedFiles.warnings);
-    if (balanceGaps.length && typeof buildBalanceGapConfirmResult === 'function') {
-      const gapResult = buildBalanceGapConfirmResult(balanceGaps, generatedFiles);
+    if (balanceSourceConflicts.length || (balanceGaps.length && typeof buildBalanceGapConfirmResult === 'function')) {
+      const gapResult = balanceSourceConflicts.length
+        ? buildBalanceSourceConfirmResult(balanceSourceConflicts, generatedFiles)
+        : buildBalanceGapConfirmResult(balanceGaps, generatedFiles);
       if (unmatchedAmountSplitFiles.length) {
         gapResult.unmatchedAmountSplitFiles = unmatchedAmountSplitFiles;
       }
@@ -1425,6 +1462,7 @@ function createStatementGenerationHelpers(deps) {
     countNegativeAmountConvertedRows,
     createGenerationContext,
     extractManualBalancePromptWarning,
+    extractBalanceSourceConfirmItems,
     extractBalanceGapConfirmGaps,
     extractBalanceMismatchConfirmItems,
     extractBalanceSeedReplaceConfirmItems,

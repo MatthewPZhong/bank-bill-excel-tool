@@ -182,20 +182,28 @@ function cloneDetailRowsWith(detailRows, keptRows) {
 }
 
 // 去掉指定源行的全部输出行（rowMetas 同步）及这些行的提示，返回新数组，不改原数组。
-//   「单一日期文件过滤原始账单」（single-date-filter.js）共用。
+//   「单一日期文件过滤原始账单」（single-date-filter.js）与「存在Pending账单」（pending-bill-plan.js）共用。
 //   keepIssue：行去掉后仍要保留的提示。
-function dropSourceRows(detailRows, dropSet, { keepIssue = () => false } = {}) {
+//   记有来源文件（sourceFiles，见 buildMappedRows trackSourceFile）时，去掉的输出行另存在 droppedSourceRows，核对当天已有余额的来源
+//   时要用（statement-balance-sources.js）：查重时另一行已计入、Pending 账单已取消的，仍算文件里有；去掉后当天的余额里就没有
+//   这些交易的，uncounted 写明是哪个设置去掉的，不算
+function dropSourceRows(detailRows, dropSet, { keepIssue = () => false, uncounted = '' } = {}) {
   const metas = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas : [];
   const keptRows = [detailRows[0]];
   const keptMetas = [];
+  const dropped = [];
   for (let index = 1; index < detailRows.length; index += 1) {
     const meta = metas[index - 1];
-    if (meta && dropSet.has(Number(meta.sourceRowNumber))) continue;
+    if (meta && dropSet.has(Number(meta.sourceRowNumber))) {
+      dropped.push({ row: detailRows[index], sourceRowNumber: Number(meta.sourceRowNumber), ...(uncounted ? { uncounted } : {}) });
+      continue;
+    }
     keptRows.push(detailRows[index]);
     keptMetas.push(meta);
   }
   const nextRows = cloneDetailRowsWith(detailRows, keptRows);
   nextRows.rowMetas = keptMetas;
+  if (detailRows.sourceFiles && dropped.length) nextRows.droppedSourceRows = (detailRows.droppedSourceRows || []).concat(dropped);
   if (Array.isArray(detailRows.issues)) {
     nextRows.issues = detailRows.issues.filter((issue) => !(issue && dropSet.has(Number(issue.rowNumber))) || keepIssue(issue));
   }

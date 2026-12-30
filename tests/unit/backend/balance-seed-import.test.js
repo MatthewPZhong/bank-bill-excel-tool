@@ -2124,8 +2124,8 @@ test.describe('balanceImportAccountsForPrompt', () => {
     ]);
   });
 
-  test('断档、余额不一致、人工补录替换确认与空提示不可导入', () => {
-    ['gap', 'mismatch', 'seed-replace'].forEach((reason) => {
+  test('当天余额覆盖、断档、余额不一致、人工补录替换确认与空提示不可导入', () => {
+    ['source', 'gap', 'mismatch', 'seed-replace'].forEach((reason) => {
       assert.deepEqual(balanceImportAccountsForPrompt({ reason, merchantId: 'A1', pendingAccounts }), []);
     });
     assert.deepEqual(balanceImportAccountsForPrompt(null), []);
