@@ -16,7 +16,7 @@ const { openLocalThreads, runOnThreads } = require('../../helpers/table-file-thr
 const PAGE = path.join(__dirname, '../../../scripts/perf/compare-table-file-outputs.html');
 
 function loadPage() {
-  const [, script] = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'));
+  const [, script] = /<script>\r?\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'));
   const page = { exports: {} };
   new Function('module', script)(page);
   return page.exports;
