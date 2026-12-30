@@ -8,6 +8,8 @@ const { appendModuleLog } = require('../logger');
 const {
   ALL_ACCOUNTS_ENABLED_OPTION,
   ALL_ACCOUNTS_MAPPING_FIELD,
+  SOURCE_CP932_ENABLED_OPTION,
+  SOURCE_CP932_MAPPING_FIELD,
   TEMPLATE_TYPES,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,
@@ -38,6 +40,12 @@ const ALL_ACCOUNTS_COLUMNS = `
         SELECT 1 FROM templates st JOIN template_mappings am ON am.template_id = st.id
         WHERE (st.id = t.id OR st.channel_id = t.channel_id) AND ${ALL_ACCOUNTS_ENABLED_CONDITION}
       ) AS scopeAllAccountsEnabled,`;
+// v3.2.38：「原始账单为CP932 编码」的勾选，同上
+const SOURCE_CP932_COLUMN = `
+      EXISTS (
+        SELECT 1 FROM template_mappings cm
+        WHERE cm.template_id = t.id AND cm.template_field = '${SOURCE_CP932_MAPPING_FIELD}' AND cm.mapped_field = '${SOURCE_CP932_ENABLED_OPTION}'
+      ) AS sourceCp932Enabled,`;
 
 // v3.2.31：显示名带上共用的地区（如 ZXC-US/EU/AU），只用于界面；子模板的地区由所属渠道行显示
 function buildTemplateSummary(row) {
@@ -72,7 +80,7 @@ function listTemplates(db) {
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
       t.preprocess_single_date_filter AS preprocessSingleDateFilter,
       t.pending_bill_config_json AS pendingBillConfigJson,
-      t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}
+      t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -122,7 +130,7 @@ function getTemplate(db, templateId) {
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
         t.preprocess_single_date_filter AS preprocessSingleDateFilter,
         t.pending_bill_config_json AS pendingBillConfigJson,
-        t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}
+        t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
         (
           SELECT COUNT(1)
           FROM template_mappings m

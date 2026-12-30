@@ -237,7 +237,7 @@ async function verifyBigAccountRecognitionRead(dir) {
   const applyBigAccountRecognitionSourceText = loadMainFunction('applyBigAccountRecognitionSourceText');
   const readRowsForBigAccountRecognition = loadMainFunction('readRowsForBigAccountRecognition', {
     readRows,
-    createStatementWorkbookReadGuard: () => undefined,
+    statementSourceReadOptions: () => ({}),
     BIG_ACCOUNT_RECOGNITION_SCAN_MAX_ROWS: 64,
     STATEMENT_SOURCE_FRESHNESS_FAILURE: { code: 'STATEMENT_SOURCE_FRESHNESS_FAILURE' }
   });
@@ -249,7 +249,7 @@ async function verifyBigAccountRecognitionRead(dir) {
     applyBigAccountRecognitionSourceText,
     findBigAccountMatchInRows,
     readRows,
-    createStatementWorkbookReadGuard: () => undefined,
+    statementSourceReadOptions: () => ({}),
     BIG_ACCOUNT_RECOGNITION_SCAN_MAX_ROWS: 64
   });
   const identified = identifyAccountsFromFile({

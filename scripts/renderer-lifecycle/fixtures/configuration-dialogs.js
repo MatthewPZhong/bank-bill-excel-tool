@@ -4686,8 +4686,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
   // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方；v3.2.37：新增「需要生成自有及其他账户账单」
   // v3.2.37：新增「模板表头字段不固定」（不是映射字段）与固定在「优先识读文件名/sheet名」正上方的「只识读文件名」，专项用例见 variable-header-dialog.js
+  // v3.2.38：新增「原始账单为CP932 编码」
   const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '模板表头字段不固定', '存在Pending账单',
-    '需要生成自有及其他账户账单', '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
+    '需要生成自有及其他账户账单', '原始账单为CP932 编码', '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
   // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
@@ -4716,7 +4717,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 13, 6, 14, 11, 10, 11, 12]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 13, 13, 6, 14, 11, 10, 11, 12]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4757,6 +4758,102 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal((await js(state)).checked, true);
     await js(`cfg.setAll(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedAll()'), [['']]);
+  });
+
+  // v3.2.38（spec：changes/v3.2.38/feat/statement-cp932-source/spec.md §3.1、§3.3）
+  const CP932_FIELD = '原始账单为CP932 编码';
+  const GARBLED = '\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD';
+  // 主进程返回的列名改正预览
+  const fixPreview = (overrides = {}) => ({ status: 'success', templateId: 1, templateName: '模板 A', channelId: null, sourceFileName: 'bill.csv',
+    expectedHeaders: [GARBLED, 'Ref', '\uFFFDc\uFFFD\uFFFD'], headers: ['取引日', 'Ref', '残高'],
+    diff: { identical: false, added: ['取引日', '残高'], removed: [GARBLED, '\uFFFDc\uFFFD\uFFFD'], orderChanged: false }, affectedMappings: [], activeStaleCount: 0, variableHeaderNote: '',
+    encodingFix: { renames: [{ from: GARBLED, to: '取引日', column: 1 }, { from: '\uFFFDc\uFFFD\uFFFD', to: '残高', column: 3 }], notes: [] }, ...overrides });
+  const readFixDialog = `(()=>{const card=cfg.top().querySelector('.template-header-update-card'),texts=selector=>[...card.querySelectorAll(selector)].map(item=>item.textContent);return {
+    title:card.querySelector('.dialog-title').firstChild.textContent,source:card.querySelector('.template-header-update-source').textContent,
+    renames:[...card.querySelectorAll('[data-role="renames"] tbody tr')].map(row=>[...row.cells].map(cell=>cell.textContent)),
+    labels:texts('.template-header-update-label'),notes:texts('[data-role="fix-notes"] li'),
+    groups:['added','removed','order'].filter(role=>card.querySelector('[data-role="'+role+'"]')),buttons:texts('.dialog-actions button')};})()`;
+
+  await test('原始账单为CP932 编码（v3.2.38）：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
+    const prepare = `cfg.cpRow=()=>cfg.overlay.querySelector('tr[data-template-field="${CP932_FIELD}"]');
+      cfg.setCp=checked=>{const box=cfg.cpRow().querySelector('.mapping-toggle-checkbox');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.savedCp=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings.filter(m=>m.templateField==='${CP932_FIELD}').map(m=>m.mappedField));void 0;`;
+    const state = `(()=>{const row=cfg.cpRow(),tips=row.querySelector('.title-tips').dataset.floatingTips;
+      return {name:cfg.rowName(row),checked:row.querySelector('.mapping-toggle-checkbox').checked,button:Boolean(row.querySelector('.mapping-field-editor button')),
+        tips:['Shift-JIS','原文件不改动','xlsx、xls 不受影响','只给 CP932 编码的账单勾选','有一个字读不出，整份就不导入','选一份原始账单改正列名'].filter(text=>!tips.includes(text))};})()`;
+    await openPersonalizedMapping(); await js(prepare);
+    assert.deepEqual(await js(state), { name: CP932_FIELD, checked: false, button: false, tips: [] });
+    await js(`cfg.setCp(true);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedCp()'), [['是']]);
+    // 列名没有乱码：保存后直接回到模板管理，不提示
+    assert.match(await js(`cfg.top().querySelector('.dialog-title').textContent`), /模板管理/);
+    assert.equal(await js('document.getElementById("modalRoot").children.length'), 1);
+    await openPersonalizedMapping({ mappings: [{ templateField: CP932_FIELD, mappedField: '是', mappedFields: [] }] }); await js(prepare);
+    assert.equal((await js(state)).checked, true);
+    await js(`cfg.setCp(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedCp()'), [['']]);
+  });
+
+  await test('勾选后保存、列名还是乱码：回到模板管理并提示选原始账单；【稍后处理】只关提示，【选择原始账单】接着列出乱码与正确列名的对照，确认后提交改正', async () => {
+    const save = async () => {
+      await openPersonalizedMapping();
+      await js(`cfg.next.mappingSave={status:'success',message:'模板映射保存成功',template:{id:9,name:'SCB-JP',channelId:null},headerEncodingFixNeeded:true};
+        cfg.overlay.querySelector('[data-action="done"]').click();void 0;`); await tick(); await tick();
+    };
+    await save();
+    assert.deepEqual(await js(`({message:cfg.top().querySelector('[data-role="message"]').textContent,buttons:[...cfg.top().querySelectorAll('.dialog-actions button')].map(button=>button.textContent),
+      layers:document.getElementById('modalRoot').children.length,below:document.getElementById('modalRoot').firstElementChild.querySelector('.dialog-title').textContent.trim()})`),
+    { message: '模板「SCB-JP」的列名还是乱码，改正后才能导入账单', buttons: ['选择原始账单', '稍后处理'], layers: 2, below: '模板管理' });
+    await js(`cfg.top().querySelector('[data-action="later"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`[document.getElementById('modalRoot').children.length,cfg.calls.filter(call=>call.name==='headerPreview').length]`), [1, 0]);
+
+    await save();
+    await js(`cfg.next.headerPreview=${JSON.stringify(fixPreview({ templateId: 9, templateName: 'SCB-JP',
+      encodingFix: { ...fixPreview().encodingFix, notes: ['第 1、4 列的乱码相同', '条件值是乱码'] }
+    }))};cfg.top().querySelector('[data-action="select-file"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='headerPreview').map(call=>call.args)`), [[9]]);
+    assert.deepEqual(await js(readFixDialog), {
+      title: '列名改正', source: '模板「SCB-JP」← 文件「bill.csv」', renames: [['1', GARBLED, '取引日'], ['3', '\uFFFDc\uFFFD\uFFFD', '残高']],
+      labels: ['列名改正（2）', '仍要改选的映射（0）', '需要核对（2）'], notes: ['第 1、4 列的乱码相同', '条件值是乱码'], groups: [], buttons: ['改正列名', '返回']
+    });
+    await js(`cfg.next.headerUpdate={status:'success',message:'模板「SCB-JP」的 2 个乱码列名已改正，映射关系已保留',staleMappings:[],activeStaleCount:0,encodingFixNotes:['条件值是乱码']};
+      cfg.top().querySelector('[data-action="submit"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='headerUpdate').map(call=>call.args[0])`), [
+      { templateId: 9, expectedHeaders: fixPreview().expectedHeaders, headers: fixPreview().headers, sourceFileName: 'bill.csv', encodingFix: true }
+    ]);
+    assert.deepEqual(await js(`(()=>{const card=cfg.top().querySelector('.template-header-update-result-card');return {message:card.querySelector('[data-role="message"]').textContent,
+      notes:[...card.querySelectorAll('[data-role="fix-notes"] li')].map(item=>item.textContent)};})()`),
+    { message: '模板「SCB-JP」的 2 个乱码列名已改正，映射关系已保留', notes: ['条件值是乱码'] });
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+
+  await test('模板【更新】：列名还是乱码而所选文件对不上时，按普通更新显示并说明不能自动改正，提交时不带改正标记', async () => {
+    await setup();
+    await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;
+      cfg.next.headerPreview=${JSON.stringify(fixPreview({ encodingFix: undefined, encodingFixMissingNote: '模板的列名还是乱码，但所选文件里没有对应的表头，不能自动改正' }))};
+      cfg.top().querySelector('[data-action="update-headers"]').click();void 0;`); await tick();
+    assert.match(await js(`cfg.top().querySelector('[data-role="encoding-fix-missing"]').textContent`), /不能自动改正/);
+    const view = await js(readFixDialog);
+    assert.deepEqual([view.title, view.groups, view.renames, view.buttons], ['字段变更', ['added', 'removed', 'order'], [], ['更新模板', '返回']]);
+    await js(`cfg.top().querySelector('[data-action="submit"]').click();void 0;`); await tick();
+    assert.equal(await js(`Object.hasOwn(cfg.calls.find(call=>call.name==='headerUpdate').args[0],'encodingFix')`), false);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`列名改正弹窗布局（${theme}）：二十列、长列名在最小窗口与放大时不横向溢出，按钮始终可见`, async () => {
+    await setup({ width: 1080, height: 760, theme });
+    const renames = Array.from({ length: 20 }, (_unused, index) => ({ from: index % 5 === 4 ? '\uFFFD'.repeat(60) : GARBLED, to: index % 5 === 4 ? '入出金先内容'.repeat(8) : '取引日', column: index + 1 }));
+    await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;
+      cfg.next.headerPreview=${JSON.stringify(fixPreview({ encodingFix: { renames, notes: ['有 3 笔「存在Pending账单」记录的识别值是乱码，与之后的账单对不上，请在【Pending账单记录】里核对'] } }))};
+      cfg.top().querySelector('[data-action="update-headers"]').click();void 0;`); await tick();
+    for (const zoom of [1, 1.5]) {
+      await layout.resize(1080, 760, zoom);
+      const metrics = await js(`(()=>{const card=cfg.top().querySelector('.template-header-update-card'),body=card.querySelector('.template-header-update-body'),table=card.querySelector('.template-header-rename-table');
+        const rect=node=>node.getBoundingClientRect(),actions=rect(card.querySelector('.dialog-actions'));
+        return {bodyFits:body.scrollWidth<=body.clientWidth+1,tableFits:rect(table).right<=rect(body).right+1,actionsVisible:actions.top>=0&&actions.bottom<=innerHeight+1,
+          scrolls:body.scrollHeight>body.clientHeight,numberOneLine:rect(table.querySelector('th')).height<40};})()`);
+      assert.deepEqual(metrics, { bodyFits: true, tableFits: true, actionsVisible: true, scrolls: true, numberOneLine: true }, JSON.stringify({ zoom, metrics }));
+      await layout.evidence(`header-encoding-fix-${theme}-${Math.round(zoom * 100)}`, metrics);
+    }
   });
 
   await test('采用双向子串识别账户号：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {

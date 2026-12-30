@@ -2055,6 +2055,24 @@ td .muted { color: var(--muted); }
   overflow-wrap: anywhere;
 }
 .template-header-update-affected .template-header-update-note { margin-top: 6px; }
+/* 列名改正（v3.2.38）：列号、乱码列名、正确列名 */
+.template-header-rename-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.template-header-rename-table th,
+.template-header-rename-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.template-header-rename-table th { color: var(--muted); font-weight: 500; }
+.template-header-rename-table th:first-child,
+.template-header-rename-table td:first-child { width: 44px; padding-left: 0; }
 .template-header-update-result-card { width: min(100%, 560px); }
 .template-header-update-result-card .alert-body {
   min-height: 0;

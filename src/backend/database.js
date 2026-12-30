@@ -103,6 +103,7 @@ const { registerVccStorageWriteCapability, assertVccStorageContract } = require(
 const scenariosRepository = require('./database/scenarios-repository');
 const settingsRepository = require('./database/settings-repository');
 const templateRepository = require('./database/template-repository');
+const { renameTemplateHeaders } = require('./database/template-header-rename');
 // v3.2.15：网银账单渠道（取代主模板）
 const statementChannelRepository = require('./database/statement-channel-repository');
 const channelsRepository = require('./database/channels-repository');
@@ -1020,6 +1021,11 @@ class AppDatabase {
   // v3.2.18：模板管理【更新】只替换表头，其余配置保留
   updateTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName }) {
     return templateRepository.updateTemplateHeaders(this.db, templateId, { expectedHeaders, headers, sourceFileName });
+  }
+
+  // v3.2.38：改正勾选「原始账单为CP932 编码」的模板的乱码列名，引用这些列名的设置一起改
+  renameTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName, renames }) {
+    return renameTemplateHeaders(this.db, templateId, { expectedHeaders, headers, sourceFileName, renames });
   }
 
   deleteTemplate(templateId) {

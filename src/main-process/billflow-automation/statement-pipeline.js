@@ -93,6 +93,13 @@ function resolveTaskScope(bindings, institutionCode) {
   return { owners, invalidCount };
 }
 
+// 表头识别时已查明原因的错误，回执照原文写明，不归为系统异常：
+//   v3.2.37「模板表头字段不固定」：固定字段都对得上，只是列数或变动列对不上；
+//   v3.2.38「原始账单为CP932 编码」：列名还是乱码要先改正、有读不出的文字、没有勾选
+const IDENTIFY_EXPLAINED_ERROR_CODES = new Set([
+  'VARIABLE_HEADER_LAYOUT_MISMATCH', 'TEMPLATE_HEADERS_ENCODING_STALE', 'SOURCE_TEXT_UNDECODABLE', 'SOURCE_TEXT_ENCODING_HINT'
+]);
+
 // 按表头识别每个文件（与界面同一口径：两类模板一起比较，只留最精确的命中）并核对所属渠道在范围内。
 function classifyInputFiles({ files, scope, identifyInputFile, institutionCode, mask }) {
   const scopeKeys = new Set(scope.owners.map((owner) => owner.key));
@@ -103,8 +110,7 @@ function classifyInputFiles({ files, scope, identifyInputFile, institutionCode, 
     try {
       matches = identifyInputFile(file.filePath);
     } catch (error) {
-      // v3.2.37「模板表头字段不固定」：固定字段都对得上、只是列数或变动列对不上，回执写明原因，不归为系统异常
-      if (!error || error.code !== 'VARIABLE_HEADER_LAYOUT_MISMATCH') throw error;
+      if (!error || !IDENTIFY_EXPLAINED_ERROR_CODES.has(error.code)) throw error;
       throw new AutomationTaskError(error.code, mask(error.message), { detailLines: error.detailLines });
     }
     const fileLabel = mask(file.name);
@@ -324,7 +330,8 @@ const NON_BLOCKING_WARNING_LABELS = Object.freeze({
   'detail-row-skipped': '收支都为空或 0 的行已跳过',
   'summary-row-skipped': '汇总行已跳过',
   'long-number-unverified': '长数字无法核对原值（非账号列）',
-  'feature-value-unmatched': '特征值未匹配'
+  'feature-value-unmatched': '特征值未匹配',
+  'source-text-undecodable': '有读不出的文字的文件（日文账单请在模板勾选「原始账单为CP932 编码」）'
 });
 
 // 不阻断的导入提示：只在日志里记各类条数。
