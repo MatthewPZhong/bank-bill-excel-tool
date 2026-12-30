@@ -20,7 +20,8 @@ function isControlIpc(channel, args) {
     return Boolean(options) && typeof options === 'object'
       && ['endRestoreSession', 'activateRestoreSession'].some((key) => Object.prototype.hasOwnProperty.call(options, key));
   }
-  return ['window:minimize', 'window:toggle-maximize', 'window:close', 'app:get-info',
+  // 表格文件数据处理的状态轮询：要等别的任务让出内存时，界面靠它显示「正在等待」与【取消】。只读流程清单和内存里的已选文件。
+  return ['window:minimize', 'window:toggle-maximize', 'window:close', 'app:get-info', 'tableFileProcessing:state',
     'app-update:get-status', 'app-update:set-enabled', 'app-update:check-now', 'app-update:restart-and-install'].includes(channel) ||
     /(?:^|:)(?:cancel|status|progress|heartbeat)(?:$|:)/.test(channel);
 }

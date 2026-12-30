@@ -130,6 +130,11 @@ async function streamToolboxPassTables(pass, options = {}) {
   let emptySheetCount = 0;
   let dataRowCount = 0;
   const sheetSummaries = [];
+  // 各张表占整份文件的比重：xlsx 按解压后的大小，其余格式各算一份。
+  const sizeOf = (sheet) => { const entry = pass.entries && pass.entries.get(sheet.entryPath); return (entry && entry.uncompressedSize) || 1; };
+  const isSkipped = (sheet) => strategy === TOOLBOX_SHEET_STRATEGIES.MERGE && isHiddenSheet(sheet);
+  const totalSize = pass.sheets.reduce((sum, sheet) => sum + (isSkipped(sheet) ? 0 : sizeOf(sheet)), 0);
+  let readSize = 0;
 
   try {
     for (const sheet of pass.sheets) {
@@ -151,7 +156,7 @@ async function streamToolboxPassTables(pass, options = {}) {
             : 'TOOLBOX_XLSX_CANCELLED');
         throw error;
       }
-      if (strategy === TOOLBOX_SHEET_STRATEGIES.MERGE && isHiddenSheet(sheet)) {
+      if (isSkipped(sheet)) {
         hiddenSheetCount += 1;
         continue;
       }
@@ -164,8 +169,10 @@ async function streamToolboxPassTables(pass, options = {}) {
       const physicalSummary = await pass.scanSheet(sheet, {
         cancelToken: options.cancelToken || null,
         // 批边界钩子：读取器每读完一批（csv 一块、xlsx 一个解压块、xls 若干行）调用一次；
-        //   返回 Promise 时读取器等它完成再读下一批，写出端借此让读取等待落盘。
-        ...(typeof options.afterBatch === 'function' ? { afterBatch: options.afterBatch } : {}),
+        //   返回 Promise 时读取器等它完成再读下一批，写出端借此让读取等待落盘。参数是整份文件大约已读的比例（0～1），供显示进度。
+        ...(typeof options.afterBatch === 'function' ? {
+          afterBatch: (sheetShare) => options.afterBatch((readSize + (Math.min(1, sheetShare) || 0) * sizeOf(sheet)) / totalSize)
+        } : {}),
         onSheetMeta: (sheetMeta) => {
           currentSheetMeta = sheetMeta;
         },
@@ -244,6 +251,7 @@ async function streamToolboxPassTables(pass, options = {}) {
         }
       });
 
+      readSize += sizeOf(sheet);
       if (!firstMeaningfulSeen) emptySheetCount += 1;
       sheetSummaries.push({
         sheetName: sheet.name,

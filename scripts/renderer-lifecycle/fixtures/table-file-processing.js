@@ -42,7 +42,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
         },
         run: { ...runs[0], finishedAtText: '2026-08-11 09:31:05', outputDir: '/fixture/out/月度流水拆分_20260811_093000', message: '运行完成：输入 3 个文件 1,234,567 行',
           config: null,
-          detail: { notes: ['「Amount」有 2 个值未转成数字，已保留原文本'],
+          detail: { performance: { threads: 6, reason: '', rowsPerSecond: 18993 }, notes: ['「Amount」有 2 个值未转成数字，已保留原文本'],
             conservation: { inputRowCount: 1234567, mergedRowCount: 1234567, splitRowCount: 1234000, unmatchedRowCount: 567, balanced: true },
             unmatched: { rowCount: 567, comboCount: 2, fields: ['Currency', 'Region'], combos: [{ values: ['EUR', 'DE'], rowCount: 500 }, { values: ['USD', ''], rowCount: 67 }] } },
           inputs: [{ seq: 1, fileName: '流水_1.xlsx', byteSizeText: '1.2 GB', sheetCount: 3, rowCount: 1234567 }],
@@ -183,10 +183,12 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       const out = {};
       const running = tf.controller.commands.run();
       await tf.settle();
-      tf.state.active = { kind: 'run', cancelRequested: false, progress: { phase: 'reading', fileIndex: 1, fileCount: 3, fileName: '流水_1.xlsx', rowCount: 1234567 } };
+      tf.state.active = { kind: 'run', cancelRequested: false, threads: 6, threadReason: '',
+        progress: { phase: 'reading', fileIndex: 1, fileCount: 3, fileName: '流水_1.xlsx', rowCount: 1234567, share: 0.31, rowsPerSecond: 12345, remainingMs: 1050000 } };
       await tf.controller.invalidate();
       out.running = { labels: tf.labels(), disabled: tf.disabled(), status: tf.status(), leave: tf.controller.leave().status };
-      tf.state.active.progress = { phase: 'finishing', outputFileCount: 2, rowCount: 2000000 };
+      tf.state.active = { ...tf.state.active, threads: 1, threadReason: '数透表的行太多',
+        progress: { phase: 'finishing', outputFileCount: 2, rowCount: 2000000, share: 0.8, remainingMs: 50000 } };
       await tf.controller.invalidate();
       out.finishing = tf.status();
       tf.el('RunBtn').click();
@@ -230,8 +232,8 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
       return out;
     })()`);
     assert.deepEqual(result.running, { labels: ['导入文件', '取消运行'], disabled: [true, true, false, true, true],
-      status: '正在处理第 1/3 个文件：流水_1.xlsx，已读 1,234,567 行', leave: 'blocked' });
-    assert.equal(result.finishing, '正在收尾并核对：已完成 2 个输出文件，共读入 2,000,000 行');
+      status: '正在用 6 个线程处理第 1/3 个文件：\n流水_1.xlsx\n已读 1,234,567 行，每秒约 12,000 行\n总进度 31%，预计还需约 18 分钟', leave: 'blocked' });
+    assert.equal(result.finishing, '正在收尾并核对：已完成 2 个输出文件\n共读入 2,000,000 行\n总进度 80%，预计还需不到 1 分钟\n改用一个线程的原因：数透表的行太多');
     assert.deepEqual(result.cancelling, { calls: 1, status: '正在取消…', runDisabled: true });
     assert.deepEqual(result.cancelled, { status: '已取消运行，没有留下输出文件', tone: 'warning', labels: ['导入文件', '开始运行'], dialogs: 0, payload: { flowId: 1 } });
     assert.equal(result.confirm.title, '磁盘空间可能不够');
@@ -542,6 +544,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
     assert.match(result.detail.text, /未命中的行（567 行，共 2 种取值）/);
     assert.match(result.detail.text, /USD（空白）67/);
     assert.match(result.detail.text, /「Amount」有 2 个值未转成数字，已保留原文本/);
+    assert.match(result.detail.text, /耗时1 分 5 秒处理方式6 个线程，平均每秒 18,993 行输出位置/);
     assert.match(result.detail.text, /当时的流程配置/);
     assert.equal(result.confirm.title, '删除执行记录');
     assert.match(result.confirm.text, /确认删除 2026-08-11 09:10:00「月度流水拆分」的执行记录？.*不会动输出目录里的文件/);

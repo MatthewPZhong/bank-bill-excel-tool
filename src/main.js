@@ -107,6 +107,7 @@ const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/
 const { createOfflineAllocationService } = require('./main-process/offline-allocation/service');
 const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
 const { createPositionReconFeatures } = require('./main-process/position-recon');
+const { createTableFileRunAdmission } = require('./main-process/table-file-processing/run-admission');
 const { createTableFileProcessingService } = require('./main-process/table-file-processing/service');
 const {
   createTaskLifecycle
@@ -7640,13 +7641,24 @@ function registerPositionReconHandlers() {
 
 let tableFileProcessingService = null;
 
+// 按可用内存选线程数的准入对象，同 VCC 导入：每代后台 runtime 各有一个。
+const tableFileRunAdmissions = new WeakMap();
+function getTableFileRunAdmission() {
+  const runtime = backgroundExecutionRuntimeManager.get();
+  if (!tableFileRunAdmissions.has(runtime)) {
+    tableFileRunAdmissions.set(runtime, createTableFileRunAdmission({ governor: runtime.resourceGovernor }));
+  }
+  return tableFileRunAdmissions.get(runtime);
+}
+
 // 表格文件数据处理：主库只存流程配置与执行记录；读表头与执行流程都在后台线程里做，同一时间只做一件事。
 function getTableFileProcessingService() {
   if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
   if (!tableFileProcessingService) {
     tableFileProcessingService = createTableFileProcessingService({
       catalog: database.tableFileProcessingCatalog(),
-      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details }),
+      admissionProvider: getTableFileRunAdmission
     });
   }
   return tableFileProcessingService;
@@ -29267,6 +29279,10 @@ async function shutdownBackgroundExecutionRuntimeGracefully() {
   const vccImportAdmission = runtime && vccImportAdmissions.get(runtime);
   if (vccImportAdmission && !(await vccImportAdmission.close()).closed) {
     throw Object.assign(new Error('VCC 财务OP预检线程尚未关闭'), { code: 'VCC_IMPORT_CLOSE_UNCONFIRMED' });
+  }
+  const tableFileRunAdmission = runtime && tableFileRunAdmissions.get(runtime);
+  if (tableFileRunAdmission && !(await tableFileRunAdmission.close()).closed) {
+    throw Object.assign(new Error('表格文件数据处理的线程尚未关闭'), { code: 'TABLE_FILE_RUN_CLOSE_UNCONFIRMED' });
   }
   const report = await backgroundExecutionRuntimeManager.shutdown({ timeoutMs: 5000 });
   const leakedTransports = Array.isArray(report && report.leakedTransports)

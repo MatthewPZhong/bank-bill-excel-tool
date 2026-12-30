@@ -39,9 +39,10 @@
   border-color: rgba(178, 116, 0, 0.42);
 }
 
-/* 状态里带文件名与输出位置，没有空格的长路径也要能换行。 */
+/* 状态里带文件名与输出位置，没有空格的长路径也要能换行；运行中的状态一句一行。 */
 #tableFileProcessingStatusBox .status-box-text {
   overflow-wrap: anywhere;
+  white-space: pre-line;
 }
 
 @media (max-width: 940px) {

@@ -99,14 +99,15 @@ test('升级退出失败只释放持有的 updater token；非法 token 不开�
   assert.deepEqual(events, ['assistant-stopped', 'business-idle', 'updater-released']);
 });
 
-// VCC 选文件预检不在业务登记的等待范围内，却可能持有本 runtime 的内存额度。
-function shutdownHarness(close) {
+// VCC 选文件预检不在业务登记的等待范围内，却可能持有本 runtime 的内存额度；表格文件数据处理的多个线程同样要先退出。
+function shutdownHarness(close, closeTableFile = null) {
   const events = [];
   const runtime = {};
   const shutdownDeclaration = functionNamed('shutdownBackgroundExecutionRuntimeGracefully');
   const context = vm.createContext({
     toolboxSplitReadOwners: new WeakMap(),
     vccImportAdmissions: new WeakMap(close ? [[runtime, { close: () => close(events) }]] : []),
+    tableFileRunAdmissions: new WeakMap(closeTableFile ? [[runtime, { close: () => closeTableFile(events) }]] : []),
     backgroundExecutionRuntimeManager: {
       peek: () => runtime,
       async shutdown() { events.push('runtime-closed'); return { leakedTransports: [], errors: [] }; }
@@ -134,6 +135,15 @@ test('关闭后台 runtime 之前先等 VCC 预检线程全部退出', async () 
   const unused = shutdownHarness(null);
   await unused.shutdown();
   assert.deepEqual(unused.events, ['runtime-closed'], '没有用过 VCC 准入时直接关闭');
+});
+
+test('关闭后台 runtime 之前先等表格文件数据处理的线程全部退出；关闭未确认时不继续', async () => {
+  const closing = shutdownHarness(null, async (log) => { log.push('table-file-closed'); return { closed: true, unclosedCount: 0 }; });
+  await closing.shutdown();
+  assert.deepEqual(closing.events, ['table-file-closed', 'runtime-closed']);
+  const stuck = shutdownHarness(null, async () => ({ closed: false, unclosedCount: 1 }));
+  await assert.rejects(stuck.shutdown(), { code: 'TABLE_FILE_RUN_CLOSE_UNCONFIRMED' });
+  assert.deepEqual(stuck.events, []);
 });
 
 test('VCC 预检线程关闭未确认时不继续关闭 runtime', async () => {

@@ -107,6 +107,22 @@ test('AI助手浮窗的发送与停止不等屏障：发送同步进入处理函
   assert.equal(await callbacks.get('assistant-window:get-config')({}), 1);
 });
 
+test('表格文件数据处理的状态轮询：低档租约占用时照常返回，界面才能显示正在等待与【取消】；运行本身仍受观察', async (t) => {
+  const g = governor(t); const lease = await g.acquirePhaseLease(request);
+  const callbacks = new Map(); const ipc = { handle: (name, callback) => callbacks.set(name, callback) };
+  registerWithMemoryActivity(ipc, () => {
+    for (const name of ['tableFileProcessing:state', 'tableFileProcessing:run']) ipc.handle(name, () => memoryActivitySnapshot().blockers.length);
+  });
+  let running = null;
+  try {
+    const held = memoryActivitySnapshot().blockers.length;
+    assert.equal(await callbacks.get('tableFileProcessing:state')({}, {}), held, '不登记为活动，也不等待');
+    running = callbacks.get('tableFileProcessing:run')({}, {});
+    assert.equal(await Promise.race([running, new Promise((resolve) => setTimeout(resolve, 20, '在等'))]), '在等');
+  } finally { lease.release(); }
+  assert.equal(await running, 1);
+});
+
 test('拆分账单行管理激活 / 结束撤销会话属控制操作：低档租约占用时照常执行，同通道的配置读取仍等待屏障', async (t) => {
   const g = governor(t); const lease = await g.acquirePhaseLease(request);
   const callbacks = new Map(); const calls = [];

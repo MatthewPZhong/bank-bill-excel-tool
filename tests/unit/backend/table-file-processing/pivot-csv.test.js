@@ -4,8 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createPivotAccumulator, createPivotBudget } = require('../../../../src/backend/table-file-processing/pivot');
-const { createCsvWriter, escapeCsvField } = require('../../../../src/backend/table-file-processing/csv-writer');
+const { createPivotAccumulator, createPivotBudget, createPivotPart, mergePivotParts } = require('../../../../src/backend/table-file-processing/pivot');
+const { createCsvWriter, escapeCsvField, formatCsvLine } = require('../../../../src/backend/table-file-processing/csv-writer');
+const { createRandom } = require('../../../helpers/table-file-parity');
 
 // 合成数据：币种、地区、金额；金额以文本给出，按原文精确求和。
 const FIELDS = ['Currency', 'Region', 'Amount'];
@@ -167,4 +168,110 @@ test('csv 写出：带 BOM 的 UTF-8、CRLF 换行；含逗号、引号、换行
   aborted.emitRow(['1']);
   await aborted.abort();
   assert.equal(fs.existsSync(abortedPath), false);
+});
+
+test('csv 写出：写入回调已经报错、文件流还没发出 error 时，等待落盘的一方同样收到该错误，不当成已经写好', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-csv-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const full = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  const { createWriteStream } = fs;
+  let emitted = false;
+  let closed = false;
+  let finishClosing = null;
+  t.mock.method(fs, 'createWriteStream', (...args) => {
+    const stream = createWriteStream(...args);
+    stream._write = (_chunk, _encoding, callback) => setImmediate(() => callback(full));
+    stream._writev = (_chunks, callback) => setImmediate(() => callback(full));
+    stream.on('error', () => { emitted = true; });
+    stream.on('close', () => { closed = true; });
+    // 句柄关得慢（网络盘上常见）：关好之后才发出 error。
+    const { _destroy: destroy } = stream;
+    stream._destroy = function slowDestroy(error, callback) { finishClosing = () => destroy.call(this, error, callback); };
+    return stream;
+  });
+  const savePath = path.join(dir, 'out.csv');
+  const failures = [];
+  const writer = createCsvWriter({ savePath, headers: ['a'], onWriteFailure: (error) => { failures.push(error); } });
+  writer.emitRow(['1']);
+  await assert.rejects(writer.waitOutputBelow(0), { code: 'ENOSPC' });
+  assert.deepEqual(failures, [full], '不用等就知道已经失败');
+  await assert.rejects(writer.waitOutputBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
+  assert.throws(() => writer.emitRow(['2']), { code: 'ENOSPC' });
+  assert.throws(() => writer.emitBlock(Buffer.from('3\r\n'), 1), { code: 'ENOSPC' });
+  assert.equal(emitted, false, '这时还没有发出 error');
+  // 句柄还开着就删，Windows 和网络盘上删不掉。
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (...args) => { assert.equal(closed, true, '等句柄关上再删'); return rm(...args); });
+  const aborted = writer.abort();
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  finishClosing();
+  await aborted;
+  assert.deepEqual([emitted, fs.readdirSync(dir)], [true, []]);
+});
+
+// 多线程时每块各自累计再合并：与逐行累加的结果相同，触发上限时停在同一行、停的是同一张表、退还的额度也相同。
+test('数透表按块合并：随机数据、随机切块、几张表共用很小的上限，与逐行累加的结果完全相同', () => {
+  const pivots = [
+    pivotOf(),
+    pivotOf({ sheetName: '交叉', rowFields: ['Region', 'Currency'], columnField: 'Region', valueFields: [{ field: 'Amount', agg: 'sum' }, { field: 'Amount', agg: 'count' }] }),
+    pivotOf({ sheetName: '筛选', rowFields: ['Region'], columnField: 'Currency', filters: [{ field: 'Amount', op: 'notEmpty', values: [] }], totalRow: false })
+  ];
+  let overflowed = 0;
+  let mergedWhole = 0;
+  for (let seed = 1; seed <= 60; seed += 1) {
+    const random = createRandom(seed);
+    const variety = 3 + random.int(9);
+    const rows = Array.from({ length: 300 }, (_item, index) => {
+      const spread = 1 + Math.floor((index / 300) * variety);
+      return [random.chance(0.1) ? '' : `C${random.int(spread)}`, `R${random.int(spread)}`, random.pick(['0.1', '1,234.56', '(7)', 'abc', '', '99999999999999999.01'])];
+    });
+    const limits = { rowKeys: 4 + random.int(30), columnKeys: 3 + random.int(6), cellsPerPivot: 20 + random.int(120) };
+    const totalCells = 40 + random.int(200);
+    // 两个输出文件各有一套数透表，偶数行另外写进第二个文件；同一行先合并文件、后分组文件。
+    const outputsOf = () => {
+      const budget = createPivotBudget(totalCells);
+      return { budget, outputs: [0, 1].map(() => pivots.map((pivot) => createPivotAccumulator(pivot, columnOf, budget, limits))) };
+    };
+    const single = outputsOf();
+    const replay = (target, chunk) => chunk.forEach((row) => target.outputs.forEach((accumulators, output) => {
+      if (output === 0 || row.even) for (const accumulator of accumulators) accumulator.accumulate(rowOf(row));
+    }));
+    rows.forEach((row, index) => { row.even = index % 2 === 0; });
+    replay(single, rows);
+    const merged = outputsOf();
+    for (let at = 0; at < rows.length;) {
+      const chunk = rows.slice(at, at + 1 + random.int(60));
+      at += chunk.length;
+      const targets = merged.outputs.flatMap((accumulators, output) => accumulators.map((accumulator, index) => {
+        const part = createPivotPart(pivots[index], columnOf);
+        for (const row of chunk) if (output === 0 || row.even) part.accumulate(rowOf(row));
+        return { accumulator, part: structuredClone(part.exportPart()) };
+      }));
+      if (mergePivotParts(targets, merged.budget)) mergedWhole += 1;
+      else replay(merged, chunk);
+    }
+    const resultsOf = (target) => target.outputs.map((accumulators) => accumulators.map((accumulator) => accumulator.result()));
+    assert.deepEqual(resultsOf(merged), resultsOf(single), `seed ${seed}`);
+    assert.equal(merged.budget.remaining, single.budget.remaining, `seed ${seed}`);
+    overflowed += resultsOf(single).flat().filter((result) => result.status === 'overflow').length;
+  }
+  assert.ok(overflowed > 30 && mergedWhole > 200, `要同时覆盖触发上限与整块并入：${overflowed} / ${mergedWhole}`);
+});
+
+test('csv 按块写入：与逐行写入的文件相同，行数与字节数照常核对', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-csv-block-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rows = Array.from({ length: 50 }, (_item, index) => [`第${index}行`, 'a,"b"\n', index % 3 ? ' x' : null]);
+  const byRow = createCsvWriter({ savePath: path.join(dir, 'row.csv'), headers: ['甲', '乙', '丙'] });
+  for (const row of rows) byRow.emitRow(row);
+  const byBlock = createCsvWriter({ savePath: path.join(dir, 'block.csv'), headers: ['甲', '乙', '丙'] });
+  byBlock.emitRow(rows[0]);
+  for (let at = 1; at < rows.length; at += 7) {
+    const block = rows.slice(at, at + 7);
+    byBlock.emitBlock(Buffer.from(block.map(formatCsvLine).join('')), block.length);
+  }
+  const [expected, actual] = [await byRow.commit(), await byBlock.commit()];
+  assert.deepEqual([actual.dataRowCount, actual.byteSize], [expected.dataRowCount, expected.byteSize]);
+  assert.ok(fs.readFileSync(path.join(dir, 'block.csv')).equals(fs.readFileSync(path.join(dir, 'row.csv'))));
+  assert.throws(() => byBlock.emitBlock(Buffer.from('x'), 1), /已结束/);
 });

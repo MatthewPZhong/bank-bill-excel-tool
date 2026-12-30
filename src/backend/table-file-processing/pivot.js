@@ -4,6 +4,7 @@
 //   求和用精确十进制；空的行 / 列字段归「（空白）」；超出上限的数透表停止累加、不输出。
 //   单元格额度按输出时展开的矩阵计（行键数 × 列值数 × 值字段数），不是按实际出现过的组合计：
 //   输出要给每个行键补齐所有列值的格子，稀疏的数据展开后可能远大于出现过的组合数。
+//   多线程时各线程只累计自己那一块（createPivotPart），再按块的先后并进总表（mergePivotParts），结果与逐行累加相同。
 
 const { DecimalSum } = require('../biz-op-check/decimal');
 const { detachString } = require('../file-service/common');
@@ -18,6 +19,13 @@ const PIVOT_LIMITS = Object.freeze({
   cellsPerRun: 1000000
 });
 const AGG_LABELS = Object.freeze({ sum: '求和', count: '计数' });
+
+const NO_LIMITS = Object.freeze({ rowKeys: Infinity, columnKeys: Infinity, cellsPerPivot: Infinity });
+
+// 累计时大约占多少内存（按实测取整）：每个行键一份键与标签（文字按两字节一个字符、各存一份算），展开后的每格一份累计。
+const ROW_KEY_BYTES = 170;
+const KEY_CHARACTER_BYTES = 4;
+const CELL_BYTES = 24;
 
 function createPivotBudget(totalCells = PIVOT_LIMITS.cellsPerRun) {
   return { remaining: totalCells };
@@ -57,6 +65,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
   // 出现过的列值 → 留存用的那一份（见 newRow 处）。
   let columnKeys = new Map();
   let cellCount = 0;
+  let keyLength = 0; // 全部行键的字符数
   let matchedRowCount = 0;
   let overflow = null;
 
@@ -64,9 +73,12 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     overflow = reason;
     budget.remaining += cellCount;
     cellCount = 0;
+    keyLength = 0;
     rows = new Map();
     columnKeys = new Map();
   }
+
+  const newCells = () => valueSpecs.map((spec) => (spec.agg === 'sum' ? new DecimalSum() : 0));
 
   function accumulate(row) {
     if (overflow) return;
@@ -93,11 +105,12 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       if (newRow) {
         entry = { labels: rowColumns.map((column) => detachString(row.text(column))), cells: new Map() };
         rows.set(detachString(rowKey), entry);
+        keyLength += rowKey.length;
       }
     }
     let cells = entry.cells.get(columnKey);
     if (!cells) {
-      cells = valueSpecs.map((spec) => (spec.agg === 'sum' ? new DecimalSum() : 0));
+      cells = newCells();
       entry.cells.set(columnKeys.get(columnKey), cells);
     }
     for (let index = 0; index < valueSpecs.length; index += 1) {
@@ -116,6 +129,52 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       cells[index].add(decimal);
     }
     return undefined;
+  }
+
+  // 目前累计的内容，写成可以交给别的线程的样子；行、列取值都按首次出现的先后。
+  function exportPart() {
+    return {
+      matchedRowCount,
+      columnKeys: [...columnKeys.keys()],
+      rows: [...rows].map(([rowKey, entry]) => [
+        rowKey, entry.labels, [...entry.cells].map(([columnKey, cells]) => [columnKey, cells.map((cell) => (typeof cell === 'number' ? cell : cell.toString()))])
+      ]),
+      nonNumeric: [...nonNumeric]
+    };
+  }
+
+  // 并入 part 之后多占的格数；本表会因此超限时为 Infinity。
+  function growthOf(part) {
+    if (overflow) return 0;
+    let rowCount = rows.size;
+    for (const [rowKey] of part.rows) if (!rows.has(rowKey)) rowCount += 1;
+    let columnCount = columnKeys.size;
+    for (const columnKey of part.columnKeys) if (!columnKeys.has(columnKey)) columnCount += 1;
+    const expanded = rowCount * columnCount * valueSpecs.length;
+    if (rowCount > limits.rowKeys || columnCount > limits.columnKeys || expanded > limits.cellsPerPivot) return Infinity;
+    return expanded - cellCount;
+  }
+
+  function merge(part) {
+    if (overflow) return;
+    const growth = growthOf(part);
+    budget.remaining -= growth;
+    cellCount += growth;
+    matchedRowCount += part.matchedRowCount;
+    for (const columnKey of part.columnKeys) if (!columnKeys.has(columnKey)) columnKeys.set(columnKey, columnKey);
+    for (const [rowKey, labels, partCells] of part.rows) {
+      let entry = rows.get(rowKey);
+      if (!entry) { entry = { labels, cells: new Map() }; rows.set(rowKey, entry); keyLength += rowKey.length; }
+      for (const [columnKey, values] of partCells) {
+        let cells = entry.cells.get(columnKey);
+        if (!cells) { cells = newCells(); entry.cells.set(columnKeys.get(columnKey), cells); }
+        for (let index = 0; index < values.length; index += 1) {
+          if (valueSpecs[index].agg === 'sum') cells[index].add(values[index]);
+          else cells[index] += values[index];
+        }
+      }
+    }
+    for (const [field, count] of part.nonNumeric) nonNumeric.set(field, (nonNumeric.get(field) || 0) + count);
   }
 
   function result() {
@@ -153,15 +212,14 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       for (const spec of valueSpecs) header.push(valueLabel(spec));
     }
 
-    const newTotals = () => valueSpecs.map((spec) => (spec.agg === 'sum' ? new DecimalSum() : 0));
     const addInto = (totals, cells) => {
       for (let index = 0; index < valueSpecs.length; index += 1) {
         if (valueSpecs[index].agg === 'sum') totals[index].add(cells[index].toString());
         else totals[index] += cells[index];
       }
     };
-    const grandByColumn = new Map(sortedColumns.map((columnKey) => [columnKey, newTotals()]));
-    const grandTotals = newTotals();
+    const grandByColumn = new Map(sortedColumns.map((columnKey) => [columnKey, newCells()]));
+    const grandTotals = newCells();
 
     const sortedRows = [...rows.values()].sort((left, right) => {
       for (let index = 0; index < left.labels.length; index += 1) {
@@ -173,7 +231,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     const table = [header];
     for (const entry of sortedRows) {
       const line = entry.labels.map(label);
-      const rowTotals = newTotals();
+      const rowTotals = newCells();
       for (const columnKey of sortedColumns) {
         const cells = entry.cells.get(columnKey);
         if (!cells) {
@@ -201,7 +259,35 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     return { ...base, status: 'ok', reason: '', rows: table, longSums };
   }
 
-  return { accumulate, result, get overflowed() { return overflow !== null; } };
+  return {
+    accumulate,
+    exportPart,
+    growthOf,
+    merge,
+    result,
+    get overflowed() { return overflow !== null; },
+    // 估算目前占用的内存；输出成表格时大约有多少格（不含合计）。
+    get byteSize() { return rows.size * ROW_KEY_BYTES + keyLength * KEY_CHARACTER_BYTES + cellCount * CELL_BYTES; },
+    get outputCellCount() { return rows.size * rowColumns.length + cellCount; }
+  };
 }
 
-module.exports = { BLANK_LABEL, PIVOT_LIMITS, createPivotAccumulator, createPivotBudget };
+// 只累计一块数据，不设上限；会不会超限由并入总表的一方判断。
+function createPivotPart(pivot, columnOf) {
+  return createPivotAccumulator(pivot, columnOf, createPivotBudget(Infinity), NO_LIMITS);
+}
+
+/**
+ * 把同一块数据在各输出里的累计结果并进各自的总表。targets：[{ accumulator, part }]，共用 budget。
+ * 整块并入都不会触发上限时返回 true；否则什么都不改、返回 false：触发上限的是哪一行、先停下的是哪张表，
+ * 只有逐行累加才说得准，由调用方把这一块逐行重放。
+ */
+function mergePivotParts(targets, budget) {
+  let growth = 0;
+  for (const { accumulator, part } of targets) growth += accumulator.growthOf(part);
+  if (growth > budget.remaining) return false;
+  for (const { accumulator, part } of targets) accumulator.merge(part);
+  return true;
+}
+
+module.exports = { BLANK_LABEL, PIVOT_LIMITS, createPivotAccumulator, createPivotBudget, createPivotPart, mergePivotParts };
