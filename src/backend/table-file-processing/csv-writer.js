@@ -83,6 +83,8 @@ function createCsvWriter({ savePath, headers }) {
       dataRowCount += rowCount;
     },
     get dataRowCount() { return dataRowCount; },
+    // 写盘失败的原因，没有失败时为 null。
+    get failure() { return failed; },
     get pendingOutputBytes() { return stream.writableLength; },
     // 写盘失败时抛出该错误。
     async waitOutputBelow(limit) {
@@ -111,7 +113,8 @@ function createCsvWriter({ savePath, headers }) {
       if (state === 'aborted') return;
       const wasCommitted = state === 'committed';
       state = 'aborted';
-      if (!wasCommitted && !stream.destroyed) {
+      // 等句柄真的关上再删：写盘失败之后，文件流先算作已销毁，过一会儿才关上，Windows 上还开着的文件删不掉。
+      if (!wasCommitted && !stream.closed) {
         await new Promise((resolve) => { stream.once('close', resolve); stream.destroy(); });
       }
       if (created) await fs.promises.rm(savePath, { force: true });

@@ -94,7 +94,7 @@
     },
     {
       "profileId": "table-file-x6-v1",
-      "policyDigest": "3c69c93bb12346e106eb8959317eb207fd3379c5171e0fb74ca36d890465d736",
+      "policyDigest": "18b8b161806bde10b1af2a7e2bc926794f3a0a9276d04300a5c3b5fa7aab1997",
       "approval": {
         "kind": "manual-acceptance",
         "result": "PASS",
@@ -106,7 +106,7 @@
     },
     {
       "profileId": "table-file-x4-v1",
-      "policyDigest": "bb386f4891e0dc91cbc37fe2d84d7a8f343809197b3523eed38f35f99ca9682f",
+      "policyDigest": "ba47fba2c4a1d83b29c1bf983495634fbc906b6ae7cb7d8529db9b75a373ddd1",
       "approval": {
         "kind": "manual-acceptance",
         "result": "PASS",
@@ -118,7 +118,7 @@
     },
     {
       "profileId": "table-file-x2-v1",
-      "policyDigest": "63c034cc5b2677ae4a9380a5bc351778173df0a47e626d702f0c2ec8f41d84c8",
+      "policyDigest": "388d738fefd2f3d81b2e7c20265320761d3266c4f6766f9d5e44e676ae224297",
       "approval": {
         "kind": "manual-acceptance",
         "result": "PASS",

@@ -38,12 +38,14 @@ const MAX_ROW_SPLIT_FILES = 1000;
  * runStamp：yyyyMMdd_HHmmss；cancelToken：{ cancelled }；onProgress：进度回调；renameDirectory：把临时文件夹改成正式名称（测试可替换）。
  * directRows：xlsx 的数据行直接生成文字；false 时逐格经 ExcelJS（v3.2.37 的写法，供新旧对照测试用，两种写法的内容相同）。
  * maxRowsPerSheet：每张工作表的行数上限，只供测试调小。
+ * inputVersions：用几个线程没做完、改由这里从头做时，当时各输入文件的版本（文件 → input-version.js 的结果）；读到哪份就核对哪份，变了就报错。
  * 成功返回运行结果；失败抛错，错误上带 runContext.inputs（已读到的输入文件信息）。
  */
 async function runFlow({
-  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory, directRows = true, maxRowsPerSheet
+  flow, filePaths, outputDir, runStamp, cancelToken = { cancelled: false }, onProgress = () => {}, renameDirectory, directRows = true, maxRowsPerSheet,
+  inputVersions = null
 }) {
-  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, cancelToken, onProgress });
+  const run = await openFlowRun({ flow, filePaths, outputDir, runStamp, inputVersions, cancelToken, onProgress });
   const { compiled } = run;
   const { format, formats, split, wantsMerged, fieldMode, rowsMode, matchGroup, needsAccess } = compiled;
   const access = createRowAccess();
@@ -129,6 +131,8 @@ async function runFlow({
     await run.measureInputs();
     for (const filePath of run.sources) {
       run.beginInput();
+      // eslint-disable-next-line no-await-in-loop
+      await run.assertInputUnchanged();
       // eslint-disable-next-line no-await-in-loop
       const summary = await streamMergeInputFile(filePath, {
         onSheetHeader,

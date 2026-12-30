@@ -1951,6 +1951,8 @@ function createToolboxOutputWriter({
       checkExecutionMemory(memoryConfig);
     },
     get bufferStats() { return flow ? flow.snapshot() : flowStats; },
+    // 分段写出时，写盘失败的原因；没有失败时为 null。
+    get failure() { return (flow && flow.failure) || null; },
     // 已交给输出流、尚未被压缩与落盘取走的字节数；未启用计量时恒为 0。
     get pendingOutputBytes() { return flow ? flow.snapshot().pendingBytes : 0; },
     async waitOutputBelow(limitBytes) {

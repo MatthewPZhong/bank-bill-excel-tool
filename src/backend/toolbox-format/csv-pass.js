@@ -385,10 +385,12 @@ class ToolboxCsvPass {
           parser.push(text);
           return;
         }
+        let delivered = from; // 交付到文件的第几个字节：一块里可能前面全是数字、后面全是中文，不能按字符数折算
         for (let offset = 0; offset < text.length; offset += CSV_AFTER_BATCH_SLICE_CHARS) {
-          parser.push(text.slice(offset, offset + CSV_AFTER_BATCH_SLICE_CHARS));
-          const delivered = Math.min(1, (offset + CSV_AFTER_BATCH_SLICE_CHARS) / text.length);
-          const waiting = afterBatch((from + (position - from) * delivered) / opened.size);
+          const slice = text.slice(offset, offset + CSV_AFTER_BATCH_SLICE_CHARS);
+          parser.push(slice);
+          delivered = offset + slice.length < text.length ? Math.min(position, delivered + Buffer.byteLength(slice)) : position;
+          const waiting = afterBatch(delivered / opened.size);
           // eslint-disable-next-line no-await-in-loop
           if (waiting) await waiting;
           assertNotCancelled(options.cancelToken);

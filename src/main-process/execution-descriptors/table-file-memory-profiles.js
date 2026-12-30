@@ -14,6 +14,7 @@ const MIB = 1024 ** 2;
 const CHUNK_THREAD = Object.freeze({ total: 192, oldHeap: 128, youngHeap: 32, stringCache: 16 });
 const COORDINATOR = Object.freeze({ total: 320, oldHeap: 224, youngHeap: 32, sharedStrings: 8 });
 const SYSTEM_RESERVE_MIB = 192;
+const heapLimits = ({ oldHeap, youngHeap }) => ({ maxOldGenerationSizeMb: oldHeap, maxYoungGenerationSizeMb: youngHeap });
 
 const THREADS_BY_PROFILE = Object.freeze({ 'table-file-x6-v1': 6, 'table-file-x4-v1': 4, 'table-file-x2-v1': 2 });
 const TABLE_FILE_MEMORY_PROFILE_IDS = Object.freeze(Object.keys(THREADS_BY_PROFILE));
@@ -45,10 +46,12 @@ function tableFileMemoryProfile(profileId, evidenceId = null) {
     styleCacheBytes: 0, sqliteAggregateCacheBytes: 0, maxOpenConnections: 0,
     // 0 表示不设上限：原来能处理的超长单元格和超宽行，换成多线程后也要能处理。
     maxInFlightBytes: 0, maxSingleRecordBytes: 0,
-    workerLimits: { maxOldGenerationSizeMb: CHUNK_THREAD.oldHeap, maxYoungGenerationSizeMb: CHUNK_THREAD.youngHeap },
+    workerLimits: heapLimits(CHUNK_THREAD),
     validatedEvidenceId: evidenceId
   };
-  const policyDigest = createHash('sha256').update(JSON.stringify({ ...config, validatedEvidenceId: null })).digest('hex');
+  // 协调线程的堆不在档位的固定字段里，同样算进摘要：改动它也要重新确认。
+  const policyDigest = createHash('sha256')
+    .update(JSON.stringify({ ...config, validatedEvidenceId: null, coordinatorLimits: heapLimits(COORDINATOR) })).digest('hex');
   return validateExecutionMemoryConfig({ ...config, policyDigest });
 }
 
@@ -58,7 +61,7 @@ function tableFileThreadBudget(config) {
     profileId: config.profileId,
     threads: THREADS_BY_PROFILE[config.profileId],
     chunkLimits: config.workerLimits,
-    coordinatorLimits: Object.freeze({ maxOldGenerationSizeMb: COORDINATOR.oldHeap, maxYoungGenerationSizeMb: COORDINATOR.youngHeap })
+    coordinatorLimits: Object.freeze(heapLimits(COORDINATOR))
   });
 }
 

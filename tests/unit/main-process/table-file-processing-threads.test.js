@@ -342,6 +342,58 @@ test('处理了一部分才改用一个线程：状态里注明是从头重做�
   }
 });
 
+test('改用一个线程从头做时，前面读过的文件已被换掉：报错，不拿新内容当成运行开始时的那一份', async (t) => {
+  const [, unsplittable] = await writeUnsplittableInputs(t);
+  // 大小相同、修改时间也改成一样的另一份内容。
+  const replace = {
+    换成另一个文件: (filePath, content) => { fs.writeFileSync(`${filePath}.new`, content); fs.renameSync(`${filePath}.new`, filePath); },
+    在原文件上改写: (filePath, content) => fs.writeFileSync(filePath, content)
+  };
+  for (const [name, write] of Object.entries(replace)) {
+    const first = writeRandomCsv(path.join(temporary(t), '1.csv'), createRandom(107), 300);
+    const before = fs.readFileSync(first, 'utf8');
+    const modified = new Date('2026-01-05T10:00:00Z');
+    fs.utimesSync(first, modified, modified);
+    const createWorker = (filename, options) => {
+      if (options.workerData.task === 'run') {
+        write(first, before.replaceAll('USD', 'EUR'));
+        fs.utimesSync(first, modified, modified);
+      }
+      return new Worker(filename, options);
+    };
+    const f = setup(t, { createWorker });
+    const { result, record, tasks } = await f.run([first, unsplittable]);
+    assert.notEqual(fs.readFileSync(first, 'utf8'), before);
+    assert.deepEqual([tasks.at(-1), result.status, result.message], ['run', 'error', '运行失败：文件「1.csv」在处理途中被改动过，本次没有输出任何文件'], name);
+    assert.ok(result.detailLines.some((line) => line.includes('重新导入')), name);
+    assert.equal(record.inputs[0].rowCount, 0, name);
+    assert.deepEqual(fs.readdirSync(f.out), [], name);
+  }
+});
+
+test('没能用一个线程做完的，执行记录照记用过几个线程、读到多少行：取消、线程建不起来', async (t) => {
+  let created = 0;
+  // 协调线程没交出结果就退出：行数取自它最近一次报来的进度。
+  const lost = exitAt('done');
+  const cases = {
+    协调线程退出后取消: [lost, true, 6, shared.single.record.inputs],
+    '第三个线程建不起来，随后取消': [(filename, options) => {
+      if (options.workerData.task === 'chunks' && (created += 1) === 3) throw new Error('EAGAIN');
+      return new Worker(filename, options);
+    }, true, 2, shared.single.record.inputs.map((input) => ({ ...input, sheetCount: 0, rowCount: 0 }))],
+    协调线程退出后线程建不起来: [(filename, options) => {
+      if (options.workerData.task === 'run') throw new Error('EAGAIN');
+      return lost(filename, options);
+    }, false, 6, shared.single.record.inputs]
+  };
+  for (const [name, [createWorker, cancel, threads, inputs]] of Object.entries(cases)) {
+    const f = setup(t, { createWorker, onLog: ({ message }) => { if (cancel && /改用一个线程/.test(message)) f.service.cancel(); } });
+    const { result, record, performance, tasks } = await f.run(shared.inputs);
+    assert.deepEqual([result.status, performance.threads, tasks.includes('run'), fs.readdirSync(f.out)], [cancel ? 'cancelled' : 'error', threads, false, []], `${name}：${result.message}`);
+    assert.deepEqual(record.inputs, inputs, name);
+  }
+});
+
 test('几个线程做不了时改用一个线程从头做完：结果相同，执行记录注明原因，活动日志不写文件名和系统报错', async (t) => {
   const { inputs } = shared;
   const commented = path.join(temporary(t), '1.xlsx');

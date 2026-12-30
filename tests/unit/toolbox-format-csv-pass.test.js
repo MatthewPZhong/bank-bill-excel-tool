@@ -644,6 +644,28 @@ test('afterBatch 得到的比例只算到已经交付的地方：不到一块的
   }
 });
 
+test('afterBatch 得到的比例按字节算：一块里前面全是数字、后面全是中文（或反过来）也准', async () => {
+  const digits = '1234567,7654321\n'.repeat(9000);
+  const chinese = '转账备注说明,清算资金往来😀\n'.repeat(4000);
+  for (const [name, content] of [['digits-first.csv', `H\n${digits}${chinese}`], ['chinese-first.csv', `H\n${chinese}${digits}`]]) {
+    const pass = await openToolboxCsvPass(createCsv(name, content));
+    let read = 0;
+    let checked = 0;
+    let last = 0;
+    await pass.scanSheet(0, {
+      onRow: (row) => { read += Buffer.byteLength(`${row.cells.map((cell) => cell.rawLexicalValue).join(',')}\n`); },
+      afterBatch: (share) => {
+        checked += 1;
+        last = share;
+        assert.ok(Math.abs(share - read / Buffer.byteLength(content)) < 0.01, `${name} 第 ${checked} 次：报 ${share}，实际 ${read / Buffer.byteLength(content)}`);
+      }
+    });
+    pass.close();
+    assert.ok(checked > 4, name);
+    assert.equal(last, 1, name);
+  }
+});
+
 test('csvOnSourceBytes：按先后给出文件的全部原文字节，含 BOM；不传时与原来相同', async () => {
   const content = Buffer.from(`\ufeffH1,H2\r\n${'文字,"引号,换行\n"\r\n'.repeat(3000)}`);
   const filePath = createCsv('source-bytes.csv', content);

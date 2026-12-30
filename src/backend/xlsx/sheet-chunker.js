@@ -7,6 +7,9 @@
 //   只处理常见写法。注释、CDATA、处理指令里可能藏着看似标签的文字，标签可能带前缀，行可能没写行号（要靠前一行推算）：
 //   遇到这些就抛 SheetSplitError，由调用方改用一个线程从头顺序读取，不在这里另写一套解析。内容本身有错（没写完整）抛普通的错误。
 
+const zlib = require('node:zlib');
+const { createStrictXmlTokenizer } = require('./strict-xml-tokenizer');
+
 const SHEET_DATA_CLOSING = Buffer.from('</sheetData></worksheet>');
 const DEFAULT_TARGET_BYTES = 1024 * 1024;
 // 开头这么长还没出现 `<sheetData`（每一块都要带着开头解析一遍），或这么长一段里没有可以切开的行：不是常见写法。
@@ -37,12 +40,25 @@ class SheetSplitError extends Error {
 const isBlank = (byte) => byte === 0x20 || byte === 0x0a || byte === 0x0d || byte === 0x09;
 const isNameEnd = (byte) => byte === GREATER_THAN || byte === SLASH || isBlank(byte);
 
-// bytes 里从 from 起有没有「<」紧跟着指定字符。只找那个少见的字符，再看它前面是不是「<」。
+// bytes 里从 from 起有没有「<」跟着指定字符；中间可以隔着空白，解析器也认。只找那个少见的字符，再看它前面是不是「<」。
 function hasMarkup(bytes, character, from) {
   for (let at = bytes.indexOf(character, from); at >= 0; at = bytes.indexOf(character, at + 1)) {
-    if (at > 0 && bytes[at - 1] === LESS_THAN) return true;
+    let before = at - 1;
+    while (before >= 0 && isBlank(bytes[before])) before -= 1;
+    if (before >= 0 && bytes[before] === LESS_THAN) return true;
   }
   return false;
+}
+
+// 每一块都接在开头后面解析，所以开头必须正好停在「行还没开始」的地方，也就是直接接上结尾就是一张没有行的工作表。
+//   `<sheetData`、「>」也可能写在某个属性里面：停在那里的话，后面整块整块的行都会并进那个属性，行数却照样对得上。
+function assertReadyForRows(prefix) {
+  const tokenizer = createStrictXmlTokenizer();
+  try {
+    tokenizer.write(prefix);
+    tokenizer.write(SHEET_DATA_CLOSING);
+    tokenizer.end();
+  } catch (_error) { throw new SheetSplitError('工作表的写法不常见'); }
 }
 
 class SheetChunker {
@@ -59,6 +75,7 @@ class SheetChunker {
     this.lastCharacter = 0; // 读到的最后一个不是空白的字节
     this.sourceEnded = false;
     this.rowsEnded = false;
+    this.checksum = 0; // 读过的内容的 CRC-32，rest 取完之后就是整张表的
   }
 
   // 读到 `<sheetData>` 为止，返回开头的字节。`<sheetData/>`（空白工作表）同样算在开头里，这时没有行可取。
@@ -73,6 +90,7 @@ class SheetChunker {
           this.rowsEnded = bytes[end - 1] === SLASH;
           const prefix = Buffer.from(bytes.subarray(0, end + 1));
           this._assertPlainPrefix(prefix);
+          if (!this.rowsEnded) assertReadyForRows(prefix);
           this._discard(end + 1);
           return prefix;
         }
@@ -111,12 +129,7 @@ class SheetChunker {
     if (!this.rowsEnded) throw new Error('工作表的行还没有取完');
     if (this.length > 0) yield Buffer.from(this._bytes());
     this.length = 0;
-    for (;;) {
-      const { done, value } = await this.source.next();
-      if (done) return;
-      this._assertShortAttributes(value);
-      yield value;
-    }
+    for (let bytes = await this._read(); bytes; bytes = await this._read()) yield bytes;
   }
 
   async close() {
@@ -127,11 +140,19 @@ class SheetChunker {
 
   _bytes() { return this.buffer.subarray(0, this.length); }
 
+  // 接着读一段，读完了返回 null。凡是读到的内容都在这里累计校验值、查有没有特别长的属性。
+  async _read() {
+    const { done, value } = await this.source.next();
+    if (done) return null;
+    this.checksum = zlib.crc32(value, this.checksum);
+    this._assertShortAttributes(value);
+    return value;
+  }
+
   async _fill() {
     if (this.sourceEnded) return false;
-    const { done, value } = await this.source.next();
-    if (done) { this.sourceEnded = true; return false; }
-    this._assertShortAttributes(value);
+    const value = await this._read();
+    if (!value) { this.sourceEnded = true; return false; }
     if (this.length + value.length > this.buffer.length) {
       const grown = Buffer.allocUnsafeSlow(Math.max(this.targetBytes + 256 * 1024, (this.length + value.length) * 2));
       this.buffer.copy(grown, 0, 0, this.length);

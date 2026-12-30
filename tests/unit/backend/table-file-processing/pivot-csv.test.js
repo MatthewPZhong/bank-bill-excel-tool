@@ -176,12 +176,14 @@ test('csv 写出：写入回调已经报错、文件流还没发出 error 时，
   const full = Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
   const { createWriteStream } = fs;
   let emitted = false;
+  let closed = false;
   let finishClosing = null;
   t.mock.method(fs, 'createWriteStream', (...args) => {
     const stream = createWriteStream(...args);
     stream._write = (_chunk, _encoding, callback) => setImmediate(() => callback(full));
     stream._writev = (_chunks, callback) => setImmediate(() => callback(full));
     stream.on('error', () => { emitted = true; });
+    stream.on('close', () => { closed = true; });
     // 句柄关得慢（网络盘上常见）：关好之后才发出 error。
     const { _destroy: destroy } = stream;
     stream._destroy = function slowDestroy(error, callback) { finishClosing = () => destroy.call(this, error, callback); };
@@ -189,13 +191,19 @@ test('csv 写出：写入回调已经报错、文件流还没发出 error 时，
   });
   const savePath = path.join(dir, 'out.csv');
   const writer = createCsvWriter({ savePath, headers: ['a'] });
+  assert.equal(writer.failure, null);
   writer.emitRow(['1']);
   await assert.rejects(writer.waitOutputBelow(0), { code: 'ENOSPC' });
+  assert.equal(writer.failure, full, '不用等就能看到已经失败');
   await assert.rejects(writer.waitOutputBelow(1024 ** 3), { code: 'ENOSPC' }, '之后再等也一样');
   assert.throws(() => writer.emitRow(['2']), { code: 'ENOSPC' });
   assert.throws(() => writer.emitBlock(Buffer.from('3\r\n'), 1), { code: 'ENOSPC' });
   assert.equal(emitted, false, '这时还没有发出 error');
+  // 句柄还开着就删，Windows 和网络盘上删不掉。
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (...args) => { assert.equal(closed, true, '等句柄关上再删'); return rm(...args); });
   const aborted = writer.abort();
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
   finishClosing();
   await aborted;
   assert.deepEqual([emitted, fs.readdirSync(dir)], [true, []]);

@@ -17,7 +17,6 @@ const { CsvChunker } = require('../../backend/table-file-processing/csv-chunker'
 const { mergePivotParts } = require('../../backend/table-file-processing/pivot');
 const { TOOLBOX_PROJECTION_PROFILES } = require('../../backend/xlsx/model');
 const { SheetChunker, SheetSplitError } = require('../../backend/xlsx/sheet-chunker');
-const { TOOLBOX_XLSX_METADATA_LIMITS, findRelationshipEntry, readToolboxMetadataEntryAsString } = require('../../backend/xlsx/workbook-parts');
 const { scanXlsxSheet } = require('../../backend/xlsx/xlsx-sheet-scanner');
 const { closeZip } = require('../../backend/xlsx/zip-lifecycle');
 const { openZipEntryReadStream, openZipWithEntries } = require('../../backend/xlsx/zip-reader');
@@ -146,12 +145,15 @@ async function runParallelFlow({
   pivotMemoryLimit = PIVOT_MEMORY_BYTES, sharedStringsMemory = SHARED_STRINGS_MEMORY_BYTES, maxPendingBytes = MAX_PENDING_BYTES, maxHeldBytes = MAX_HELD_BYTES
 }) {
   await assertSplittable(filePaths, cancelToken);
-  const run = await openFlowRun({ flow, filePaths, directory, cancelToken, onProgress });
+  // 进度里带上各输入文件读到的行数：这个线程要是突然退出，主进程只能据此写执行记录。
+  const run = await openFlowRun({
+    flow, filePaths, directory, cancelToken, onProgress: (progress) => onProgress({ ...progress, inputs: run.inputsSoFar() })
+  });
   const { compiled } = run;
   const { format, split, wantsMerged, fieldMode, rowsMode } = compiled;
   const threads = createThreadScheduler(pool);
   const stopBuffer = new SharedArrayBuffer(4);
-  const openSources = new Map(); // 编号 → 打开着的 xlsx（csv 为 null），处理线程那边也开着
+  const openSources = new Map(); // 编号 → 打开着的 xlsx（csv 为 null），处理线程那边也开着；一打开就登记，不论停在哪一步都会关上
   const styleDefinitions = Array.from({ length: pool.size }, () => new Map()); // 线程 → slot → [来源样式, 数字格式]
   const firstGroup = wantsMerged ? 1 : 0;
   const sinks = []; // 先合并文件，再各分组，与处理线程的编号一致
@@ -162,10 +164,15 @@ async function runParallelFlow({
   let lastSheetId = 0;
   let lastChunkId = 0;
 
-  // 第一处失败为准；让处理线程手头的事尽快停下，让等着分派的都醒来。
+  // 写盘失败的原因；没有失败时为 null。
+  function outputFailure() {
+    const failed = sinks.find(({ writer }) => writer.failure);
+    return failed ? failed.writer.failure : null;
+  }
+  // 第一处失败为准；写盘已经失败的，先于之后才发现的数据问题。让处理线程手头的事尽快停下，让等着分派的都醒来。
   function fail(error) {
     if (failure) return;
-    failure = error;
+    failure = cancelToken.cancelled ? error : outputFailure() || error;
     Atomics.store(new Int32Array(stopBuffer), 0, 1);
     threads.stop(error);
   }
@@ -201,7 +208,7 @@ async function runParallelFlow({
     const settledRowCount = run.inputRowCount;
     const inputCheck = createInputCheck(run);
     const checkRow = createRowCheck(compiled);
-    run.restartInput();
+    const restoreCounts = run.restartInput();
     try {
       await streamMergeInputFile(filePath, {
         cancelToken,
@@ -215,14 +222,14 @@ async function runParallelFlow({
         }
       });
     } catch (readError) {
+      if (cancelToken.cancelled) restoreCounts();
       return describeReadError(readError, run.activeFileName, FAILURE_SUFFIX);
     }
     return new ParallelFallbackError(`有的文件不能分成几块同时读（${run.activeFileName}）`, error);
   }
 
   // 让各处理线程都打开这份来源。之后分给它们的块、样式都凭 sourceId 对应。
-  function openSource({ id }, pass, message) {
-    openSources.set(id, pass);
+  function openSource({ id }, message) {
     threads.broadcast({ type: 'source', sourceId: id, ...message }).catch(fail);
   }
   // 各线程先关，协调线程再关（共享字符串的临时文件随之删除）；有的线程已经退出时，协调线程这边照样要关。
@@ -250,6 +257,9 @@ async function runParallelFlow({
   }
 
   async function waitForOutput() {
+    // 等着写盘的内容不多时不用等，但写盘已经失败的话要马上停下，不必读完再报。
+    const broken = outputFailure();
+    if (broken) throw broken;
     if (sinks.reduce((total, { writer }) => total + writer.pendingOutputBytes, 0) <= maxPendingBytes) return;
     await Promise.all(sinks.map(({ writer }) => writer.waitOutputBelow(maxPendingBytes / 2 / sinks.length)));
   }
@@ -272,14 +282,17 @@ async function runParallelFlow({
   }
 
   async function readXlsx(source) {
+    let styles = null; // 样式表与主题的原文：各处理线程据此建出同样的来源样式表，编号与这边一致
     const pass = await openToolboxXlsxPass(source.filePath, {
       ...READER_OPTIONS, cancelToken, sharedStringsMode: 'adaptive', sstTempRoot: path.join(tempRoot, String(source.id)),
-      sharedStringsKeepLeadingBom: true, memoryBudgetBytes: sharedStringsMemory, cacheMaxBytes: SHARED_STRINGS_CACHE_BYTES
+      sharedStringsKeepLeadingBom: true, memoryBudgetBytes: sharedStringsMemory, cacheMaxBytes: SHARED_STRINGS_CACHE_BYTES,
+      onStyleParts: (parts) => { styles = parts; }
     });
+    openSources.set(source.id, pass);
     run.resolver.set(pass.sourceRegistryId, pass.sourceRegistry);
     const spill = typeof pass.sharedStrings.describeSpill === 'function' ? pass.sharedStrings.describeSpill() : null;
-    openSource(source, pass, {
-      kind: 'xlsx', filePath: pass.filePath, registryId: pass.sourceRegistryId, styles: await readStyleParts(pass), date1904: pass.date1904,
+    openSource(source, {
+      kind: 'xlsx', filePath: pass.filePath, registryId: pass.sourceRegistryId, styles, date1904: pass.date1904,
       sharedStrings: spill ? { spill } : { values: pass.sharedStrings.values }
     });
     const visibleSheets = pass.sheets.filter((sheet) => !isHiddenSheet(sheet));
@@ -309,6 +322,7 @@ async function runParallelFlow({
     try {
       await pass.scanSheet(sheet, {
         cancelToken: found,
+        afterBatch: () => {}, // 只为与单线程引擎用同样的分段：没有表头的工作表只在这里读，特别长的属性算不算超长取决于分段
         onRow: (row, sheetMeta) => {
           if (headerInfo || !isMeaningful(row)) return;
           const info = createHeaderInfo({ pass, row, sheetMeta, sheet, projectionProfile: TOOLBOX_PROJECTION_PROFILES.XLSX_LEGACY });
@@ -334,6 +348,8 @@ async function runParallelFlow({
         await dispatch(table, rows.bytes, { firstRow: rows.firstRow, readShare: readShareAt(readSize) });
       }
       await checkOutsideRows(pass, sheet, prefix, chunker);
+      // 表头是前一遍读的，要与这一遍读到的是同一份内容：中途被原地改写的话，旧表头会配上新数据，金额归到别的列上。
+      if (chunker.checksum !== pass.entries.get(sheet.entryPath).crc32) throw new SheetSplitError('工作表的内容与文件里记的校验值对不上');
     } finally {
       await chunker.close();
     }
@@ -360,7 +376,8 @@ async function runParallelFlow({
     const { filePath } = source;
     const opened = await fs.promises.stat(filePath);
     const headerInfo = await findCsvHeader(filePath);
-    openSource(source, null, { kind: 'csv', filePath: headerInfo.sourceFilePath, registryId: headerInfo.sourceRegistryId });
+    openSources.set(source.id, null);
+    openSource(source, { kind: 'csv', filePath: headerInfo.sourceFilePath, registryId: headerInfo.sourceRegistryId });
     const table = openSheet(source, { name: headerInfo.sourceSheet }, null, headerInfo);
     inOrder(() => openOutputs(headerInfo));
     checkCsvShape(table);
@@ -374,8 +391,9 @@ async function runParallelFlow({
       const block = Buffer.allocUnsafeSlow(CSV_BLOCK_BYTES);
       let position = 0;
       for (;;) {
+        // 只读到开始时的末尾：别的程序正在往后写的话，不跟着读下去。
         // eslint-disable-next-line no-await-in-loop
-        const length = await fillBlock(handle, block, position);
+        const length = await fillBlock(handle, block, position, opened.size - position);
         if (length === 0) break;
         const start = position === 0 && length >= 3 && block[0] === 0xef && block[1] === 0xbb && block[2] === 0xbf ? 3 : 0;
         position += length;
@@ -474,7 +492,7 @@ async function runParallelFlow({
     const { sheet } = chunk;
     // xlsx 的行号接不上时，顺序读取读到这一块的第一行就会报错，先于这一块里别的问题。
     if (!startsInOrder(chunk, result)) throw await explainReadFailure(sheet.source, new Error('这一块的行号与前面的接不上'));
-    const numbers = numberStyles(chunk, result);
+    const numbers = await numberStyles(chunk, result);
     if (sheet.shapeResult) assertCsvShape(sheet, sheet.shapeResult, sheet.dataRowCount + result.rowCount);
     if (result.failure) throw await describeFailure(chunk, result);
     advance(chunk, result);
@@ -488,7 +506,7 @@ async function runParallelFlow({
   }
 
   // 处理线程报来的样式按先后登记、取编号，返回这一块新取到的编号 [输出, slot, 编号]。
-  function numberStyles({ thread, sheet, rowBase }, { newSlots, styleEvents }) {
+  async function numberStyles({ thread, sheet, rowBase }, { newSlots, styleEvents }) {
     const definitions = styleDefinitions[thread];
     for (const [slot, ...definition] of newSlots) definitions.set(slot, definition);
     const numbers = [];
@@ -501,6 +519,9 @@ async function runParallelFlow({
         const position = sheet.shape ? { ...where, rowIndex: where.rowIndex - rowBase + sheet.readRowCount } : where;
         style = writer.registerSourceStyle(...definitions.get(slot), position);
       } catch (error) {
+        // csv 的列数、编码与引号先于样式检查，同一行里也是。
+        // eslint-disable-next-line no-await-in-loop
+        if (sheet.shape) await checkCsvShapeUpTo(sheet, sheet.dataRowCount + rowCount);
         run.inputRowCount += rowCount;
         throw error;
       }
@@ -528,11 +549,12 @@ async function runParallelFlow({
   }
 
   // xlsx 每块内部的行号由读取器核对递增，这里核对块与块之间。firstRow 是切块时看到的第一行的行号（表头所在的第一块没有），
-  //   第一行就读不下去时也有；另一个是处理线程实际读到的，两个应当相同。
-  function startsInOrder({ sheet, firstRow }, { readRowCount, firstRow: actualFirstRow }) {
+  //   另一个是处理线程实际读到的，两个应当相同；一行也没读到，只能是因为第一行就读不下去。
+  function startsInOrder({ sheet, firstRow }, { readRowCount, firstRow: actualFirstRow, failure: chunkFailure }) {
     if (sheet.shape) return true;
     if (firstRow !== null && firstRow <= sheet.lastRow) return false;
-    return readRowCount === 0 || (actualFirstRow > sheet.lastRow && (firstRow === null || firstRow === actualFirstRow));
+    if (readRowCount === 0) return firstRow === null || chunkFailure !== null;
+    return actualFirstRow > sheet.lastRow && (firstRow === null || firstRow === actualFirstRow);
   }
 
   // 这一块没有错，计入已结算的行。
@@ -668,24 +690,13 @@ async function runParallelFlow({
   }
 }
 
-// styles、theme 的原文：各处理线程据此建出同样的来源样式表，样式编号与协调线程一致。
-async function readStyleParts({ zip, entries, workbookRelationships, sourceFile }) {
-  const relationships = new Map(workbookRelationships.map((relationship) => [relationship.id, relationship]));
-  const read = async (kind, fallbackPath, limitBytes) => {
-    const entry = findRelationshipEntry(entries, relationships, kind, fallbackPath, { sourceFile });
-    return entry ? readToolboxMetadataEntryAsString(zip, entry, { sourceFile, partName: kind, limitBytes }) : null;
-  };
-  const stylesXml = await read('styles', 'xl/styles.xml', TOOLBOX_XLSX_METADATA_LIMITS.styles);
-  const themeXml = await read('theme', 'xl/theme/theme1.xml', TOOLBOX_XLSX_METADATA_LIMITS.theme);
-  return { stylesXml: stylesXml || '', themeXml: themeXml || '', requireStylesXml: stylesXml !== null, requireThemeXml: themeXml !== null };
-}
-
-// 从 position 起尽量读满 block，返回读到的字节数；到文件末尾时可能不满。
-async function fillBlock(handle, block, position) {
+// 从 position 起尽量读满 block，最多 limit 字节，返回读到的字节数；到文件末尾时可能不满。
+async function fillBlock(handle, block, position, limit) {
+  const wanted = Math.min(block.length, limit);
   let length = 0;
-  while (length < block.length) {
+  while (length < wanted) {
     // eslint-disable-next-line no-await-in-loop
-    const { bytesRead } = await handle.read(block, length, block.length - length, position + length);
+    const { bytesRead } = await handle.read(block, length, wanted - length, position + length);
     if (bytesRead === 0) break;
     length += bytesRead;
   }

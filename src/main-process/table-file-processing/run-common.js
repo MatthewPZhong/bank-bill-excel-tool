@@ -25,6 +25,7 @@ const { createCsvWriter } = require('../../backend/table-file-processing/csv-wri
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
 const { createProgressMeter } = require('./progress-meter');
+const { inputVersion } = require('./input-version');
 const { createRunDirectory, removeRunDirectory } = require('./run-directory');
 const { writeWorkbookFile } = require('./workbook-file');
 
@@ -524,7 +525,7 @@ function createUnmatchedCounter(columns, limit = MAX_UNMATCHED_COMBOS_TRACKED) {
  * complete() 给出运行结果，还要由 publishRun 改成正式名称；fail(error, sinks) 清理后返回要抛出的错误（带 runContext）。
  * 文件夹由谁建就由谁删，只删一次：删掉之后这个名字可能马上被别人用上（几台电脑共用一个输出目录），再删就会删掉别人的文件。
  */
-async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: givenDirectory, cancelToken, onProgress }) {
+async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: givenDirectory, inputVersions, cancelToken, onProgress }) {
   const sources = sortFilePathsNaturally(Array.isArray(filePaths) ? filePaths.filter(Boolean) : []);
   if (sources.length === 0) throw new TableFileRunError('没有选择输入文件');
   if (flow.chain === CHAINS.SPLIT && sources.length !== 1) {
@@ -567,6 +568,8 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
     activeShare: 0, // 正在处理的文件大约已读的比例
     finishedOutputs: 0, // 已收尾的输出文件数
     get activeFileName() { return activeInput ? activeInput.fileName : ''; },
+    // 各输入文件到目前为止读到的行数；正在读的那一份还不完整。
+    inputsSoFar: () => inputs.map((input) => (input === activeInput ? { ...input, rowCount: run.inputRowCount - activeRowsBefore } : input)),
 
     assertNotCancelled() { if (cancelToken.cancelled) throw cancelledError(); },
 
@@ -614,10 +617,26 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       activeRowsBefore = run.inputRowCount;
       run.activeShare = 0;
     },
-    // 当前文件要从头再看一遍：读到的行数、工作表数重新计。
+    // 几个线程没做完、改用一个线程从头做时，正要读的这份文件应当还是当时那一份：中途换过的话，输出的就不是运行开始时的内容了。
+    async assertInputUnchanged() {
+      const filePath = sources[currentFileIndex - 1];
+      if (!inputVersions || inputVersions.get(filePath) === await inputVersion(filePath)) return;
+      throw new TableFileRunError(
+        `文件「${run.activeFileName}」在处理途中被改动过${FAILURE_SUFFIX}`,
+        ['请确认文件内容无误、没有别的程序正在写它，再重新导入并运行。'],
+        'TABLE_FILE_INPUT_CHANGED'
+      );
+    },
+    // 当前文件要从头再看一遍：读到的行数、工作表数重新计。返回的函数在中途取消时调用：还没读到原来的地方，就照原来的记。
     restartInput() {
+      const { inputRowCount } = run;
+      const { sheetCount } = activeInput;
       run.inputRowCount = activeRowsBefore;
       activeInput.sheetCount = 0;
+      return () => {
+        run.inputRowCount = Math.max(run.inputRowCount, inputRowCount);
+        activeInput.sheetCount = Math.max(activeInput.sheetCount, sheetCount);
+      };
     },
     endInput(sheetCount) {
       activeInput.sheetCount = Number(sheetCount) || 0;
@@ -708,8 +727,6 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
 
     // 整批清理，返回要抛出的错误。sinks：还没收尾的输出文件。文件夹是调用方建的时，由调用方删除并补上没清干净的说明。
     async fail(error, sinks) {
-      // 读到一半的文件记下已读的行数（不完整）。
-      if (activeInput) activeInput.rowCount = run.inputRowCount - activeRowsBefore;
       const cleanupErrors = [];
       for (const sink of sinks) {
         try {
@@ -726,7 +743,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       const finalError = cancelToken.cancelled && !(error instanceof TableFileRunError && error.code === 'TABLE_FILE_CANCELLED')
         ? cancelledError()
         : (error && typeof error === 'object' ? error : new Error(String(error)));
-      finalError.runContext = { inputs, inputRowCount: run.inputRowCount, cleanupErrors, pendingDir: cleanupErrors.length > 0 ? pendingDir : '' };
+      finalError.runContext = { inputs: run.inputsSoFar(), inputRowCount: run.inputRowCount, cleanupErrors, pendingDir: cleanupErrors.length > 0 ? pendingDir : '' };
       return finalError;
     }
   };

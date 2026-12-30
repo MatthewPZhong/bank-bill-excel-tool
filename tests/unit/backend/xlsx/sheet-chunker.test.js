@@ -30,7 +30,7 @@ async function chunksOf(source, options) {
   for (let chunk = await chunker.nextRows(); chunk; chunk = await chunker.nextRows()) chunks.push(chunk);
   const rest = [];
   for await (const bytes of chunker.rest()) rest.push(bytes);
-  return { prefix, chunks, rest: Buffer.concat(rest) };
+  return { prefix, chunks, rest: Buffer.concat(rest), checksum: chunker.checksum };
 }
 
 async function readEntry(zip, entry) {
@@ -53,7 +53,8 @@ test('随机位置切块后分头解析，行与整张表解析的完全相同�
     const whole = [];
     const summary = await pass.scanSheet(sheet, { onRow: (row) => whole.push(row) });
     for (const [targetBytes, largestPiece] of [[300, 300], [5000, 5000], [5000, 200000], [40000, 5000], [4 * 1024 * 1024, 5000]]) {
-      const { prefix, chunks, rest } = await chunksOf(inPieces(bytes, random, largestPiece), { targetBytes });
+      const { prefix, chunks, rest, checksum } = await chunksOf(inPieces(bytes, random, largestPiece), { targetBytes });
+      assert.equal(checksum, pass.entries.get(sheet.entryPath).crc32, '读过的内容与文件目录里记的校验值相同');
       for (const chunk of chunks) assert.ok(chunk.bytes.length <= targetBytes || chunk.bytes.toString().match(/<row\s/g).length === 1, '每块不超过目标大小，除非一行就有这么长');
       assert.ok(Buffer.concat([prefix, ...chunks.map((chunk) => chunk.bytes), rest]).equals(bytes));
       assert.equal(new Set(chunks.map((chunk) => chunk.bytes.buffer)).size, chunks.length, '每块独占自己的内存');
@@ -123,7 +124,15 @@ test('不常见的写法一律认出来，不切', async () => {
     ['开头有注释', worksheet(manyRows, { head: '<!-- <sheetData> -->' }), /注释/],
     ['开头有处理指令', worksheet(manyRows, { head: '<?x ?>' }), /注释/],
     ['带实体声明', worksheet(manyRows, { declaration: `${DECLARATION}<!DOCTYPE worksheet>` }), /注释/],
+    // 「<」后面有空白的，解析器照样认。
+    ['注释的「<」后面有空白', withNoise('< \r\n\t!-- <row r="99"> -->'), /注释/],
+    ['处理指令的「<」后面有空白', withNoise('< ?keep <row r="9">?>'), /注释/],
+    ['开头的注释，「<」后面有空白', worksheet(manyRows, { head: '< !-- <sheetData> -->' }), /注释/],
     ['后面的行没写行号', worksheet(`${row(1)}${'<row><c><v>1</v></c></row>'.repeat(40)}`), /行号/],
+    // 停在某个属性中间的话，后面的行会整块整块地并进那个属性。
+    ['开头的标签里有「>」', worksheet(manyRows, { open: "<sheetData x='>'>" }), /不常见/],
+    ['标签写在属性里', worksheet(manyRows, { head: '<cols><col x="<sheetData>"/></cols>' }), /不常见/],
+    ['sheetData 不在 worksheet 下面', worksheet(manyRows, { head: '<x>', tail: '</x>' }), /不常见/],
     ['标签带前缀', `<x:worksheet><x:sheetData>${manyRows.replaceAll('<row', '<x:row')}</x:sheetData></x:worksheet>`, /不常见/],
     ['行带前缀', worksheet(manyRows.repeat(3).replaceAll('<row', '<x:row').replaceAll('</row', '</x:row')), /特别长/],
     ['不是 UTF-8', worksheet(manyRows, { declaration: '<?xml version="1.0" encoding="gb2312"?>' }), /UTF-8/],

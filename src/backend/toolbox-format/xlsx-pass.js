@@ -316,13 +316,10 @@ async function openToolboxXlsxPass(filePath, options = {}) {
     }
     const sourceRegistryId = options.sourceRegistryId ||
       `xlsx-${crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')}`;
-    const styleResult = createSourceStyleRegistryFromOoxml({
-      sourceRegistryId,
-      stylesXml,
-      themeXml,
-      requireStylesXml: !!stylesEntry,
-      requireThemeXml: !!themeEntry
-    });
+    const styleParts = { stylesXml, themeXml, requireStylesXml: !!stylesEntry, requireThemeXml: !!themeEntry };
+    const styleResult = createSourceStyleRegistryFromOoxml({ sourceRegistryId, ...styleParts });
+    // 要在别的线程里建出同样的样式表时，用这里读到的原文，不必再读一遍文件。
+    if (typeof options.onStyleParts === 'function') options.onStyleParts(styleParts);
 
     return new ToolboxXlsxPass({
       filePath: absolutePath,

@@ -233,7 +233,8 @@ function createTableFileProcessingService({
     }
   }
 
-  function runWorker(task, payload) {
+  // onStarted：线程建起来之后调用。
+  function runWorker(task, payload, onStarted = () => {}) {
     const cancelBuffer = new SharedArrayBuffer(4);
     active.cancel = () => Atomics.store(new Int32Array(cancelBuffer), 0, 1);
     if (active.cancelRequested) active.cancel();
@@ -244,6 +245,7 @@ function createTableFileProcessingService({
         workerData: { task, payload, cancelBuffer },
         resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB }
       });
+      onStarted();
       worker.on('message', (message) => {
         if (message.type === 'progress') owner.progress = message.value;
         else if (message.type === 'done') outcome ||= { result: message.result };
@@ -270,23 +272,22 @@ function createTableFileProcessingService({
   }
 
   // 本次运行的登记已经撤下，用一个线程运行时要重新登记。低内存档的拆分是独占的，正在运行时先等它结束，等待时可以取消。
-  //   assertNotCancelled：已经取消时抛错。
-  async function runOnOneThread(request, usage, assertNotCancelled) {
+  //   assertNotCancelled：已经取消时抛错；onStarted：线程建起来之后调用。
+  async function runOnOneThread(request, assertNotCancelled, onStarted) {
     const owner = active;
     for (;;) {
       assertNotCancelled();
-      let launched = false;
+      let admitted = false;
       try {
         // eslint-disable-next-line no-await-in-loop
         return await runMemoryActivity(() => {
           assertNotCancelled(); // 可能是在等的时候取消的
-          launched = true;
-          usage.threads = 1;
+          admitted = true;
           owner.progress = null;
-          return runWorker('run', request);
+          return runWorker('run', request, onStarted);
         }, { timeoutMs: 1000 });
       } catch (error) {
-        if (launched || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
+        if (admitted || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
         owner.progress = { phase: 'waiting' };
       }
     }
@@ -302,7 +303,8 @@ function createTableFileProcessingService({
     const plan = planThreads(request.flow, request.filePaths, { totalBytes, minBytes: minParallelBytes, parallelism: availableParallelism() });
     const { admission, reason } = plan.actionKey ? threadAdmission(plan.actionKey) : plan;
     usage.reason = reason || '';
-    if (!admission) { usage.threads = 1; return runWorker('run', request); }
+    const onOneThread = () => { usage.threads = 1; };
+    if (!admission) return runWorker('run', request, onOneThread);
 
     const controller = new AbortController();
     owner.cancel = () => controller.abort();
@@ -311,6 +313,7 @@ function createTableFileProcessingService({
     releaseCurrentMemoryActivity();
     let outcome;
     let attempted = null; // 用几个线程没做完时，各输入文件读到了哪里
+    let inputVersions = null; // 以及开始时是哪一个版本
     try {
       outcome = await admission.run({
         actionKey: plan.actionKey,
@@ -322,10 +325,10 @@ function createTableFileProcessingService({
           return startParallelRun({
             payload: request,
             budget,
-            // 线程真的建起来了才算用了几个：输出文件夹建不了、建文件夹时取消的都不算。
-            createWorker: (...args) => {
-              const worker = workerFactory(...args);
-              usage.threads = budget.threads;
+            // 真的建起来几个处理线程就算几个：输出文件夹建不了、建文件夹时取消的都不算。
+            createWorker: (filename, options) => {
+              const worker = workerFactory(filename, options);
+              if (options.workerData.task === 'chunks') usage.threads += 1;
               return worker;
             },
             onProgress: (value) => { owner.progress = value; },
@@ -337,10 +340,10 @@ function createTableFileProcessingService({
       if (error.code !== PARALLEL_FALLBACK) throw error;
       outcome = { status: 'fallback', reason: error.reason, code: PARALLEL_FALLBACK };
       attempted = { inputs: error.runContext.inputs };
+      ({ inputVersions } = error);
       if (error.runContext.pendingDir) usage.leftover = error.runContext.pendingDir;
     }
     if (outcome.status === 'completed') return outcome.value;
-    // 用一个线程的那一次开始之前就取消了：执行记录里的线程数与行数照用几个线程时的记。
     const assertNotCancelled = () => {
       if (outcome.status === 'cancelled' || owner.cancelRequested) throw Object.assign(new Error('已取消'), { code: 'TABLE_FILE_CANCELLED', runContext: attempted });
     };
@@ -350,7 +353,13 @@ function createTableFileProcessingService({
     owner.threadReason = usage.reason;
     owner.restarted = Boolean(owner.progress && owner.progress.rowCount > 0);
     safeLog('warning', '表格文件数据处理：改用一个线程处理', { flowName: request.flow.name, reason: reasonForLog(usage.reason) });
-    return runOnOneThread(request, usage, assertNotCancelled);
+    let started = false;
+    try {
+      return await runOnOneThread({ ...request, inputVersions }, assertNotCancelled, () => { started = true; onOneThread(); });
+    } catch (error) {
+      // 用一个线程的那一次没能开始（取消了、线程建不起来）：执行记录里的线程数与行数照用几个线程时的记。
+      throw started ? error : Object.assign(error, { runContext: attempted });
+    }
   }
 
   function flowSummary(flow) {
