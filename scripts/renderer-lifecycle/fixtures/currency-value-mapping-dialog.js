@@ -47,7 +47,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[cfg.box().checked,cfg.button().hidden,cfg.button().textContent.trim(),cfg.row().hasAttribute('data-template-field')]`), [false, true, '映射设置', false]);
     const tips = await js(`cfg.row().querySelector('.title-tips').dataset.floatingTips`);
     assert.match(tips, /US 表示 USD/);
-    assert.match(tips, /整份账单不生成/);
+    assert.match(tips, /整份账单不生成.*余额校验只把这样的行记为无法校验/);
     assert.match(tips, /请同时勾选「币种取自账单内容」/);
     await js('cfg.set(true);');
     assert.equal(await js('cfg.button().hidden'), false);
@@ -102,6 +102,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     for (const line of [/第 2 行：请填写账单币种/, /第 3 行：映射币种「XYZ」不在币种映射表中/, /第 5 行：请填写映射币种/, /账单币种「US」重复（第 1、4 行），一种写法只能对应一个币种/]) assert.match(message, line);
     await js('cfg.closeAlert();');
     assert.equal(await js('cfg.top()===cfg.dlg'), true, '提示关闭后仍在【映射设置】');
+    // 数字不看前面的 0，与主进程同一口径；不是整格数字的不受影响
+    await js(`[['01','USD'],['0A','EUR'],['1','CAD'],['A','EUR'],['10','MXN']].forEach((pair,index)=>cfg.fill(index,...pair));cfg.press(cfg.dlg,'save');`);
+    assert.equal(await js(`cfg.top().textContent.includes('账单币种「01」重复（第 1、3 行），一种写法只能对应一个币种；数字不看前面的 0，01 与 1 算同一种')`), true);
+    assert.equal((await js('cfg.top().textContent')).match(/重复/g).length, 1);
+    await js('cfg.closeAlert();');
     assert.equal(await js('cfg.saved.length'), 0);
   });
 

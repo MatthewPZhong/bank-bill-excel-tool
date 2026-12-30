@@ -1044,7 +1044,11 @@ class AppDatabase {
     const template = templateRepository.getTemplate(this.db, templateId);
     if (template && template.bigAccountMode === 'account-table') {
       return statementAccountSource.listScopeAccountRows(this.getStatementAccountIndex(), this.getStatementAccountScope(template), {
-        ...options, allAccounts: template.allAccountsEnabled && !standardOnly
+        ...options, allAccounts: template.allAccountsEnabled && !standardOnly,
+        // 月度余额逐个列账户的模板：不属于渠道、大账号取账户表（见 monthly-balance.js）
+        listMonthlyScopes: () => this.listTemplates()
+          .filter((item) => !item.channelId && item.bigAccountMode === 'account-table')
+          .map((item) => this.getStatementAccountScope(item))
       });
     }
     return templateRepository.getTemplateBigAccounts(this.db, templateId, options);

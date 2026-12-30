@@ -14,6 +14,8 @@ const XLSX = require('xlsx');
 
 const {
   MERCHANT_ID_CURRENCY_ONLY_MARKER,
+  buildFeatureFilterToken,
+  buildLogicValueToken,
   buildMappedRows,
   loadCurrencyMappings,
   mapEachCollectingCurrencyBigAccountIssues
@@ -64,6 +66,21 @@ function statement(t, rows, fileName = 'a.xlsx') {
 }
 const accountAndCurrency = (mapped) => mapped.slice(1).map((row) => [row[0], row[2]]);
 
+// 同样的行写成网页表格、制表符文本（读取库从显示文本推断数值）和 CSV
+function writeTextFiles(t, rows) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'currency-value-text-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = {
+    'html.xls': `<html><head><meta charset="utf-8"></head><body><table>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('')}</table></body></html>`,
+    'tab.xls': `\uFEFF${rows.map((row) => row.join('\t')).join('\n')}`,
+    'text.csv': rows.map((row) => row.join(',')).join('\n')
+  };
+  return Object.entries(files).map(([name, content]) => {
+    fs.writeFileSync(path.join(directory, name), content);
+    return path.join(directory, name);
+  });
+}
+
 test('设置的整理：去掉两列都空的行，币种转大写；没有勾选也没有内容时为空，没有勾选时保留已填的行', () => {
   assert.equal(normalizeCurrencyValueMappingConfig(null), null);
   assert.equal(normalizeCurrencyValueMappingConfig(''), null);
@@ -88,18 +105,89 @@ test('勾选时的校验：至少 1 行、两列不空、同一写法不重复�
   rejects([PAIRS[0], { source: 'MX', currency: '' }], /第 2 行映射币种为空/);
   rejects([{ source: 'US', currency: 'US' }], /第 1 行映射币种「US」不在币种映射表中/);
   rejects([...PAIRS, { source: ' us ', currency: 'EUR' }], /账单币种「us」重复（第 1、3 行）/);
+  // 同一格的 01 有的文件读成 1：两种写法分开配置时，明细与余额校验会认成不同币种
+  rejects([{ source: '1', currency: 'USD' }, ...PAIRS, { source: '001', currency: 'EUR' }], /账单币种「001」重复（第 1、4 行）.*数字不看前面的 0/);
   rejects(PAIRS, /未读取到币种映射表/, []);
   assert.deepEqual(validateCurrencyValueMappingConfig({ enabled: true, pairs: [{ source: ' US ', currency: 'usd' }, PAIRS[1]] }, CODES),
     { enabled: true, pairs: PAIRS });
 });
 
 test('取值：先按【映射设置】，再认币种代码与完全一致的名称；近似的写法、空值原样返回', () => {
-  const lookup = buildCurrencyValueLookup([...PAIRS, { source: 'CNY', currency: 'CNH' }]);
-  const resolve = (value) => resolveMappedCurrencyValue(value, lookup, CURRENCY_MAPPINGS);
+  const resolverOf = (pairs, currencyMappings = CURRENCY_MAPPINGS) => {
+    const lookup = buildCurrencyValueLookup(pairs, currencyMappings);
+    return (value) => resolveMappedCurrencyValue(value, lookup);
+  };
+  const resolve = resolverOf([...PAIRS, { source: 'CNY', currency: 'CNH' }]);
   assert.deepEqual(['US', ' us ', 'Mx', 'usd', 'USD', '美元'].map(resolve), ['USD', 'USD', 'MXN', 'USD', 'USD', 'USD']);
   // 本身是币种代码、又另行配置的，按配置
   assert.equal(resolve('cny'), 'CNH');
-  assert.deepEqual(['CA', '人民币离岸', 'US Dollar', ''].map(resolve), ['CA', '人民币离岸', 'US Dollar', '']);
+  // 名称整格一致才算：中间有空格、多了括号的都不认；币种映射表里并列的「日圓 / 日元」每个都算
+  const unmatched = ['CA', '人民币离岸', '人民币（离岸）', '人 民 币', '(人民币)', '美元（现汇）', '瑞尔（柬埔寨）', 'US Dollar', '1', ''];
+  assert.deepEqual(unmatched.map(resolve), unmatched);
+  assert.deepEqual(['人民币', '人民幣', '日元', '日圓', '日圓 / 日元', '马币', '瑞尔 (柬埔寨)'].map(resolve), ['CNY', 'CNY', 'JPY', 'JPY', 'JPY', 'MYR', 'KHR']);
+  // 一个名称对应几个代码的不认，写进【映射设置】的照算
+  const doubled = [{ simpleChinese: '元', englishCode: 'CNY' }, { simpleChinese: '元', englishCode: 'JPY' }, { simpleChinese: '圆', englishCode: 'JPY' }];
+  assert.deepEqual(['元', '圆', 'jpy'].map(resolverOf([], doubled)), ['元', 'JPY', 'JPY']);
+  assert.equal(resolverOf([{ source: '元', currency: 'CNY' }], doubled)('元'), 'CNY');
+  // 数字不看前面的 0，读成数值的也一样；不是整格数字的不受影响
+  const digits = resolverOf([{ source: '01', currency: 'USD' }, { source: '840', currency: 'MXN' }, { source: '0A', currency: 'EUR' }]);
+  assert.deepEqual(['01', '1', 1, '001', '0840', 840, '0a', 'A', '0'].map(digits), ['USD', 'USD', 'USD', 'USD', 'MXN', 'MXN', 'EUR', 'A', '0']);
+});
+
+// ⚠️ 资金口径：这几种文件里明细读到 1、余额校验按原文读到 01；两种写法各配一个币种时会记到两个账户，所以算同一种写法
+test('账单写 01：网页表格、分隔符文本的 .xls 读成数值 1，xlsx 只是显示成 01，明细与余额校验都落到同一个账户', (t) => {
+  const options = {
+    expectedSourceHeaders: ['日期', '币种', '收入', '支出'],
+    mappingByField: { MerchantId: MERCHANT_ID_CURRENCY_ONLY_MARKER },
+    currencyValueMapping: { templateName: 'T', pairs: [{ source: '01', currency: 'USD' }, { source: '2', currency: 'MXN' }] },
+    currencyBigAccountMapping: { templateName: 'T', pairs: [{ currency: 'USD', merchantId: 'NET-USD' }, { currency: 'MXN', merchantId: 'NET-MXN' }] }
+  };
+  const rows = [options.expectedSourceHeaders, ['20261228', '01', '20', ''], ['20261228', '02', '', '5'], ['20261228', '001', '7', '']];
+  const paths = writeTextFiles(t, rows);
+  const sheet = XLSX.utils.aoa_to_sheet(rows.map((row, index) => (index ? [row[0], Number(row[1]), Number(row[2]), Number(row[3])] : row)));
+  ['B2', 'B3', 'B4'].forEach((address) => { sheet[address].z = '00'; });
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+  paths.push(path.join(path.dirname(paths[0]), 'format.xlsx'));
+  XLSX.writeFile(workbook, paths.at(-1));
+  for (const filePath of paths) {
+    for (const balanceStatement of [false, true]) {
+      const mapped = mapFile(filePath, { ...options, balanceStatement });
+      assert.deepEqual([accountAndCurrency(mapped), mapped.issues], [[['NET-USD', 'USD'], ['NET-MXN', 'MXN'], ['NET-USD', 'USD']], []],
+        `${path.basename(filePath)} 余额校验=${balanceStatement}`);
+    }
+  }
+});
+
+// ⚠️ 资金口径：这两种 .xls 里的 1E3 会被读取库认成数值 1000，正好可能是【映射设置】里的另一种写法，整笔记到别的币种和账号
+test('账单写 1E3：网页表格、分隔符文本的 .xls 按单元格原文换币种，主映射、拆分行、特征值、逻辑取值都一样；没有配置的照样拦下', (t) => {
+  const pairs = [{ source: '1E3', currency: 'MXN' }, { source: '1000', currency: 'USD' }];
+  const header = ['日期', '币种', '收入', '支出', '备用'];
+  const files = writeTextFiles(t, [header, ['20261228', '1E3', '20', '', ''], ['20261228', '1000', '', '5', '']]);
+  const options = {
+    expectedSourceHeaders: header,
+    currencyValueMapping: { templateName: 'T', pairs },
+    currencyBigAccountMapping: { templateName: 'T', pairs: [{ currency: 'USD', merchantId: 'NET-USD' }, { currency: 'MXN', merchantId: 'NET-MXN' }] }
+  };
+  const run = (filePath, { mappingByField = {}, ...overrides } = {}) => mapFile(filePath, {
+    ...options, mappingByField: { MerchantId: MERCHANT_ID_CURRENCY_ONLY_MARKER, ...mappingByField }, ...overrides
+  });
+  const featureFilters = { f1: { id: 'f1', name: '币种', sourceField: '币种', separator: '', length: 3, letterPrefixCount: null, digitsOnly: false } };
+  for (const filePath of files) {
+    const name = path.basename(filePath);
+    const mapped = run(filePath);
+    assert.deepEqual(accountAndCurrency(mapped), [['NET-MXN', 'MXN'], ['NET-USD', 'USD']], name);
+    assert.deepEqual(mapped.slice(1).map((row) => [row[1], row[3], row[4]]), [['20261228', '20', ''], ['20261228', '', '5']], `${name} 日期与金额仍按读取值`);
+    assert.deepEqual(accountAndCurrency(run(filePath, { mappingByField: { Currency: buildLogicValueToken(['备用', '币种']) } })), [['NET-MXN', 'MXN'], ['NET-USD', 'USD']], `${name} 逻辑取值`);
+    // 取 3 个字符的一段：1000 不符合，币种留空
+    assert.deepEqual(accountAndCurrency(run(filePath, { mappingByField: { MerchantId: '__FIXED__:M', Currency: buildFeatureFilterToken('f1') }, featureFilters })), [['M', 'MXN'], ['M', '']], `${name} 特征值`);
+    assert.throws(() => run(filePath, { currencyValueMapping: { templateName: 'T', pairs: [pairs[1]] } }), (error) => (
+      error.code === 'CURRENCY_VALUE_UNMAPPED' && error.detailLines.length === 1 && error.detailLines[0].includes('币种「1E3」：第 2 行')
+    ), name);
+  }
+  for (const filePath of writeTextFiles(t, [SPLIT_HEADER, ['20261228', 'A1', '1000', '100', '1E3', '5']])) {
+    assert.deepEqual(mapSplit(filePath, null, { currencyValueMapping: { templateName: 'T', pairs } }), [['USD', '100', ''], ['MXN', '', '5']], path.basename(filePath));
+  }
 });
 
 test('明细账单：US、MX 换成 USD、MXN；没有勾选时与此前相同', (t) => {
@@ -158,11 +246,12 @@ test('仅有币种无账户号：先换币种再找大账号；两类问题一�
   assert.throws(() => mapFile(both, options), (error) => {
     assert.equal(error.code, 'CURRENCY_VALUE_UNMAPPED');
     assert.match(error.message, /^有 1 行明细的币种写法没有在「需要币种映射」的【映射设置】中配置，也不是币种代码；另有 2 行的币种为空或未在【映射管理】中维护大账号，/);
-    assert.match(error.message, /按下面的明细分别补充后重新导入$/);
+    assert.match(error.message, /请按下面的明细分别处理后重新导入$/);
     assert.deepEqual(error.detailLines, [
       '模板「T」文件「both.xlsx」币种「CA」：第 3 行，请在「需要币种映射」的【映射设置】里补充',
       '模板「T」文件「both.xlsx」币种「EUR」：第 4 行，请在 MerchantId 的【映射管理】里补充',
-      '模板「T」文件「both.xlsx」币种「（空）」：第 5 行，请在 MerchantId 的【映射管理】里补充'
+      // 空币种没有可以填进【映射管理】的写法
+      '模板「T」文件「both.xlsx」币种「（空）」：第 5 行，请核对原始账单的币种列'
     ]);
     return true;
   });
@@ -209,6 +298,12 @@ test('大账号由用户选定（自己输入）：还没有选定时不拦；�
   assert.deepEqual(accountAndCurrency(mapFile(filePath, { mappingByField, selectedBigAccount: { merchantId: 'BA1', currency: 'USD' } })),
     [['BA1', 'USD'], ['BA1', 'USD']]);
   assert.throws(() => mapFile(filePath, { mappingByField, rowCurrencyFromContent: true }), (error) => error.code === 'CURRENCY_VALUE_UNMAPPED');
+  // 所选大账号的币种不在币种映射表里（US）：沿用它的拆分行不是账单里的写法，不拦；拆分行自己读到的写法照样核对
+  const selected = { mappingByField, selectedBigAccount: { merchantId: 'X', currency: 'US' }, currencyValueMapping: { templateName: 'T', pairs: [PAIRS[1]] } };
+  for (const feeCurrency of ['', '手续费币种']) {
+    assert.deepEqual(mapSplit(t, [['', 100, '', 5]], { ...selected, feeCurrency }), [['US', '100', ''], ['US', '', '5']], feeCurrency);
+  }
+  assert.throws(() => mapSplit(t, [['', 100, 'CA', 5]], selected), (error) => error.code === 'CURRENCY_VALUE_UNMAPPED' && error.detailLines[0].includes('币种「CA」：第 2 行'));
 });
 
 test('映射里写死的币种不换、也不算没有配置', (t) => {
@@ -219,6 +314,26 @@ test('映射里写死的币种不换、也不算没有配置', (t) => {
       mappingByField: { Currency: `__FIXED__:${fixed}` }, currencyValueMapping: { templateName: 'T', pairs }
     })), [['A1', fixed]]);
   }
+  // 拆分行没有选币种列时沿用写死的，同样不算；同一行另一条拆分行从账单读到相同的文字，它是账单里的写法，照样拦下
+  const split = (fee) => mapSplit(t, [['POINTS', 100, '', fee]], {
+    feeCurrency: '', currencyValueMapping: { templateName: 'T', pairs }, mappingByField: { Currency: '__FIXED__:POINTS' }
+  });
+  assert.throws(() => split(5), (error) => error.code === 'CURRENCY_VALUE_UNMAPPED' && error.detailLines[0].includes('币种「POINTS」：第 2 行'));
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], {
+    feeCurrency: '', currencyValueMapping: { templateName: 'T', pairs }, mappingByField: { Currency: '__FIXED__:POINTS' }
+  }), [['USD', '100', ''], ['POINTS', '', '5']]);
+});
+
+test('写死的币种只把 usd 写成 USD，与账单里换算后的写法一致：合并照常求净额，不合并时同一份明细没有两种写法', (t) => {
+  const fee = { feeCurrency: '__FIXED__:usd' };
+  assert.deepEqual(mapSplit(t, [['usd', 100, '', 5]], { ...fee, merged: true }), [['USD', '95', '']]);
+  assert.deepEqual(mapSplit(t, [['usd', 100, '', 5]], fee), [['USD', '100', ''], ['USD', '', '5']]);
+  const filePath = statement(t, [['A1', '', 1, '']]);
+  const fixed = (currency, overrides) => accountAndCurrency(mapFile(filePath, { mappingByField: { Currency: `__FIXED__:${currency}` }, ...overrides }));
+  assert.deepEqual([fixed('usd'), fixed('points'), fixed('us')], [[['A1', 'USD']], [['A1', 'points']], [['A1', 'us']]], '不是币种代码的原样输出，也不按【映射设置】换');
+  // 没有勾选时与此前相同
+  assert.deepEqual(fixed('usd', { currencyValueMapping: null }), [['A1', 'usd']]);
+  assert.deepEqual(mapSplit(t, [['usd', 100, '', 5]], { ...fee, currencyValueMapping: null }), [['usd', '100', ''], ['usd', '', '5']]);
 });
 
 test('账户映射按币种维护：按换后的币种取清结算账号；「缺币种时填」补上的币种不算没有配置', (t) => {
@@ -235,8 +350,9 @@ test('账户映射按币种维护：按换后的币种取清结算账号；「�
 });
 
 const SPLIT_HEADER = ['日期', '账户', '币种', '收入', '手续费币种', '手续费'];
+// 第一个参数为文件路径时读现成的文件，rows 不用
 function mapSplit(t, rows, { merged = false, feeCurrency = '手续费币种', billSplit = {}, ...options } = {}) {
-  const filePath = writeXlsx(t, 'split.xlsx', [SPLIT_HEADER, ...rows.map((row) => ['2026-12-28', 'A1', ...row])]);
+  const filePath = typeof t === 'string' ? t : writeXlsx(t, 'split.xlsx', [SPLIT_HEADER, ...rows.map((row) => ['2026-12-28', 'A1', ...row])]);
   const splitRow = (seqNo, overrides) => ({
     seqNo, rowStatus: 'completed', currencySourceField: '', creditSourceField: '', debitSourceField: '', amountSourceField: '',
     mergedGroupSeq: merged ? 1 : null, isFeeBill: false, ...overrides
@@ -284,12 +400,31 @@ test('合并明细账单：换后的币种一致才求净额；写法没有配�
   assert.throws(() => mapSplit(t, [['US', 5, 'CA', 5]], { merged: true }), unmapped('第 2 行', ['CA']));
   // 组内写法相同、都没有配置：净额行照原写法拦下
   assert.throws(() => mapSplit(t, [['CA', 100, 'CA', 5]], { merged: true }), unmapped('第 2 行', ['CA']));
-  // 账户映射「缺币种时填」可以填币种映射表以外的写法：它不是账单里的写法，不报没有配置，与没有勾选时一样合并；
-  //   同组另一行的写法没有配置时照样拦下，即使与补上的相同
+});
+
+// ⚠️ 资金口径：拆分行没有读到币种时，实际输出的是底稿的或账户映射补上的币种；只比拆分行读到的会把 100 USD 与 5 MXN 抵成 95 USD，
+//   而 US 换成 USD 以后，后面的检查已经看不出问题
+test('合并明细账单：按各子行实际输出的币种核对，拆分行没有读到币种的也算；不一致时指出行号与币种', (t) => {
+  const mismatch = (row, currencies) => (error) => error.code === 'BILL_MERGE_CURRENCY_MISMATCH'
+    && error.message === `合并账单的 Currency 不一致，无法合并：第 ${row} 行的币种有 ${currencies}`;
   const filledWith = (currency) => ({ merged: true, accountMappingByBankId: { A1: { clearingAccountId: 'C-A1', noCurrency: true, currency } } });
-  assert.deepEqual(mapSplit(t, [['', 100, 'US', 5]], filledWith('RMB')), [['RMB', '95', '']]);
-  assert.deepEqual(mapSplit(t, [['', 100, 'USD', 5]], { ...filledWith('RMB'), currencyValueMapping: null }), [['RMB', '95', '']]);
-  for (const filled of ['RMB', 'USD', 'CA']) assert.throws(() => mapSplit(t, [['', 100, 'CA', 5]], filledWith(filled)), unmapped('第 2 行', ['CA']));
+  // 主映射没有选币种列，空的一侧由账户映射补上：代表行、非代表行，以及净额恰好为 0 的
+  const filled = (currency) => ({ ...filledWith(currency), mappingByField: { Currency: '' } });
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], filled('USD')), [['USD', '95', '']]);
+  assert.throws(() => mapSplit(t, [['US', 100, '', 5]], filled('MXN')), mismatch(2, 'USD、MXN'));
+  assert.throws(() => mapSplit(t, [['US', 1, 'US', 5], ['', 100, 'US', 5]], filled('MXN')), mismatch(3, 'MXN、USD'));
+  assert.throws(() => mapSplit(t, [['US', 5, '', 5]], filled('MXN')), mismatch(2, 'USD、MXN'));
+  assert.throws(() => mapSplit(t, [['', 100, 'US', 5]], filledWith('RMB')), mismatch(2, 'RMB、USD'));
+  // 手续费没有写币种时沿用底稿的
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], { merged: true }), [['USD', '95', '']]);
+  assert.throws(() => mapSplit(t, [['US', 100, '', 5]], { merged: true, mappingByField: { Currency: '__FIXED__:EUR' } }), mismatch(2, 'USD、EUR'));
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], { merged: true, mappingByField: { Currency: '__FIXED__:usd' } }), [['USD', '95', '']]);
+  // 账户映射补上的、写死的不是账单里的写法；同组另一行的写法没有配置时照样拦下，即使与它们相同
+  const unmapped = (error) => error.code === 'CURRENCY_VALUE_UNMAPPED' && error.detailLines.length === 1 && error.detailLines[0].includes('币种「CA」：第 2 行');
+  for (const currency of ['RMB', 'USD', 'CA']) assert.throws(() => mapSplit(t, [['', 100, 'CA', 5]], filledWith(currency)), unmapped);
+  assert.throws(() => mapSplit(t, [['CA', 100, '', 5]], { merged: true, feeCurrency: '__FIXED__:CA' }), unmapped);
+  // 币种为空、又没有补上的，照原来的规则不参与核对
+  assert.deepEqual(mapSplit(t, [['US', 100, '', 5]], { merged: true, mappingByField: { Currency: '' } }), [['USD', '95', '']]);
 });
 
 test('跨 Sheet 回填：本表币种换后与账户「缺币种时填」一致时才回填，不一致按冲突跳过', (t) => {

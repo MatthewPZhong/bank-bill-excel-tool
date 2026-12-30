@@ -229,6 +229,10 @@ test('币种写法没有配置的银行行：不算进任何账户，单独计�
   const withBalanceOnly = run([row('ACC1', 'CA', '2026-12-01', '', '', '120')], [unconfigured]);
   assert.deepEqual(withBalanceOnly.items[0].balance, { status: 'skipped', reason: DUAL_TEMPLATE_BALANCE_SKIP_REASON.bankFileIncomplete });
   assert.deepEqual(withBalanceOnly.bankRowsWithUnconfiguredCurrency, [{ currency: 'CA', count: 1 }]);
+  // 只影响它自己的账号与日期；账号或日期认不出时才放宽。别的日期、别的账号余额不同照样报不一致
+  const balanceStatusWith = (merchantId, billDate) => run([row(merchantId, 'CA', billDate, '', '', '120')], [unconfigured]).items[0].balance.status;
+  assert.deepEqual([['ACC1', '2026-12-01'], ['', '2026-12-01'], ['ACC1', ''], ['ACC1', '不是日期'], ['', '']].map((scope) => balanceStatusWith(...scope)), Array(5).fill('skipped'));
+  assert.deepEqual([['ACC1', '2026-11-30'], ['', '2026-12-02'], ['ACC2', '2026-12-01'], ['ACC2', '']].map((scope) => balanceStatusWith(...scope)), Array(4).fill('mismatched'));
 });
 
 test('银行余额取源值：会计写法的负数按负数比，不被读成正数；写法无法确认的不参与比对、不判一致', () => {

@@ -169,7 +169,7 @@ function formatRowNumbers(rowNumbers) {
     : `第 ${shown} 行`;
 }
 
-// v3.2.38：含「需要币种映射」没有配置的写法时错误码为 CURRENCY_VALUE_UNMAPPED，明细逐条写明去【映射设置】还是【映射管理】补
+// v3.2.38：含「需要币种映射」没有配置的写法时错误码为 CURRENCY_VALUE_UNMAPPED，明细逐条写明去【映射设置】、【映射管理】补，还是核对账单
 function buildCurrencyBigAccountUnmappedError(issues = []) {
   const normalizedIssues = (Array.isArray(issues) ? issues : []).map((issue) => ({
     templateName: normalizeCell(issue && issue.templateName),
@@ -186,10 +186,10 @@ function buildCurrencyBigAccountUnmappedError(issues = []) {
     const lines = normalizedIssues.slice(0, CURRENCY_BIG_ACCOUNT_DETAIL_GROUP_LIMIT).map((issue) => {
       const templatePart = issue.templateName ? `模板「${issue.templateName}」` : '';
       const filePart = issue.fileName ? `文件「${issue.fileName}」` : '';
-      const place = valueIssues.length
-        ? `，请在${isValueIssue(issue) ? '「需要币种映射」的【映射设置】' : ' MerchantId 的【映射管理】'}里补充`
-        : '';
-      return `${templatePart}${filePart}币种「${currencyText(issue)}」：${formatRowNumbers(issue.rowNumbers)}${place}`;
+      const place = issue.currency === ''
+        ? '，请核对原始账单的币种列'
+        : `，请在${isValueIssue(issue) ? '「需要币种映射」的【映射设置】' : ' MerchantId 的【映射管理】'}里补充`;
+      return `${templatePart}${filePart}币种「${currencyText(issue)}」：${formatRowNumbers(issue.rowNumbers)}${valueIssues.length ? place : ''}`;
     });
     if (normalizedIssues.length > CURRENCY_BIG_ACCOUNT_DETAIL_GROUP_LIMIT) {
       lines.push(`另有 ${normalizedIssues.length - CURRENCY_BIG_ACCOUNT_DETAIL_GROUP_LIMIT} 组未列出`);
@@ -212,7 +212,7 @@ function buildCurrencyBigAccountUnmappedError(issues = []) {
     CURRENCY_VALUE_UNMAPPED,
     `有 ${countRows(valueIssues)} 行明细的币种写法没有在「需要币种映射」的【映射设置】中配置，也不是币种代码`
       + `${bigAccountRowCount ? `；另有 ${bigAccountRowCount} 行的币种为空或未在【映射管理】中维护大账号` : ''}${fileText}，`
-      + `已取消本次导入，未生成任何文件。请在映射关系管理里${bigAccountRowCount ? '按下面的明细分别' : ''}补充后重新导入`,
+      + `已取消本次导入，未生成任何文件。${bigAccountRowCount ? '请按下面的明细分别处理后重新导入' : '请在映射关系管理里补充后重新导入'}`,
     {
       detailLines,
       // 币种列映射错了时，写法可能是账号、户名：活动日志只写几个字母的写法，其余只写字数

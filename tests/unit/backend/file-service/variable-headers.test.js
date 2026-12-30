@@ -285,9 +285,101 @@ test('读取：日期写成年月日时分秒的账单，漏了固定列的一�
       (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && /第 1 行像另一段表头、下面还有交易，但没有固定列「流水号」/.test(error.message), extension);
     assert.equal(readRowsWithMetadata(file, EXPECTED, { dateParseOrder: 'auto' }).rowNumbers[0], 3, extension);
   }
+  // 金额写成 120101、20120101 这样的整数，本身也读得成日期；同一行另有年月日时分秒时它是金额
+  const amounts = (amount, date = '20261228181230') => (header) => [header, header.map((name) => (name === '日期' ? date : /In/.test(name) ? amount : name === '流水号' ? 'T1' : name === '币种' ? 'USD' : ''))];
+  const whole = ['日期', '流水号', '币种', 'In', 'Out'];
+  const short = ['日期', '币种', 'In', 'Out'];
+  const readsAll = (extension, rows, dateParseOrder) => readRowsWithMetadata(writeFile(t, `amount.${extension}`, rows), EXPECTED, { dateParseOrder, exactSourceText: true });
+  const rejects = (extension, rows, rowNumber, dateParseOrder = 'YMDHMS') => assert.throws(() => readsAll(extension, rows, dateParseOrder),
+    (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && error.message.includes(`第 ${rowNumber} 行像另一段表头、下面还有交易，但没有固定列「流水号」`), JSON.stringify(rows));
+  for (const extension of ['xlsx', 'csv']) {
+    for (const amount of ['120101', '20120101', '01012026']) {
+      rejects(extension, [...amounts(amount)(short), ...amounts('100.5')(whole)], 1);
+      rejects(extension, [...amounts('100.5')(whole), ...amounts(amount)(short)], 3);
+      // 其他明确的日期写法、8 位日期配 6 位金额，与日期顺序无关
+      rejects(extension, [...amounts(amount, '2026-12-28')(short), ...amounts('100.5')(whole)], 1, 'auto');
+    }
+    rejects(extension, [...amounts('120101', '20261228')(short), ...amounts('100.5')(whole)], 1, 'auto');
+    // 起止日期的写法相同，不是交易；它上面的小汇总表照旧不影响
+    for (const range of [['20261201', '20261231'], ['20261201000000', '20261231235959'], ['261201', '261231']]) {
+      const rows = [['日期', '币种', '期初余额'], ['查询日期', ...range], ...amounts('100.5')(whole)];
+      assert.deepEqual(readsAll(extension, rows, 'YMDHMS').rowNumbers, [3, 4], `${extension} ${range}`);
+    }
+  }
+  // CSV 用 ="…" 保留文本格式：按正式取数时的写法认日期与账号，不看带引号的原样（v3.2.37 起就会漏读的写法，不分日期顺序）
+  for (const [date, order] of [['="20261228181230"', 'YMDHMS'], ['="20261228"', 'auto'], ['="2026-12-28"', 'auto']]) {
+    rejects('csv', [...amounts('50', date)(short), ...amounts('100.5', date)(whole)], 1, order);
+    rejects('csv', [...amounts('100.5', date)(whole), ...amounts('50', date)(short)], 3, order);
+    const labelled = [['日期', '="7001000002"', '币种', 'USD'], ['开始日期', date, '期初余额', '1000'], ...amounts('100.5', date)(whole)];
+    assert.deepEqual(readsAll('csv', labelled, order).rowNumbers, [3, 4], date);
+  }
   // 14 位数字不会是列名：「账号,20261228181230」这种标签和值照旧不当成表头
   const labelled = [['日期', '20261228181230', '币种', 'USD'], ...segment(['日期', '流水号', '币种', 'In', 'Out'])];
   assert.equal(readRowsWithMetadata(writeFile(t, 'labelled.xlsx', labelled), EXPECTED, { dateParseOrder: 'YMDHMS' }).rowNumbers[0], 2);
+});
+
+// 整行的数字都读得成日期时，看不出哪一格是金额（⚠️ 资金口径：当成两个日期，少了固定列的一段就整段漏读、不报错）
+for (const extension of ['xlsx', 'csv']) {
+  test(`读取 ${extension}：日期与金额是同一种纯数字写法、变动列的列名是数字或日期、时分秒写错时，漏了固定列的一段都拒绝；起止日期的说明行不算交易`, (t) => {
+    const WHOLE = ['日期', '流水号', '币种', 'In', 'Out'];
+    const segment = (header, date, amount) => [header, header.map((name, index) => (
+      name === '日期' ? date : name === '流水号' || name === '参考号' ? 'T1' : name === '币种' ? 'USD' : index === header.length - 1 ? '' : amount
+    ))];
+    const read = (rows, dateParseOrder = 'auto') => readRowsWithMetadata(writeFile(t, `same.${extension}`, rows), EXPECTED, { dateParseOrder, exactSourceText: true });
+    const rejects = (rows, rowNumber, missing, dateParseOrder) => assert.throws(() => read(rows, dateParseOrder), (error) => (
+      error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && error.message.includes(`第 ${rowNumber} 行像另一段表头、下面还有交易，但没有固定列「${missing}」`)
+    ), JSON.stringify(rows));
+    const without = (name, header = WHOLE) => header.filter((item) => item !== name);
+    // CSV 可以用 ="…" 保留文本格式，按去掉引号后的写法判断
+    const shown = extension === 'csv' ? [(value) => value, (value) => `="${value}"`] : [(value) => value];
+    for (const show of shown) {
+      for (const [date, amount] of [['20261228', '20120101'], ['20261228', '120101'], ['261228', '120101'], ['261228', '20120101']]) {
+        rejects([...segment(without('流水号'), show(date), show(amount)), ...segment(WHOLE, date, '100.5')], 1, '流水号');
+        rejects([...segment(WHOLE, date, '100.5'), ...segment(without('币种'), show(date), show(amount))], 3, '币种');
+      }
+      // 变动列的列名可以是长数字、日期：两个固定列名挨着，或只有一个固定列换了名字、其余各列都在原位，仍是表头
+      for (const name of ['20261228181230', '7001000002', '20261228']) {
+        for (const order of ['auto', 'YMDHMS']) {
+          const date = order === 'YMDHMS' ? '20261228181230' : '2026-12-28';
+          rejects([...segment(['日期', '币种', show(name), 'Out'], date, '50'), ...segment(WHOLE, date, '100.5')], 1, '流水号', order);
+          rejects([...segment(['日期', '参考号', '币种', show(name), 'Out'], date, '50'), ...segment(WHOLE, date, '100.5')], 1, '流水号', order);
+        }
+      }
+    }
+    // 选了「年月日时分秒」：时、月写错的也是日期，要提示去改，不能因为认不出就当这一段没有交易
+    for (const date of ['20261228241230', '20261328181230']) {
+      rejects([...segment(without('流水号'), date, '50'), ...segment(WHOLE, '20261228181230', '100.5')], 1, '流水号', 'YMDHMS');
+    }
+    // 起止日期的说明行：日期前一格写着日期、期间，不是交易；它上面的小汇总表照旧不影响
+    const ranges = [
+      ['查询日期', '20261201', '20261231'], ['查询日期', '2026-12-01', '20261231'], ['开始日期', '20261201', '结束日期', '20261231'], ['起始日', '20261201', '截止日', '20261231'],
+      ['自', '20261201', '至', '20261231'], ['账单周期（UTC）', '261201', '261231'], ['', '对账期间：', '20261201', '20261231'],
+      ['Statement Period:', '20261201', 'to', '20261231'], ['Date from', '20261201', 'Date to', '20261231'], ['Período', '20261201', '20261231']
+    ];
+    for (const range of ranges) {
+      const rows = [['日期', '币种', '期初余额'], range, ...segment(WHOLE, '20261228', '100.5')];
+      assert.deepEqual(read(rows).rowNumbers, [3, 4], JSON.stringify(range));
+    }
+    // 标签和值相间的行带着账号，照旧不当成表头
+    assert.deepEqual(read([['日期', '7001000002', '币种', 'USD'], ['开始日期', '2026-12-01', '期初余额', '1000'], ...segment(WHOLE, '20261228', '100.5')]).rowNumbers, [3, 4]);
+  });
+}
+
+test('读取：被拦下时带出完整对得上的各段表头行号，供按表头选模板时比较；一段都没有完整对上的为空', (t) => {
+  const segment = (header) => [header, header.map((name) => (name === '日期' ? '2026-12-28' : name === 'In' ? '100.5' : 'T1'))];
+  const whole = ['日期', '流水号', '币种', 'In', 'Out'];
+  const headerRows = (rows) => {
+    try {
+      readRowsWithMetadata(writeFile(t, 'context.csv', rows), EXPECTED);
+    } catch (error) {
+      assert.equal(error.code, 'VARIABLE_HEADER_LAYOUT_MISMATCH');
+      return error.context.headerRowNumbers;
+    }
+    return 'read';
+  };
+  assert.deepEqual(headerRows([...segment(['日期', '币种', 'In', 'Out']), ...segment(whole), ...segment(whole)]), [3, 5]);
+  assert.deepEqual(headerRows([...segment(whole), ['总收入笔数', '1'], ...segment(whole)]), [1, 4], '汇总行下面还有表头');
+  assert.deepEqual(headerRows(segment([...whole, 'Fee'])), [], '只差列数');
 });
 
 test('读取：表头上方的账户信息、小汇总表，表尾的合计虽然带着两个固定列名，下面没有交易，照常读取', (t) => {

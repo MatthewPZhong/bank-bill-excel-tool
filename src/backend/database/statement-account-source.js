@@ -84,9 +84,12 @@ function scopeKeys(scope) {
 // 归属范围内可用的账户行：[{ merchantId, currency, accountNature, bankName, location, rowIndex }]，同账号同币种同地区只留一条。
 //   银行内部户排在同样可用的其他账户之后；includeBankInternal 为 false 时不列（只数客资账户时用，v3.2.38）；
 //   allAccounts：正常状态的客资、自有账户与银行内部户全部列出，不勾选也可用的排在前面；
-//   includeInactive（不看 allAccounts）：另加状态不是「正常」或不参与对账的账户，带 inactive: true，排在可用的之后
+//   includeInactive（不看 allAccounts，只有月度余额在用）：另加状态不是「正常」或不参与对账的账户，带 inactive: true，排在可用的之后。
+//     月度余额按账号 + 币种取记录、不分地区：同一银行别的地区有账号、币种都相同的账户时，银行内部户再列一行就是同一笔余额列两次
+//     （⚠️ 资金口径，见 knowledge/backlog.md B315）。别的地区是客资、自有账户时不列内部户，与 v3.2.37 相同；都是内部户时只列账户表里靠前的。
+//     listMonthlyScopes 给出月度余额会列到的各归属范围：别的地区不在其中（没有普通模板、没有填开户地）时，那边不会列，这里照列
 function listScopeAccountRows(index, scope, {
-  includeOwn = false, includeInactive = false, allAccounts = false, includeBankInternal = true
+  includeOwn = false, includeInactive = false, allAccounts = false, includeBankInternal = true, listMonthlyScopes = () => []
 } = {}) {
   const keys = scopeKeys(scope);
   const seen = new Set();
@@ -99,9 +102,19 @@ function listScopeAccountRows(index, scope, {
     ...index.accounts.filter((account) => isStandard(account) && account.bankInternal),
     ...index.accounts.filter(isExtra)
   ];
+  let monthlyKeys = null;
+  const isListedMonthly = (account) => {
+    if (!monthlyKeys) monthlyKeys = new Set(listMonthlyScopes().flatMap((item) => [...scopeKeys(item)]));
+    return monthlyKeys.has(identityKey(account.bankName, account.location));
+  };
+  const isListedElsewhere = (account) => index.accountsById.get(account.merchantId).some((other, position, sameNumber) => (
+    other.complete && other.accountNature !== '' && other.currency === account.currency
+      && identityPart(other.bankName) === identityPart(account.bankName) && identityPart(other.location) !== identityPart(account.location)
+      && (!other.bankInternal || position < sameNumber.indexOf(account)) && isListedMonthly(other)
+  ));
   accounts.forEach((account) => {
-    if (account.bankInternal && !includeBankInternal) return;
     if (!keys.has(identityKey(account.bankName, account.location))) return;
+    if (account.bankInternal && (!includeBankInternal || (includeInactive && isListedElsewhere(account)))) return;
     if (account.accountNature !== 'client' && !((includeOwn || opensAll) && account.accountNature === 'own')) return;
     const key = JSON.stringify([account.merchantId, account.currency, account.accountNature, identityPart(account.location)]);
     if (seen.has(key)) return;

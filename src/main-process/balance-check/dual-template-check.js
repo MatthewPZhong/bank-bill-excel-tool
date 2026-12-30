@@ -85,6 +85,11 @@ function accountKeyOf(merchantId, currency) {
   return JSON.stringify([merchantId, String(currency ?? '').toUpperCase()]);
 }
 
+// 账号 + 日期（不看币种），认不出的一项为空
+function balanceDayKeyOf(merchantId, dateLabel) {
+  return JSON.stringify([merchantId, dateLabel || '']);
+}
+
 // 空值按 0；读不成数字、或大到数值存不下两位小数的返回 null（该行所在的 账号 + 币种 + 日期 记为无法核对）
 function amountOf(value) {
   if (isZeroOrBlankAmount(value)) return 0;
@@ -131,9 +136,10 @@ function summarizeRows(rows, { exportedOnly, excludeAccount = null }) {
   //   计数（日期为空或无效）
   const rowsWithoutAccount = new Map();
   const rowsWithUnmappedCurrency = new Map();
-  // v3.2.38：币种写法没有在【映射设置】中配置的行：不知道是哪个币种，归不到账户。其中只有余额的行另计
+  // v3.2.38：币种写法没有在【映射设置】中配置的行：不知道是哪个币种，归不到账户。其中只有余额的行记下账号与日期（认不出的留空），
+  //   这一天的余额可能就在其中
   const rowsWithUnconfiguredCurrency = new Map();
-  let balanceRowsWithUnconfiguredCurrency = 0;
+  const unconfiguredBalanceDays = new Set();
   let rowsWithoutDate = 0;
   // 只有余额、没有发生额，又归不到账户或日期的行：其中的余额没有参与比对
   let balanceRowsUnattributed = 0;
@@ -167,7 +173,7 @@ function summarizeRows(rows, { exportedOnly, excludeAccount = null }) {
     if (origin === DUAL_TEMPLATE_BANK_ORIGIN_CURRENCY_VALUE) {
       if (accountOnly) continue;
       rowsWithUnconfiguredCurrency.set(currency, (rowsWithUnconfiguredCurrency.get(currency) || 0) + 1);
-      if (!hasAmount && hasBalance) balanceRowsWithUnconfiguredCurrency += 1;
+      if (!hasAmount && hasBalance) unconfiguredBalanceDays.add(balanceDayKeyOf(merchantId, dateLabelOf(cell(row, dateIndex))));
       continue;
     }
     if (!merchantId) {
@@ -233,7 +239,7 @@ function summarizeRows(rows, { exportedOnly, excludeAccount = null }) {
 
   return {
     accounts, rowsWithoutAccount, rowsWithUnmappedCurrency, rowsWithUnconfiguredCurrency, rowsWithoutDate,
-    balanceRowsUnattributed, balanceRowsWithoutDate, balanceRowsWithUnconfiguredCurrency, rowsWithoutCurrency
+    balanceRowsUnattributed, balanceRowsWithoutDate, unconfiguredBalanceDays, rowsWithoutCurrency
   };
 }
 
@@ -304,8 +310,11 @@ function runDualTemplateCheck({
   const bank = summarizeRows(bankRows, { exportedOnly: false, excludeAccount: excludeBankAccount });
   const detail = summarizeRows(detailRows, { exportedOnly: true });
   // 有只记余额却归不到账户或日期的行：相等的余额可能就在其中，找不到相等的余额时记未比
-  const balancesIncomplete = Boolean(bankBalancesIncomplete)
-    || bank.balanceRowsUnattributed + bank.balanceRowsWithoutDate + bank.balanceRowsWithUnconfiguredCurrency > 0;
+  const balancesIncomplete = Boolean(bankBalancesIncomplete) || bank.balanceRowsUnattributed + bank.balanceRowsWithoutDate > 0;
+  // 币种写法没有配置的余额行同理，但只影响它自己的账号与日期，账号或日期认不出时才放宽（v3.2.38）
+  const balancesIncompleteOn = (merchantId, billDate) => balancesIncomplete
+    || [[merchantId, billDate], ['', billDate], [merchantId, ''], ['', '']]
+      .some(([account, dateLabel]) => bank.unconfiguredBalanceDays.has(balanceDayKeyOf(account, dateLabel)));
   const checkBalances = Array.isArray(balanceSeeds);
   const seedIndex = checkBalances ? indexSeeds(balanceSeeds) : null;
   // 只比本次生成的余额：账户这一天须在本次用来生成余额的明细里（余额管理里别的日子、别的账户的历史记录不拿来比）。
@@ -368,7 +377,7 @@ function runDualTemplateCheck({
         item.balance = generatedBalanceDay(key, billDate)
           ? checkBalance({
             merchantId: item.merchantId, currency: item.currency, billDate, bankDay: left, seedIndex, balanceAdjustments,
-            bankBalancesIncomplete: balancesIncomplete
+            bankBalancesIncomplete: balancesIncompleteOn(item.merchantId, billDate)
           })
           : { status: DUAL_TEMPLATE_BALANCE_STATUS.skipped, reason: DUAL_TEMPLATE_BALANCE_SKIP_REASON.notGenerated };
       }

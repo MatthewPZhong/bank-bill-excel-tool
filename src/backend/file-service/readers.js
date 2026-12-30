@@ -2791,7 +2791,7 @@ function collectLongIntegerSourceText({ filePath, workbook, sheet, sheetName, ra
   const container = detectWorkbookContainer(filePath);
   let literalOf = null;
   if (container === 'zip') literalOf = readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates);
-  else if (container === 'text') literalOf = readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit);
+  else if (container === 'text') literalOf = readTextCellLiterals(filePath, sheet, sheetName, rowLimit);
   if (!literalOf) return null;
   const sourceText = new Map();
   candidates.forEach(({ r, c, cell }) => {
@@ -4127,7 +4127,7 @@ function xlsxDisplayFormatChecker(workbook, sheetText) {
 }
 
 // 文本 / HTML 工作簿：按文本重新读取同一张表（同样的截取行数），读取范围须与原读取一致。
-function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
+function readTextCellLiterals(filePath, sheet, sheetName, rowLimit) {
   let rawSheet = null;
   try {
     const rawBook = XLSX.readFile(filePath, {
@@ -4156,7 +4156,7 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false
+  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false, inferredCellText = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -4487,6 +4487,11 @@ function readWorkbookRowsUnchecked(filePath, {
       value: Boolean(exactIsoDates) && container === 'text' && textContainerValuesInferred(filePath, odsContent),
       enumerable: false
     });
+    if (inferredCellText && result.valuesInferredFromText) {
+      const inferredTextOf = readTextCellLiterals(filePath, sheet, targetSheetName, rowLimit);
+      if (!inferredTextOf) throw new FileValidationError('FILE_READ', '无法读取单元格原文，请用 Excel 另存为 xlsx 后重新导入');
+      Object.defineProperty(result, 'inferredTextOf', { value: inferredTextOf, enumerable: false });
+    }
     // v3.2.21：ISO 日期单元格（行下标 → 列下标 → { text, serial }，与 rows 同一相对坐标），见 scanXlsxSheetCells
     if (isoDateCells.length && sheetRange) {
       const byRow = new Map();
@@ -4812,12 +4817,15 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // rejectAmbiguousCsvQuotes（v3.2.33 线下调拨单）：csv 里引号的写法会把后面的列、行并进一格时报错，见 csv-row-parser.js
     rejectAmbiguousCsvQuotes = false,
     // dateParseOrder（v3.2.38）：模板的日期顺序，只用于核对「模板表头字段不固定」的各段表头，读出的值不变
-    dateParseOrder = 'auto'
+    dateParseOrder = 'auto',
+    // inferredCellText（v3.2.38「需要币种映射」，须同时 exactIsoDates）：数值由读取库从显示文本推断时（textInferredValues），另给取
+    //   单元格原文的函数 inferredTextOf(行下标, 列下标)（物理坐标，从 0 起；取不到时为 null），读出的值不变
+    inferredCellText = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
     blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true, maxRows,
-    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes, inferredCellText
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;
@@ -4838,9 +4846,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   // v3.2.21：工作簿日期系统；CSV 等没有工作簿属性的按 1900（与原映射口径一致）
   const excelDateSystem = rawRows.date1904 ? '1904' : '1900';
   // v3.2.21：数值是否可能由读取库从显示文本推断（不可枚举，映射据此决定带小数的日期序号是否取日期部分）
-  const withReadFacts = (value) => Object.defineProperty(value, 'textInferredValues', {
-    value: Boolean(rawRows.valuesInferredFromText),
-    enumerable: false
+  const withReadFacts = (value) => Object.defineProperties(value, {
+    textInferredValues: { value: Boolean(rawRows.valuesInferredFromText), enumerable: false },
+    inferredTextOf: { value: rawRows.inferredTextOf || null, enumerable: false }
   });
   // 查重用的整行（只在 includeFullRows 时构造，普通映射不受影响）：Excel 错误值、没有缓存结果的公式记为标记对象
   //   （见 collectSpecialCells），指纹序列化时与任何文本、空白都不同。物理列偏移另行返回（fullColumnOffset），不展开空列。

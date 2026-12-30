@@ -4607,9 +4607,11 @@ function probeSourceFilesHeaderOnly({ template, inputFilePaths = [] }) {
   for (const inputFilePath of filePaths) {
     let source;
     try {
-      // 只用表头定位与表头以下的行数（都按读取库的值），不还原长数字原文
-      source = readRowsWithMetadata(inputFilePath, buildExpectedSourceHeaders(template), {
+      // 只用表头定位与表头以下的行数（都按读取库的值），不还原长数字原文；有变动列的模板核对各段表头时，数据按正式映射的写法看
+      const expectedHeaders = buildExpectedSourceHeaders(template);
+      source = readRowsWithMetadata(inputFilePath, expectedHeaders, {
         readGuard: createStatementWorkbookReadGuard(inputFilePath),
+        exactSourceText: expectedHeaders !== template.headers,
         dateParseOrder: template.dateFormat
       });
     } catch (error) {
@@ -17672,18 +17674,22 @@ function matchFileToTemplate(filePath, candidateTemplates) {
     try {
       const expectedHeaders = buildExpectedSourceHeaders(template);
       // 只解析第一个 sheet（与缺省读取的表一致），不为表头预检解析整本工作簿（v3.2.21：跨 Sheet 回填的来源表可能很大）
-      // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）
+      // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）；
+      //   有变动列的模板核对各段表头时，数据也按正式映射的写法看（exactSourceText，v3.2.38）
       const { rowNumbers, headerBreaks } = readRowsWithMetadata(filePath, expectedHeaders, {
         readGuard: createStatementWorkbookReadGuard(filePath),
         onlyTargetSheet: true,
         exactIsoDates: true,
+        exactSourceText: expectedHeaders !== template.headers,
         dateParseOrder: template.dateFormat
       });
       matches.push({ template, expectedHeaders, headerRows: [rowNumbers[0], ...headerBreaks] });
     } catch (error) {
       // 区分文件读取错误和表头不匹配：文件本身不可读时向上抛出
       if (error instanceof FileValidationError && error.message.includes('表头')) {
-        if (error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH') layoutMismatches.push({ template, error });
+        if (error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH') {
+          layoutMismatches.push({ template, error, expectedHeaders: buildExpectedSourceHeaders(template), headerRows: error.context.headerRowNumbers || [] });
+        }
         continue; // 表头不匹配，尝试下一个模板
       }
       if (error instanceof FileValidationError) {
@@ -17698,7 +17704,20 @@ function matchFileToTemplate(filePath, candidateTemplates) {
   // v3.2.15（release 审查）：按非空表头计数。模板表头保留合并单元格占位的中间空列（K1）后，空占位不能算作精确度，
   //   否则空列多、有效字段少的模板（借去空口径匹配上）会挤掉有效字段更多的正确模板，漏读其余列。
   // v3.2.37：列数相同时，固定列更多的优先；它只对上其中几段表头的，两个都留下（见 pickMostPreciseTemplates）。
-  if (matches.length) return pickMostPreciseTemplates(matches);
+  // v3.2.38 ⚠️ 资金口径：完整对上了表头、只是文件里另有一段对不上的模板也参加比较。最精确的是它时不改用列数更少的模板：那样会漏读
+  //   对不上的那一段，还可能把整份账单记到另一个渠道的账号。它与能用的模板都留下时，由调用方按命中多个模板处理
+  if (matches.length) {
+    const blocked = layoutMismatches.filter(({ headerRows }) => headerRows.length);
+    const picked = pickMostPreciseTemplates([...matches, ...blocked]);
+    if (picked.some((template) => matches.some((match) => match.template === template))) return picked;
+    const { template, error } = blocked.find((item) => item.template === picked[0]);
+    throw new FileValidationError(
+      error.code,
+      `文件「${path.basename(filePath)}」最匹配的是模板「${template.name}」，但${error.message}。`
+        + `模板「${pickMostPreciseTemplates(matches).map(({ name }) => name).join('」「')}」只对得上其中几列，没有自动改用`,
+      { detailLines: error.detailLines }
+    );
+  }
   // 没有模板能用、但有一个只差列数或变动列：说明差在哪里，不只报「没有匹配的模板」
   if (layoutMismatches.length) {
     const [{ template, error }] = layoutMismatches;
@@ -21174,9 +21193,11 @@ function matchesTemplateHeaders(filePath, template) {
   if (!Array.isArray(template?.headers) || template.headers.length === 0) return false;
   try {
     // 表头取值与正式映射同一规则（见 matchFileToTemplate）
-    readRowsWithMetadata(filePath, buildExpectedSourceHeaders(template), {
+    const expectedHeaders = buildExpectedSourceHeaders(template);
+    readRowsWithMetadata(filePath, expectedHeaders, {
       readGuard: createStatementWorkbookReadGuard(filePath),
       exactIsoDates: true,
+      exactSourceText: expectedHeaders !== template.headers,
       dateParseOrder: template.dateFormat
     });
     return true;

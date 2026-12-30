@@ -223,6 +223,22 @@ test('银行内部户：正常且参与对账的默认就是大账号候选，�
   assert.deepEqual(appDb.getTemplateBigAccounts(t.id, { includeOwn: true, includeInactive: true }).map((row) => [row.merchantId, Boolean(row.inactive)]),
     [['U1', false], ['O1', false], ['N1', false], ['N1', false], ['N2', true], ['N3', true]]);
 
+  // 月度余额按账号 + 币种取记录、不分地区：同一银行别的地区有账号、币种都相同的账户时不列内部户，免得同一笔余额列两次；
+  //   币种不同、别的银行的不算。制作账单的候选不受影响
+  const monthly = (id) => appDb.getTemplateBigAccounts(id, { includeOwn: true, includeInactive: true }).map((row) => [row.merchantId, row.currency]);
+  const other = template('ZXC-MX');
+  save(other.id);
+  replaceStatementBankAccounts(appDb, [
+    account('U1', '客资'), account('N1', '银行内部户'), account('U1', '银行内部户', { location: 'MX' }), account('N1', '客资', { location: 'MX', currency: 'EUR' }),
+    account('N2', '银行内部户'), account('N2', '客资', { bankName: 'ABC' }), account('N3', '银行内部户'), account('N3', '自有', { location: 'MX', status: '销户' }),
+    // 两个地区都是内部户：只在账户表里靠前的地区列一次；另一个地区的性质不参与月度余额时照列
+    account('N4', '银行内部户', { location: 'MX' }), account('N4', '银行内部户'), account('N5', '银行内部户'), account('N5', '其他', { location: 'MX' })
+  ]);
+  assert.deepEqual([monthly(t.id), monthly(other.id)],
+    [[['U1', 'USD'], ['N1', 'USD'], ['N2', 'USD'], ['N5', 'USD']], [['N1', 'EUR'], ['N4', 'USD'], ['N3', 'USD']]]);
+  assert.deepEqual([load()[0], candidates(appDb.getTemplateMappings(other.id).bigAccounts)],
+    [[['U1', ['USD']], ['N1', ['USD']], ['N2', ['USD']], ['N3', ['USD']], ['N4', ['USD']], ['N5', ['USD']]], [['N1', ['EUR']], ['U1', ['USD']], ['N4', ['USD']]]]);
+
   // 只有内部户的渠道：只含客资账户的候选为空；没有内部户的渠道：不带这一项，结果与此前相同
   replaceStatementBankAccounts(appDb, [account('N1', '银行内部户')]);
   assert.deepEqual(load(), [[['N1', ['USD']]], undefined, []]);
@@ -299,6 +315,38 @@ test('月度余额：同一「银行-地区」的多个模板只列一次；已�
     [['US', 'U1', 1], ['US', 'u1', 2], ['US', 'CLOSED', 3], ['EU', 'E1', 4]]);
   assert.deepEqual(stats.missingAccounts.map((item) => item.merchantId), ['MISSING']);
   assert.equal(stats.accountsIncluded, 4);
+});
+
+// ⚠️ 资金口径：别的地区在月度余额里列不到这个账户时，这里也不列，整笔余额就漏掉，而且不进「缺失」
+test('月度余额：同一账号在别的地区另有账户时，那边有模板列得到才不列银行内部户，每种情况都正好一次；没有余额记录的进缺失', () => {
+  const account = (merchantId, nature, location) => ({ bankName: 'ZXC', location, merchantId, currency: 'USD', nature });
+  const us = template('ZXC-US');
+  save(us.id);
+  [['N1', 88], ['N2', 5]].forEach(([merchantId, endBalance]) => (
+    upsertBalanceSeedRecord(tmpDir, { templateName: 'ZXC-US', merchantId, currency: 'USD', billDate: '2026-11-30', endBalance })
+  ));
+  const monthly = () => {
+    const { records, stats } = assembleMonthlyBalance({ templateScope: ALL_BANKS_TEMPLATE_SCOPE, year: 2026, month: 11, db: appDb, storageRoot: tmpDir });
+    return [records.map((row) => `${row.location}/${row.merchantId}/${row.endBalance}`).sort(), stats.missingAccounts.map((item) => `${item.templateName}/${item.merchantId}`).sort()];
+  };
+  const use = (...rows) => replaceStatementBankAccounts(appDb, rows);
+  const twins = [
+    account('N1', '银行内部户', 'US'), account('N1', '客资', 'MX'), account('N2', '银行内部户', 'MX'), account('N2', '银行内部户', 'US'),
+    account('N3', '银行内部户', 'US'), account('N3', '自有', 'MX')
+  ];
+  const listedInUs = [['US/N1/88', 'US/N2/5'], ['ZXC-US/N3']];
+  use(...twins);
+  assert.deepEqual(monthly(), listedInUs, 'MX 没有模板');
+  const mx = template('ZXC-MX');
+  save(mx.id, {}, [{ templateField: 'MerchantId', mappedField: 'ZXC-MX', mappedFields: [] }]);
+  assert.deepEqual(monthly(), listedInUs, 'MX 的模板账号取自账单列');
+  save(mx.id);
+  assert.deepEqual(monthly(), [['MX/N1/88', 'MX/N2/5'], ['ZXC-MX/N3']], 'MX 有取账户表的模板');
+  use(...twins.map((row) => (row.location === 'MX' ? { ...row, location: '' } : row)));
+  assert.deepEqual(monthly(), listedInUs, '另一行没有填开户地');
+  use(...twins);
+  save(mx.id, { channelAssignment: { mode: 'create' } });
+  assert.deepEqual(monthly(), listedInUs, 'MX 的模板属于渠道，月度余额不逐个列它的账户');
 });
 
 test('保存取账户表的模板时不改动已存的大账号', () => {

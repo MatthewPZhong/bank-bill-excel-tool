@@ -35,8 +35,8 @@
     const VARIABLE_HEADER_TIPS = '银行每次给的账单，个别列的表头文字会变、列数和列的位置不变时勾选，再点【字段配置】把这些列设为「变动」。变动列按列的位置取数，不核对表头文字：银行如果把两个变动列的位置互换（如收入与支出），软件看不出来，收支会记反，收到换了表头的账单后请先核对结果。列数或固定列的位置变了的账单不会导入。';
     // v3.2.38：个性化映射设置「需要币种映射」（与 file-service/currency-value-mapping.js 一致），设置存模板，不是映射行
     const CURRENCY_VALUE_MAPPING_LABEL = '需要币种映射';
-    const CURRENCY_VALUE_MAPPING_TIPS = '原始账单的币种列写的不是币种代码时勾选（如 US 表示 USD、MX 表示 MXN），再点【映射设置】逐行填写。勾选后，账单里没有填写、也不是币种代码的写法会使整份账单不生成，并列出写法和行号。MerchantId 为「取清结算系统银行账户信息表」时币种由大账号决定，要按账单里的币种记账，请同时勾选「币种取自账单内容」。映射币种填错会直接记错币种，保存后请对照原始账单核对第一份输出。';
-    const CURRENCY_VALUE_MAPPING_DIALOG_TIPS = '账单币种填原始账单币种列里的写法（如 US），整格比对，不分大小写；映射币种填币种代码（如 USD）。账单里已经是币种代码的不用填。MerchantId 为「原始账单仅有币种无账户号」时，这里填账单里的写法，【映射管理】里填映射后的币种与大账号。';
+    const CURRENCY_VALUE_MAPPING_TIPS = '原始账单的币种列写的不是币种代码时勾选（如 US 表示 USD、MX 表示 MXN），再点【映射设置】逐行填写。勾选后，账单里没有填写、也不是币种代码的写法会使整份账单不生成，并列出写法和行号；余额校验只把这样的行记为无法校验。MerchantId 为「取清结算系统银行账户信息表」时币种由大账号决定，要按账单里的币种记账，请同时勾选「币种取自账单内容」；拆分行另选了币种列、软件又能直接认出大账号时，这一行仍按账单里的写法换算和核对。映射币种填错会直接记错币种，保存后请对照原始账单核对第一份输出。';
+    const CURRENCY_VALUE_MAPPING_DIALOG_TIPS = '账单币种填原始账单币种列里的写法（如 US），整格比对，不分大小写，数字不看前面的 0（01 与 1 算同一种）；映射币种填币种代码（如 USD）。账单里已经是币种代码的不用填。MerchantId 为「原始账单仅有币种无账户号」时，这里填账单里的写法，【映射管理】里填映射后的币种与大账号。';
     // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
     const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
     // v3.2.37「个性化映射设置 → 需要生成自有及其他账户账单」的 Tips（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3.1）
@@ -5296,10 +5296,11 @@
             errors.push(`第 ${item.rowNumber} 行：${column.label}「${value}」不在币种映射表中`);
           }
         }));
+        // 数字不看前面的 0，与 file-service/currency-value-mapping.js 的 keyOf 同一口径；左列是币种代码时没有影响
         const [uniqueColumn] = columns;
         const rowsByValue = new Map();
         filledRows.filter((item) => item[uniqueColumn.key]).forEach((item) => {
-          const value = item[uniqueColumn.key].toUpperCase();
+          const value = item[uniqueColumn.key].toUpperCase().replace(/^0+(?=\d+$)/, '');
           rowsByValue.set(value, (rowsByValue.get(value) || []).concat(item));
         });
         rowsByValue.forEach((sameRows) => {
@@ -5348,7 +5349,7 @@
         columns: [{ key: 'source', label: '账单币种' }, { key: 'currency', label: '映射币种', isCurrency: true }],
         pairs: cloneCurrencyValuePairs(pairs),
         emptyMessage: '请至少填写 1 行账单币种与映射币种',
-        uniqueHint: '一种写法只能对应一个币种',
+        uniqueHint: '一种写法只能对应一个币种；数字不看前面的 0，01 与 1 算同一种',
         onDone,
         onCancel
       });
