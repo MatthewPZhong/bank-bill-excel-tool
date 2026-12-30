@@ -183,7 +183,7 @@ test('需人工确认的余额环节一律判失败：断档、余额不一致�
 test('当天的余额已由别的账单算出：判失败，回执写明放进同一个任务，不写文件名与金额；先于断档等，后于缺上一日余额', () => {
   const conflict = {
     merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-01', existingBalance: 13000, existingFileNames: ['收入.csv'],
-    missingFileNames: ['收入.csv'], sourceUnknown: false, fileNames: ['支出.csv'], balance: 9500, difference: -3500
+    missingFileNames: ['收入.csv'], sourceUnknown: false, fileNames: ['支出.csv'], filteredFileNames: [], balance: 9500, difference: -3500
   };
   const source = { type: 'balance-source-confirm', sourceConflicts: [
     conflict,
@@ -206,6 +206,17 @@ test('当天的余额已由别的账单算出：判失败，回执写明放进�
   ]);
   assert.deepEqual(error.logLines, ['当天已有余额：****5678（USD），2026-12-01', '当天已有余额：****5678，2026-12-01']);
   assertNoSensitive(error);
+
+  // 已放进同一个任务、但当天的明细被「单一日期文件过滤原始账单」去掉的：写明先取消勾选
+  const filtered = findBlockingBalanceWarning([{ type: 'balance-source-confirm', sourceConflicts: [{ ...conflict, filteredFileNames: ['收入.csv'] }] }]);
+  assert.equal(
+    filtered.message,
+    '当天已有余额，这次的账单可能没有包含当天的全部交易（****5678（USD））：请把同一天的账单放进同一个任务重新投递；'
+      + '当天的明细被「单一日期文件过滤原始账单」去掉的，先在模板里取消勾选；'
+      + '这次的账单已是当天的全部交易时，先在「设置 → 余额管理」删除这些账号当天的余额再投递'
+  );
+  assert.match(filtered.detailLines[0], /（来自 支出\.csv）；收入\.csv 当天的明细已按「单一日期文件过滤原始账单」去掉$/);
+  assertNoSensitive(filtered);
 
   const seedRequired = { type: 'balance-seed-required', prompt: { merchantId: ACCOUNT, currency: 'USD', targetBillDate: '2026-12-01' } };
   assert.equal(findBlockingBalanceWarning([source, seedRequired]).code, 'AUTOMATION_BALANCE_SEED_REQUIRED');

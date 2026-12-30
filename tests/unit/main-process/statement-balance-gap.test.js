@@ -29,6 +29,7 @@ const { describeOriginalValueSeedSource } = require('../../../src/backend/balanc
 const { readBalanceAdjustments } = require('../../../src/backend/balance-adjustment-store');
 const { createStatementGenerationHelpers, selectBalanceAccountRows } = require('../../../src/main-process/statement-generation');
 const { isDetailExportAmountRow } = require('../../../src/backend/file-service/normalizers');
+const { createBalanceSourceCheck } = require('../../../src/main-process/statement-balance-sources');
 const {
   buildDateRangeLabel,
   buildFieldIndexMap,
@@ -869,7 +870,8 @@ function acceptedRiskExportDeps(warningPayloads = []) {
     formatBalanceSeedReplaceLine: loadMainFunction('formatBalanceSeedReplaceLine', ['formatBalanceAmount'], [formatBalanceAmount]),
     formatBalanceSourceConflictLine: loadMainFunction('formatBalanceSourceConflictLine', ['describeBalanceSourceConflict'], [
       loadMainFunction('describeBalanceSourceConflict', ['formatBalanceAmount'], [formatBalanceAmount])
-    ])
+    ]),
+    formatBalanceSourceConflictLogLine: loadMainFunction('formatBalanceSourceConflictLogLine')
   };
   const buildImportWarningDetailLines = loadMainFunction(
     'buildImportWarningDetailLines', Object.keys(formatters), Object.values(formatters)
@@ -1095,8 +1097,7 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
         formatBalanceGapLine: () => '',
         formatBalanceMismatchLine: (item) => `不一致 ${item.merchantId} ${item.billDate}`,
         formatBalanceSeedReplaceLine: (item) => `替换 ${item.merchantId} ${item.billDate}`,
-        formatBalanceSourceConflictLine: (item) => `覆盖 ${item.merchantId} ${item.billDate}`,
-        maskAccountLikeTextForLog: (text) => text,
+        formatBalanceSourceConflictLogLine: (item) => `覆盖 ${item.merchantId} ${item.billDate}`,
         regenerateVirtualTemplateBalanceFromSession: () => (regenOutcome === 'success'
           ? { needsSeed: false, generatedFiles: { detail: null, balance: merged, warnings: [] } }
           : {
@@ -1501,7 +1502,7 @@ const ACCEPTED_RISK_REPLACEMENT = {
 };
 const ACCEPTED_RISK_SOURCE_CONFLICT = {
   key: 'source|[]', merchantId: 'M003', currency: 'USD', billDate: '2026-09-02', existingBalance: 13000, sourceUnknown: false,
-  existingFileNames: ['上午.csv'], missingFileNames: ['上午.csv'], fileNames: ['下午.csv'], balance: 9500, difference: -3500
+  existingFileNames: ['上午.csv'], missingFileNames: ['上午.csv'], fileNames: ['下午.csv'], filteredFileNames: [], balance: 9500, difference: -3500
 };
 const ACCEPTED_RISK_MESSAGE = '1处账单日期不连续未补录，余额可能不准确，1处余额校验不一致，已按账单余额生成，1处人工补录余额已按本次余额替换，'
   + '1处当天已有的余额已按本次账单覆盖，请点击状态框导出报错文件';
@@ -1549,6 +1550,10 @@ test('主进程：按文件名映射导出全部余额，本次重算含已接�
   assert.match(detail, /预期余额：1,100\.00，账单余额：9,999\.00/);
   assert.match(detail, /人工补录余额：5,000\.00，账单余额：1,100\.00/);
   assert.match(detail, /银行账号：M003，.*已有余额 13,000\.00（来自 上午\.csv），本次余额 9,500\.00（来自 下午\.csv）/);
+  // v3.2.38：活动日志里这一项不写文件名与金额
+  const logDetail = warningPayloads[0].logDetailLines.join('\n');
+  assert.match(logDetail, /账户号：\*{4}（USD），账单日期：2026-09-02，已有余额来自 1 份文件/);
+  assert.doesNotMatch(logDetail, /上午\.csv|下午\.csv|13,000|9,500/);
   assert.doesNotMatch(detail, /Credit Amount 和 Debit Amount 同时为 0/, '与已接受风险无关的告警不带入');
 
   const plain = await run({ 1: { balance: { filePath: '/tmp/group-1__all.xlsx' }, warnings: [] } });
@@ -1691,7 +1696,10 @@ test('主进程：导出全部余额时部分模板已删除且含已接受的�
 });
 
 function mappedSourceEntry(root, fileName, rows) {
-  const filePath = writeSourceWorkbook(root, fileName, [['Date', 'Account', 'Curr', 'Credit', 'Debit'], ...rows]);
+  return mapSourceEntry(writeSourceWorkbook(root, fileName, [['Date', 'Account', 'Curr', 'Credit', 'Debit'], ...rows]));
+}
+
+function mapSourceEntry(filePath) {
   const detailRows = buildMappedRows({
     inputFilePath: filePath,
     trackSourceFile: true,
@@ -1857,7 +1865,7 @@ function findFileNames(root, pattern) {
 }
 
 test('主进程：按文件名映射多模板导入，任一模板组需补录、确认断档或确认覆盖当天余额时不合并、不缓存部分余额', (t) => {
-  for (const scenario of ['gap', 'seed-required', 'source', 'bulk-warnings', 'invalid-date', 'merged-dates', 'unwritable']) {
+  for (const scenario of ['gap', 'seed-required', 'source', 'rebuilt', 'bulk-warnings', 'invalid-date', 'merged-dates', 'unwritable']) {
     const root = createTempRoot(t);
     const storageRoot = path.join(root, 'storage');
     const generation = createGenerationSeam(storageRoot);
@@ -1893,9 +1901,22 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
         ? unwritableRows(group)
         : group.dates.map((date) => [date, group.merchantId, 'USD', '100', ''])
         // 只有一条零金额行的日期：生成时跳过，不进明细与余额文件，也不进汇总文件名
-        .concat(scenario === 'merged-dates' && group.id === 1 ? [['2026-08-30', group.merchantId, 'USD', '0', '']] : [])),
+        .concat(scenario === 'merged-dates' && group.id === 1 ? [['2026-08-30', group.merchantId, 'USD', '0', '']] : [])
+        .concat(scenario === 'rebuilt' && group.id === 1 ? [['2026-09-02', group.merchantId, 'USD', '7', '']] : [])),
       matchedTemplateId: group.id
     }));
+    if (scenario === 'rebuilt') {
+      // v3.2.38：第一组 9-02 已有余额由早先的一份算出，这次的文件包含那笔、又多一笔；账号选定后各组条目从原文件重建
+      const morning = mappedSourceEntry(root, '早.xlsx', [['2026-09-02', 'M001', 'USD', '100', '']]);
+      const [morningFile] = morning.detailRows.sourceFiles;
+      const { sourceFiles } = createBalanceSourceCheck({
+        importFiles: [morningFile], existingSeeds: [], seedKeyOf: () => '', listDroppedRows: () => []
+      })('', [{ sourceFile: morningFile, sourceRowNumber: 2 }]);
+      upsertBalanceSeedRecord(storageRoot, {
+        templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-09-02', endBalance: 1200,
+        generationMethod: '通过发生额计算', sourceFiles
+      });
+    }
     if (scenario === 'source') {
       upsertBalanceSeedRecord(storageRoot, {
         templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-09-02', endBalance: 8888,
@@ -1926,8 +1947,9 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
         balanceRequested: true,
         balanceMode: 'calculated'
       }),
-      rebuildMatchedTemplateFileEntries: () => {
-        throw new Error('未选择大账号时不应重建');
+      rebuildMatchedTemplateFileEntries: ({ fileEntries: entries }) => {
+        if (scenario !== 'rebuilt') throw new Error('未选择大账号时不应重建');
+        return entries.map((entry) => ({ ...mapSourceEntry(entry.filePath), matchedTemplateId: entry.matchedTemplateId }));
       },
       buildPreparedStatementBatchFromEntries: generation.buildPreparedStatementBatchFromEntries,
       assertStatementBatchWritable: generation.assertStatementBatchWritable,
@@ -2010,12 +2032,18 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
     generateGroups({
       fileEntries,
       fallbackTemplateConfig: {},
-      selectedBigAccount: null,
+      selectedBigAccount: scenario === 'rebuilt' ? { merchantId: 'M001' } : null,
       session: { key: 'session-1' },
       inputFilePaths: fileEntries.map((entry) => entry.filePath)
     });
 
     const [generatedFiles] = imported;
+    if (scenario === 'rebuilt') {
+      assert.deepEqual(generatedFiles.warnings, [], '重建后的来源与这次的文件对得上，不误报缺少');
+      const [record] = readBalanceSeedRecords(storageRoot, 'CITI').filter((item) => item.merchantId === 'M001' && item.billDate === '2026-09-02');
+      assert.deepEqual([record.endBalance, record.sourceFiles.map((file) => [file.name, file.rowCount])], [1207, [['rebuilt-1.xlsx', 2]]]);
+      continue;
+    }
     if (scenario === 'merged-dates') {
       // release 审查：余额汇总文件按各组实际写出的余额记录日期命名，明细汇总按各组写出的明细日期（跳过的零金额行不算）
       assert.deepEqual([generatedFiles.detail.fileName, generatedFiles.balance.fileName],
@@ -2125,6 +2153,49 @@ test('主进程：按文件名映射全部范围补录后重算，任一模板�
   assert.equal(result.warnings[0].type, 'balance-generate-failed');
   // 缓存清空：再次“导出全部”时重新生成并由导出层按失败组阻断，不直接导出缺组文件。
   assert.deepEqual(cacheAll, [['balance', null]]);
+});
+
+// v3.2.38：一次操作里先后确认几处（甲渠道覆盖当天余额、乙渠道断档不补录）时，前面已写入的覆盖要留到最后的提示里
+test('主进程：按文件名映射连续确认，先写入的当天余额覆盖留到全部处理完后的提示与“全部”缓存里', async () => {
+  const conflict = { ...ACCEPTED_RISK_SOURCE_CONFLICT, key: 'source|甲', templateName: '甲' };
+  const gap = { key: '乙|M001|USD|2026-09-01|2026-09-04', templateName: '乙', merchantId: 'M001', currency: 'USD' };
+  const confirmed = { type: 'balance-source-confirmed', sourceConflicts: [conflict] };
+  const skipped = { type: 'balance-gap-skipped', gaps: [gap] };
+  const outcomes = [
+    { needsSeed: true, gaps: [gap], warnings: [confirmed, { type: 'balance-gap-confirm', gaps: [gap] }] },
+    // 甲已写入，重算时不再是冲突
+    { needsSeed: false, generatedFiles: { detail: null, balance: { filePath: '/tmp/2-BALANCE.xlsx' }, warnings: [skipped] } }
+  ];
+  const cached = [];
+  const execute = loadSaveBalanceSeedExecute({
+    FILENAME_MAPPING_TEMPLATE_ID,
+    FileValidationError,
+    isFilenameMappingMode: (templateId) => templateId === FILENAME_MAPPING_TEMPLATE_ID,
+    ...seedSaveGroupingDeps(),
+    statementGenerationHelpers: createStatementGenerationHelpers({}),
+    rememberAcknowledgedBalanceGaps: () => true,
+    appendActivityLogEntry: () => {},
+    formatBalanceGapLine: () => '',
+    formatBalanceSourceConflictLogLine: () => '',
+    regenerateVirtualTemplateBalanceFromSession: () => outcomes.shift(),
+    buildBalanceGapConfirmResult: (gaps) => ({ status: 'manual-balance-required', gaps }),
+    lastGeneratedExports: { detail: null, balance: null },
+    cacheAllStatementExport: (_kind, _file, warnings) => cached.push(warnings),
+    buildImportResultFromGeneratedFiles: ({ generatedFiles }) => ({ status: 'warning', warnings: generatedFiles.warnings })
+  });
+  const importContext = { templateId: FILENAME_MAPPING_TEMPLATE_ID, scope: 'all', template: { name: '按文件名映射模板' } };
+  const submit = (payload, pendingPrompt) => execute(null, {
+    plan: null, ...payload, pendingPrompt, session: { key: 'session-1', templateId: FILENAME_MAPPING_TEMPLATE_ID, currentBatchId: 'batch-2' }, importContext
+  }, { fileEvidence: { filePlan: { inputs: [{ filePath: '/tmp/a.xlsx' }] } } });
+
+  const pending = await submit(
+    { confirmBalanceSourceKeys: [conflict.key], confirmedBalanceSourceConflicts: [conflict] },
+    { reason: 'source', templateName: '甲', sourceConflicts: [conflict] }
+  );
+  assert.deepEqual(pending.gaps, [gap]);
+  const done = await submit({ skipBalanceGapKeys: [gap.key], skippedBalanceGaps: [gap] }, { reason: 'gap', templateName: '乙', gaps: [gap] });
+  assert.deepEqual(done.warnings, [confirmed, skipped]);
+  assert.deepEqual(cached, [[confirmed, skipped]]);
 });
 
 // v3.2.21（D3）：执行时先规划全部组；后一组出余额的交易缺字段、或渠道余额方式冲突时整批阻断（冲突优先），

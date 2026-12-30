@@ -221,8 +221,10 @@ function dropSingleDateRows(entries, scan) {
     const rowNumbers = Array.isArray(dropPlan[fileIndex]) ? dropPlan[fileIndex] : [];
     if (!rowNumbers.length || !entry || !Array.isArray(entry.detailRows)) return entry;
     // 跨 Sheet 回填的提示说的是原表的回填，明细去掉后仍要核对（回填错日期正是它被当成旧日期的原因）
+    //   这一天由同批别的文件重做时，余额只按那个文件计算，去掉的明细没有计入
     const nextRows = dropSourceRows(entry.detailRows, new Set(rowNumbers), {
-      keepIssue: (issue) => String(issue.type || '').startsWith('cross-sheet-backfill')
+      keepIssue: (issue) => String(issue.type || '').startsWith('cross-sheet-backfill'),
+      uncounted: true
     });
     const previous = entry.detailRows.singleDateFilter;
     const evidence = scan && Array.isArray(scan.evidencePlan) && Array.isArray(scan.evidencePlan[fileIndex]) ? scan.evidencePlan[fileIndex] : [];

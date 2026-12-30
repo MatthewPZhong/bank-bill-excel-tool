@@ -703,7 +703,9 @@ const {
   DUPLICATE_REVIEW_STATUS,
   buildDropPlanSummary: buildDuplicateDropPlanSummary,
   createStatementDuplicateReview,
-  hasSourceRowKeys: hasDuplicateRowKeys
+  formatLoggedCurrency,
+  hasSourceRowKeys: hasDuplicateRowKeys,
+  maskAccountNumber
 } = require('./main-process/statement-duplicate-review');
 const {
   createTemplateHeaderUpdateTools,
@@ -2280,23 +2282,34 @@ function formatBalanceSeedReplaceLine(replacement) {
     + `差额：${formatBalanceAmount(replacement.difference, { signed: true })}${written}`;
 }
 
-// 已有余额与这次的余额各来自哪些文件（v3.2.38），弹窗、提示与报错文件共用；maskName 供活动日志脱敏文件名
-function describeBalanceSourceConflict(conflict, maskName = (name) => name) {
-  const listNames = (names) => names.slice(0, 3).map((name) => maskName(name)).join('、') + (names.length > 3 ? ` 等 ${names.length} 份` : '');
-  const { existingFileNames, missingFileNames, fileNames } = conflict;
+// 已有余额与这次的余额各来自哪些文件（v3.2.38），弹窗与报错文件共用
+function describeBalanceSourceConflict(conflict) {
+  const listNames = (names) => names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 份` : '');
+  const { existingFileNames, missingFileNames, fileNames, filteredFileNames } = conflict;
   const existingFrom = existingFileNames.length ? `来自 ${listNames(existingFileNames)}` : '没有记录来自哪些文件，可能是升级前生成的';
   const sameName = missingFileNames.some((name) => fileNames.includes(name));
   const missingNote = sameName || (missingFileNames.length && missingFileNames.length < existingFileNames.length)
     ? `；没有包含 ${listNames(missingFileNames)} 的交易${sameName ? '（文件名相同，内容不同）' : ''}`
     : '';
-  const balance = conflict.balance === null
-    ? '无法算出'
-    : `${formatBalanceAmount(conflict.balance)}${fileNames.length ? `（来自 ${listNames(fileNames)}）` : ''}`;
-  return `已有余额 ${formatBalanceAmount(conflict.existingBalance)}（${existingFrom}），本次余额 ${balance}${missingNote}`;
+  const filteredNote = filteredFileNames.length
+    ? `；${listNames(filteredFileNames)} 当天的明细已按「单一日期文件过滤原始账单」去掉，没有计入`
+    : '';
+  const balance = `${conflict.balance === null ? '无法算出' : formatBalanceAmount(conflict.balance)}${fileNames.length ? `（来自 ${listNames(fileNames)}）` : ''}`;
+  return `已有余额 ${formatBalanceAmount(conflict.existingBalance)}（${existingFrom}），本次余额 ${balance}${missingNote}${filteredNote}`;
 }
 
-function formatBalanceSourceConflictLine(conflict, maskName) {
-  return `银行账号：${conflict.merchantId}，币种：${conflict.currency || '(空)'}，账单日期：${conflict.billDate}，${describeBalanceSourceConflict(conflict, maskName)}`;
+function formatBalanceSourceConflictLine(conflict) {
+  return `银行账号：${conflict.merchantId}，币种：${conflict.currency || '(空)'}，账单日期：${conflict.billDate}，${describeBalanceSourceConflict(conflict)}`;
+}
+
+// 写进活动日志的版本：账户号只留末 4 位，不写金额与文件名
+function formatBalanceSourceConflictLogLine({ merchantId, currency, billDate, existingFileNames, missingFileNames, fileNames, filteredFileNames }) {
+  const countOf = (names) => (names.length ? `来自 ${names.length} 份文件` : '没有记录来自哪些文件');
+  const currencyCode = formatLoggedCurrency(currency);
+  return `账户号：${maskAccountNumber(merchantId)}${currencyCode ? `（${currencyCode}）` : ''}，账单日期：${billDate}，`
+    + `已有余额${countOf(existingFileNames)}，本次余额${countOf(fileNames)}`
+    + (missingFileNames.length ? `，没有包含 ${missingFileNames.length} 份文件的交易` : '')
+    + (filteredFileNames.length ? `，${filteredFileNames.length} 份文件当天的明细已按「单一日期文件过滤原始账单」去掉` : '');
 }
 
 function formatBalanceGapLine(gap) {
@@ -2621,7 +2634,7 @@ function buildBalanceSourceConfirmResult(conflicts, generatedFiles) {
     message: '当天已有余额，本次账单可能没有包含当天的全部交易，等待重选或确认覆盖',
     details: [
       `模板名：${first.templateName}`,
-      ...sourceConflicts.map((conflict) => formatBalanceSourceConflictLine(conflict, maskAccountLikeTextForLog))
+      ...sourceConflicts.map(formatBalanceSourceConflictLogLine)
     ]
   });
 
@@ -2630,6 +2643,8 @@ function buildBalanceSourceConfirmResult(conflicts, generatedFiles) {
     message: `当天已有余额，这次的账单可能没有包含当天的全部交易（${sourceConflicts.length} 处），请返回重选或确认覆盖`,
     detailReady: Boolean(generatedFiles?.detail),
     balanceReady: false,
+    // 分几次导入的都在会话里：仍可选择导出所有批次文件的余额，按全部文件一起计算
+    allBalanceReady: shouldPromptForExportScope(getCurrentStatementSession()),
     errorReportReady: false,
     manualBalancePromptReady: true,
     manualBalancePrompt: { ...prompt, sourceConflicts: sourceConflicts.map((conflict) => ({ ...conflict })) }
@@ -5788,7 +5803,7 @@ function buildImportWarningDetailLines(warnings, { forLog = false } = {}) {
   if (confirmedBalanceSourceConflicts.length) {
     detailLines.push('以下账单日已有余额，本次账单可能没有包含当天的全部交易，已确认只按本次账单计算并覆盖：');
     confirmedBalanceSourceConflicts.forEach((conflict) => (
-      detailLines.push(formatBalanceSourceConflictLine(conflict, forLog ? maskAccountLikeTextForLog : undefined))
+      detailLines.push(forLog ? formatBalanceSourceConflictLogLine(conflict) : formatBalanceSourceConflictLine(conflict))
     ));
   }
 
@@ -15082,8 +15097,8 @@ function buildMappedRowsForFile({
     duplicateRowKeys: Boolean(config.duplicateRowFilterEnabled),
     singleDateFilter: () => isSingleDateFilterUsedInGroup(config, batchTemplateIds),
     pendingBillConfig: config.pendingBillConfig || null,
-    // 不出余额的模板不写余额记录
-    trackSourceFile: Boolean(config.balanceRequested),
+    // 不出余额的模板也记：之后改为出余额时，导出所有批次会用到现在导入的条目
+    trackSourceFile: true,
     dateParseOrder: config.dateParseOrder,
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
@@ -17154,8 +17169,6 @@ function generateMultiTemplateGroupFiles({
     fileEntries = rebuildMatchedTemplateFileEntries({ fileEntries, fallbackTemplateConfig, selectedBigAccount, reuseMappedRows });
     entriesResolved = true;
   }
-  // v3.2.38：这次导入的全部文件，各组核对当天已有余额的来源时用
-  const importSourceFiles = collectSourceFiles([...fileEntries, ...(emptiedEntries || [])]);
   // v3.2.15（T4）：按渠道 / 模板分组；渠道内各文件合为一份明细、一条余额链。v3.2.31：共用地区的再按账户地区拆开
   const generationGroups = groupStatementEntriesForGeneration(fileEntries, { byLocation: true });
 
@@ -17276,14 +17289,13 @@ function generateMultiTemplateGroupFiles({
       const groupPreparedBatch = buildPreparedStatementBatchFromEntries({
         config: groupConfig,
         fileEntries: effectiveEntries,
-        issueLineBudget,
-        importSourceFiles
+        issueLineBudget
       });
       // 交易全部被跨 Sheet 回填跳过的组不算没有明细：照常进入下面的核对，整批失败
       //   「存在Pending账单」处理后没有交易的组可能还剩期初余额这类说明行，同样算没有明细
       const isEmptied = emptiedEntries && groupEntries.every((entry) => emptiedEntries.has(entry.splitSource || entry));
       if (skipsEmptyGroups && (groupPreparedBatch.detailRows.length <= 1 || isEmptied) && !isAllTransactionsSkippedByBackfill(effectiveEntries)) {
-        emptyGroupPlans.push({ groupConfig, groupPreparedBatch });
+        emptyGroupPlans.push({ groupConfig, effectiveEntries, groupPreparedBatch });
         continue;
       }
       // 写出前的检查（收支同时有值、账单日期等）在任何组写出、移除旧会话条目之前做完
@@ -17358,6 +17370,13 @@ function generateMultiTemplateGroupFiles({
     allWarnings.push({ type: 'balance-generate-failed', message: `「${groupConfig.outputName}」的文件没有交易明细`, withoutTransactions: true });
   });
   assertNoCollectedUnwritableText(unwritableText);
+
+  // v3.2.38：这次导入的全部文件，各组核对当天已有余额的来源时用。账号确定后从原文件重建的条目，来源也换成了重建时读的那一份，
+  //   所以等各组的条目都定下来再收集
+  const importSourceFiles = collectSourceFiles([
+    ...[...groupPlans, ...emptyGroupPlans].flatMap((plan) => plan.effectiveEntries), ...(emptiedEntries || [])
+  ]);
+  groupPlans.forEach(({ groupPreparedBatch }) => { groupPreparedBatch.importSourceFiles = importSourceFiles; });
 
   // 所有组先完成 source-stable 解析，再进入 session/输出副作用。
   // v3.2.15（release 复审）：进入副作用前，按各组实际生成用的配置整批核对输出名称。等待确认期间配置可能已变化，
@@ -18665,6 +18684,7 @@ function withAcceptedBalanceRiskWarnings(exportResult, warnings, templateName, l
     message: `${leadMessage}，${parts.join('，')}，请点击状态框导出报错文件`,
     balanceReady: true,
     detailLines: buildImportWarningDetailLines(accepted),
+    logDetailLines: buildImportWarningDetailLines(accepted, { forLog: true }),
     context: { templateName, filePath: exportResult.filePath },
     errorCode: 'EXPORT_BALANCE_WARNING',
     templateName
@@ -23397,8 +23417,7 @@ function registerFileHandlers() {
             message: '当天已有余额，本次账单可能没有包含当天的全部交易，已确认只按本次账单计算并覆盖',
             details: [
               `模板名：${pendingPrompt.templateName || 'N/A'}`,
-              ...(prepared.confirmedBalanceSourceConflicts || [])
-                .map((conflict) => formatBalanceSourceConflictLine(conflict, maskAccountLikeTextForLog))
+              ...(prepared.confirmedBalanceSourceConflicts || []).map(formatBalanceSourceConflictLogLine)
             ]
           });
         } else {
@@ -23438,7 +23457,12 @@ function registerFileHandlers() {
             importContext.scope || 'current',
             regenerationPlan || undefined
           );
+          // v3.2.38：确认覆盖的渠道已写入、别的渠道还有待处理的：重算时它不再是冲突，先记在这次操作上，处理完一并提示
+          const writtenOverwrites = prepared.importContext.writtenBalanceOverwrites || [];
           if (regenResult.needsSeed) {
+            prepared.importContext.writtenBalanceOverwrites = writtenOverwrites.concat(
+              regenResult.warnings.filter((warning) => warning.type === 'balance-source-confirmed')
+            );
             const pendingFiles = {
               warnings: regenResult.warnings,
               balance: null,
@@ -23459,7 +23483,9 @@ function registerFileHandlers() {
             }
             return withPendingNotes(buildManualBalanceRequiredResult(regenResult.prompt, pendingFiles));
           }
-          const generatedFiles = regenResult.generatedFiles;
+          const generatedFiles = {
+            ...regenResult.generatedFiles, warnings: writtenOverwrites.concat(regenResult.generatedFiles.warnings)
+          };
           if (importContext.scope === 'all') {
             // 任一模板组余额生成失败时不缓存缺组的“全部”余额：再次导出全部时重新生成并按失败组阻断。
             const hasFailedGroup = (generatedFiles.warnings || [])

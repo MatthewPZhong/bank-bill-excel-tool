@@ -9,7 +9,9 @@
 //   ⑤ 「账单里的余额」先问来源、再问余额不一致
 //   ⑥ 导入路径：渠道（两个子模板）、按文件名映射（多模板）、选大账号、重复账单过滤、存在Pending账单
 //   ⑦ Billflow：同一天分在两个任务里时第二个失败、余额不变；放进一个任务照常；换内容重投撤回后放回的原记录仍带来源
-//   ⑧ 重启后照样判断；日志不写文件名里的账号，回执与自动化日志只写账号末 4 位
+//   ⑧ 重启后照样判断；活动日志、回执与自动化日志只写账号末 4 位，不写金额与文件名
+//   ⑨ 不把另一笔当成同一笔：模板表头以外的流水号、另一个子模板收支列先后相反；单一日期过滤去掉的没有计入；导入时还不出余额的
+//     账单也记来源；按文件名映射连续确认几处时，前面写入的覆盖留到最后提示
 //   判断规则的边界由 tests/unit/main-process/statement-balance-sources.test.js 覆盖。
 //
 // 用法：node scripts/integration/statement-same-day-balance.js
@@ -27,7 +29,7 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FILENAME_MAPPING = '__FILENAME_MAPPING__';
 const ACCOUNT = '6222020000001234';
 const OTHER = '6222020000005678';
-const [D0, D1, D2] = ['2026-11-30', '2026-12-01', '2026-12-02'];
+const [D0, D1, D2, D4] = ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-04'];
 const rule = (field, value) => [{ seq: 1, conditions: [{ field, op: '等于', value }] }];
 const PENDING_CONFIG = {
   identityFields: ['流水号'],
@@ -75,17 +77,24 @@ function parent() {
   }
 
   // 每个模板一套表头（按文件名映射按表头认模板）、一家银行（余额互不影响）
-  const headersOf = (key) => ['序号', '交易日期', '账号', '币种', '收入', '支出', '余额', '流水号', '状态', `备注${key}`];
+  const headersOf = (key) => {
+    const headers = ['序号', '交易日期', '账号', '币种', '收入', '支出', '余额', '流水号', '状态', `备注${key}`];
+    // 亥：收入列与支出列先后相反
+    if (key === '亥') [headers[4], headers[5]] = [headers[5], headers[4]];
+    return headers;
+  };
   const row = (id, credit, debit, { date = D1, account = ACCOUNT, balance = '', status = 'paid', note = '' } = {}) => (
     [date, account, 'USD', credit, debit, balance, id, status, note]
   );
   // 序号从 1 起按文件里的先后重新编，与银行每次下载重新编号一致
   let fileSeq = 0;
-  function bill(key, name, rows) {
+  // outside：各行在模板表头以外的一列（银行后来在末尾加的「渠道流水号」）
+  function bill(key, name, rows, { outside = null } = {}) {
     fileSeq += 1;
     const filePath = path.join(sources, String(fileSeq), name);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const cells = [headersOf(key), ...rows.map((item, index) => [index + 1, ...item])];
+    const cells = [headersOf(key), ...rows.map((item, index) => [index + 1, ...item])]
+      .map((item, index) => (outside ? [...item, index ? outside[index - 1] : '渠道流水号'] : item));
     if (name.endsWith('.csv')) {
       fs.writeFileSync(filePath, `${cells.map((item) => item.join(',')).join('\r\n')}\r\n`);
     } else {
@@ -102,10 +111,10 @@ function parent() {
   const afternoon = (key, name = '下午.csv') => bill(key, name, [expense]);
 
   const map = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: mappedField ? [mappedField] : [] });
-  const mappingsOf = ({ balance = '通过发生额计算', merchant = '账号', credit = '收入', duplicate = '', pending = '' } = {}) => [
+  const mappingsOf = ({ balance = '通过发生额计算', merchant = '账号', credit = '收入', duplicate = '', pending = '', singleDate = false } = {}) => [
     map('BillDate', '交易日期'), map('MerchantId', merchant), map('Currency', '币种'),
     map('Credit Amount', credit), map('Debit Amount', '支出'), map('ChannelOrderNo', '流水号'),
-    map('Balance', balance), map('重复账单过滤', duplicate), map('存在Pending账单', pending)
+    map('Balance', balance), map('过滤账单', singleDate ? '是' : ''), map('重复账单过滤', duplicate), map('存在Pending账单', pending)
   ];
 
   let database = null;
@@ -120,6 +129,7 @@ function parent() {
     const template = database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: headersOf(key) });
     const saved = database.saveMappings(template.id, mappingsOf(mappingOptions), bigAccounts, [], undefined, null, {
       ...(mappingOptions.pending ? { pendingBillConfig: PENDING_CONFIG } : {}),
+      ...(mappingOptions.singleDate ? { preprocessRowFilterRules: [], preprocessSingleDateFilter: true } : {}),
       // channel：true 新建渠道，编号为加入已有渠道
       ...(channel ? { channelAssignment: channel === true ? { mode: 'create' } : { mode: 'join', channelId: channel } } : {})
     });
@@ -240,6 +250,37 @@ function parent() {
     step('n2', '辰', [splitPending[1]]);
     step('n3', '辰', splitPending);
 
+    // ⑨ 一个渠道两个子模板，收支列先后相反：甲份收入 100，乙份支出 100，两行按位置看一模一样
+    define('戌', { channel: true });
+    define('亥', { channel: templates['戌'].channelId });
+    const reversedColumns = [bill('戌', '收入在前.csv', [row('A1', 100, '')]), bill('亥', '支出在前.csv', [row('A1', 100, '')])];
+    step('t1', ['戌', '亥'], [reversedColumns[0]]);
+    step('t2', ['戌', '亥'], [reversedColumns[1]]);
+    step('t3', ['戌', '亥'], reversedColumns);
+    // 两笔只有模板表头以外的流水号不同
+    define('金');
+    const outsideIds = ['T100', 'T200'].map((id) => bill('金', `${id}.csv`, [row('', 100, '')], { outside: [id] }));
+    step('u1', '金', [outsideIds[0]]);
+    step('u2', '金', [outsideIds[1]]);
+    step('u3', '金', outsideIds);
+    // 单一日期过滤：两天的那份再与 12-01 的另一份一起选时，它的 12-01 两笔被当成夹带的旧明细去掉；取消过滤后再一起导入
+    define('木', { singleDate: true });
+    const filteredFiles = [bill('木', '两天.csv', [row('A1', 100, ''), row('A2', 200, ''), row('B1', 5, '', { date: D2 })]), bill('木', '另一份.csv', [row('A3', 7, '')])];
+    step('v1', '木', [filteredFiles[0]]);
+    step('v2', '木', filteredFiles);
+    step('v3', '木', filteredFiles, { mappings: mappingsOf() });
+    // 第 1 份导入时模板还不出余额，之后改为出余额：导出所有批次时两份都认得出来源
+    define('水', { balance: '' });
+    step('w1', '水', [morning('水')]);
+    step('w2', '水', [afternoon('水')], { mappings: mappingsOf() });
+    add(firstRun, 'w3', '水', 'export', { api: 'files.exportBalance', scope: 'all' });
+    step('w4', '水', [afternoon('水')]);
+    // 两个模板一起导入：火行要确认覆盖，土行 12-04 与 12-01 之间断档
+    define('火');
+    define('土');
+    step('x1', ['火', '土'], [morning('火'), morning('土', '上午-土.csv')]);
+    step('x2', ['火', '土'], [afternoon('火'), bill('土', '4日.csv', [row('D1', 1, '', { date: D4 })])], { confirm: true, exportError: true });
+
     // ⑦ 酉行先在界面导入一份，之后由任务覆盖
     define('申', { channel: true });
     define('酉', { channel: true });
@@ -328,8 +369,10 @@ function parent() {
     // ①
     equal([outcome('a1'), dayOf('a1', '甲')], [DONE, [13000, [`上午-${ACCOUNT}.csv×1`]]], '① 第 1 份：照常生成，记录写明来自哪个文件');
     equal([outcome('a2'), dayOf('a2', '甲')], [ASKED, dayOf('a1', '甲')], '① 单独导入第 2 份：提示，余额不变');
-    equal([of('a2').message, of('a2').detailReady, of('a2').balanceReady],
-      ['当天已有余额，这次的账单可能没有包含当天的全部交易（1 处），请返回重选或确认覆盖', true, false], '① 提示文字；明细可以导出，余额没有生成');
+    equal([of('a2').message, of('a2').detailReady, of('a2').balanceReady, of('a2').allBalanceReady],
+      ['当天已有余额，这次的账单可能没有包含当天的全部交易（1 处），请返回重选或确认覆盖', true, false, true],
+      '① 提示文字；明细可以导出，当前批次的余额没有生成，所有批次的余额仍可导出');
+    equal(of('e1').allBalanceReady, false, '① 只导入过一批时没有别的批次可以一起算');
     equal([conflictsOf('a2'), of('a2').conflicts[0].detail], [
       [[ACCOUNT, D1, 13000, 9500, [`上午-${ACCOUNT}.csv`]]],
       `已有余额 13,000.00（来自 上午-${ACCOUNT}.csv），本次余额 9,500.00（来自 下午-${ACCOUNT}.csv）`
@@ -346,7 +389,8 @@ function parent() {
     equal(of('a6').wrongKeys, ['error', 12500], '① 确认的内容与提示对不上：拒绝，余额不变');
     equal([outcome('a6'), dayOf('a6', '甲')], [confirmed('source'), [9500, [`下午-${ACCOUNT}.csv×1`]]], '① 确认覆盖：只按这次的账单计算并写入，来源改为这次的文件');
     check(/1处当天已有的余额已按本次账单覆盖/.test(of('a6').message) && of('a6').errorReportReady, '① 确认覆盖后的结果说明覆盖了几处', of('a6').message);
-    const reportText = listFiles(exported).filter((file) => path.basename(file).startsWith('a6-report')).map((file) => fs.readFileSync(file, 'utf8')).join('');
+    const reportOf = (id) => listFiles(exported).filter((file) => path.basename(file).startsWith(`${id}-report`)).map((file) => fs.readFileSync(file, 'utf8')).join('');
+    const reportText = reportOf('a6');
     check(reportText.includes('已确认只按本次账单计算并覆盖') && reportText.includes('已有余额 12,500.00') && reportText.includes('本次余额 9,500.00'),
       '① 报错文件写明被覆盖的余额与来源', reportText.slice(0, 400));
     equal([outcome('a7'), dayOf('a7', '甲')], [DONE, [9500, [`下午-${ACCOUNT}.csv×1`]]], '① 确认过之后重新导入同一份：不再提示');
@@ -425,9 +469,35 @@ function parent() {
     const activityLogs = listFiles(path.join(storageRoot, 'logs')).flatMap((file) => fs.readFileSync(file, 'utf8').split('\n'));
     const [waitingLogs, confirmedLogs] = ['等待重选或确认覆盖', '已确认只按本次账单计算并覆盖'].map((text) => activityLogs.filter((line) => line.includes(text)));
     check(waitingLogs.length >= 10 && confirmedLogs.length >= 4, '⑧ 活动日志记下提示与确认', [waitingLogs.length, confirmedLogs.length]);
-    equal([...waitingLogs, ...confirmedLogs].filter((line) => /[上下]午-\d{4}/.test(line)), [], '⑧ 日志里文件名中的账号已脱敏');
+    const conflictLogLines = [...waitingLogs, ...confirmedLogs].flatMap((line) => JSON.parse(line).details).filter((text) => text.includes('已有余额'));
+    check(conflictLogLines.includes(`账户号：****1234（USD），账单日期：${D1}，已有余额来自 1 份文件，本次余额来自 1 份文件，没有包含 1 份文件的交易`),
+      '⑧ 日志写账户末 4 位、日期与份数', conflictLogLines.slice(0, 5));
+    equal(conflictLogLines.filter((text) => text.includes(ACCOUNT) || /\.csv|\.xlsx|[上下]午|\d,\d{3}|\d\.\d{2}|\d{5}/.test(text)), [], '⑧ 日志里没有完整账号、文件名与金额');
     const automationLog = fs.readFileSync(path.join(storageRoot, 'automation', 'automation_activity_log.txt'), 'utf8');
     check(automationLog.includes('当天已有余额：****1234（USD），2026-12-01') && !automationLog.includes(ACCOUNT), '⑧ 自动化日志只写账号末 4 位与日期');
+
+    // ⑨
+    equal([outcome('t1'), dayOf('t1', '戌'), outcome('t2'), conflictsOf('t2'), dayOf('t2', '戌')],
+      [DONE, [10100, ['收入在前.csv×1']], ASKED, [[ACCOUNT, D1, 10100, 9900, ['收入在前.csv']]], [10100, ['收入在前.csv×1']]],
+      '⑨ 两个子模板收支列先后相反：收入 100 与支出 100 不会认成同一笔');
+    equal([outcome('t3'), dayOf('t3', '戌')], [DONE, [10000, ['收入在前.csv×1', '支出在前.csv×1']]], '⑨ 两份一起导入：收支相抵');
+    equal([dayOf('u1', '金'), outcome('u2'), dayOf('u2', '金'), outcome('u3'), dayOf('u3', '金')],
+      [[10100, ['T100.csv×1']], ASKED, [10100, ['T100.csv×1']], DONE, [10200, ['T100.csv×1', 'T200.csv×1']]],
+      '⑨ 两笔只有模板表头以外的流水号不同：提示；两份一起导入算两笔');
+    equal([dayOf('v1', '木'), dayOf('v1', '木', D2)], [[10300, ['两天.csv×2']], [10305, ['两天.csv×1']]], '⑨ 单一日期过滤：第一次导入，两天都留下');
+    equal([outcome('v2'), conflictsOf('v2'), dayOf('v2', '木')], [ASKED, [[ACCOUNT, D1, 10300, 10007, ['两天.csv']]], [10300, ['两天.csv×2']]],
+      '⑨ 单一日期过滤去掉的两笔没有计入：提示，余额不变');
+    check(of('v2').conflicts[0].detail.endsWith('；两天.csv 当天的明细已按「单一日期文件过滤原始账单」去掉，没有计入'), '⑨ 提示写明是过滤去掉的', of('v2').conflicts[0].detail);
+    equal([outcome('v3'), dayOf('v3', '木'), dayOf('v3', '木', D2)], [DONE, [10307, ['两天.csv×2', '另一份.csv×1']], [10312, ['两天.csv×1']]],
+      '⑨ 取消过滤后两份再一起导入：三笔都计入，不提示');
+    equal([dayOf('w1', '水'), outcome('w2'), dayOf('w2', '水')], [undefined, DONE, [9500, ['下午.csv×1']]], '⑨ 导入时还不出余额的不写余额；改为出余额后导入另一份');
+    equal([outcome('w3'), dayOf('w3', '水'), outcome('w4')], [DONE, [12500, ['上午.csv×1', '下午.csv×1']], ASKED],
+      '⑨ 导出所有批次余额：先前导入的那份也认得出来源；之后只重导一份会提示');
+    equal([outcome('x2'), dayOf('x2', '火'), dayOf('x2', '土', D4)], [confirmed('source', 'gap'), [9500, ['下午.csv×1']], [13001, ['4日.csv×1']]],
+      '⑨ 按文件名映射：先确认覆盖、再选断档不补录');
+    check(/1处账单日期不连续未补录/.test(of('x2').message) && /1处当天已有的余额已按本次账单覆盖/.test(of('x2').message),
+      '⑨ 连续确认后的提示两处都写到', of('x2').message);
+    check(reportOf('x2').includes('已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'), '⑨ 连续确认后的报错文件写明先前的覆盖', reportOf('x2').slice(0, 400));
 
     if (failures.length) {
       console.error(`FAILURES\n${failures.join('\n')}`);
@@ -484,6 +554,7 @@ function child() {
     // 每类待确认的提交内容
     const CONFIRM_PAYLOADS = {
       source: (prompt) => ({ confirmBalanceSourceKeys: prompt.sourceConflicts.map((item) => item.key) }),
+      gap: (prompt) => ({ skipBalanceGapKeys: prompt.gaps.map((item) => item.key) }),
       mismatch: (prompt) => ({ confirmBalanceMismatchKeys: prompt.mismatches.map((item) => item.key) }),
       'seed-replace': (prompt) => ({ confirmBalanceSeedReplaceKeys: prompt.replacements.map((item) => item.key) })
     };
@@ -524,6 +595,7 @@ function child() {
           savePath = path.join(plan.exported, `${step.id}.xlsx`);
           let result = step.kind === 'import' ? await importStep(step) : await call(step.api, step.scope);
           const chain = [];
+          const { allBalanceReady } = result;
           let conflicts = [];
           let wrongKeys = null;
           const notePrompt = () => {
@@ -546,7 +618,7 @@ function child() {
             await call('errors.exportLast');
           }
           state.steps[step.id] = {
-            status: result.status, message: result.message, detailReady: result.detailReady, balanceReady: result.balanceReady,
+            status: result.status, message: result.message, detailReady: result.detailReady, balanceReady: result.balanceReady, allBalanceReady,
             errorReportReady: result.errorReportReady, chain, conflicts, wrongKeys, seeds: seedsOf(step.watch), pending: pendingOf(step.templateId)
           };
         }

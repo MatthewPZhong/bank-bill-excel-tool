@@ -602,9 +602,6 @@ function createStatementGenerationHelpers(deps) {
             })
           )
         });
-        if (Array.isArray(balanceResult.confirmedBalanceSourceConflicts) && balanceResult.confirmedBalanceSourceConflicts.length) {
-          warnings.push({ type: 'balance-source-confirmed', sourceConflicts: balanceResult.confirmedBalanceSourceConflicts });
-        }
         if (balanceResult.skippedBalanceGaps.length) {
           warnings.push({ type: 'balance-gap-skipped', gaps: balanceResult.skippedBalanceGaps });
         }
@@ -658,6 +655,10 @@ function createStatementGenerationHelpers(deps) {
         }
         // 已确认替换的人工补录写入后不再按它比对：用户已同意替换（D11）。
         (balanceResult.confirmedBalanceSeedReplacementKeys || []).forEach((key) => seenManualBalanceSeeds.delete(key));
+        // 当天已有的余额写入成功后才算已覆盖（v3.2.38）：上面没写成时余额管理里还是原来的
+        if (Array.isArray(balanceResult.confirmedBalanceSourceConflicts) && balanceResult.confirmedBalanceSourceConflicts.length) {
+          warnings.push({ type: 'balance-source-confirmed', sourceConflicts: balanceResult.confirmedBalanceSourceConflicts });
+        }
 
         result.balance = {
           filePath: balanceOutput.outputFilePath,
@@ -823,7 +824,7 @@ function createStatementGenerationHelpers(deps) {
   }
 
   // importSourceFiles（v3.2.38）：这次导入的全部文件（statement-session.js collectSourceFiles），多模板分组生成时由调用方给出；
-  //   缺省为本批的文件。导入时模板还不出余额的条目没有文件信息，按来源不明核对
+  //   缺省为本批的文件
   function buildPreparedStatementBatchFromEntries({ config, fileEntries = [], importSourceFiles = null }) {
     if (typeof assertEntryRowCurrencies === 'function') assertEntryRowCurrencies({ config, fileEntries });
     const unmatchedFiles = collectUnmatchedAmountSplitFiles(fileEntries);
@@ -1118,27 +1119,13 @@ function createStatementGenerationHelpers(deps) {
       );
     }
 
+    // 当天余额的来源确认（v3.2.38）先于断档，两者的提示同样处理
     const balanceSourceConflicts = extractBalanceSourceConfirmItems(generatedFiles.warnings);
-    if (balanceSourceConflicts.length && typeof buildBalanceSourceConfirmResult === 'function') {
-      const sourceResult = buildBalanceSourceConfirmResult(balanceSourceConflicts, generatedFiles);
-      if (unmatchedAmountSplitFiles.length) {
-        sourceResult.unmatchedAmountSplitFiles = unmatchedAmountSplitFiles;
-      }
-      if (unmatchedBillSplitFiles.length) {
-        sourceResult.unmatchedBillSplitFiles = unmatchedBillSplitFiles;
-      }
-      if (emptyPreprocessedFiles.length) {
-        sourceResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
-      }
-      return attachCrossSheetBackfillSkipped(
-        attachDuplicateDropped(sourceResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
-        generatedFiles.warnings
-      );
-    }
-
     const balanceGaps = extractBalanceGapConfirmGaps(generatedFiles.warnings);
-    if (balanceGaps.length && typeof buildBalanceGapConfirmResult === 'function') {
-      const gapResult = buildBalanceGapConfirmResult(balanceGaps, generatedFiles);
+    if (balanceSourceConflicts.length || (balanceGaps.length && typeof buildBalanceGapConfirmResult === 'function')) {
+      const gapResult = balanceSourceConflicts.length
+        ? buildBalanceSourceConfirmResult(balanceSourceConflicts, generatedFiles)
+        : buildBalanceGapConfirmResult(balanceGaps, generatedFiles);
       if (unmatchedAmountSplitFiles.length) {
         gapResult.unmatchedAmountSplitFiles = unmatchedAmountSplitFiles;
       }

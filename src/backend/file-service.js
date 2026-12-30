@@ -70,7 +70,7 @@ const {
   validatePendingBillConfig
 } = require('./file-service/pending-bill');
 const { hasPendingBill } = require('./file-service/pending-bill-plan');
-const { digestSourceRows, findOrdinalColumns } = require('./file-service/source-row-digests');
+const { digestMappedSourceRows } = require('./file-service/source-row-digests');
 const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
@@ -392,6 +392,7 @@ function buildMappedRows({
     // v3.2.37「模板表头字段不固定」：各段表头里变动列的实际文字（未按变动列匹配时没有），供调用方写日志
     variableHeaderSegments: sourceVariableHeaderSegments = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
+    outsideCells: sourceOutsideCells = null,
     longIntegerReadValues: sourceLongIntegerReadValues = null,
     columnOffset: sourceColumnOffset = 0,
     // v3.2.21：工作簿日期系统（1904 工作簿的日期序号加 1462 天换算）；CSV 等没有日期系统的按 1900（原行为）
@@ -426,6 +427,7 @@ function buildMappedRows({
       exactIsoDates: true,
       exactSourceText: true,
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
+      ...(trackSourceFile ? { includeOutsideCells: true } : {}),
       ...(rawSourceTextField ? { includeHeaderRows: true } : {}),
       ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
       // v3.2.35「存在Pending账单」：原生工作簿的公式、错误值标记，用来核对识别字段的原值（见 classifyPendingBillRow）
@@ -3755,14 +3757,20 @@ function buildMappedRows({
   }
 
   if (trackSourceFile) {
-    // 「存在Pending账单」的状态列不算交易内容：同一天重新下载后只是状态变了，仍是同一笔
-    const ordinalColumns = findOrdinalColumns(sourceRows, new Set(sourceHeaders
-      .map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1))));
+    const { identityColumns, stateColumns } = pendingBillClassifier || { identityColumns: [], stateColumns: [] };
     mappedRows.sourceFiles = [{
       name: path.basename(String(inputFilePath || '')),
       sha256: readSourceFingerprint().sha256,
-      rowDigests: digestSourceRows({
-        rows, rowNumbers, ignoredColumns: ordinalColumns.concat(pendingBillClassifier ? pendingBillClassifier.stateColumns : [])
+      rowDigests: digestMappedSourceRows({
+        mappedRows,
+        rows,
+        rowNumbers,
+        sourceRows,
+        sourceRowNumbers,
+        headerBreaks,
+        outsideCells: sourceOutsideCells,
+        keepColumns: new Set(sourceHeaders.map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1)).concat(identityColumns)),
+        stateColumns
       })
     }];
   }

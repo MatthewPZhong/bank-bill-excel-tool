@@ -194,7 +194,8 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
   ) {
     setExportAvailability({
       detailEnabled: Boolean(result.detailReady),
-      balanceEnabled: Boolean(result.balanceReady)
+      // v3.2.38：当天余额等待确认时，会话里已有几批的仍可选择导出所有批次
+      balanceEnabled: Boolean(result.balanceReady || result.allBalanceReady)
     });
     return true;
   }
@@ -491,8 +492,8 @@ async function handleOpenAccountMappings() {
       if(kind==='monthly'&&['MONTHLY_BALANCE_NO_PENDING','MONTHLY_BALANCE_FILE_MISSING'].includes(result.errorCode)) {
         state.monthlyBalanceReady=false;state.monthlyBalancePreview=null;
       }
-      // 导出明细不处理余额：尚未处理的补录或断档提示保留在状态框，否则只能重新导入才能继续。
-      const keepBalancePrompt=kind==='detail'&&!result.errorReportReady&&state.manualBalancePromptReady&&state.manualBalancePrompt;
+      // 导出明细不处理余额：尚未处理的补录或断档提示保留在状态框，否则只能重新导入才能继续。余额待确认时当前批次没有可导出的，同样保留。
+      const keepBalancePrompt=(kind==='detail'||result.errorCode==='EXPORT_EMPTY')&&!result.errorReportReady&&state.manualBalancePromptReady&&state.manualBalancePrompt;
       setStatus(result.message || (kind==='monthly'?(result.status==='success'?'月度余额账单导出成功':'月度余额账单导出失败'):''),result.status==='success'?'success':'error',{
         errorReportReady:kind==='error'&&result.status==='success'?true:Boolean(result.errorReportReady),
         manualBalancePromptReady:Boolean(keepBalancePrompt),

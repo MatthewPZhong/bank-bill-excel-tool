@@ -385,7 +385,7 @@ function deriveBalanceRecords({
   //   文件里前后两天之间夹着这样的一天时，从余额管理的余额接着算，不从文件里更早的那一天接着算。
   filteredDays = null,
   // v3.2.38：这次导入的全部文件（不分模板组）。给出时核对当天已有余额的来源、余额记录写明来源，见 statement-balance-sources.js；
-  //   droppedSourceRows 为处理时去掉的行 [{ row, sourceFile, sourceRowNumber }]
+  //   droppedSourceRows 为处理时去掉的行 [{ row, sourceFile, sourceRowNumber, uncounted }]
   importSourceFiles = null,
   droppedSourceRows = [],
   acknowledgedBalanceSourceKeys = null
@@ -497,14 +497,15 @@ function deriveBalanceRecords({
     existingSeeds: existingBalanceSeeds,
     seedKeyOf: balanceSeedRecordKey,
     // 账户与日期按各行映射出的值，与上面分组同口径；日期读不出的不属于任何一天
-    listDroppedRows: () => droppedSourceRows.map(({ row, sourceFile, sourceRowNumber }) => {
+    listDroppedRows: () => droppedSourceRows.map(({ row, sourceFile, sourceRowNumber, uncounted }) => {
       const parsedDate = parseDateValue(row[dateIndex]);
       return {
         key: parsedDate ? balanceSeedRecordKey({
           merchantId: row[merchantIndex], currency: row[indexes.get('Currency')], billDate: formatDateLabel(parsedDate)
         }) : '',
         sourceFile,
-        sourceRowNumber
+        sourceRowNumber,
+        uncounted
       };
     })
   }) : null;
@@ -516,7 +517,7 @@ function deriveBalanceRecords({
   // 当天已有的余额由别的文件算出、这次没有包含那些交易（v3.2.38）。没有来源信息的旧记录只在金额不同时算；
   //   endBalance 为将要写入的余额，算不出时为 null（没有来源信息的此时无从比较，不算）
   const noteBalanceSourceConflict = (group, dateLabel, balanceSource, endBalance) => {
-    const { existing, missing, sourceFiles } = balanceSource || {};
+    const { existing, missing, sourceFiles, filteredFiles } = balanceSource || {};
     if (!existing) return;
     const difference = endBalance === null ? null : sumAmounts([endBalance, -existing.endBalance]);
     if (missing ? !missing.length : (difference === null || Math.abs(difference) < 0.005)) return;
@@ -531,6 +532,8 @@ function deriveBalanceRecords({
       missingFileNames: (missing || []).map((file) => file.name),
       sourceUnknown: !missing,
       fileNames: (sourceFiles || []).map((file) => file.name),
+      // 这次也选了、但当天的明细被「单一日期文件过滤原始账单」去掉的文件
+      filteredFileNames: filteredFiles.map((file) => file.name),
       balance: endBalance,
       difference
     };

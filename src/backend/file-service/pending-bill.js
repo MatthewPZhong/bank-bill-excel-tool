@@ -238,8 +238,12 @@ function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilter
       stateText: Array.from(new Set(stateIndexes.map((index) => normalizeCell(cells[index])).filter(Boolean))).join(' / ')
     };
   }
-  const stateColumns = collectPendingBillRuleRefs(config).map((ref) => (sourceIndexByRef.has(ref) ? sourceIndexByRef.get(ref) : indexOfRef(ref)));
-  return { classify, stateColumns };
+  // 判定规则用到的源列；同时用作识别字段的不算：那是交易本身的内容
+  const identityColumns = identity.map(({ sourceIndex }) => sourceIndex);
+  const stateColumns = collectPendingBillRuleRefs(config)
+    .map((ref) => (sourceIndexByRef.has(ref) ? sourceIndexByRef.get(ref) : indexOfRef(ref)))
+    .filter((column) => !identityColumns.includes(column));
+  return { classify, identityColumns, stateColumns };
 }
 
 // 识别值：各部分按顺序序列化，不会把「A|B」与「A」「B」认成相同；各部分都为空时返回 ''

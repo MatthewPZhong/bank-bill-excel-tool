@@ -310,7 +310,10 @@ function replacePendingBillRows(entry, holders, lastRows) {
     const { sourceRowNumber, pendingBillRecord } = meta;
     lastRows.get(token).forEach((item) => {
       rows.push(objectToRow(source[0], item));
-      rowMetas.push({ ...(sourceRowNumber ? { sourceRowNumber } : {}), ...(pendingBillRecord ? { pendingBillRecord } : {}), pendingBillToken: token });
+      // sourceFile 为 null：内容取自已移除的文件，不是这一行原来的，核对当天余额的来源时按说不清处理（v3.2.38）
+      rowMetas.push({
+        ...(sourceRowNumber ? { sourceRowNumber } : {}), ...(pendingBillRecord ? { pendingBillRecord } : {}), pendingBillToken: token, sourceFile: null
+      });
     });
   });
   const next = cloneDetailRowsWith(source, rows);
@@ -339,7 +342,7 @@ function collectSourceFiles(entries) {
   ))));
 }
 
-// v3.2.38：合并后各文件的源行号会重复，逐行记下来自哪个文件（rowMetas[].sourceFile）；已合并过的行沿用原来记下的
+// v3.2.38：合并后各文件的源行号会重复，逐行记下来自哪个文件（rowMetas[].sourceFile），说不清的为 null；已合并过的行沿用原来记下的
 function mergeMappedDetailRows(mappedRowsList = []) {
   const nonEmptyRows = mappedRowsList.filter((rows) => Array.isArray(rows) && rows.length > 0);
 
@@ -353,12 +356,13 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const sourceFiles = new Set();
   const droppedSourceRows = [];
   const isSuperseded = createPendingBillSupersededCheck(nonEmptyRows) || (() => false);
+  const tracksSourceFile = nonEmptyRows.some((rows) => Array.isArray(rows.sourceFiles));
 
   nonEmptyRows.forEach((rows) => {
     const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
     const rowsSourceFiles = Array.isArray(rows.sourceFiles) ? rows.sourceFiles : [];
     const withSourceFile = (item) => ({
-      ...item, ...(rowsSourceFiles.length === 1 && !item.sourceFile ? { sourceFile: rowsSourceFiles[0] } : {})
+      ...item, ...(tracksSourceFile && item.sourceFile === undefined ? { sourceFile: rowsSourceFiles.length === 1 ? rowsSourceFiles[0] : null } : {})
     });
     rowsSourceFiles.forEach((sourceFile) => sourceFiles.add(sourceFile));
     (rows.droppedSourceRows || []).forEach((item) => droppedSourceRows.push(withSourceFile(item)));

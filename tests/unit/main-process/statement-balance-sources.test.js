@@ -13,7 +13,8 @@ const test = require('node:test');
 
 const { buildMappedRows, FileValidationError } = require('../../../src/backend/file-service');
 const { dropDuplicateSourceRows, dropSourceRows, scanDuplicateSourceRows } = require('../../../src/backend/file-service/duplicate-source-rows');
-const { digestSourceRows } = require('../../../src/backend/file-service/source-row-digests');
+const { dropSingleDateRows, scanSingleDateRows } = require('../../../src/backend/file-service/single-date-filter');
+const { digestSourceRows, readRowDigest } = require('../../../src/backend/file-service/source-row-digests');
 const {
   findPreviousBalanceSeed, readBalanceSeedRecords, upsertBalanceSeedRecord, writeBalanceSeedRecords
 } = require('../../../src/backend/balance-seed-store');
@@ -45,14 +46,14 @@ function createBook(t, { mode = 'calculated' } = {}) {
   const acknowledged = new Set();
   let fileCount = 0;
 
-  // 写一份账单并按模板映射，返回导入条目；numbers 为序号列（缺省从 1 起）
-  function bill(name, lines, { numbers = null, ...options } = {}) {
+  // 写一份账单并按模板映射，返回导入条目；numbers 为序号列（缺省从 1 起）。给出 header 时 lines 为完整的各行，不另加序号
+  function bill(name, lines, { numbers = null, header = null, ...options } = {}) {
     fileCount += 1;
     const directory = path.join(root, String(fileCount));
     fs.mkdirSync(directory);
     const filePath = path.join(directory, name);
-    const rows = lines.map((cells, index) => [numbers ? numbers[index] : index + 1, ...cells]);
-    fs.writeFileSync(filePath, `${[SOURCE_HEADER, ...rows].map((cells) => cells.join(',')).join('\r\n')}\r\n`);
+    const rows = header ? lines : lines.map((cells, index) => [numbers ? numbers[index] : index + 1, ...cells]);
+    fs.writeFileSync(filePath, `${[header || SOURCE_HEADER, ...rows].map((cells) => cells.join(',')).join('\r\n')}\r\n`);
     return {
       filePath,
       detailRows: buildMappedRows({
@@ -255,6 +256,38 @@ test('重新下载后序号变了不提示；序号列之外的内容变了提�
   assert.equal(numbered.importBills([numbered.bill('晚.csv', [line('T1', 100)], { numbers: ['8802'] })]).code, 'BALANCE_SOURCE_CONFIRM_REQUIRED');
 });
 
+// 指纹少算一样内容，就会把另一笔交易认成同一笔而不提示、静默少算（Codex 审查的三条 P0）
+test('只在一处不同的两笔不是同一笔：收支方向（1 / 0）、模板没有取的流水号、另一个子模板收支列先后相反，都提示', (t) => {
+  const amountHeader = ['日期', '账号', '币种', '发生额', '方向'];
+  const direction = (targetField, conditionValue) => ({ targetField, conditionField: '方向', conditionValue, mappedField: '发生额' });
+  const byDirection = {
+    header: amountHeader,
+    mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种' },
+    amountSplitByField: { enabled: true, rules: [direction('Credit Amount', '1'), direction('Debit Amount', '0')] }
+  };
+  const five = ['日期', '账号', '币种', '收入', '支出'];
+  const outside = { header: [...five, '流水号'], expectedSourceHeaders: five };
+  const cases = {
+    收支方向: { first: [[[D1, 'ACC2', 'USD', 50, 1], [D1, ACCOUNT, 'USD', 100, 0]], byDirection], second: [[[D1, ACCOUNT, 'USD', 100, 1]], byDirection], balances: [9900, 10100, 10000] },
+    模板没有取的流水号: { first: [[[D1, ACCOUNT, 'USD', 100, '', 'T100']], outside], second: [[[D1, ACCOUNT, 'USD', 100, '', 'T200']], outside], balances: [10100, 10100, 10200] },
+    收支列先后相反: {
+      first: [[[D1, ACCOUNT, 'USD', 100, '']], { header: five }],
+      second: [[[D1, ACCOUNT, 'USD', 100, '']], { header: ['日期', '账号', '币种', '支出', '收入'] }],
+      balances: [10100, 9900, 10000]
+    }
+  };
+  Object.entries(cases).forEach(([label, { first, second, balances: [existing, alone, together] }]) => {
+    const book = createBook(t);
+    book.seed(D0, 100, { account: 'ACC2' });
+    const [a, b] = [book.bill('甲.csv', ...first), book.bill('乙.csv', ...second)];
+    assert.equal(book.importBills([a]).code, '', label);
+    assert.deepEqual(describeConflicts(book.importBills([b])), [[D1, existing, ['甲.csv'], ['甲.csv'], alone, ['乙.csv']]], label);
+    assert.deepEqual(book.dayOf(), [existing, ['甲.csv']], label);
+    assert.equal(book.importBills([a, b]).code, '', label);
+    assert.equal(book.dayOf()[0], together, label);
+  });
+});
+
 test('「重复账单过滤」去掉的行仍算文件里有：前一份的一笔由另一份保留时不提示', (t) => {
   const book = createBook(t);
   const [T0, T1, T2] = [line('T0', 1), line('T1', 100), line('T2', '', 20)];
@@ -270,6 +303,60 @@ test('「重复账单过滤」去掉的行仍算文件里有：前一份的一�
   other.importBills([other.bill('早.csv', [T1])]);
   const moved = other.bill('晚.csv', [line('T1', 100, '', { date: D2 }), T2]);
   assert.equal(other.importBills([{ ...moved, detailRows: dropSourceRows(moved.detailRows, new Set([2])) }]).code, 'BALANCE_SOURCE_CONFIRM_REQUIRED');
+});
+
+test('「单一日期文件过滤原始账单」去掉的明细没有计入，选了那个文件也不算包含：提示并写明；当天的账单含有那几笔时不提示', (t) => {
+  const book = createBook(t);
+  const importFiltered = (entries) => {
+    entries.forEach((entry) => { entry.detailRows.singleDateFilter = { bankName: BANK, usesBalance: true, droppedRows: [] }; });
+    const hasBalance = ({ merchantId, billDate }) => Boolean(book.recordOn(billDate, merchantId));
+    return book.importBills(dropSingleDateRows(entries, scanSingleDateRows(entries, { hasBalance })));
+  };
+  const twoDays = () => book.bill('两天.csv', [line('T1', 100), line('T2', 200), line('A2', 5, '', { date: D2 })]);
+  assert.equal(importFiltered([twoDays()]).code, '');
+  assert.deepEqual([book.dayOf(D1), book.dayOf(D2)], [[10300, ['两天.csv']], [10305, ['两天.csv']]]);
+
+  // 另一份的最晚一天就是 12-01，两天.csv 里 12-01 的两笔被当成夹带的旧明细去掉
+  const pending = importFiltered([twoDays(), book.bill('另一份.csv', [line('T3', 7)])]);
+  assert.deepEqual(describeConflicts(pending), [[D1, 10300, ['两天.csv'], ['两天.csv'], 10007, ['另一份.csv']]]);
+  assert.deepEqual(pending.conflicts[0].filteredFileNames, ['两天.csv']);
+  assert.deepEqual(book.dayOf(D1), [10300, ['两天.csv']]);
+  assert.equal(importFiltered([twoDays(), book.bill('当天.csv', [line('T1', 100), line('T2', 200), line('T3', 7)])]).code, '');
+  assert.deepEqual([book.dayOf(D1), book.dayOf(D2)], [[10307, ['当天.csv']], [10312, ['两天.csv']]]);
+  // 只重新导入夹带旧明细的那一份：12-01 不重算
+  assert.equal(importFiltered([twoDays()]).code, '');
+  assert.deepEqual(book.dayOf(D1), [10307, ['当天.csv']]);
+});
+
+test('有一行说不清来自哪个文件（「存在Pending账单」换成更正后内容的行）：按金额比较，写入的记录不带来源', (t) => {
+  const book = createBook(t);
+  book.importBills([book.bill('上午.csv', [INCOME])]);
+  const replaced = (name, lines) => {
+    const entry = book.bill(name, lines);
+    entry.detailRows.rowMetas[0].sourceFile = null;
+    return entry;
+  };
+  const pending = book.importBills([replaced('更正.csv', [EXPENSE])]);
+  assert.deepEqual([pending.code, pending.conflicts[0].sourceUnknown], ['BALANCE_SOURCE_CONFIRM_REQUIRED', true]);
+  assert.equal(book.importBills([replaced('更正.csv', [INCOME])]).code, '');
+  assert.deepEqual(book.dayOf(), [13000, null]);
+});
+
+test('有的条目没有来源信息（升级前后的会话混在一起）：合并几次都不会把它的行挂到别的文件上，按说不清来源处理', (t) => {
+  const book = createBook(t);
+  const untracked = book.bill('旧条目.csv', [line('', '', '', { date: D0 }), INCOME], { trackSourceFile: false });
+  const tracked = book.bill('新条目.csv', [EXPENSE]);
+  assert.equal(untracked.detailRows.sourceFiles, undefined);
+  const once = mergeMappedDetailRows([untracked.detailRows, tracked.detailRows]);
+  const twice = mergeMappedDetailRows([once]);
+  for (const merged of [once, twice]) {
+    assert.deepEqual(merged.rowMetas.map((meta) => meta.sourceFile && meta.sourceFile.name), [null, null, '新条目.csv']);
+  }
+  // 旧条目有 3 行、新条目只有 2 行：行号超出新条目的范围时也不出错
+  assert.equal(book.importBills([{ detailRows: twice }]).code, '');
+  assert.deepEqual(book.dayOf(), [12500, null]);
+  // 都没有来源信息时与以前一样，不添加来源
+  assert.deepEqual(mergeMappedDetailRows([untracked.detailRows]).rowMetas.map((meta) => 'sourceFile' in meta), [false, false]);
 });
 
 test('没有来源信息的旧记录：金额不同提示一次、写明来源未知；金额相同不提示，并补上来源', (t) => {
@@ -490,6 +577,84 @@ test('随机对照：已有余额用到的交易这次哪怕只少一笔，都�
     }
   }
   assert.ok(lacking > 500 && contained > 500, `两种情形都要有足够多：${lacking}、${contained}`);
+});
+
+// 各来源要在这次的文件里各占一段、互不重叠：前一个占了后一个的位置时要退回去换一段
+test('来源各占一段：先放的占了后一个的位置时换一段再试，不误报缺少', () => {
+  const rowsOf = (texts) => [['内容'], ...texts.map((text) => [text])];
+  const fileOf = (name, texts) => ({ name, sha256: createHash('sha256').update(`${name}${texts}`).digest('hex'), rowDigests: digestSourceRows({ rows: rowsOf(texts) }) });
+  const metasOf = (file, count) => Array.from({ length: count }, (_item, index) => ({ sourceFile: file, sourceRowNumber: index + 2 }));
+  const sourcesOf = (texts, name) => {
+    const file = fileOf(name, texts);
+    return createBalanceSourceCheck({ importFiles: [file], existingSeeds: [], seedKeyOf: () => 'k', listDroppedRows: () => [] })('k', metasOf(file, texts.length)).sourceFiles[0];
+  };
+  const missingOf = (before, now) => {
+    const file = fileOf('这次.csv', now);
+    return createBalanceSourceCheck({
+      importFiles: [file],
+      existingSeeds: [{ generationMethod: '通过发生额计算', sourceFiles: before.map((texts, index) => sourcesOf(texts, `${index}.csv`)) }],
+      seedKeyOf: () => 'k',
+      listDroppedRows: () => []
+    })('k', metasOf(file, now.length)).missing.map((item) => item.name);
+  };
+  // 「Z K Y」只有一处；「X Y」有 X Y 与 Y…X（首尾相接）两处，先占了第二处时要换
+  assert.deepEqual(missingOf([['X', 'Y'], ['Z', 'K', 'Y']], ['X', 'Y', 'Z', 'K', 'Y', 'W']), []);
+  assert.deepEqual(missingOf([['Y', 'X'], ['X', 'Y']], ['X', 'Y', 'X', 'Y']), []);
+  assert.deepEqual(missingOf([['X', 'Y'], ['Y', 'Z']], ['X', 'Y', 'Z']), ['1.csv'], '同一行不能给两个来源');
+
+  // 小规模穷举：能给每个来源各找到一段互不重叠的连续行（首尾相接）时必须认出，找不到时必须报缺
+  const digests = new Map();
+  const digestOf = (text) => {
+    if (!digests.has(text)) digests.set(text, readRowDigest(digestSourceRows({ rows: rowsOf([text]) }), 2));
+    return digests.get(text);
+  };
+  const sumOf = (texts) => texts.reduce((sum, text) => BigInt.asUintN(64, sum + digestOf(text)), 0n);
+  const canPlace = (sources, now, taken = new Set()) => {
+    if (!sources.length) return true;
+    const [source, ...rest] = sources;
+    return now.some((_text, start) => {
+      const spots = source.map((_item, offset) => (start + offset) % now.length);
+      if (source.length > now.length || spots.some((spot) => taken.has(spot)) || sumOf(spots.map((spot) => now[spot])) !== sumOf(source)) return false;
+      return canPlace(rest, now, new Set([...taken, ...spots]));
+    });
+  };
+  let state = 7;
+  const int = (size) => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * size);
+  };
+  const counts = { placed: 0, lacking: 0 };
+  for (let round = 0; round < 4000; round += 1) {
+    const texts = (max) => Array.from({ length: 1 + int(max) }, () => 'XYZ'[int(3)]);
+    const before = Array.from({ length: 1 + int(3) }, () => texts(3));
+    const now = int(2) ? before.slice().sort(() => int(2) - 0.5).flat().concat(texts(2)) : texts(8);
+    const placed = canPlace(before, now);
+    counts[placed ? 'placed' : 'lacking'] += 1;
+    assert.equal(missingOf(before, now).length === 0, placed, JSON.stringify({ before, now }));
+  }
+  assert.ok(counts.placed > 500 && counts.lacking > 500, JSON.stringify(counts));
+});
+
+test('大量内容相同的行：换位重试有上限，不会卡住；放不下时按缺少处理', () => {
+  const rows = [['内容'], ...Array.from({ length: 4000 }, () => ['手续费'])];
+  const rowDigests = digestSourceRows({ rows });
+  const file = { name: '这次.csv', sha256: 'a'.repeat(64), rowDigests };
+  const metas = Array.from({ length: 4000 }, (_item, index) => ({ sourceFile: file, sourceRowNumber: index + 2 }));
+  const digest = readRowDigest(rowDigests, 2);
+  const sourceOf = (name, rowCount) => ({
+    name, sha256: 'b'.repeat(32), rowCount, rowsDigest: BigInt.asUintN(64, digest * BigInt(rowCount)).toString(16).padStart(16, '0')
+  });
+  const missingOf = (rowCounts) => createBalanceSourceCheck({
+    importFiles: [file],
+    existingSeeds: [{ generationMethod: '通过发生额计算', sourceFiles: rowCounts.map((count, index) => sourceOf(`${index}`, count)) }],
+    seedKeyOf: () => 'k',
+    listDroppedRows: () => []
+  })('k', metas).missing.length;
+  const startedAt = process.hrtime.bigint();
+  assert.equal(missingOf([1500, 1500, 1000]), 0);
+  assert.equal(missingOf([1500, 1500, 1001]), 1);
+  assert.equal(missingOf([999, 999, 999, 999, 999]), 1);
+  assert.ok(Number(process.hrtime.bigint() - startedAt) / 1e6 < 5000);
 });
 
 test('来源跟着明细走：复制、按地区拆开、多次合并之后，逐行仍指向原文件；不改原条目', (t) => {
