@@ -205,7 +205,8 @@ async function run() {
       assert.equal(service.getState().results.every((item) => item.stale), true, '结果保留并标为输入已变更');
     }],
     ['活动日志只记文件数、行数与日期，不出现账户号、BU 与金额', async () => {
-      const text = JSON.stringify(logs);
+      // 耗时每次不同，可能碰巧含有下面的数字（如 470 毫秒），核对时去掉
+      const text = JSON.stringify(logs).replace(/elapsedMs=\d+/g, 'elapsedMs=');
       assert.ok(logs.length >= 6, `日志条数 ${logs.length}`);
       for (const secret of ['BU-A', 'BU-B', '"001"', '1100', '470', '200.01', '合成主体']) {
         assert.equal(text.includes(secret), false, `日志不应包含 ${secret}`);
