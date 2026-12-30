@@ -26,6 +26,7 @@ const { splitEntriesByLocation } = require('../../../src/main-process/statement-
 const {
   cloneRowsWithMetadata, collectSourceFiles, getStatementSessionEntries, mergeMappedDetailRows, removeStatementSessionEntriesByFilePath
 } = require('../../../src/main-process/statement-session');
+const { encodeCp932 } = require('../../helpers/cp932-encoder');
 
 const BANK = '甲行';
 const TEMPLATE = '甲行-GB';
@@ -419,7 +420,7 @@ function createPendingDesk(book) {
   const records = new Map();
   let nextId = 1;
   const bill = (name, lines, { singleDate = false } = {}) => {
-    const entry = book.bill(name, lines.map(([id, credit, debit, status, date = D1]) => [date, ACCOUNT, 'USD', credit, debit, id, status]), options);
+    const entry = book.bill(name, lines.map(([id, credit, debit, status, date = D1, account = ACCOUNT]) => [date, account, 'USD', credit, debit, id, status]), options);
     entry.detailRows.singleDateFilter = { bankName: BANK, usesBalance: true, ...(singleDate ? {} : { batchOnly: true }), droppedRows: [] };
     return entry;
   };
@@ -954,6 +955,70 @@ test('大量内容相同的行：换位重试有上限，不会卡住；放不�
   assert.equal(missingOf([1500, 1500, 1001]), 1);
   assert.equal(missingOf([999, 999, 999, 999, 999]), 1);
   assert.ok(Number(process.hrtime.bigint() - startedAt) / 1e6 < 5000);
+});
+
+// 被当成作废的那一笔所在的文件只剩另一个地区的行，随那个地区分走；这个地区核对来源时仍要知道它没有计入
+test('「存在Pending账单」：按地区拆开后，被当成作废的那一笔所在的文件不在这个地区，导出所有批次时仍提示', (t) => {
+  const book = createBook(t);
+  const desk = createPendingDesk(book);
+  book.seed(D0, 10000, { account: 'ACC2' });
+  const early = desk.process([desk.bill('早.csv', [['X', 3000, '', 'pending'], ['Y', 10, '', 'paid', D1, 'ACC2']])]);
+  assert.equal(book.importBills(early.entries).code, '');
+  early.save();
+  const late = desk.process([desk.bill('晚.csv', [['W', '', 500, 'paid']])]);
+  assert.equal(book.importBills(late.entries).code, 'BALANCE_SOURCE_CONFIRM_REQUIRED');
+  const all = getStatementSessionEntries({ fileEntries: [...early.entries, ...late.entries] });
+  const pieces = splitEntriesByLocation({ entries: all, locations: ['SG', 'GB'], locate: (merchantId) => (merchantId === 'ACC2' ? 'GB' : 'SG') });
+  assert.deepEqual(pieces.map(({ location, entries }) => [location, collectSourceFiles(entries).map((file) => file.name)]), [['SG', ['晚.csv']], ['GB', ['早.csv']]]);
+  const importSourceFiles = collectSourceFiles(all);
+  const [singapore, britain] = pieces.map(({ entries }) => book.importBills(entries, { importSourceFiles }));
+  assert.deepEqual(describeConflicts(singapore), [[D1, 13000, ['早.csv'], ['早.csv'], 9500, ['晚.csv']]]);
+  assert.deepEqual(singapore.conflicts[0].uncountedFiles, UNCOUNTED_BY_PENDING('早.csv'));
+  assert.equal(britain.code, '');
+  assert.deepEqual(book.dayOf(), [13000, ['早.csv']], '没有确认，余额不变');
+});
+
+test('按地区拆开时补给别的地区的去掉的明细：同一行在一个地区只有一次，整份都去掉的文件也一样；不改会话里的条目', (t) => {
+  const book = createBook(t);
+  const other = { account: 'ACC2' };
+  const drop = (entry, rowNumbers) => ({ ...entry, detailRows: dropSourceRows(entry.detailRows, new Set(rowNumbers), { uncounted: '存在Pending账单' }) });
+  const entries = [
+    drop(book.bill('全去掉.csv', [line('A', 1), line('B', 2, '', other)]), [2, 3]),
+    drop(book.bill('只剩乙.csv', [line('C', 3), line('D', 4, '', other)]), [2]),
+    drop(book.bill('两边都有.csv', [line('E', 5), line('F', 6, '', other), line('G', 7)]), [4]),
+    drop(book.bill('只剩甲.csv', [line('H', 8), line('I', 9, '', other)]), [3])
+  ];
+  const before = entries.map((entry) => [entry.detailRows, entry.detailRows.droppedSourceRows, [...entry.detailRows.droppedSourceRows]]);
+  const listed = (locate, locations = ['GB', 'SG']) => splitEntriesByLocation({ entries, locations, locate }).map((group) => [
+    group.location, mergeMappedDetailRows(group.entries.map((entry) => entry.detailRows)).droppedSourceRows
+      .map((item) => `${item.sourceFile.name}#${item.sourceRowNumber}`).sort()
+  ]);
+  const all = ['两边都有.csv#4', '全去掉.csv#2', '全去掉.csv#3', '只剩乙.csv#2', '只剩甲.csv#3'].sort();
+  assert.deepEqual(listed((merchantId) => (merchantId === 'ACC2' ? 'SG' : 'GB')), [['GB', all], ['SG', all]]);
+  assert.deepEqual(listed((merchantId) => (merchantId === 'ACC2' ? 'GB' : 'SG')), [['GB', all], ['SG', all]]);
+  assert.deepEqual(entries.map((entry, index) => [entry.detailRows === before[index][0], entry.detailRows.droppedSourceRows === before[index][1],
+    entry.detailRows.droppedSourceRows]), before.map(([, , items]) => [true, true, items]));
+});
+
+// 没有勾选「原始账单为CP932 编码」：不同的文字都读成同样的替换字符
+test('有读不出的文字的 csv：按原始字节比，流水号不同的两笔不当成同一笔；后一份包含前一份的照旧不提示', (t) => {
+  const header = ['Date', 'Account', 'Ccy', 'In', 'Out', 'Balance', 'Ref'];
+  const mappingByField = { BillDate: 'Date', MerchantId: 'Account', Currency: 'Ccy', 'Credit Amount': 'In', 'Debit Amount': 'Out', Balance: 'Balance' };
+  for (const textEncoding of ['utf-8', 'cp932']) {
+    const book = createBook(t);
+    const bill = (name, lines) => {
+      const { filePath } = book.bill(name, lines, { header, mappingByField });
+      fs.writeFileSync(filePath, encodeCp932(fs.readFileSync(filePath, 'utf8')));
+      return { filePath, detailRows: buildMappedRows({
+        inputFilePath: filePath, trackSourceFile: true, orderedTargetFields: TARGET_FIELDS, mappingByField, readOptions: { textEncoding }
+      }) };
+    };
+    assert.equal(book.importBills([bill('早.csv', [line('Rあ', 3000)])]).code, '');
+    const late = book.importBills([bill('晚.csv', [line('Rい', 3000), EXPENSE])]);
+    assert.deepEqual(describeConflicts(late), [[D1, 13000, ['早.csv'], ['早.csv'], 12500, ['晚.csv']]], textEncoding);
+    assert.equal(book.importBills([bill('全天.csv', [line('Rあ', 3000), line('Rい', 3000), EXPENSE])]).code, '', `${textEncoding}：包含前一份`);
+    assert.deepEqual(book.dayOf(), [15500, ['全天.csv']]);
+  }
 });
 
 test('来源跟着明细走：复制、按地区拆开、多次合并之后，逐行仍指向原文件；不改原条目', (t) => {

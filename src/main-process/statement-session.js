@@ -362,6 +362,17 @@ function collectSourceFiles(entries) {
   ))));
 }
 
+// 行（rowMetas 或 droppedSourceRows 的一项）没有记来自哪个文件时，按这组行的 sourceFiles 补上；说不清的为 null
+function withSourceFile(item, sourceFiles) {
+  return item.sourceFile === undefined ? { ...item, sourceFile: sourceFiles.length === 1 ? sourceFiles[0] : null } : { ...item };
+}
+
+// v3.2.38：处理时去掉的明细，各自带上来自哪个文件
+function listDroppedSourceRows(rows) {
+  const sourceFiles = rows && Array.isArray(rows.sourceFiles) ? rows.sourceFiles : [];
+  return ((rows && rows.droppedSourceRows) || []).map((item) => withSourceFile(item, sourceFiles));
+}
+
 // v3.2.38：合并后各文件的源行号会重复，逐行记下来自哪个文件（rowMetas[].sourceFile），说不清的为 null；已合并过的行沿用原来记下的
 function mergeMappedDetailRows(mappedRowsList = []) {
   const nonEmptyRows = dropSupersededRows(mappedRowsList.filter((rows) => Array.isArray(rows) && rows.length > 0));
@@ -380,13 +391,13 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   nonEmptyRows.forEach((rows) => {
     const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
     const rowsSourceFiles = Array.isArray(rows.sourceFiles) ? rows.sourceFiles : [];
-    const withSourceFile = (item) => ({
-      ...item, ...(tracksSourceFile && item.sourceFile === undefined ? { sourceFile: rowsSourceFiles.length === 1 ? rowsSourceFiles[0] : null } : {})
-    });
     rowsSourceFiles.forEach((sourceFile) => sourceFiles.add(sourceFile));
-    (rows.droppedSourceRows || []).forEach((item) => droppedSourceRows.push(withSourceFile(item)));
+    droppedSourceRows.push(...listDroppedSourceRows(rows));
     rows.slice(1).forEach((row) => mergedRows.push(Array.isArray(row) ? row.slice() : row));
-    metas.forEach((meta) => mergedRowMetas.push(meta ? withSourceFile(meta) : meta));
+    metas.forEach((meta) => {
+      if (!meta) mergedRowMetas.push(meta);
+      else mergedRowMetas.push(tracksSourceFile ? withSourceFile(meta, rowsSourceFiles) : { ...meta });
+    });
 
     if (Array.isArray(rows.issues)) {
       rows.issues.forEach((issue) => {
@@ -456,6 +467,7 @@ module.exports = {
   clearStatementExportCache,
   cloneRowsWithMetadata,
   collectSourceFiles,
+  listDroppedSourceRows,
   createStatementImportSession,
   dropSupersededPendingBillRows,
   getOrCreateStatementImportSession,

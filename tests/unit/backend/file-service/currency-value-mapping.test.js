@@ -459,6 +459,8 @@ test('合并明细账单：没有勾选时，要合并的子行实际输出的�
   assert.throws(() => mapSplit(t, [['CNY', 100, '', 5]], off('RMB')), mismatch(2, 'CNY、RMB'));
   // 两边都从账单里读到、写法不同：此前就拒绝，提示同样写明行号与怎么处理
   assert.throws(() => mapSplit(t, [['US', 100, 'USD', 5]], off('')), mismatch(2, 'US、USD', '账单序号 1 的币种为 US；账单序号 2 的币种为 USD'));
+  // 两边都读到时按原文比，大小写不同也拒绝（与 v3.2.37 相同）；下面有一边是补上的，不分大小写
+  assert.throws(() => mapSplit(t, [['usd', 100, 'USD', 5]], off('')), mismatch(2, 'usd、USD'));
   // 底稿的币种来自主映射、所选大账号的也算
   assert.throws(() => mapSplit(t, [['USD', 100, '', 5]], off('', { mappingByField: { Currency: '__FIXED__:EUR' } })), mismatch(2, 'USD、EUR'));
   const picked = { mappingByField: { MerchantId: SELF_INPUT, Currency: '' }, selectedBigAccount: { merchantId: 'C-A1', currency: 'MXN' } };

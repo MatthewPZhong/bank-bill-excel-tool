@@ -17934,10 +17934,21 @@ function matchFileToTemplate(filePath, candidateTemplates) {
         if (!(retryError instanceof FileValidationError)) throw retryError;
         // 换了读法对得上表头，只是另有一段对不上：同样参加比较，不能当作这个模板没有对上
         const headerRows = (retryError.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && retryError.context.headerRowNumbers) || [];
+        // 原来就认出了这几段、差的也是同一处：与编码无关，照原来的错误报
+        if (error.code === retryError.code && headerRows.every((row) => (error.context.headerRowNumbers || []).includes(row))) continue;
         if (headerRows.length) return [{ template, expectedHeaders: buildExpectedSourceHeaders(template), headerRows, encodingError }];
       }
     }
     return [];
+  };
+
+  // 这一行按 UTF-8 与按 CP932 读出的文字是不是不同；用到时才读
+  let rowsByEncoding = null;
+  const readsRowDifferently = (rowNumber) => {
+    if (path.extname(filePath).toLowerCase() !== '.csv') return false;
+    rowsByEncoding = rowsByEncoding || ['utf-8', 'cp932'].map((textEncoding) => readStatementTextRows(filePath, textEncoding));
+    const [garbled, decoded] = rowsByEncoding.map((rows) => JSON.stringify(rows[rowNumber - 1] || []));
+    return garbled !== decoded;
   };
 
   for (const template of candidateTemplates) {
@@ -17978,7 +17989,7 @@ function matchFileToTemplate(filePath, candidateTemplates) {
     const candidates = [...matches, ...blocked];
     const best = pickMostPreciseTemplates(candidates);
     const picked = candidates.filter((match) => best.includes(match.template)
-      || candidates.some((other) => best.includes(other.template) && isSameHeaderInOtherEncoding(other, match)));
+      || candidates.some((other) => best.includes(other.template) && isSameHeaderInOtherEncoding(other, match, readsRowDifferently)));
     const misread = picked.find((match) => match.encodingError);
     if (misread) throw misread.encodingError;
     if (picked.some((match) => matches.includes(match))) return picked.map(({ template }) => template);

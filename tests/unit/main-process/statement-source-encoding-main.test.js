@@ -225,6 +225,40 @@ test('最精确的已勾选模板有变动列、文件里另有一段对不上�
   assert.equal(codeOf(clean, [narrow, wide(headers.map(garble))]), 'TEMPLATE_HEADERS_ENCODING_STALE');
 });
 
+// 列名里有 é、± 不等于是乱码：xlsx、带 BOM 的 csv 按两种编码读出来相同，按正常文字处理
+test('列名本来就有 é、±，账单又不受编码影响：照常取最精确的模板；另有一段对不上时报差在哪里，不报编码错误', (t) => {
+  const write = createWriter(t);
+  const main = loadMain();
+  const variable = (name, headers, column) => ticked(name, headers, { variableHeaderEnabled: true, variableHeaderConfig: { enabled: true, fields: [{ header: column, slot: 1 }] } });
+  const outcome = (file, templates) => {
+    try {
+      return main.matchFileToTemplate(file, templates).map((item) => item.name);
+    } catch (error) {
+      assert.ok(error instanceof FileValidationError, error.stack);
+      return error.code;
+    }
+  };
+  const withBom = (rows) => Buffer.from(`\uFEFF${toCsvText(rows)}`);
+  const french = ['Date', 'Account', 'Libellé', 'Amount'];
+  const rows = [french, ['2026-12-01', 'A', 'X', '100']];
+  const templates = [template('BNP-FR', french), variable('SCB-JP', ['Date', 'Account', 'Memo', 'Amount'], 'Memo')];
+  const workbook = path.join(path.dirname(write('bom.csv', withBom(rows))), 'fr.xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), 'S');
+  XLSX.writeFile(book, workbook);
+  for (const file of [workbook, write('bom.csv', withBom(rows))]) {
+    assert.deepEqual([outcome(file, templates), outcome(file, [...templates].reverse())], [['BNP-FR'], ['BNP-FR']], file);
+  }
+  // 没有 BOM 时两种读法确实不同，分不清哪个对：照旧请用户选
+  assert.deepEqual(outcome(write('plain.csv', Buffer.from(toCsvText(rows))), templates), ['BNP-FR', 'SCB-JP']);
+
+  const signed = ['Date', 'Account', 'Memo', 'Amount(±)'];
+  const segments = [signed, ['2026-12-01', 'A', 'X', '100'], ['Date', 'Account', 'New', 'Amount(±)', 'Other'], ['2026-12-01', 'A', 'Y', '200', 'Z']];
+  const jp = variable('SCB-JP', signed, 'Memo');
+  assert.deepEqual(outcome(write('one.csv', withBom(segments.slice(0, 2))), [jp]), ['SCB-JP']);
+  assert.equal(outcome(write('two.csv', withBom(segments)), [jp]), 'VARIABLE_HEADER_LAYOUT_MISMATCH');
+});
+
 test('内容只有二字节字符的 UTF-8 账单、只有半角片假名的列名：说明编码原因，不只报没有匹配的模板', (t) => {
   const write = createWriter(t);
   const main = loadMain();

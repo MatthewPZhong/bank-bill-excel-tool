@@ -4633,6 +4633,20 @@ function readTextWorkbookRows(filePath, { sheetName, readGuard } = {}) {
   return Array.from(rows, (row) => Array.from(row || [], (cell) => (cell && cell.v !== undefined && cell.v !== null ? String(cell.v) : '')));
 }
 
+// csv 各行单元格的原始字节（v3.2.38，含空行，第 n 行是源行号 n + 1）：英文数字照写，其余字节写成 \xNN。读不出的文字都成了同一个替换字符，
+//   用它才分得清两行是不是同一笔。CP932、UTF-8 的后续字节都不会是逗号、引号、换行，分行分列与正常读取相同
+function readCsvByteRows(filePath, { readGuard } = {}) {
+  const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(filePath) : undefined;
+  let content;
+  try {
+    content = fs.readFileSync(filePath, 'latin1');
+  } finally {
+    if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, filePath);
+  }
+  return parseCsvText(content, { blankrows: true })
+    .map((row) => row.map((cell) => cell.replace(/[\x80-\xFF]/g, (byte) => `\\x${byte.charCodeAt(0).toString(16)}`)));
+}
+
 // 判定是否为内存/容量类错误（大文件全量读触顶）：RangeError（含 Array buffer / string length / array length）
 //   或 message 命中 V8 OOM 关键字。命中 → 回"文件过大"真实文案而非"文件为空或不可读"。
 // v3.2.22 B19：不再把任意 RangeError 判为容量类——小型损坏文件解析时也会抛 RangeError（如 DataView 越界、递归过深），
@@ -5558,6 +5572,7 @@ module.exports = {
   parseCsvText,
   readRows,
   readRowsWithMetadata,
+  readCsvByteRows,
   readTextWorkbookRows,
   readXlsxSheetMetaLite,
   xlsxContainsTextEscapes,

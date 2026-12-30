@@ -58,6 +58,7 @@ const {
   loadEnumValues,
   readRows,
   readRowsWithMetadata,
+  readCsvByteRows,
   readTextWorkbookRows
 } = require('./file-service/readers');
 const {
@@ -76,6 +77,7 @@ const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
   buildExpectedSourceHeaders,
+  isDateText,
   matchesExpectedHeadersAt,
   normalizeVariableHeaderConfig,
   pickMostPreciseTemplates,
@@ -1046,7 +1048,7 @@ function buildMappedRows({
         : ['Credit Amount', 'Debit Amount'].map((field) => columnsOf([(mappingByField || {})[field]]).map(({ index }) => index)),
       // 被「过滤账单」排除的行不生成明细，不算
       hasReadAmount: (row) => (!rowFilter || matchesRowFilterRules(row, rowFilter)) && rowHasMappedAmount(row),
-      hasReadDate: (row) => resolveRowBillDate(row) !== '',
+      hasReadDate: hasBillDateText,
       excelDateSystem,
       dateParseOrder
     });
@@ -1156,14 +1158,21 @@ function buildMappedRows({
     return billSplitEnabled && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
   }
 
-  // 该行按实际走的映射取到的账单日期（yyyy-mm-dd），认不出时为空串
-  function resolveRowBillDate(row) {
+  // 该行按实际走的映射取到的账单日期原值
+  function rawBillDateOf(row) {
     const mappingValue = rowUsesBillSplitPath(row) && !billSplitReuseModuleMapping ? billSplitMappingByField.BillDate : (mappingByField || {}).BillDate;
-    const result = normalizeDateExportValue(
-      resolveDateRawValueByMapping(mappingValue, row, extractRowFeatureValues(row)),
-      { dateParseOrder, excelDateSystem }
-    );
+    return resolveDateRawValueByMapping(mappingValue, row, extractRowFeatureValues(row));
+  }
+
+  // 上面的原值换成 yyyy-mm-dd，认不出时为空串
+  function resolveRowBillDate(row) {
+    const result = normalizeDateExportValue(rawBillDateOf(row), { dateParseOrder, excelDateSystem });
     return result.date ? formatIsoDate(result.date) : '';
+  }
+
+  // 该行有没有账单日期。时、月超出范围的 14 位数字也算（见 isDateText）：读到时会按无效日期拒绝，读不到时也不能不提示
+  function hasBillDateText(row) {
+    return resolveRowBillDate(row) !== '' || isDateText(normalizeCell(rawBillDateOf(row)), dateParseOrder);
   }
 
   // 跨 Sheet 回填用到的映射口径：日期目标列（BillDate / ValueDate 所用源列，含拆分映射）、每行实际走的映射（主映射或
@@ -4010,6 +4019,7 @@ function buildMappedRows({
         textRows: textInferredValues && path.extname(inputFilePath).toLowerCase() !== '.csv'
           ? readTextWorkbookRows(inputFilePath, { ...readOptions })
           : null,
+        byteRows: sourceUndecodableTextRows.length ? readCsvByteRows(inputFilePath, { ...readOptions }) : null,
         columnOffset: sourceColumnOffset,
         keepColumns: new Set(sourceHeaders.map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1)).concat(identityColumns)),
         stateColumns

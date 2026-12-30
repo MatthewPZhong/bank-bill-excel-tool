@@ -1,5 +1,6 @@
 const { createHash } = require('node:crypto');
 const { normalizeCell } = require('./common');
+const { hasReplacementCharacter } = require('./csv-encoding');
 const { isZeroOrBlankAmount } = require('./normalizers');
 
 // 账单源行的内容指纹（v3.2.38，spec：changes/v3.2.38/fix/statement-same-day-balance/spec.md §2）：余额记录据此判断当天已有余额
@@ -84,18 +85,21 @@ function collectTransactionRows(mappedRows) {
 //     不同，也不是同一笔。
 //   - textRows、columnOffset：文本型 .xls 的单元格原文（readers.js readTextWorkbookRows）与模板第一列所在的列，给出时整行用原文：
 //     读取库会把写法不同的编号读成同一个数（1E05 与 100000、0012 与 12）。
+//   - byteRows：csv 有读不出的文字时，各行的原始字节（readers.js readCsvByteRows）。含有读不出的文字的行整行用它，否则流水号
+//     Rあ 与 Rい 读出来一样，不同的两笔会当成同一笔。
 //   - stateColumns：「存在Pending账单」的状态列，同一天重新下载后只是状态变了，仍是同一笔
 function digestMappedSourceRows({
-  mappedRows, rows, rowNumbers, sourceRows, sourceRowNumbers, headerBreaks, outsideCells, textRows, columnOffset, keepColumns, stateColumns
+  mappedRows, rows, rowNumbers, sourceRows, sourceRowNumbers, headerBreaks, outsideCells, textRows, byteRows, columnOffset, keepColumns, stateColumns
 }) {
   const allCellsOf = (cells, rowNumber) => {
+    const originalCells = (texts) => cells.map((_value, column) => texts[columnOffset + column] || '')
+      .concat(texts.slice(0, columnOffset), texts.slice(columnOffset + cells.length));
     const texts = textRows && textRows[rowNumber - 1];
-    if (texts) {
-      const inside = cells.map((_value, column) => texts[columnOffset + column] || '');
-      return inside.concat(texts.slice(0, columnOffset), texts.slice(columnOffset + cells.length));
-    }
+    if (texts) return originalCells(texts);
     const outside = outsideCells && outsideCells.get(rowNumber);
-    return outside ? cells.concat(outside) : cells;
+    const allCells = outside ? cells.concat(outside) : cells;
+    const bytes = byteRows && allCells.some(hasReplacementCharacter) ? byteRows[rowNumber - 1] : null;
+    return bytes ? originalCells(bytes) : allCells;
   };
   const transactionRows = collectTransactionRows(mappedRows);
   let segment = 0;

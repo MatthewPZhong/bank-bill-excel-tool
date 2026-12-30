@@ -94,6 +94,11 @@ test('对出正确的列名：列名本来就正常的，变动列在这份账�
   const headers = encoding.resolveDecodedHeaders(item, { garbledRows: rows, decodedRows: rows });
   assert.deepEqual(headers, item.headers);
   assert.equal(encoding.buildHeaderRenames(item.headers, headers), null, '没有要改的列名');
+  // 可能读错的那一列自己就是变动列、这份账单里是别的文字：两种编码读出来相同，说明没有乱码，不拿样例的列名去换
+  const moving = template(['Date', 'Amount(±)', 'Ref'], { variableHeaderEnabled: true, variableHeaderConfig: { enabled: true, fields: [{ header: 'Amount(±)', slot: 1 }] } });
+  const other = [['Date', 'Amount(JPY)', 'Ref'], ['20261201', '1', 'X']];
+  assert.deepEqual(encoding.resolveDecodedHeaders(moving, { garbledRows: other, decodedRows: other }), moving.headers);
+  assert.deepEqual(encoding.resolveDecodedHeaders(moving, { garbledRows: [['Date', garble('ﾅｼ'), 'Ref'], other[1]], decodedRows: [['Date', 'ﾅｼ', 'Ref'], other[1]] }), ['Date', 'ﾅｼ', 'Ref']);
   // 同一份模板、CP932 的账单：「ﾂｱ」确实是乱码的那一列照样改正
   assert.deepEqual(encoding.resolveDecodedHeaders(item, { garbledRows: rows, decodedRows: [['Date', '2026年12月', 'Amount(ﾂｱ)', 'Ref'], rows[1]] }),
     ['Date', '2026年11月', 'Amount(ﾂｱ)', 'Ref']);

@@ -8,7 +8,7 @@
 
 1. `buildMappedRows`（`trackSourceFile`）给结果挂 `sourceFiles = [{ name, sha256, rowDigests }]`。不出余额的模板也记：之后改为出余额时，导出所有批次会用到先前导入的条目。
 2. `cloneRowsWithMetadata`、`splitEntriesByLocation`、`applyBigAccountAssignmentsToFileEntries` 原样带过去；`mergeMappedDetailRows` 合并时在每行的 `rowMetas` 上记 `sourceFile`，说不清的记 `null`，已经记过的不改。
-3. `dropSourceRows` 把处理时去掉的输出行留在 `droppedSourceRows`（重复账单过滤、单一日期过滤、Pending 已取消的与旧日期的）。几次导入合并时，被之后那次作废的 Pending 账单由 `statement-session.js` 的 `dropSupersededRows` 去掉，同样记进去。去掉后当天的余额里就没有了的，`uncounted` 写明是哪个设置去掉的。
+3. `dropSourceRows` 把处理时去掉的输出行留在 `droppedSourceRows`（重复账单过滤、单一日期过滤、Pending 已取消的与旧日期的）。几次导入合并时，被之后那次作废的 Pending 账单由 `statement-session.js` 的 `dropSupersededRows` 去掉，同样记进去。`splitEntriesByLocation` 按留下的明细分地区，某份文件在一个地区只有去掉的行时分不到它，由 `listDroppedSourceRows` 带上来源文件，补给那个地区分到的第一份；一份文件的去掉的行在一个地区只出现一次，不会重复计算收支。去掉后当天的余额里就没有了的，`uncounted` 写明是哪个设置去掉的。
 4. `deriveBalanceRecords` 收到 `importSourceFiles`（这次导入的全部文件，`collectSourceFiles`）时逐个 账户 + 日期 核对，并把来源写进 `seedRecords`。
 5. `upsertBalanceSeedRecord` 存成 `sourceFiles: [{ name, sha256（前 32 位）, rowCount, rowsDigest（16 位十六进制）}]`。
 

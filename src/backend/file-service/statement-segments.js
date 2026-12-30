@@ -22,7 +22,7 @@ const DATE_SERIAL_UNTIL = 54789;
 const COMPACT_DATE_TIME_FROM = 1e13;
 // 合计与各笔之和相差不到这么多算相等
 const AMOUNT_TOLERANCE = 0.005;
-const AMOUNT_TEXT_PATTERN = /^(?:[A-Z]{3}\s*|[A-Z]{2}(?=\$))?[-+－−(（$¥￥€£\s]*\d[\d,，]*(?:\.\d*)?[-+)）\s]*(?:[A-Z]{3}|[CD]R|元)?$/;
+const AMOUNT_TEXT_PATTERN = /^(?:[A-Z]{3}\s*|[A-Z]{2}(?=\$))?[-+－−(（$¥￥€£₩\s]*(?:\d[\d,，]*(?:\.\d*)?|\.\d+)[-+)）\s]*(?:[A-Z]{3}|[CD]R|[元円圓圆원€£])?$/;
 // 列名缺了或改了时，下面两种列里的数字不当成发生额：编号、账号（0 开头，或 10 位以上的整数）；余额、笔数
 const IDENTIFIER_PATTERN = /^(?:0\d|\d{10,}$)/;
 const NOT_AMOUNT_NAME_PATTERN = /余额|结余|笔数|balance/i;
@@ -97,6 +97,12 @@ function findMisreadSegments({
   // 模板只取表头中间一段时，其余的列名不算多出来的
   const outsideNames = new Set(firstHeader.cells.map((cell) => normalizeCell(cell)).filter(Boolean).map(comparableNameOf)
     .filter((name) => !templateNameSet.has(name)));
+  // 认出的一段，表头在模板的列以外多写了哪些列名：Map<列, 列名>（spec D3：末尾多一列也不导入）。第一段就有模板不取的列时不看：
+  //   这样的模板本来只取其中一段连续的列，各段其余的列不同也照常导入
+  const outerTextsOf = (cells) => new Map(cells.map((cell, column) => [column, normalizeCell(cell)])
+    .filter(([column, text]) => (column < columnIndex || column >= columnIndex + headers.length) && kindOf(cells[column], text) === 'text'));
+  const isWholeHeader = outerTextsOf(firstHeader.cells).size === 0;
+  const addedColumnsOf = (cells) => (isWholeHeader ? outerTextsOf(cells) : new Map());
   const namesOf = (indexes) => new Set(indexes.map((index) => templateNames[index]).filter(Boolean));
   const indexesOf = (columns) => [...new Set(columns.filter(({ isText }) => !isText).map(({ index }) => index))];
   const dateNames = namesOf(dateColumns.map(({ index }) => index));
@@ -119,11 +125,16 @@ function findMisreadSegments({
     return date ? date.getTime() : null;
   };
 
-  // 一行里的文字格 { texts: Map<列, 文字>, dataCount }。第一个数字、日期之前没有模板列名的是数据行，返回 null
+  // 一行里的文字格 { texts: Map<列, 文字>, dataCount }。第一个数字、日期之前没有模板列名的是数据行，返回 null；一半以上的模板列名都在
+  //   这一行的不会是数据行，列名前面的数字是页码之类（「2/2,日期,…」），不算
   const textCellsOf = (cells) => {
     const texts = new Map();
     let dataCount = 0;
     let hasTemplateName = false;
+    const isHeaderNames = () => {
+      const names = new Set(cells.map((cell) => normalizeCell(cell)).filter((text) => headerTextSet.has(text)));
+      return names.size > 1 && names.size > headerTextSet.size / 2;
+    };
     for (let column = 0; column < cells.length; column += 1) {
       const text = normalizeCell(cells[column]);
       const isTemplateName = headerTextSet.has(text);
@@ -131,8 +142,8 @@ function findMisreadSegments({
       if (kind === 'text') texts.set(column, text);
       if (isTemplateName) hasTemplateName = true;
       if (kind === 'data') {
-        if (!hasTemplateName) return null;
-        dataCount += 1;
+        if (hasTemplateName) dataCount += 1;
+        else if (!isHeaderNames()) return null;
       }
     }
     return texts.size > 1 ? { texts, dataCount } : null;
@@ -196,7 +207,8 @@ function findMisreadSegments({
     };
   };
 
-  // 逐行分块，每遇到一行表头换一块，start、end 为它下面各行的下标范围：isExact 为认出的各段（照常读取，不用看）；readRow、ownRow 为
+  // 逐行分块，每遇到一行表头换一块，start、end 为它下面各行的下标范围：isExact 为认出的各段（照常读取，只看 addedColumns：
+  //   模板以外多出来的列，下面的交易在这些列里写着内容才算，旁边写的页码、「（续）」不算）；readRow、ownRow 为
   //   按第一段的列、按自己的表头看到的第一笔交易的行号
   const exactRows = new Set(headerRowNumbers);
   const blocks = [];
@@ -212,7 +224,7 @@ function findMisreadSegments({
   };
   rows.forEach((row, index) => {
     if (exactRows.has(row.rowNumber)) {
-      startBlock(index, { isExact: true });
+      startBlock(index, { isExact: true, addedColumns: addedColumnsOf(row.cells) });
       lastHeaderIndex = index;
       return;
     }
@@ -240,7 +252,12 @@ function findMisreadSegments({
         return;
       }
     }
-    if (!block || block.isExact) return;
+    if (!block) return;
+    if (block.isExact) {
+      const hasAddedContent = () => [...block.addedColumns.keys()].some((column) => normalizeCell(cells[column]) !== '');
+      if (!block.readRow && hasAddedContent() && hasReadAmount(readCells(cells))) block.readRow = row.rowNumber;
+      return;
+    }
     if (block.readOwn) {
       const own = block.readOwn(cells);
       if (own) {
@@ -312,20 +329,26 @@ function findMisreadSegments({
     });
     return isEverySum && isProven && counted.size === [...readRowsByDay.values()].reduce((count, list) => count + list.length, 0);
   };
+  // 提示会写进日志与 Billflow 回执：那一行夹着账号时，长数字只留末四位
+  const maskNumbers = (text) => text.replace(/\d(?=\d{4})/g, '*');
   const describeDifference = ({ row, texts, compared }) => {
     const start = row.cells.findIndex((_cell, column) => matchesExpectedHeadersAt(row.cells, column, headerTexts));
     if (start >= 0) return '不从同一列开始';
     const written = new Set(texts.values());
     const missing = [...headerTextSet].filter((text) => !written.has(text));
-    // 提示会写进日志与 Billflow 回执：那一行夹着账号时，长数字只留末四位
     const extra = [...texts].filter(([column, text]) => !headerTextSet.has(text) && !outsideNames.has(compared.names.get(column)))
-      .map(([, text]) => text.replace(/\d(?=\d{4})/g, '*'));
+      .map(([, text]) => maskNumbers(text));
     if (!missing.length && !extra.length) return '列的顺序或位置不同';
     return [missing.length ? `没有${listNames(missing)}` : '', extra.length ? `多了${listNames(extra)}` : ''].filter(Boolean).join('，');
   };
   return blocks
-    .filter((item) => !item.isExact && (item.readRow || (item.ownRow && !isTotalsTable(item) && !isSumOfReadRows(item))))
+    .filter((item) => item.readRow || (!item.isExact && item.ownRow && !isTotalsTable(item) && !isSumOfReadRows(item)))
     .map((item) => {
+      if (item.isExact) {
+        const headerRow = rows[item.start - 1].rowNumber;
+        const added = listNames([...item.addedColumns.values()].map(maskNumbers));
+        return { rowNumber: headerRow, isAfterSummary: false, isRenamedOnly: false, reason: `第 ${headerRow} 行的表头比第 ${firstHeader.rowNumber} 行的多了${added}，下面还有交易` };
+      }
       const rowNumber = item.row ? item.row.rowNumber : item.readRow;
       const problem = { rowNumber, isAfterSummary: item.isAfterSummary, isRenamedOnly: false };
       if (!item.isAfterSummary) {

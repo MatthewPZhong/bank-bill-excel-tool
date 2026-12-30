@@ -99,13 +99,14 @@ function hasTemplateHeaders(rows, template) {
 }
 
 // 没有勾选、按乱码列名对上的模板（unticked），与已勾选的模板（ticked）对上的是不是同一段表头：同一行，列数也不比它少。
-//   两个参数是 main.js matchFileToTemplate 的命中。全角空格的列名按 UTF-8 读成「\uFFFD@」，按 CP932 是空白列，不计入列数
-function isSameHeaderInOtherEncoding(unticked, ticked) {
+//   两个参数是 main.js matchFileToTemplate 的命中；readsRowDifferently(行号)：这一行按两种编码读出的文字是不是不同，相同的（xlsx、带
+//   BOM 的 csv）列名就是原文（Libellé），不是乱码。全角空格的列名按 UTF-8 读成「\uFFFD@」，按 CP932 是空白列，不计入列数
+function isSameHeaderInOtherEncoding(unticked, ticked, readsRowDifferently) {
   const namedCount = (headers) => headers.filter((header) => !/^(?:\uFFFD@)*$/.test(header)).length;
   return sourceTextEncodingOf(unticked.template) === TEXT_ENCODING_UTF8 && mayHaveMisreadHeaders(unticked.template.headers)
     && sourceTextEncodingOf(ticked.template) === TEXT_ENCODING_CP932
-    && ticked.headerRows.some((rowNumber) => unticked.headerRows.includes(rowNumber))
-    && namedCount(ticked.expectedHeaders) >= namedCount(unticked.expectedHeaders);
+    && namedCount(ticked.expectedHeaders) >= namedCount(unticked.expectedHeaders)
+    && ticked.headerRows.some((rowNumber) => unticked.headerRows.includes(rowNumber) && readsRowDifferently(rowNumber));
 }
 
 function isAsciiText(value) {
@@ -122,9 +123,11 @@ function resolveDecodedHeaders(template, { garbledRows, decodedRows }) {
   const decodedRow = decodedRows[located.rowIndex] || [];
   located.headerIndexes.forEach((headerIndex, offset) => {
     const columnIndex = located.columnIndex + offset;
-    // 「模板表头字段不固定」的变动列在这份文件里可能是别的文字：列名本来就正常的保留，是乱码的才换成这份文件里的
-    const isSameText = normalizeCell(garbledRow[columnIndex]) === headers[headerIndex];
-    if (isSameText || mayBeMisread(headers[headerIndex])) headers[headerIndex] = normalizeCell(decodedRow[columnIndex]);
+    // 「模板表头字段不固定」的变动列在这份文件里可能是别的文字：列名本来就正常的保留，是乱码的才换成这份文件里的。没有读不出的字、
+    //   只是可能读错的（±），这份文件的这一格按两种编码读出来不同才算
+    const header = headers[headerIndex];
+    const [garbled, decoded] = [garbledRow, decodedRow].map((row) => normalizeCell(row[columnIndex]));
+    if (garbled === header || hasReplacementCharacter(header) || (mayBeMisread(header) && garbled !== decoded)) headers[headerIndex] = decoded;
   });
   return headers;
 }

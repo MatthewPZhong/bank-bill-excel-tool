@@ -241,6 +241,47 @@ test('日期顺序选「年月日时分秒」：14 位日期的多段账单同�
   }
 });
 
+test('后一段表头的左边写着页码：照样认得出收支互换、少一列；与第一段相同的照常导入', (t) => {
+  const paged = (page, rows) => rows.map((row, index) => [index === 0 ? page : '', ...row]);
+  const run = (second, options) => read(writeFile(t, 'paged.csv', [...paged('1/2', [H, ...FIRST]), ...paged('2/2', second)]), BASIC, options);
+  assert.deepEqual(transactions(run([H, ...SECOND]), BASIC), FIRST_AND_SECOND);
+  const swapped = [['日期', '流水号', '币种', '支出', '收入'], [D2, 'T3', 'USD', 5, '']];
+  rejects(() => run(swapped), /第 4 行像另一段表头.*列的顺序或位置不同/);
+  // 换过位置的那一行表头已经被「过滤账单」去掉，也要拦下
+  rejects(() => run(swapped, { preprocessRowFilterRules: [{ seq: 1, conditions: [{ field: '币种', op: '等于', value: 'USD' }] }] }), /第 4 行像另一段表头/);
+  rejects(() => run(without('流水号', [H, ...SECOND])), /第 4 行像另一段表头.*没有「流水号」/);
+  // 一行数据里碰巧有一格与列名相同，不是表头
+  assert.equal(run([H, [D2, '收入', 'USD', 200, '']]).length, 4);
+});
+
+// spec D3：表头认得出、只在模板的列以外多一列，也不导入；多出来的列下面没有内容时不影响读取，照常导入
+test('后一段只在末尾、左边多出一列：下面的交易写着内容时不导入，写明多了哪一列；页码、旁注与空列照常导入', (t) => {
+  const build = (second, first = [H, ...FIRST]) => writeFile(t, 'wide.xlsx', [...first, ...second]);
+  const widen = (name, values) => [[...H, name], ...SECOND.map((row, index) => [...row, values[index]])];
+  rejects(() => read(build(widen('手续费', [3, ''])), BASIC), /第 4 行的表头比第 1 行的多了「手续费」，下面还有交易/);
+  rejects(() => read(build([['手续费', ...H], ...SECOND.map((row) => [3, ...row])], [['', ...H], ...right(FIRST)]), BASIC), /第 4 行的表头比第 1 行的多了「手续费」/);
+  rejects(() => read(build(widen('账号6222020000001234', ['甲', '乙'])), BASIC), /多了「账号\*{12}1234」/);
+  [widen('手续费', ['', '']), widen('（续）', ['', '']), widen('2/3', ['', '']), widen('2/3', [1, 2])].forEach((second) => {
+    assert.deepEqual(transactions(read(build(second), BASIC), BASIC), FIRST_AND_SECOND, String(second[0]));
+  });
+  // 第一段就有模板不取的列：模板只取其中一段连续的列，后一段的这些列相同、不同、没有都照常导入
+  const first = [[...H, '备注'], ...FIRST.map((row) => [...row, '甲'])];
+  assert.deepEqual(transactions(read(build(widen('备注', ['乙', '丙']), first), BASIC), BASIC), FIRST_AND_SECOND);
+  assert.deepEqual(transactions(read(build(widen('手续费', [3, 4]), first), BASIC), BASIC), FIRST_AND_SECOND);
+  assert.deepEqual(transactions(read(build([H, ...SECOND], first), BASIC), BASIC), FIRST_AND_SECOND);
+  // 多出来的那一列只在没有发生额的行里有字
+  assert.equal(read(build([[...H, '手续费'], ...SECOND.map((row) => [...row, '']), ['小计', '', '', '', '', '另计']]), BASIC).length > 4, true);
+});
+
+test('汇总行以后没有表头的交易：省略整数部分的小数、金额后带货币名称、时间超出范围的 14 位日期都算', (t) => {
+  const run = (date, amount, options) => read(writeFile(t, 'tail.csv', [H, ...FIRST, SUMMARY[0], [date, 'T3', 'USD', '', amount]]), BASIC, options);
+  ['0.50', '.50', '-.50', '5.00円', '5円', '5.00圆', '￥5', '5.00€'].forEach((amount) => rejects(() => run(D2, amount), /其下第 5 行还有交易/));
+  ['20261202131313', '20261202240000', '20261302000000'].forEach((date) => rejects(() => run(date, 5, { dateParseOrder: 'YMDHMS' }), /其下第 5 行还有交易/));
+  // 没有选「年月日时分秒」时 14 位数字是编号；页数、笔数不是金额
+  assert.equal(run('20261202240000', 5).length, 3);
+  ['共 1 页', '5笔', '.'].forEach((text) => assert.equal(run(D2, text).length, 3, text));
+});
+
 // ⚠️ 资金口径（B399）：两项设置一起用，提示里的日文是正常的文字
 test('「原始账单为CP932 编码」的 csv 分几段：都读得准的照常导入，有一段读不准的整份拒绝', (t) => {
   const japanese = { headers: ['取引日', '摘要', '入金額', '出金額'], mappingByField: map('取引日', '入金額', '出金額', { Description: '摘要' }) };
