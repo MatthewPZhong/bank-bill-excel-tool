@@ -13,12 +13,12 @@ const { createPortPool } = require('../../src/main-process/table-file-processing
 
 const WORKER_PATH = require.resolve('../../src/main-process/table-file-processing/worker');
 
-// 在当前线程里应答。wrap(port, 线程号) 可以换掉应答的端口，用来改动或丢弃消息。
-function openLocalThreads(size, { wrap = (port) => port } = {}) {
+// 在当前线程里应答。wrap(port, 线程号) 可以换掉应答的端口，用来改动或丢弃消息；cancelToken：处理线程看的取消标记，正式运行时与协调线程是同一个。
+function openLocalThreads(size, { wrap = (port) => port, cancelToken } = {}) {
   const ports = [];
   for (let index = 0; index < size; index += 1) {
     const { port1, port2 } = new MessageChannel();
-    serveChunkProcessor(wrap(port2, index));
+    serveChunkProcessor(wrap(port2, index), { cancelToken });
     ports.push(port1);
   }
   return { pool: createPortPool(ports), closed: Promise.resolve() };

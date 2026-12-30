@@ -22,7 +22,7 @@ function registry() {
   return r;
 }
 
-async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellLexical } = {}) {
+async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellLexical, ...hooks } = {}) {
   const bytes = Buffer.from(xml, 'utf8');
   const chunks = [];
   for (let index = 0; index < bytes.length; index += chunkSize) chunks.push(bytes.subarray(index, index + chunkSize));
@@ -38,7 +38,8 @@ async function scan(xml, { chunkSize, fastPath = true, rowCallbackLimit, onCellL
       onRow: (row) => rows.push(row),
       ...(fastPath ? {} : { fastPath: false }),
       ...(rowCallbackLimit ? { rowCallbackLimit } : {}),
-      ...(onCellLexical ? { onCellLexical } : {})
+      ...(onCellLexical ? { onCellLexical } : {}),
+      ...hooks
     });
     return { summary, rows };
   } catch (error) {
@@ -207,6 +208,18 @@ test('rowCallbackLimit 只限定 onRow 次数，后续行照常校验、计数�
   assert.equal(brokenLimited.error.message, '共享字符串索引越界或无效，无法安全读取单元格');
 
   await assert.rejects(scanXlsxSheet({ rowCallbackLimit: 0 }), TypeError);
+});
+
+test('onSourceBytes 按先后交出全部原文，每段一次，不论给不给 afterBatch；结果不变', async () => {
+  const xml = sheet(Array.from({ length: 60 }, (_item, index) => `<row r="${index + 1}"><c r="A${index + 1}" t="str"><v>文字${index}</v></c></row>`).join(''));
+  const expected = await scan(xml, { chunkSize: 1500 });
+  for (const hooks of [{}, { afterBatch: () => {} }]) {
+    const pieces = [];
+    const actual = await scan(xml, { chunkSize: 1500, ...hooks, onSourceBytes: (bytes) => { pieces.push(Buffer.from(bytes)); } });
+    assert.deepEqual(actual, expected);
+    assert.equal(pieces.length, Math.ceil(Buffer.byteLength(xml) / 1500));
+    assert.equal(Buffer.concat(pieces).toString('utf8'), xml);
+  }
 });
 
 test('生效样式缓存按实际样式引用去重，不随行 / 单元格 XF 组合增长', async () => {

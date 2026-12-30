@@ -7,7 +7,6 @@
 const path = require('node:path');
 const { MessageChannel } = require('node:worker_threads');
 const { createWorkerTempDirectory } = require('../vcc-financial-op-worker-temp');
-const { inputVersionsOf } = require('./input-version');
 const { createRunDirectory, publishRun, removeRunDirectory } = require('./run-directory');
 const { PARALLEL_FALLBACK } = require('./thread-pool');
 
@@ -25,12 +24,11 @@ function restoreWorkerError({ message, code, detailLines, runContext, reason }) 
 }
 
 /**
- * payload：同单线程的 run（flow、filePaths、outputDir、runStamp）；budget：{ threads, chunkLimits, coordinatorLimits }；
+ * payload：同单线程的 run（flow、filePaths、outputDir、runStamp、inputVersions）；budget：{ threads, chunkLimits, coordinatorLimits }；
  * createWorker(文件, 选项)：建线程，由调用方登记占用；onLeftover(路径)：含原表文字的临时文件夹没能删掉。
  * 返回 { promise, closed, cancel }：全部线程退出、收拾干净之后 promise 才有结果，closed 同时完成。
  * 有线程出了意外、协调线程没给出结果就退出（内存到上限、崩溃）时，以 PARALLEL_FALLBACK 失败，由调用方改用一个线程从头做；
  * 这时输出文件夹一定还是「处理中」的名称，并且已经删掉（没能删掉的写在 runContext 里），重做不会多出一份输出。
- * 错误上带有 inputVersions（开始时各输入文件的版本），重做时据此核对文件有没有被换掉。
  */
 function startParallelRun({ payload, budget, createWorker, onProgress = () => {}, onLeftover = () => {}, stopGraceMs = STOP_GRACE_MS }) {
   const { outputDir, runStamp, ...task } = payload;
@@ -38,7 +36,6 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
   const temporaryFiles = createWorkerTempDirectory('table-file-processing-');
   const running = new Set();
   let directory = null; // 输出文件夹，见 run-directory.js
-  let inputVersions = null;
   let inputsSoFar = []; // 协调线程最近一次报来的、各输入文件读到的行数；它没有另外说明时用来写执行记录
   let outcome = null; // 协调线程给出的结果：{ result } 或 { error }
   let problem = ''; // 没有结果时的原因
@@ -73,7 +70,6 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
     else {
       const error = describeFailure();
       const leftover = directory ? await removeRunDirectory(directory.pendingDir) : '';
-      error.inputVersions = inputVersions;
       error.runContext = {
         inputs: inputsSoFar, ...error.runContext, cleanupErrors: leftover ? [leftover] : [], pendingDir: leftover ? directory.pendingDir : ''
       };
@@ -111,7 +107,6 @@ function startParallelRun({ payload, budget, createWorker, onProgress = () => {}
   async function begin() {
     try {
       if (!temporaryFiles.directory) throw fallbackError('线程没能建起来（建不了临时文件夹）');
-      inputVersions = await inputVersionsOf(task.filePaths);
       directory = await createRunDirectory(outputDir, task.flow.name, runStamp);
       if (cancelRequested) throw cancelledError();
     } catch (error) {

@@ -19,6 +19,7 @@ const { createExperimentalMemoryPolicy } = require('../../../src/main-process/ex
 const { inventoryForGovernor, memoryActivitySnapshot, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity,
   sealMemoryActivityInventory } = require('../../../src/main-process/memory-activity');
 const { createWorkerTempDirectory } = require('../../../src/main-process/vcc-financial-op-worker-temp');
+const { inputVersion } = require('../../../src/main-process/table-file-processing/input-version');
 const { startParallelRun } = require('../../../src/main-process/table-file-processing/parallel-run');
 const { createTableFileRunAdmission } = require('../../../src/main-process/table-file-processing/run-admission');
 const { createTableFileProcessingService } = require('../../../src/main-process/table-file-processing/service');
@@ -231,7 +232,7 @@ test('等内存时取消：没有启动任何线程，也没有留下文件夹',
   await release();
   assert.equal(result.status, 'cancelled');
   assert.equal(result.message, '已取消运行，没有输出任何文件');
-  assert.deepEqual([record.statusLabel, performance.threads, performance.reason], ['已取消', 0, '']);
+  assert.deepEqual([record.statusLabel, performance], ['已取消', { threads: 0, reason: '', rowsPerSecond: 0 }]);
   assert.deepEqual([tasks, fs.readdirSync(f.out), f.messages(/改用一个线程/)], [[], [], []]);
 });
 
@@ -248,6 +249,8 @@ test('全部写完、还没改成正式名称时取消：照样算取消，不�
   assert.deepEqual([result.status, result.message], ['cancelled', '已取消运行，没有输出任何文件']);
   assert.deepEqual([tasks.at(-1), performance.threads, fs.readdirSync(f.out)], ['run-parallel', 6, []]);
   assert.deepEqual(record.inputs, shared.single.record.inputs);
+  assert.equal(performance.rowsPerSecond, Math.round(record.inputRowCount / (record.durationMs / 1000)), '没做完的也按处理了的行数算平均速度');
+  assert.ok(performance.rowsPerSecond > 0);
 });
 
 test('还没启动线程就结束的，执行记录里不算用过几个线程：输出文件夹建不了、正在建的时候取消', async (t) => {
@@ -342,33 +345,113 @@ test('处理了一部分才改用一个线程：状态里注明是从头重做�
   }
 });
 
-test('改用一个线程从头做时，前面读过的文件已被换掉：报错，不拿新内容当成运行开始时的那一份', async (t) => {
+test('文件的版本：换了文件、大小变了、修改时间变了都算另一个版本；只改了属性的不算；读不到时没有版本', async (t) => {
+  const filePath = path.join(temporary(t), '1.csv');
+  const modified = new Date('2026-01-05T10:00:00Z');
+  const write = (content, target = filePath) => { fs.writeFileSync(target, content); fs.utimesSync(target, modified, modified); };
+  write('A,B\n');
+  const original = await inputVersion(filePath);
+  assert.equal(await inputVersion(filePath), original);
+  fs.chmodSync(filePath, 0o600);
+  assert.equal(await inputVersion(filePath), original);
+  write('A,B\n1');
+  assert.notEqual(await inputVersion(filePath), original, '大小变了，修改时间改了回去');
+  write('A,C\n');
+  assert.equal(await inputVersion(filePath), original, '大小与修改时间都相同的改写认不出来');
+  fs.utimesSync(filePath, modified, new Date(modified.getTime() + 1000));
+  assert.notEqual(await inputVersion(filePath), original, '修改时间变了');
+  write('A,B\n', `${filePath}.new`);
+  fs.renameSync(`${filePath}.new`, filePath);
+  assert.notEqual(await inputVersion(filePath), original, '换成了另一个文件');
+  fs.rmSync(filePath);
+  assert.equal(await inputVersion(filePath), '');
+});
+
+// 换成大小相同的另一份内容。
+const REPLACE = {
+  '换成另一个文件，修改时间也相同': (filePath, content) => {
+    const { atime, mtime } = fs.statSync(filePath);
+    fs.writeFileSync(`${filePath}.new`, content);
+    fs.utimesSync(`${filePath}.new`, atime, mtime);
+    fs.renameSync(`${filePath}.new`, filePath);
+  },
+  在原文件上改写: (filePath, content) => fs.writeFileSync(filePath, content)
+};
+
+test('点运行之后输入文件被换掉：不论换在什么时候、最后用几个线程，都报错，不拿新内容当成点运行时的那一份', async (t) => {
   const [, unsplittable] = await writeUnsplittableInputs(t);
-  // 大小相同、修改时间也改成一样的另一份内容。
-  const replace = {
-    换成另一个文件: (filePath, content) => { fs.writeFileSync(`${filePath}.new`, content); fs.renameSync(`${filePath}.new`, filePath); },
-    在原文件上改写: (filePath, content) => fs.writeFileSync(filePath, content)
+  // 建这种线程之前换掉。
+  const before = (task) => (replace) => ({ createWorker: (filename, options) => { if (options.workerData.task === task) replace(); return new Worker(filename, options); } });
+  // 开始等内存时换掉。
+  const whileWaiting = async (f, replace) => { await until(() => f.progress() && f.progress().phase === 'waiting'); replace(); };
+  const cases = {
+    几个线程刚开始: { options: before('run-parallel'), last: 'run-parallel' },
+    几个线程没做完改用一个线程: { options: before('run'), others: [unsplittable], last: 'run' },
+    等到了内存: { occupied: true, meanwhile: whileWaiting, last: 'run-parallel' },
+    没等到内存改用一个线程: { options: () => ({ availableBytes: 700 * MIB, timing: { maxWaitMs: 300 } }), meanwhile: whileWaiting, last: 'run' }
   };
-  for (const [name, write] of Object.entries(replace)) {
+  for (const [when, { options = () => ({}), others = [], occupied = false, meanwhile = async () => {}, last }] of Object.entries(cases)) {
+    for (const [how, write] of Object.entries(REPLACE)) {
+      const first = writeRandomCsv(path.join(temporary(t), '1.csv'), createRandom(107), 300);
+      const original = fs.readFileSync(first, 'utf8');
+      const replace = () => write(first, original.replaceAll('USD', 'EUR'));
+      const f = setup(t, options(replace));
+      const release = occupied ? occupy() : async () => {};
+      const running = f.run([first, ...others]);
+      await meanwhile(f, replace);
+      await release();
+      const { result, tasks } = await running;
+      assert.notEqual(fs.readFileSync(first, 'utf8'), original);
+      const name = `${when}，${how}`;
+      assert.deepEqual([tasks.at(-1), result.status, result.message], [last, 'error', '运行失败：文件「1.csv」在处理途中被改动过，本次没有输出任何文件'], name);
+      assert.ok(result.detailLines.some((line) => line.includes('重新导入')), name);
+      assert.deepEqual(fs.readdirSync(f.out), [], name);
+    }
+  }
+});
+
+test('只改了文件属性、内容和修改时间都没动（同步盘、备份软件会这样）：不算改动过', async (t) => {
+  const [, unsplittable] = await writeUnsplittableInputs(t);
+  for (const [last, others] of [['run-parallel', []], ['run', [unsplittable]]]) {
     const first = writeRandomCsv(path.join(temporary(t), '1.csv'), createRandom(107), 300);
-    const before = fs.readFileSync(first, 'utf8');
-    const modified = new Date('2026-01-05T10:00:00Z');
-    fs.utimesSync(first, modified, modified);
+    const before = fs.statSync(first);
     const createWorker = (filename, options) => {
-      if (options.workerData.task === 'run') {
-        write(first, before.replaceAll('USD', 'EUR'));
-        fs.utimesSync(first, modified, modified);
-      }
+      if (options.workerData.task === last) fs.chmodSync(first, 0o600);
       return new Worker(filename, options);
     };
-    const f = setup(t, { createWorker });
-    const { result, record, tasks } = await f.run([first, unsplittable]);
-    assert.notEqual(fs.readFileSync(first, 'utf8'), before);
-    assert.deepEqual([tasks.at(-1), result.status, result.message], ['run', 'error', '运行失败：文件「1.csv」在处理途中被改动过，本次没有输出任何文件'], name);
-    assert.ok(result.detailLines.some((line) => line.includes('重新导入')), name);
-    assert.equal(record.inputs[0].rowCount, 0, name);
-    assert.deepEqual(fs.readdirSync(f.out), [], name);
+    const { result, tasks } = await setup(t, { createWorker }).run([first, ...others]);
+    assert.deepEqual([tasks.at(-1), result.status], [last, 'success'], result.message);
+    const after = fs.statSync(first);
+    if (process.platform !== 'win32') assert.notEqual(after.ctimeMs, before.ctimeMs);
+    assert.equal(after.mtimeMs, before.mtimeMs);
   }
+});
+
+test('点运行时读不到文件的大小和修改时间：隔一会儿再试，一直读不到就照原来的办法用一个线程；这时取消，不再看后面的文件', async (t) => {
+  const { stat } = fs.promises;
+  const [first] = shared.inputs;
+  const statFirst = (answer) => {
+    let count = 0;
+    return t.mock.method(fs.promises, 'stat', async (target, options) => {
+      if (target === first && options) answer(count += 1);
+      return stat(target, options);
+    });
+  };
+  const fail = () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); };
+  for (const [failures, last, reason] of [[2, 'run-parallel', ''], [Infinity, 'run', '有的文件读不到大小和修改时间']]) {
+    const mocked = statFirst((count) => { if (count <= failures) fail(); });
+    const outcome = await setup(t).run(shared.inputs);
+    mocked.mock.restore();
+    assert.deepEqual([outcome.tasks.at(-1), outcome.performance.reason], [last, reason]);
+    await assertSameOutcome(outcome);
+  }
+
+  const f = setup(t);
+  const mocked = statFirst(() => { f.service.cancel(); });
+  const { result, performance, tasks } = await f.run(shared.inputs);
+  const looked = mocked.mock.calls.filter(({ arguments: [target, options] }) => shared.inputs.includes(target) && options).length;
+  mocked.mock.restore();
+  assert.deepEqual([result.status, result.message, performance.threads, tasks, looked, fs.readdirSync(f.out)], ['cancelled', '已取消运行，没有输出任何文件', 0, [], 1, []]);
 });
 
 test('没能用一个线程做完的，执行记录照记用过几个线程、读到多少行：取消、线程建不起来', async (t) => {

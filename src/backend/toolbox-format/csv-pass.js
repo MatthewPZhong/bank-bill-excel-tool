@@ -526,7 +526,6 @@ async function openToolboxCsvPass(filePath, options = {}) {
 }
 
 module.exports = {
-  CSV_FILE_CHANGED_MESSAGE: FILE_CHANGED_MESSAGE,
   CSV_SHEET_NAME,
   CSV_AFTER_BATCH_SLICE_CHARS,
   CSV_STREAM_CHUNK_BYTES,

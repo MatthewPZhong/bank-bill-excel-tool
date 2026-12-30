@@ -29,8 +29,8 @@ const {
   compileFlow,
   createRowAccess,
   createUnmatchedCounter,
-  csvHeaderText,
   hasContentBeyondMatchText,
+  headerRowText,
   projectDetailCell
 } = require('./run-common');
 
@@ -190,15 +190,16 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     parser.end();
   }
 
-  // 只交出数据行：跳过表头及它之前的行、没有内容的行。判定同 toolbox-format-io.js 与单线程引擎。
-  async function readDataRows(chunk, rowBase, onDataRow, onAnyRow = () => {}) {
+  // 每一行都交给 onRow。有内容的行，在表头之后的是数据行，交给 onDataRow；其余的（应当只有表头）交给 onHeader。
+  //   有没有内容，判定同 toolbox-format-io.js 与单线程引擎。
+  async function readDataRows(chunk, rowBase, { onDataRow, onHeader = () => {}, onRow = () => {} }) {
     const { headerRowIndex, source } = chunk.sheet;
     const profile = source.kind === 'csv' ? TOOLBOX_PROJECTION_PROFILES.CSV_LEGACY : TOOLBOX_PROJECTION_PROFILES.XLSX_LEGACY;
     await readRows(chunk, rowBase, (row) => {
-      onAnyRow(row);
-      if (row.rowIndex <= headerRowIndex) return;
+      onRow(row);
       if (!row.cells.some((cell) => toMatchValue(cell, profile) !== '') && !hasContentBeyondMatchText(row)) return;
-      onDataRow(row);
+      if (row.rowIndex > headerRowIndex) onDataRow(row);
+      else onHeader(row);
     });
   }
 
@@ -324,6 +325,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
       readRowCount: 0,
       firstRow: 0,
       lastRow: 0,
+      header: '', // 表头及它之前第一个有内容的行
       nonNumeric: new Map(),
       unmatched: createUnmatchedCounter(compiled.unmatchedColumns, Infinity),
       parts: Array.from({ length: outputCount }, (_item, output) => {
@@ -338,10 +340,14 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
       failure: null
     };
     try {
-      await readDataRows(chunk, rowBase, (row) => processDataRow(state, row), (row) => {
-        state.readRowCount += 1;
-        if (state.firstRow === 0) state.firstRow = row.rowIndex;
-        state.lastRow = row.rowIndex;
+      await readDataRows(chunk, rowBase, {
+        onDataRow: (row) => processDataRow(state, row),
+        onHeader: (row) => { state.header ||= headerRowText(row); },
+        onRow: (row) => {
+          state.readRowCount += 1;
+          if (state.firstRow === 0) state.firstRow = row.rowIndex;
+          state.lastRow = row.rowIndex;
+        }
       });
     } catch (error) {
       state.failure = { kind: errorKind(error), error: describeError(error) };
@@ -374,6 +380,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
         readRowCount: state.readRowCount,
         firstRow: state.firstRow,
         lastRow: state.lastRow,
+        header: state.header,
         nonNumeric: [...state.nonNumeric],
         unmatched: state.unmatched.list(),
         outputs,
@@ -400,13 +407,14 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     ]))].map(columnOf);
     const chunk = chunks.get(chunkId);
     const rows = [];
-    await readDataRows(chunk, rowBase, (row) => {
+    const onDataRow = (row) => {
       access.reset(row);
       rows.push([fieldMode ? matchGroup(access) : -1, columns.map((column) => access.text(column)), columns.map((column) => {
         const cell = access.cell(column);
         return cell && cell.cellType === 'number' ? { cellType: 'number', rawLexicalValue: cell.rawLexicalValue, sourceFormat: cell.sourceFormat } : null;
       })]);
-    });
+    };
+    await readDataRows(chunk, rowBase, { onDataRow });
     return { result: { columns, rows } };
   }
 
@@ -452,8 +460,8 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
   // ---- 不分块的事 ----
 
   // 把一份 csv 按原来的读法从头读到尾，核对列数（csv-shape.js 的判定依赖行的先后）。编码、引号、列错位、文件中途变化都以这里为准。
-  //   返回 { accepted, shape, checksum, header } 或 { accepted, misaligned | failure }：accepted 为通过核对的数据行数；
-  //   checksum、header 为读到的全部原文的 CRC-32 与表头，协调线程据此核对自己读到的是同一份内容。
+  //   返回 { accepted, shape, checksum } 或 { accepted, misaligned | failure }：accepted 为通过核对的数据行数；
+  //   checksum 为读到的全部原文的 CRC-32，协调线程据此核对切块时读到的是同一份内容。
   async function checkShape({ shapeId, filePath }) {
     // 只有这一件事要用到整份读取的代码（会带进 SheetJS），用到时才加载。
     const { streamMergeInputFile } = require('../toolbox-merge-io');
@@ -464,7 +472,6 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     let accepted = 0;
     let misaligned = null;
     let checksum = 0;
-    let header = '';
     const enough = { get cancelled() { return token.cancelled || misaligned !== null || accepted >= progress.stopAfter; } };
     try {
       await streamMergeInputFile(filePath, {
@@ -473,7 +480,6 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
         readerOptions: { ...READER_OPTIONS, csvOnSourceBytes: (bytes) => { checksum = zlib.crc32(bytes, checksum); } },
         isExtraMeaningfulRow: hasContentBeyondMatchText,
         onSheetHeader: (info) => {
-          header = csvHeaderText(info);
           check = createCsvShapeCheck({
             headerWidth: info.rawHeaderCells.length, amountColumns: compiled.amountColumns, keyColumns: compiled.keyColumns
           });
@@ -483,7 +489,7 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
           if (!misaligned) accepted += 1;
         }
       });
-      return { result: { accepted, shape: check.finish(), checksum, header } };
+      return { result: { accepted, shape: check.finish(), checksum } };
     } catch (error) {
       if (misaligned) return { result: { accepted, misaligned } };
       if (accepted >= progress.stopAfter) return { result: { accepted } };

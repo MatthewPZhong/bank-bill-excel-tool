@@ -410,9 +410,9 @@ function createRowCheck({ format, formats, wantsMerged, fieldMode, matchGroup })
   };
 }
 
-// csv 表头所在的行与各列原文，用来核对几次读到的是不是同一份表头。
-function csvHeaderText({ headerRow, rawHeaderCells }) {
-  return JSON.stringify([headerRow.rowIndex, ...rawHeaderCells.map((cell) => cell.rawLexicalValue)]);
+// 表头在哪一行、各列写的是什么，用来核对几遍读到的是不是同一个表头。
+function headerRowText({ rowIndex, cells }) {
+  return JSON.stringify([rowIndex, cells.map(({ columnIndex, rawLexicalValue }) => [columnIndex, rawLexicalValue])]);
 }
 
 function compileGroupMatcher(groups, columnOf) {
@@ -617,12 +617,16 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
       activeRowsBefore = run.inputRowCount;
       run.activeShare = 0;
     },
-    // 几个线程没做完、改用一个线程从头做时，正要读的这份文件应当还是当时那一份：中途换过的话，输出的就不是运行开始时的内容了。
+    // 正在处理的这份文件应当还是点运行时的那一份：等内存、处理、改用一个线程重做的途中换过的话，输出的就不是用户选的那一批了。
     async assertInputUnchanged() {
+      if (!inputVersions) return;
       const filePath = sources[currentFileIndex - 1];
-      if (!inputVersions || inputVersions.get(filePath) === await inputVersion(filePath)) return;
-      throw new TableFileRunError(
-        `文件「${run.activeFileName}」在处理途中被改动过${FAILURE_SUFFIX}`,
+      const version = await inputVersion(filePath);
+      if (version !== inputVersions.get(filePath)) throw run.inputChangedError(version ? '被改动过' : '读不到了');
+    },
+    inputChangedError(what = '被改动过') {
+      return new TableFileRunError(
+        `文件「${run.activeFileName}」在处理途中${what}${FAILURE_SUFFIX}`,
         ['请确认文件内容无误、没有别的程序正在写它，再重新导入并运行。'],
         'TABLE_FILE_INPUT_CHANGED'
       );
@@ -766,10 +770,10 @@ module.exports = {
   createRowCheck,
   createSink,
   createUnmatchedCounter,
-  csvHeaderText,
   csvMisalignedError,
   describeReadError,
   hasContentBeyondMatchText,
+  headerRowText,
   openFlowRun,
   projectDetailCell
 };

@@ -79,9 +79,11 @@ test('两种引擎：总进度按各文件、各张表的大小推进，读完�
         // 第一份文件：两张可见的表各占多少。
         const inFirst = seen.filter((value) => value.fileIndex === 1).map((value) => value.share / readWork * total / first);
         assert.ok(inFirst.some((share) => share > 0.3 && share < 0.45) && inFirst.some((share) => share > 0.8 && share < 0.95), '文件之内也按已读的多少推进');
-        // 小的 csv 一次就读完，看第三个文件。
-        const inThird = new Set(seen.filter((value) => value.fileIndex === 3 && value.phase === 'reading').map(readShareOf));
-        assert.ok(inThird.size > 4, `处理第三个文件时进度一点点推进（${[...inThird].join('、')}）`);
+        // 第二个是小的 csv，一次就读完：一个线程时一步到位，几个线程时按处理完的块推进，不能一开始就算整份读完。
+        for (const fileIndex of name === '一个线程' ? [3] : [2, 3]) {
+          const steps = new Set(seen.filter((value) => value.fileIndex === fileIndex && value.phase === 'reading').map(readShareOf));
+          assert.ok(steps.size > 4, `处理第 ${fileIndex} 个文件时进度一点点推进（${[...steps].join('、')}）`);
+        }
 
         const finishing = seen.filter((value) => value.phase === 'finishing');
         assert.equal(readShareOf(finishing[0]), 1);

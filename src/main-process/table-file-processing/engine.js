@@ -38,7 +38,7 @@ const MAX_ROW_SPLIT_FILES = 1000;
  * runStamp：yyyyMMdd_HHmmss；cancelToken：{ cancelled }；onProgress：进度回调；renameDirectory：把临时文件夹改成正式名称（测试可替换）。
  * directRows：xlsx 的数据行直接生成文字；false 时逐格经 ExcelJS（v3.2.37 的写法，供新旧对照测试用，两种写法的内容相同）。
  * maxRowsPerSheet：每张工作表的行数上限，只供测试调小。
- * inputVersions：用几个线程没做完、改由这里从头做时，当时各输入文件的版本（文件 → input-version.js 的结果）；读到哪份就核对哪份，变了就报错。
+ * inputVersions：原本要用几个线程、改由这里做时，点运行时各输入文件的版本（文件 → input-version.js 的结果）；每份读之前、读完之后各核对一次，变了就报错。
  * 成功返回运行结果；失败抛错，错误上带 runContext.inputs（已读到的输入文件信息）。
  */
 async function runFlow({
@@ -143,6 +143,8 @@ async function runFlow({
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText
       }).catch((readError) => { throw describeReadError(readError, run.activeFileName, FAILURE_SUFFIX); });
+      // eslint-disable-next-line no-await-in-loop
+      await run.assertInputUnchanged(); // 读的途中也可能被改写
       inputCheck.endInput();
       run.endInput(summary.nonEmptySheetCount);
     }
