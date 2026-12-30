@@ -8,6 +8,8 @@
 //     - Billflow：账单写着账号、或由文件名确定账号与币种的成功，不能唯一确定的失败且没有产物；没有交易的任务照样结转自有账户；
 //     - 另勾选「只识读文件名」时，界面与 Billflow 都以文件名为准：账单里写着别的账号也不按内容采用；
 //     - 模板包带着勾选导出；
+//     - 银行内部户不用勾选就能制作（v3.2.38，spec：changes/v3.2.38/feat/statement-date-account-currency/spec.md）：账单写着它的账号
+//       直接生成，没有写账号的进确认页，Billflow 相应成功、失败；不参与对账的仍要勾选；
 //     - 工作表声明 A1:E3、实际 123 笔的账单全部生成（B161）。
 //
 // 用法：node scripts/integration/statement-all-accounts.js
@@ -25,12 +27,14 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FIELD = '需要生成自有及其他账户账单';
 const MULTI = '__FIXED__:__MULTI_BIG_ACCOUNT__';
 // Z：ZXC-US（勾选）；Q：QAZ-US（不勾选）；R：渠道 RTY-US（一个子模板勾选）；W：QWE-US 与 HK 共用（账号取自账单列）；S：WSX-US（勾选，按文件名识别）；
-//   E：EDC-US（勾选，另勾选「只识读文件名」）；T：渠道 TGB-US（只有自有账户，一个子模板勾选）；Y：YHN-US（勾选，两个账号只差前导零）
+//   E：EDC-US（勾选，另勾选「只识读文件名」）；T：渠道 TGB-US（只有自有账户，一个子模板勾选）；Y：YHN-US（勾选，两个账号只差前导零）；
+//   U：UJM-US（不勾选，一个客资、一个银行内部户，另一个内部户不参与对账）；I：IKO-US（不勾选，只有一个银行内部户）
 const A = {
   Z_CLIENT: '7001000000000001', Z_OWN: '7001000000000002', Z_IDLE: '7001000000000003', Z_CLOSED: '7001000000000004',
   Q_CLIENT: '7101000000000001', Q_OWN: '7101000000000002', R_CLIENT: '7201000000000001', R_OWN: '7201000000000002',
   W_US: '7301000000000001', W_HK: '7302000000000002', S_CLIENT: '7401000000000001', S_OWN: '7401000000000002',
-  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002', T_OWN: '7601000000000001', Y_CLIENT: '9900123456789000', Y_OWN: '09900123456789000'
+  E_CLIENT: '7501000000000001', E_OWN: '7501000000000002', T_OWN: '7601000000000001', Y_CLIENT: '9900123456789000', Y_OWN: '09900123456789000',
+  U_CLIENT: '7801000000000001', U_INTERNAL: '7801000000000002', U_IDLE: '7801000000000003', I_INTERNAL: '7901000000000001'
 };
 const HEADERS = {
   ZXC: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
@@ -42,7 +46,9 @@ const HEADERS = {
   EDC: ['Log Date', 'Log Ccy', 'Log In', 'Log Out'],
   TGB_PLAIN: ['Plain Date', 'Plain Ccy', 'Plain In', 'Plain Out'],
   TGB_OPEN: ['Open Date', 'Open Ccy', 'Open In', 'Open Out'],
-  YHN: ['Long Date', 'Long Ccy', 'Long In', 'Long Out']
+  YHN: ['Long Date', 'Long Ccy', 'Long In', 'Long Out'],
+  UJM: ['Ledger Date', 'Ledger Ccy', 'Ledger In', 'Ledger Out'],
+  IKO: ['Vault Date', 'Vault Ccy', 'Vault In', 'Vault Out']
 };
 
 let passed = 0;
@@ -132,9 +138,12 @@ function parent() {
     const wsxId = addTemplate('WSX-US', HEADERS.WSX, mappingsOf(HEADERS.WSX, MULTI, [map(FIELD, '是'), map('优先识读文件名/sheet名', '是')]));
     const edcId = addTemplate('EDC-US', HEADERS.EDC, mappingsOf(HEADERS.EDC, MULTI, [map(FIELD, '是'), map('只识读文件名', '是')]));
     addTemplate('YHN-US', HEADERS.YHN, mappingsOf(HEADERS.YHN, MULTI, [map(FIELD, '是')]));
+    const ujmId = addTemplate('UJM-US', HEADERS.UJM, mappingsOf(HEADERS.UJM, MULTI));
+    addTemplate('IKO-US', HEADERS.IKO, mappingsOf(HEADERS.IKO, MULTI));
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'ZXC', ownerKind: 'template', ownerId: zxcId }, { institutionCode: 'WSX', ownerKind: 'template', ownerId: wsxId },
-      { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }, { institutionCode: 'TGB', ownerKind: 'channel', ownerId: tgbChannelId }
+      { institutionCode: 'EDC', ownerKind: 'template', ownerId: edcId }, { institutionCode: 'TGB', ownerKind: 'channel', ownerId: tgbChannelId },
+      { institutionCode: 'UJM', ownerKind: 'template', ownerId: ujmId }
     ]);
     database.close();
 
@@ -146,13 +155,16 @@ function parent() {
       ['QWE', 'US', A.W_US, 'USD', '自有', '否'], ['QWE', 'HK', A.W_HK, 'HKD', '自有', '否'],
       ['WSX', 'US', A.S_CLIENT, 'USD', '客资', '是'], ['WSX', 'US', A.S_OWN, 'USD', '自有', '否'], ['WSX', 'US', A.S_OWN, 'EUR', '自有', '否'],
       ['EDC', 'US', A.E_CLIENT, 'USD', '客资', '是'], ['EDC', 'US', A.E_OWN, 'USD', '自有', '否'],
-      ['TGB', 'US', A.T_OWN, 'USD', '自有', '否'], ['YHN', 'US', A.Y_CLIENT, 'USD', '客资', '否'], ['YHN', 'US', A.Y_OWN, 'USD', '自有', '否']
+      ['TGB', 'US', A.T_OWN, 'USD', '自有', '否'], ['YHN', 'US', A.Y_CLIENT, 'USD', '客资', '否'], ['YHN', 'US', A.Y_OWN, 'USD', '自有', '否'],
+      ['UJM', 'US', A.U_INTERNAL, 'USD', '银行内部户', '是'], ['UJM', 'US', A.U_CLIENT, 'USD', '客资', '是'], ['UJM', 'US', A.U_IDLE, 'USD', '银行内部户', '否'],
+      ['IKO', 'US', A.I_INTERNAL, 'USD', '银行内部户', '是']
     ].map(([bankName, location, account, currency, nature, recon, status = '正常']) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: nature, 账户状态: status, 是否参与对账: recon
     })[header] ?? ''))]);
 
     [['ZXC-US', A.Z_CLIENT], ['ZXC-US', A.Z_OWN], ['ZXC-US', A.Z_IDLE], ['QAZ-US', A.Q_CLIENT], ['RTY-US', A.R_CLIENT], ['RTY-US', A.R_OWN],
-      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN], ['TGB-US', A.T_OWN], ['YHN-US', A.Y_OWN]]
+      ['QWE-US', A.W_US], ['QWE-HK', A.W_HK, 'HKD'], ['WSX-US', A.S_CLIENT], ['WSX-US', A.S_OWN], ['WSX-US', A.S_OWN, 'EUR'], ['EDC-US', A.E_CLIENT, 'USD', '2026-12-02'], ['EDC-US', A.E_OWN], ['TGB-US', A.T_OWN], ['YHN-US', A.Y_OWN],
+      ['UJM-US', A.U_CLIENT], ['UJM-US', A.U_INTERNAL], ['IKO-US', A.I_INTERNAL]]
       .forEach(([templateName, merchantId, currency = 'USD', billDate = '2026-12-01']) => upsertBalanceSeedRecord(storageRoot, {
         templateName, merchantId, currency, billDate, endBalance: 100, generationMethod: '人工录入', overwrite: true
       }));
@@ -188,6 +200,12 @@ function parent() {
       // 文件名与账单内容写着不同的账号；文件名没有账号、内容写着唯一的账号
       nameOnly: bill(`${A.E_OWN}.xlsx`, HEADERS.EDC, one('2026-12-02', 21), A.E_CLIENT),
       nameOnlyUnknown: bill('e-content.xlsx', HEADERS.EDC, one('2026-12-03', 22), A.E_CLIENT),
+      ujmInternal: bill('u-internal.xlsx', HEADERS.UJM, one('2026-12-02', 31), A.U_INTERNAL),
+      ujmClient: bill('u-client.xlsx', HEADERS.UJM, [...one('2026-12-02', 32), ...one('2026-12-03')], A.U_CLIENT),
+      ujmBlank: bill('u-blank.xlsx', HEADERS.UJM, one('2026-12-03', 33)),
+      ujmBoth: bill('u-both.xlsx', HEADERS.UJM, one('2026-12-04'), [A.U_CLIENT, A.U_INTERNAL]),
+      ujmIdle: bill('u-idle.xlsx', HEADERS.UJM, one('2026-12-04'), A.U_IDLE),
+      ikoInternal: bill('i-internal.xlsx', HEADERS.IKO, one('2026-12-02', 34), A.I_INTERNAL),
       qwe: bill('w-shared.xlsx', HEADERS.QWE, [['2026-12-02', A.W_US, 'USD', 5, ''], ['2026-12-02', A.W_HK, 'HKD', '', 6]])
     };
 
@@ -217,6 +235,8 @@ function parent() {
       nameOnlyUnknown: stageTask('2026-12-04_EDC_content', { billType: 'B', date: '2026-12-04', institutionCode: 'EDC', headers: HEADERS.EDC, name: 'content.xlsx', account: A.E_CLIENT }),
       onlyOwn: stageTask('2026-12-02_TGB_open', { billType: 'B', date: '2026-12-02', institutionCode: 'TGB', headers: HEADERS.TGB_OPEN, name: 'open.xlsx', account: A.T_OWN }),
       onlyOwnCarry: stageTask('2026-12-03_TGB_carry', { billType: 'D', date: '2026-12-03', institutionCode: 'TGB' }),
+      internal: stageTask('2026-12-04_UJM_internal', { billType: 'B', date: '2026-12-04', institutionCode: 'UJM', headers: HEADERS.UJM, name: 'internal.xlsx', account: A.U_INTERNAL }),
+      internalBlank: stageTask('2026-12-05_UJM_blank', { billType: 'B', date: '2026-12-05', institutionCode: 'UJM', headers: HEADERS.UJM, name: 'blank.xlsx' }),
       onlyOwnPlain: stageTask('2026-12-04_TGB_plain', { billType: 'B', date: '2026-12-04', institutionCode: 'TGB', headers: HEADERS.TGB_PLAIN, name: 'plain.xlsx', account: A.T_OWN })
     };
 
@@ -262,6 +282,10 @@ function parent() {
       ...choose('rtyBothDone', 'rtyBoth', [A.R_OWN, A.R_OWN]),
       // 另勾选「只识读文件名」：按文件名映射、指定模板两种导入
       ...run('nameOnly', files.nameOnly), ...run('nameOnlyUnknown', files.nameOnlyUnknown), ...run('nameOnlyUnknownById', files.nameOnlyUnknown, edcId),
+      // 没有勾选、有银行内部户
+      ...run('ujmInternal', files.ujmInternal), ...run('ujmClient', files.ujmClient, ujmId), ...run('ujmBlank', files.ujmBlank),
+      ...choose('ujmBlankDone', 'ujmBlank', [A.U_INTERNAL]),
+      ...run('ujmBlankById', files.ujmBlank, ujmId), ...run('ujmBoth', files.ujmBoth), ...run('ujmIdle', files.ujmIdle), ...run('ikoInternal', files.ikoInternal),
       { op: 'call', id: 'bundle', api: 'templates.exportBundle', args: [null] },
       // Billflow
       { op: 'call', id: 'enable', api: 'automation.setEnabled', args: [true] },
@@ -361,6 +385,19 @@ function parent() {
       equal([state[id].status, Boolean(state[id].autoAssign), newDetails(id)], ['select-big-account', false, []], `${id}：文件名没有账号，不按账单内容采用，进确认页`);
     });
 
+    // ===== 银行内部户：不用勾选（v3.2.38） =====
+    [['ujmInternal', A.U_INTERNAL, 'UJM-US', 31], ['ujmClient', A.U_CLIENT, 'UJM-US', 32, 1], ['ikoInternal', A.I_INTERNAL, 'IKO-US', 34]].forEach(([id, account, name, ...amounts]) => {
+      equal([state[id].status, detailsOf(id), seedOf(`${id}Tree`, account, '2026-12-02')], ['success', amounts.map((amount) => [account, 'USD', amount, 0]), [100 + amounts[0], name]],
+        `${id}：按账单里的账号直接生成，余额记到自己的账户 ${state[id].message || ''}`);
+    });
+    ['ujmBlank', 'ujmBlankById'].forEach((id) => {
+      equal([state[id].status, state[id].bigAccounts.map((item) => item.merchantId), newDetails(id)], ['select-big-account', [A.U_CLIENT, A.U_INTERNAL], []],
+        `${id}：没有写账号，客资与内部户分不清，进确认页；不参与对账的内部户不在候选里`);
+    });
+    equal([state.ujmBlankDone.status, detailsOf('ujmBlankDone')], ['success', [[A.U_INTERNAL, 'USD', 33, 0]]], `选定内部户后生成 ${state.ujmBlankDone.message || ''}`);
+    equal([state.ujmBoth.status, newDetails('ujmBoth')], ['select-big-account', []], '账单同时写着客资与内部户的账号：进确认页');
+    equal([state.ujmIdle.status, newDetails('ujmIdle')], ['select-big-account', []], '账单写着不参与对账的内部户：认不出，进确认页，不记到别的账户');
+
     // ===== 模板包 =====
     equal(state.bundle.status, 'success', `导出模板文件 ${state.bundle.message || ''}`);
     const bundle = JSON.parse(fs.readFileSync(path.join(documents, 'templates-bundle.json'), 'utf8'));
@@ -380,12 +417,15 @@ function parent() {
     const nameOnly = readResult(tasks.nameOnly);
     equal([nameOnly.status, nameOnly.status === 'ok' && deliveredDetails(tasks.nameOnly)], ['ok', [[A.E_OWN, 'USD', 3, 0]]],
       `另勾选「只识读文件名」：记到文件名的账户 ${nameOnly.message || ''}`);
-    [tasks.unresolved, tasks.longHead, tasks.multiCurrency, tasks.nameOnlyUnknown].forEach((folder) => {
+    const internal = readResult(tasks.internal);
+    equal([internal.status, internal.status === 'ok' && deliveredDetails(tasks.internal)], ['ok', [[A.U_INTERNAL, 'USD', 3, 0]]], `账单写着银行内部户的账号：成功 ${internal.message || ''}`);
+    [tasks.unresolved, tasks.longHead, tasks.multiCurrency, tasks.nameOnlyUnknown, tasks.internalBlank].forEach((folder) => {
       const failed = readResult(folder);
       equal([failed.status, fs.readdirSync(outbox(folder))], ['error', ['result.json']], `${folder}：不能唯一确定，任务失败且没有产物`);
       check(/需要手动选择大账号.*优先识读文件名\/sheet名/.test(failed.message), '写明原因与处理办法', failed.message);
     });
-    check(!state.final.seeds.some(([merchantId, billDate]) => billDate === '2026-12-06' && merchantId.startsWith('7001')), '失败的任务没有留下余额');
+    check(!state.final.seeds.some(([merchantId, billDate]) => (billDate === '2026-12-06' && merchantId.startsWith('7001')) || (billDate === '2026-12-05' && merchantId.startsWith('7801'))),
+      '失败的任务没有留下余额');
     // 渠道只有自有账户、两个子模板勾选不同：识别文件之前不拦，命中哪个子模板就按哪个的账户核对
     const onlyOwn = readResult(tasks.onlyOwn);
     equal([onlyOwn.status, onlyOwn.status === 'ok' && deliveredDetails(tasks.onlyOwn)], ['ok', [[A.T_OWN, 'USD', 3, 0]]], `命中勾选的子模板：成功 ${onlyOwn.message || ''}`);

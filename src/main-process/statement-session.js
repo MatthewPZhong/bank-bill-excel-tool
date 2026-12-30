@@ -27,6 +27,11 @@ function cloneRowsWithMetadata(rows = []) {
     clonedRows.headerBreaks = rows.headerBreaks.slice();
   }
 
+  // v3.2.38：合并明细里要等选定大账号才能核对币种的合并组（file-service/merge-currency.js；只读，共用同一对象）
+  if (Array.isArray(rows.mergeCurrencyChecks)) {
+    clonedRows.mergeCurrencyChecks = rows.mergeCurrencyChecks;
+  }
+
   // v3.2.22：原表数据行数（file-service buildMappedRows，不可枚举）
   if (Number.isInteger(rows.sourceDataRowCount)) {
     Object.defineProperty(clonedRows, 'sourceDataRowCount', {

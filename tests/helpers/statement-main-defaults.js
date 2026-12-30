@@ -28,6 +28,8 @@ function statementMainDefaults(functionSource, provided = {}) {
     // v3.2.37：账单声明范围偏小时的日志；没有勾选「需要生成自有及其他账户账单」，全部候选都是未勾选时的候选
     logStatementRangeExpansion: () => {},
     standardBigAccountsOf: (config) => (config && config.bigAccounts) || [],
+    // v3.2.38：渠道没有银行内部户
+    clientBigAccountsOf: (config) => (config && config.bigAccounts) || [],
     recognizeOpenedBigAccount: () => null,
     // v3.2.35：没有勾选「存在Pending账单」
     buildPendingBillConfig: () => null,
@@ -44,6 +46,9 @@ function statementMainDefaults(functionSource, provided = {}) {
     isFileNameOnlyRecognitionEnabled: () => false,
     // v3.2.38：没有勾选「原始账单为CP932 编码」；文件变更检查用用例给出的
     ...sourceEncodingStubs(provided.createStatementWorkbookReadGuard),
+    // v3.2.38：没有勾选「需要币种映射」
+    ...currencyValueMappingDeps(),
+    buildCurrencyValueMappingConfig: () => null,
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -68,7 +73,7 @@ const MAIN_FUNCTIONS = [
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
   'isDetailedImportErrorCode', 'assertPendingBillSavable',
   'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile', 'isAllAccountsEnabled',
-  'standardBigAccountsOf', 'recognizeOpenedBigAccount',
+  'standardBigAccountsOf', 'clientBigAccountsOf', 'recognizeOpenedBigAccount', 'buildCurrencyValueMappingConfig', 'describeCurrencyValueMapping',
   'statementSourceReadOptions', 'withStatementEncodingHint', 'findStatementEncodingError', 'isSourceCp932Enabled', 'findTemplateImportConflict',
   'resolveTemplateHeaderEncodingFix', 'describeHeaderEncodingFixNotes', 'describeHeaderEncodingFixMissing', 'readStatementTextRows', 'assertRuleValuesReadable', 'findBundleOverwriteTarget'
 ];
@@ -132,6 +137,17 @@ function sourceEncodingStubs(createReadGuard = () => undefined) {
   };
 }
 
+// v3.2.38「需要币种映射」与日期顺序「年月日时分秒」：设置的规范化与校验用真实模块
+function currencyValueMappingDeps() {
+  const {
+    CURRENCY_VALUE_MAPPING_LABEL, normalizeCurrencyValueMappingConfig, validateCurrencyValueMappingConfig
+  } = require('../../src/backend/file-service');
+  return {
+    CURRENCY_VALUE_MAPPING_LABEL, normalizeCurrencyValueMappingConfig, validateCurrencyValueMappingConfig,
+    CURRENCY_VALUE_MAPPING_BUNDLE_VERSION: 20, COMPACT_DATE_TIME_BUNDLE_VERSION: 20, COMPACT_DATE_TIME_FORMAT: 'YMDHMS'
+  };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
     logStatementRangeExpansion: () => {},
@@ -153,6 +169,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     path: require('node:path'),
     ...pick(require('../../src/backend/file-service'), ['FileValidationError', 'readRows']),
     ...pick(require('../../src/backend/database/utils'), ['TEMPLATE_TYPES', 'normalizeTemplateType']),
+    ...currencyValueMappingDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -174,6 +191,6 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
 }
 
 module.exports = {
-  allAccountsDeps, completeStatementMain, pendingBillDeps, sourceEncodingDeps, sourceEncodingStubs, statementMainDefaults, variableHeaderDeps,
-  withStatementMainDefaults
+  allAccountsDeps, completeStatementMain, currencyValueMappingDeps, pendingBillDeps, sourceEncodingDeps, sourceEncodingStubs, statementMainDefaults,
+  variableHeaderDeps, withStatementMainDefaults
 };

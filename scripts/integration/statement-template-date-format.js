@@ -1,13 +1,15 @@
 // 网银账单：模板「日期格式」（v3.2.21，templates.date_format）e2e 集成验证
 //   覆盖：真实主库（仓储）+ main.js 中真实的 template:save-mappings / template:import-bundle 处理器（按片段加载，
 //   对话框、模板库文件与活动日志替换为桩）、取值规范化、生成配置与模板包读写函数 + 真实 xlsx / csv 读取
-//   ① 取值：auto / DMY / MDY 以外的值（含非字符串）视为无效（界面与主进程同值域）；新模板默认 auto
+//   ① 取值：auto / DMY / MDY / YMDHMS（v3.2.38）以外的值（含非字符串）视为无效（界面与主进程同值域）；新模板默认 auto
 //      保存处理器：写入并在变化时留痕；未传时保持原值；无效值报 TEMPLATE_DATE_FORMAT_INVALID 且不改库；
-//      落库后模板库文件同步失败时，变更仍已留痕，重试不重复记录；库内三档以外的旧值改为合法值时按原值留痕
+//      落库后模板库文件同步失败时，变更仍已留痕，重试不重复记录；库内值域外的旧值改为合法值时按原值留痕
 //   ② 模板【更新】（只换表头）后日期格式保留
 //   ③ 生成：库内配置 → buildStatementGenerationConfig → buildMappedRowsForFile：月在前模板把文本 09/10/2026 读成
-//      2026-09-10，自动 / 日在前仍读成 2026-10-09（BillDate 与 ValueDate，xlsx 文本单元格与 csv）
-//   ④ 模板包：只用到日期格式时不升版本（v5）；导出 → 导入处理器后日期格式与生成结果一致；包内无效值（含非字符串）导入为 auto
+//      2026-09-10，自动 / 日在前仍读成 2026-10-09（BillDate 与 ValueDate，xlsx 文本单元格与 csv）；年月日时分秒模板把
+//      20261228181230 读成 2026-12-28、其余写法同自动，自动读不出这种写法
+//   ④ 模板包：只用到日在前、月在前时不升版本（v5），用到年月日时分秒时为 v20；导出 → 导入处理器后日期格式与生成结果一致；包内无效值
+//      （含非字符串）导入为 auto
 //   UI 由 renderer lifecycle 覆盖；本脚本验证数据在整条链路上的结果。
 //
 // 用法：node scripts/integration/statement-template-date-format.js
@@ -17,7 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
-const { completeStatementMain, pendingBillDeps, sourceEncodingDeps } = require('../../tests/helpers/statement-main-defaults');
+const { completeStatementMain, currencyValueMappingDeps, pendingBillDeps, sourceEncodingDeps } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -127,7 +129,7 @@ const CONSTANTS = loadMainConstants([
   'LEGACY_ORIENTED_MAPPINGS_MESSAGE',
   'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION', 'BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION',
   'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION',
-  'TEMPLATE_DATE_FORMAT_LABELS',
+  'TEMPLATE_DATE_FORMAT_LABELS', 'COMPACT_DATE_TIME_BUNDLE_VERSION',
   'CROSS_SHEET_BACKFILL_PROTECTED_MAPPING_TARGETS', 'CROSS_SHEET_BACKFILL_PROTECTED_AREAS'
 ]);
 
@@ -147,6 +149,7 @@ function createMain(database) {
     'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'readTemplateAccountValuesForLog', 'extractFixedMappingValue',
     'normalizeTemplateDateFormat',
     'formatTemplateDateFormatLabel',
+    'describeCurrencyValueMapping',
     // 保存 / 导入处理器用到的 main.js 函数（渠道、余额方式校验在无渠道时直接返回）
     'normalizeTemplateChannelAssignment', 'buildTemplateSummary', 'getAvailableCurrencyCodes',
     // v3.2.24：保存 / 导入处理器按模板类型决定保存哪些字段（本脚本的模板都是明细账单）
@@ -238,6 +241,7 @@ function loadTemplateHandlers(database, main, { bundlePath = '', syncTemplateLib
   const scope = {
     ...pendingBillDeps(),
     ...sourceEncodingDeps(),
+    ...currencyValueMappingDeps(),
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
     ...main,
@@ -311,19 +315,25 @@ const SOURCE_ROWS = [
   ['09/13/2026', '09/13/2026', 'ACC1', 'USD', '', '30', '退款'],
   ['10/01/2026', '10/02/2026', 'ACC1', 'USD', '50', '', '利息']
 ];
+// 年月日时分秒连写的 14 位数字；第 2 行的起息日是别的写法
+const COMPACT_ROWS = [
+  ['20261228181230', '20261229000000', 'ACC1', 'USD', '100', '', '货款'],
+  ['20260228235959', '09/10/2026', 'ACC1', 'USD', '', '30', '退款']
+];
 const EXPECTED = {
   MDY: [['2026-09-10', '2026-09-11'], ['2026-09-13', '2026-09-13'], ['2026-10-01', '2026-10-02']],
-  auto: [['2026-10-09', '2026-11-09'], ['2026-09-13', '2026-09-13'], ['2026-01-10', '2026-02-10']]
+  auto: [['2026-10-09', '2026-11-09'], ['2026-09-13', '2026-09-13'], ['2026-01-10', '2026-02-10']],
+  YMDHMS: [['2026-12-28', '2026-12-29'], ['2026-02-28', '2026-10-09']]
 };
 
-function writeXlsxSource(filePath) {
+function writeXlsxSource(filePath, rows = SOURCE_ROWS) {
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([HEADERS, ...SOURCE_ROWS]), 'Sheet1');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([HEADERS, ...rows]), 'Sheet1');
   XLSX.writeFile(workbook, filePath);
 }
 
-function writeCsvSource(filePath) {
-  fs.writeFileSync(filePath, [HEADERS, ...SOURCE_ROWS].map((row) => row.join(',')).join('\r\n'), 'utf8');
+function writeCsvSource(filePath, rows = SOURCE_ROWS) {
+  fs.writeFileSync(filePath, [HEADERS, ...rows].map((row) => row.join(',')).join('\r\n'), 'utf8');
 }
 
 function draftMappings() {
@@ -368,11 +378,11 @@ function generateDates(main, templateId, sourcePath) {
 }
 
 function verifyValues(database, main) {
-  assertEq(Object.keys(CONSTANTS.TEMPLATE_DATE_FORMAT_LABELS), ['auto', 'DMY', 'MDY'], '① 主进程值域为 auto / DMY / MDY');
-  assertEq(['auto', 'DMY', 'MDY', ' MDY ', 'mdy', 'YMD', '', null, undefined, 1, ['MDY'], { toString: () => 'MDY' }]
+  assertEq(Object.keys(CONSTANTS.TEMPLATE_DATE_FORMAT_LABELS), ['auto', 'DMY', 'MDY', 'YMDHMS'], '① 主进程值域为 auto / DMY / MDY / YMDHMS');
+  assertEq(['auto', 'DMY', 'MDY', 'YMDHMS', ' MDY ', 'mdy', 'YMD', 'ymdhms', '', null, undefined, 1, ['MDY'], { toString: () => 'MDY' }]
     .map((value) => main.normalizeTemplateDateFormat(value)),
-  ['auto', 'DMY', 'MDY', 'MDY', '', '', '', '', '', '', '', ''], '① 值域外（含大小写不同、空值、非字符串）视为无效');
-  // 界面下拉框的实际选项（日在前 / 月在前）由 renderer lifecycle 的「日期格式」用例核对
+  ['auto', 'DMY', 'MDY', 'YMDHMS', 'MDY', '', '', '', '', '', '', '', '', ''], '① 值域外（含大小写不同、空值、非字符串）视为无效');
+  // 界面下拉框的实际选项（日在前 / 月在前 / 年月日时分秒）由 renderer lifecycle 的「日期格式」用例核对
 
   const fresh = database.upsertTemplate({ name: '新模板-日期格式', sourceFileName: 'fresh.xlsx', headers: HEADERS });
   assertEq(database.getTemplate(fresh.id).dateFormat, 'auto', '① 新模板默认 auto');
@@ -411,7 +421,7 @@ function verifySaveHandler(database, main) {
   assertEq([retried.saveMappings({ templateId: template.id, mappings: draftMappings(), dateFormat: 'DMY' }).status, dateFormatLogLines(retried)],
     ['success', []], '① 同步恢复后重试成功，不重复记录');
 
-  // 库内三档以外的旧值（旧版导入模板包时可能原样写入，解析按自动）：未传时保持；界面提交 auto 时按原值留痕
+  // 库内值域外的旧值（旧版导入模板包时可能原样写入，解析按自动）：未传时保持；界面提交 auto 时按原值留痕
   const legacy = database.upsertTemplate({ name: '旧值模板', sourceFileName: 'legacy.xlsx', headers: [...HEADERS, '旧值列'] });
   database.db.prepare('UPDATE templates SET date_format = ? WHERE id = ?').run('XYZ', legacy.id);
   const legacyHandlers = loadTemplateHandlers(database, main);
@@ -452,7 +462,7 @@ function verifySaveHandler(database, main) {
   });
   assertEq([keptSave.status, dateFormatLogLines(keptHandlers)],
     ['success', ['模板名：（7位账号）｜日期格式：月在前（mm/dd/yyyy） → 日在前（dd/mm/yyyy）']], '① 库里保留的自有账号同样用于脱敏');
-  // 库内三档以外的旧值含模板维护的账号时，旧值同样按该账号整体脱敏
+  // 库内值域外的旧值含模板维护的账号时，旧值同样按该账号整体脱敏
   database.db.prepare('UPDATE templates SET date_format = ? WHERE id = ?').run('旧AC12B34', legacy.id);
   const oldValueHandlers = loadTemplateHandlers(database, main);
   oldValueHandlers.saveMappings({
@@ -512,6 +522,24 @@ function verifyGeneration(dir, database, main, mdyTemplate) {
       `③ 自动（${label}）：结果不变，日在前`);
     assertEq(generateDates(main, dmyTemplate.id, sourcePath).dates, EXPECTED.auto, `③ 日在前（${label}）：与自动相同`);
   }
+
+  // v3.2.38：年月日时分秒
+  const compactTemplate = saveTemplate(database, handlers, '年月日时分秒模板', 'YMDHMS');
+  assertEq(dateFormatLogLines(handlers).at(-1), '模板名：年月日时分秒模板｜日期格式：自动 → 年月日时分秒（yyyymmddhhmmss）', '③ 年月日时分秒：保存留痕');
+  const compactXlsx = path.join(dir, 'compact.xlsx');
+  const compactCsv = path.join(dir, 'compact.csv');
+  writeXlsxSource(compactXlsx, COMPACT_ROWS);
+  writeCsvSource(compactCsv, COMPACT_ROWS);
+  for (const [label, sourcePath, plainPath] of [['xlsx', compactXlsx, xlsxPath], ['csv', compactCsv, csvPath]]) {
+    assertEq(generateDates(main, compactTemplate.id, sourcePath), { dateParseOrder: 'YMDHMS', dates: EXPECTED.YMDHMS },
+      `③ 年月日时分秒（${label}）：20261228181230 → 2026-12-28，同一份里别的写法照自动读取`);
+    assertEq(generateDates(main, compactTemplate.id, plainPath).dates, EXPECTED.auto, `③ 年月日时分秒（${label}）：没有 14 位数字的账单与自动相同`);
+    for (const [name, templateId] of [['自动', autoTemplate.id], ['日在前', dmyTemplate.id], ['月在前', mdyTemplate.id]]) {
+      const rejected = captureError(() => generateDates(main, templateId, sourcePath));
+      assertEq([rejected instanceof FileValidationError, rejected && rejected.detailLines], [true, ['第 2 行：20261228181230', '第 3 行：20260228235959']],
+        `③ ${name}（${label}）：14 位数字仍是无效日期，整份拒绝并列出行号`);
+    }
+  }
 }
 
 async function verifyBundle(dir, database, main, template) {
@@ -537,8 +565,33 @@ async function verifyBundle(dir, database, main, template) {
   assertEq(generateDates(targetMain, importedTemplate.id, sourcePath), generateDates(main, template.id, sourcePath), '④ 模板包往返后生成结果一致');
   closeDatabase(target);
 
+  // v3.2.38：包里有一个年月日时分秒的模板时写 v20（旧版会把它当成自动，读不出日期），往返后日期格式与生成结果一致
+  const compactSource = openDatabase(path.join(dir, 'export-compact.sqlite'));
+  const compactSourceMain = createMain(compactSource);
+  const compactHandlers = loadTemplateHandlers(compactSource, compactSourceMain);
+  saveTemplate(compactSource, compactHandlers, template.name, 'MDY');
+  const compactTemplate = compactSource.upsertTemplate({ name: '年月日时分秒模板', sourceFileName: '年月日时分秒模板.xlsx', headers: [...HEADERS, '备注'] });
+  compactHandlers.saveMappings({ templateId: compactTemplate.id, mappings: draftMappings(), dateFormat: 'YMDHMS' });
+  const compactBundlePath = path.join(dir, 'bundle-compact.json');
+  compactSourceMain.writeTemplateBundleFile(compactBundlePath);
+  const compactBundle = JSON.parse(fs.readFileSync(compactBundlePath, 'utf8'));
+  assertEq([compactBundle.bundleVersion, compactBundle.templates.map((item) => item.dateFormat).sort()],
+    [CONSTANTS.COMPACT_DATE_TIME_BUNDLE_VERSION, ['MDY', 'YMDHMS']], '④ 用到年月日时分秒时模板包为 v20');
+  const compactTarget = openDatabase(path.join(dir, 'import-compact.sqlite'));
+  const compactTargetMain = createMain(compactTarget);
+  const compactImported = await loadTemplateHandlers(compactTarget, compactTargetMain, { bundlePath: compactBundlePath }).importBundle();
+  const compactRestored = compactTarget.listTemplates().find((item) => item.name === '年月日时分秒模板');
+  const compactFile = path.join(dir, 'compact-extra-column.xlsx');
+  const compactWorkbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(compactWorkbook, XLSX.utils.aoa_to_sheet([[...HEADERS, '备注'], ...COMPACT_ROWS.map((row) => [...row, ''])]), 'Sheet1');
+  XLSX.writeFile(compactWorkbook, compactFile);
+  assertEq([compactImported.status, compactRestored && compactRestored.dateFormat, generateDates(compactTargetMain, compactRestored.id, compactFile).dates],
+    ['success', 'YMDHMS', EXPECTED.YMDHMS], '④ 年月日时分秒往返后日期格式与生成结果一致');
+  closeDatabase(compactSource);
+  closeDatabase(compactTarget);
+
   // 包内取值：日在前原样保留；无效值、缺省与非字符串（字符串化后等于 MDY）按 auto。各条表头不同，免被表头重复跳过
-  const variants = ['DMY', 'auto', 'XYZ', '', undefined, ['MDY'], 1];
+  const variants = ['DMY', 'auto', 'YMDHMS', 'XYZ', '', undefined, ['MDY'], ['YMDHMS'], 1];
   fs.writeFileSync(bundlePath, JSON.stringify({
     bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
     channels: [],
@@ -551,7 +604,7 @@ async function verifyBundle(dir, database, main, template) {
   assertEq([variantResult.status, variants.map((_value, index) => {
     const item = variantTarget.getTemplateByKey(`variant-${index}`);
     return item ? item.dateFormat : null;
-  })], ['success', ['DMY', 'auto', 'auto', 'auto', 'auto', 'auto', 'auto']], '④ 导入：日在前原样保留，无效值、缺省与非字符串按 auto');
+  })], ['success', ['DMY', 'auto', 'YMDHMS', 'auto', 'auto', 'auto', 'auto', 'auto', 'auto']], '④ 导入：日在前、年月日时分秒原样保留，无效值、缺省与非字符串按 auto');
   closeDatabase(variantTarget);
 
   // v3.2.22 去掉「账号顺序固定」：导出不再带 bigAccountMode / bigAccountOrderConfig；

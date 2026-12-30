@@ -436,6 +436,31 @@ test.describe('normalizeDateExportValue — 日期顺序 dateParseOrder（v3.2.2
     }
   });
 
+  // v3.2.38：年月日时分秒连写的 14 位数字，只在模板选了 YMDHMS 时识别，只取日期
+  test('YMDHMS：14 位数字读出年月日，文本与数值单元格相同；其余三档照旧读不出', () => {
+    for (const value of ['20261228181230', ' 20261228181230 ', 20261228181230, '20261228000000', '20261228235959']) {
+      assert.equal(parse(value, 'YMDHMS'), '2026-12-28', String(value));
+      for (const order of ['auto', 'DMY', 'MDY', undefined]) assert.equal(parse(value, order), '', `${order} ${value}`);
+    }
+    assert.equal(isoOf('20280229120000', 'YMDHMS'), '2028-02-29');
+    // 跨 Sheet 回填、余额校验关闭宽松解析时同样识别
+    assert.equal(normalizeDateExportValue('20261228181230', { dateParseOrder: 'YMDHMS', looseFallback: false }).value, '2026-12-28');
+  });
+
+  test('YMDHMS：月、日、时、分、秒不合理，或不是 14 位数字时读不出，不猜', () => {
+    for (const value of ['20261328181230', '20260028181230', '20260230181230', '20270229120000', '20261228241230', '20261228186030', '20261228181260',
+      '2026122818123', '202612281812', '202612281812301', '20261228 181230', '20261228T181230', '2026122818123X']) {
+      assert.equal(parse(value, 'YMDHMS'), '', value);
+    }
+  });
+
+  test('YMDHMS：其他写法与 auto 读法相同', () => {
+    for (const value of ['09/10/2026', '09-10-26', '09/13/2026', '13/13/2026', '2026-12-28 18:12:30', '2026/12/28', '20261228', '28122026', '261228',
+      '28 Dec 2026', '2026年12月28日', '合计', '', toExcelSerial(new Date(2026, 11, 28)), new Date(2026, 11, 28)]) {
+      assert.equal(parse(value, 'YMDHMS'), parse(value, 'auto'), String(value));
+    }
+  });
+
   // 只验证日、月都超过 12 的情形；不代表所有非法日期都为空：如 02/30/2026 两种顺序都无效，
   //   最后按 new Date 兜底会进位成 2026-03-02（既有语义，本次不改）
   test('日、月都超过 12 时为空（如 13/13/2026）', () => {

@@ -5,6 +5,7 @@ const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
 const { normalizePendingBillConfig } = require('../file-service/pending-bill');
 const { normalizeVariableHeaderConfig } = require('../file-service/variable-headers');
+const { normalizeCurrencyValueMappingConfig } = require('../file-service/currency-value-mapping');
 
 // v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
 // v3.2.27：'detail-balance' 明细+余额账单——照常按明细账单制作网银账单，另用「Balance（余额校验）」的列在生成时自动核对
@@ -184,7 +185,9 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.35：个性化映射设置「存在Pending账单」的设置（未设置为 null；开关是映射行）
     pendingBillConfig: normalizePendingBillConfig(row.pendingBillConfigJson),
     // v3.2.37：个性化映射设置「模板表头字段不固定」（{ enabled, fields }；未设置为 null）
-    variableHeaderConfig: normalizeVariableHeaderConfig(row.variableHeaderConfigJson)
+    variableHeaderConfig: normalizeVariableHeaderConfig(row.variableHeaderConfigJson),
+    // v3.2.38：个性化映射设置「需要币种映射」（{ enabled, pairs }；未设置为 null）
+    currencyValueMappingConfig: normalizeCurrencyValueMappingConfig(row.currencyValueMappingJson)
   };
 }
 

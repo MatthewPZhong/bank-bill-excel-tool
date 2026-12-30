@@ -11,14 +11,14 @@ const acorn = require('acorn');
 const XLSX = require('xlsx');
 
 const { FileValidationError, normalizeCell, readRowsWithMetadata } = require('../../../src/backend/file-service');
-const { allAccountsDeps, sourceEncodingStubs, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
+const { allAccountsDeps, currencyValueMappingDeps, sourceEncodingStubs, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
 const AST = acorn.parse(SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
 function load(name, deps = {}) {
   const node = AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id.name === name);
   assert.ok(node, name);
-  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, ...variableHeaderDeps(), ...allAccountsDeps(), ...sourceEncodingStubs(), ...deps };
+  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, ...variableHeaderDeps(), ...allAccountsDeps(), ...currencyValueMappingDeps(), ...sourceEncodingStubs(), ...deps };
   return Function(...Object.keys(all), `return (${SOURCE.slice(node.start, node.end)});`)(...Object.values(all));
 }
 
@@ -61,6 +61,54 @@ test('按表头识别模板：专用模板只对上后一段表头时不自动�
   };
   assert.deepEqual(names([...segment(11), ...segment(12)]), ['VAR', 'DEC']);
   assert.deepEqual(names([...segment(12), ...segment(12)]), ['DEC'], '专用模板各段都对得上时照旧选它');
+});
+
+function csv(t, rows) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'variable-header-main-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filePath = path.join(directory, 'statement.csv');
+  fs.writeFileSync(filePath, rows.map((row) => row.join(',')).join('\n'));
+  return filePath;
+}
+
+// v3.2.38 ⚠️ 资金口径：被拦下的模板完整对上了表头时，改用列数更少的模板会漏读对不上的那一段，还可能记到另一个渠道的账号
+test('按表头识别模板：最匹配的模板因为另有一段少了固定列而被拦下时，不改用列数更少的模板，说明原因；与能用的模板分不出先后时都返回', (t) => {
+  const match = (rows, templates) => load('matchFileToTemplate')(csv(t, rows), templates).map((item) => item.name);
+  const whole = [['日期', '流水号', '币种', 'In', 'Out'], ['2026-12-28', 'T2', 'USD', '100', '']];
+  for (const [date, amount] of [['2026-12-27', '50'], ['20261227', '20120101'], ['="20261227"', '="50"']]) {
+    const rows = [['日期', '币种', 'In', 'Out'], [date, 'USD', amount, ''], ...whole];
+    assert.throws(() => match(rows, [NARROW, VARIABLE]), (error) => {
+      assert.equal(error.code, 'VARIABLE_HEADER_LAYOUT_MISMATCH');
+      assert.match(error.message, /^文件「statement\.csv」最匹配的是模板「VAR」，但.*第 1 行像另一段表头、下面还有交易，但没有固定列「流水号」/);
+      assert.match(error.message, /模板「NARROW」只对得上其中几列，没有自动改用$/);
+      assert.match(error.detailLines.join(), /第 1 行像另一段表头/);
+      return true;
+    }, amount);
+    // 只有被拦下的这一个模板时，按预检的写法就能看出来，不等到正式取数
+    assert.throws(() => match(rows, [VARIABLE]), (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH', amount);
+    // 列数相同、固定列更多的专用模板对得上同样的几段：照旧选它（没有变动列的模板不核对缺列的一段，见 backlog B386）
+    assert.deepEqual(match(rows, [VARIABLE, EXACT]), ['EXACT']);
+  }
+  // 专用模板只对得上其中一段，比不出哪个更准：都返回，由调用方按命中多个模板处理
+  const other = [['日期', '流水号', '币种', 'A', 'B'], ['2026-12-29', 'T3', 'USD', '', '7']];
+  assert.deepEqual(match([['日期', '币种', 'In', 'Out'], ['2026-12-27', 'USD', '50', ''], ...whole, ...other], [VARIABLE, EXACT, NARROW]).sort(), ['EXACT', 'VAR']);
+  // 表头上方的小汇总表、起止日期两种写法混用都不算交易，照常选列数多的
+  assert.deepEqual(match([['日期', '币种', '期初余额'], ['查询日期', '2026-12-01', '20261231'], ...whole], [NARROW, VARIABLE]), ['VAR']);
+});
+
+test('只有表头的探测：有一段少了固定列、下面有交易时不当成没有交易数据，交给正式导入说明原因', (t) => {
+  const probe = load('probeSourceFilesHeaderOnly', {
+    normalizeInputFilePaths: require('../../../src/main-process/statement-session').normalizeInputFilePaths,
+    STATEMENT_SOURCE_FRESHNESS_FAILURE: { code: 'STATEMENT_SOURCE_CHANGED' }
+  });
+  const run = (rows, template = VARIABLE) => probe({ template, inputFilePaths: [csv(t, rows)] });
+  const whole = ['日期', '流水号', '币种', 'In', 'Out'];
+  assert.equal(run([whole]), true);
+  assert.equal(run([whole, ['2026-12-28', 'T1', 'USD', '1', '']]), false);
+  for (const [date, amount] of [['2026-12-27', '50'], ['20261227', '20120101'], ['="20261227"', '="50"']]) {
+    assert.equal(run([['日期', '币种', 'In', 'Out'], [date, 'USD', amount, ''], whole]), null, date);
+  }
+  assert.equal(run([HEADERS], { headers: HEADERS }), true, '没有变动列的模板照旧');
 });
 
 test('按表头识别模板：没有模板能用、但只差列数时说明差在哪个模板；有其他模板能用时照常采用', (t) => {

@@ -24,6 +24,7 @@ const { normalizeBillSplitRowFilterRules } = require('../file-service/bill-split
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizePendingBillConfig } = require('../file-service/pending-bill');
 const { normalizeVariableHeaderConfig, reconcileVariableHeaderConfig } = require('../file-service/variable-headers');
+const { normalizeCurrencyValueMappingConfig } = require('../file-service/currency-value-mapping');
 const { writePendingBillIdentities } = require('./statement-pending-bill-repository');
 const {
   hasCrossSheetBackfillSettings,
@@ -80,7 +81,8 @@ function listTemplates(db) {
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
       t.preprocess_single_date_filter AS preprocessSingleDateFilter,
       t.pending_bill_config_json AS pendingBillConfigJson,
-      t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
+      t.variable_header_config_json AS variableHeaderConfigJson,
+      t.currency_value_mapping_json AS currencyValueMappingJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -130,7 +132,8 @@ function getTemplate(db, templateId) {
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
         t.preprocess_single_date_filter AS preprocessSingleDateFilter,
         t.pending_bill_config_json AS pendingBillConfigJson,
-        t.variable_header_config_json AS variableHeaderConfigJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
+        t.variable_header_config_json AS variableHeaderConfigJson,
+        t.currency_value_mapping_json AS currencyValueMappingJson,${ALL_ACCOUNTS_COLUMNS}${SOURCE_CP932_COLUMN}
         (
           SELECT COUNT(1)
           FROM template_mappings m
@@ -245,6 +248,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare("UPDATE templates SET pending_bill_config_json = '' WHERE id = ?").run(existing.id);
       // v3.2.37：「模板表头字段不固定」的变动字段同样引用旧表头，一并清空
       db.prepare("UPDATE templates SET variable_header_config_json = '' WHERE id = ?").run(existing.id);
+      // v3.2.38：「需要币种映射」随映射一起清空
+      db.prepare("UPDATE templates SET currency_value_mapping_json = '' WHERE id = ?").run(existing.id);
       // v3.2.27：「Balance（余额校验）」取的列同样引用旧表头，一并清空
       db.prepare("UPDATE templates SET balance_check_field = '' WHERE id = ?").run(existing.id);
       db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(existing.id);
@@ -567,6 +572,15 @@ function writeTemplateVariableHeaderConfig(db, templateId, config) {
   db.prepare('UPDATE templates SET variable_header_config_json = ? WHERE id = ?').run(normalized ? JSON.stringify(normalized) : '', templateId);
 }
 
+// v3.2.38：写入「需要币种映射」的设置；调用方须在事务内调用。对象时整体替换（没有任何设置时清空），null / undefined 不动。
+function writeTemplateCurrencyValueMapping(db, templateId, config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return;
+  }
+  const normalized = normalizeCurrencyValueMappingConfig(config);
+  db.prepare('UPDATE templates SET currency_value_mapping_json = ? WHERE id = ?').run(normalized ? JSON.stringify(normalized) : '', templateId);
+}
+
 // v3.2.18：已保存的主映射与拆分映射中选「字段筛选特征值」的行及其所选特征值 id（ref 未选为 ''）。
 // v3.2.21：传入 logicValueMappingValue 与 parseCandidateRef 时，「逻辑取值」候补里的特征值也返回（role: 'logic-value'）；
 //   parseCandidateRef(候补) 返回特征值 id，不是特征值候补时返回 null。
@@ -639,6 +653,8 @@ function saveMappings(
     pendingBillIdentityUpdates = [],
     // v3.2.37：「模板表头字段不固定」的设置
     variableHeaderConfig = null,
+    // v3.2.38：「需要币种映射」的设置
+    currencyValueMappingConfig = null,
     templateType = undefined,
     // v3.2.31：「不同地区共用该模板」的地区（写到归属变更后的输出归属）；未传（undefined）时保持原值
     sharedLocations = undefined,
@@ -809,6 +825,8 @@ function saveMappings(
     writePendingBillIdentities(db, pendingBillIdentityUpdates);
     // v3.2.37：「模板表头字段不固定」同样随映射【保存】落库；未传（null）时保持原值。
     writeTemplateVariableHeaderConfig(db, templateId, variableHeaderConfig);
+    // v3.2.38：「需要币种映射」同样随映射【保存】落库；未传（null）时保持原值。
+    writeTemplateCurrencyValueMapping(db, templateId, currencyValueMappingConfig);
 
     if (dateFormat) {
       db.prepare('UPDATE templates SET updated_at = ?, date_format = ? WHERE id = ?').run(now, dateFormat, templateId);
@@ -1461,6 +1479,8 @@ function listTemplateBundleEntries(db) {
       ...(template.pendingBillConfig ? { pendingBillConfig: template.pendingBillConfig } : {}),
       // v3.2.37（bundle v19）：「模板表头字段不固定」的设置；没有设置时不带
       ...(template.variableHeaderConfig ? { variableHeaderConfig: template.variableHeaderConfig } : {}),
+      // v3.2.38（bundle v20）：「需要币种映射」的设置；没有设置时不带
+      ...(template.currencyValueMappingConfig ? { currencyValueMappingConfig: template.currencyValueMappingConfig } : {}),
       // 跨 Sheet 回填（bundle v10）：原始账单预处理「跨 Sheet 回填」规则；开关是映射行，已在 mappings 中
       crossSheetBackfillRule: hasCrossSheetBackfillSettings(template.crossSheetBackfillRule)
         ? normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)

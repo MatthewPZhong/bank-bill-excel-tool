@@ -28,6 +28,8 @@ const SAME_AS_STATE = garble('種別');
 const OTHER_COLUMNS = new Set([
   'templates.name', 'templates.template_key', 'templates.source_file_name', 'templates.date_format', 'templates.filename_fixed_field',
   'templates.template_type', 'templates.shared_locations_json', 'templates.preprocess_single_date_filter',
+  // 账单里币种的写法（如 US），是单元格的值，不是列名
+  'templates.currency_value_mapping_json',
   'template_mappings.template_field', 'template_bill_split_mappings.template_field',
   'template_amount_split_rules.target_field', 'template_amount_split_rules.condition_value',
   'template_bill_split_amount_rules.target_field', 'template_bill_split_amount_rules.condition_value',

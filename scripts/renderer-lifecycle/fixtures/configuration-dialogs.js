@@ -2966,9 +2966,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.row=field=>[...cfg.mappingOverlay.querySelectorAll('tr')].find(row=>row.firstElementChild&&row.firstElementChild.textContent.trim()===field);
       cfg.merchantSelect=cfg.row('MerchantId').querySelector('.mapping-select');
       cfg.manageBtn=cfg.row('MerchantId').querySelector('.mapping-currency-big-account-manage-btn');
-      cfg.pairRows=()=>[...cfg.top().querySelectorAll('tr[data-currency-big-account-row]')];
-      cfg.pairs=()=>cfg.pairRows().map(row=>[row.querySelector('.currency-big-account-currency-input').value,row.querySelector('.currency-big-account-merchant-input').value]);
-      cfg.fill=(index,currency,merchantId)=>{const row=cfg.pairRows()[index];const c=row.querySelector('.currency-big-account-currency-input');c.value=currency;c.dispatchEvent(new Event('input'));row.querySelector('.currency-big-account-merchant-input').value=merchantId;};
+      cfg.pairRows=()=>[...cfg.top().querySelectorAll('tr[data-currency-pair-row]')];
+      cfg.pairs=()=>cfg.pairRows().map(row=>[row.querySelector('[data-pair-key="currency"]').value,row.querySelector('[data-pair-key="merchantId"]').value]);
+      cfg.fill=(index,currency,merchantId)=>{const row=cfg.pairRows()[index];const c=row.querySelector('[data-pair-key="currency"]');c.value=currency;c.dispatchEvent(new Event('input'));row.querySelector('[data-pair-key="merchantId"]').value=merchantId;};
       void 0;`);
   }
 
@@ -3262,12 +3262,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // 币种补全输入（维护大账号、币种映射账号管理）夜间重叠修复。
   const ADVANCED_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号', '按字段区分发生额'];
   // v3.2.28（spec changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.1、§4.2）：两处 Tips 的文案
-  const DATE_ORDER_TIPS = ['只影响带分隔符（/ - .）的文本日期中日、月的先后，如 09/10/2026、09-10-26；不带分隔符的 8 位数字（20260910 按年/月/日、09102026 按日/月/年读取）、四位年份在前的日期（如 2026-09-10）、英文月份和 Excel 日期单元格不受影响。',
+  // v3.2.38：网银模板另有「年月日时分秒」，说明多一条
+  const DATE_ORDER_TIPS = ['日在前、月在前只影响带分隔符（/ - .）的文本日期中日、月的先后，如 09/10/2026、09-10-26；不带分隔符的 8 位数字（20260910 按年/月/日、09102026 按日/月/年读取）、四位年份在前的日期（如 2026-09-10）、英文月份和 Excel 日期单元格不受影响。',
     '日在前（不勾选时相同）：按日/月/年读取，这样读不是有效日期时（如 09/13/2026）按月/日/年读取；月在前则相反。',
-    '原始账单为 mm/dd/yyyy 时请选月在前，否则日不大于 12 的日期（如 09/10/2026）会读成 10 月 9 日。'].join('\n');
+    '原始账单为 mm/dd/yyyy 时请选月在前，否则日不大于 12 的日期（如 09/10/2026）会读成 10 月 9 日。',
+    '年月日时分秒：另认 14 位数字的日期时间（如 20261228181230），只取年月日；月、日、时、分、秒不合理的按无效日期处理。其他写法的日期与不勾选时读法相同。'].join('\n');
   const CROSS_SHEET_TIPS = [['配对方式', '按金额：两边识别出金额后比较，如「Trade - $65.45」与 65.45\n按原值：两边单元格去掉首尾空格后完全相同'],
     ['来源日期格式', '只影响来源 Sheet 中文本形式的日期；Excel 日期单元格不受影响']];
-  const DATE_FORMAT_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
+  const DATE_FORMAT_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。日期写成 14 位数字的年月日时分秒（如 20261228181230）时也要勾选，并选「年月日时分秒」，不勾选时读不出这种日期。';
   const NEGATIVE_AMOUNT_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
   const SPLIT_FIELDS = ['是否拆分/合并明细账单', '复用模块字段的映射关系'];
   const TOGGLE_FIELDS = ['按字段区分发生额', ...SPLIT_FIELDS];
@@ -3317,7 +3319,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const setting=cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]');
       return {group:rows.slice(head+1,end).map(row=>(row.querySelector('.mapping-toggle-text')||row.cells[0]).textContent.trim()),next:rows[end].textContent.trim(),
         setting:[setting.cells[0].textContent.trim(),setting.querySelector('button').textContent.trim()]};})()`),
-      { group: ['特征值设置', '存在特殊日期格式', '按字段区分发生额', '模板表头字段不固定', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'],
+      { group: ['特征值设置', '需要币种映射', '存在特殊日期格式', '按字段区分发生额', '模板表头字段不固定', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'],
         next: '账单拆分合并设置', setting: ['特征值设置', '管理'] });
     // 勾选按字段区分发生额 → 显示【维护发生额映射关系】，Credit / Debit / 按正负号 禁用；不复用 → 显示【拆分/合并账单映射关系设置】
     await js(`cfg.setToggle('按字段区分发生额',true);cfg.setToggle('复用模块字段的映射关系',false);`);
@@ -4494,13 +4496,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js('cfg.host.closeAll?.();');
   });
 
-  await test('存在特殊日期格式：「个性化映射设置」里按字数排在「特征值设置」之后的勾选框；勾选即弹窗选日在前 / 月在前，首次【取消】恢复不勾选；随映射【保存】提交，不是映射行', async () => {
+  await test('存在特殊日期格式：「个性化映射设置」里按字数排在「特征值设置」「需要币种映射」之后的勾选框；勾选即弹窗选日期顺序，首次【取消】恢复不勾选；随映射【保存】提交，不是映射行', async () => {
     await openDateFormatMapping();
-    // v3.2.28：行名改为「存在特殊日期格式」（8 个字，排在 5 个字的「特征值设置」之后、同为 8 个字的「按字段区分发生额」之前）
+    // v3.2.28：行名改为「存在特殊日期格式」（8 个字，排在 5 个字的「特征值设置」之后、同为 8 个字的「按字段区分发生额」之前）；
+    //   v3.2.38：6 个字的「需要币种映射」排在两者之间
     assert.deepEqual(await js(`(()=>{const rows=[...cfg.overlay.querySelectorAll('tbody tr')];const head=rows.findIndex(row=>row.textContent.trim()==='个性化映射设置');
-      return {first:rows[head+1].dataset.role,next:rows[head+2].dataset.role,text:rows[head+2].querySelector('.mapping-toggle-text').textContent.trim(),
-        tips:rows[head+2].querySelector('.title-tips').dataset.floatingTips,after:rows[head+3].dataset.templateField};})()`),
-      { first: 'feature-filter-setting', next: 'date-format', text: '存在特殊日期格式', tips: DATE_FORMAT_TIPS, after: '按字段区分发生额' });
+      return {first:rows[head+1].dataset.role,second:rows[head+2].dataset.role,next:rows[head+3].dataset.role,text:rows[head+3].querySelector('.mapping-toggle-text').textContent.trim(),
+        tips:rows[head+3].querySelector('.title-tips').dataset.floatingTips,after:rows[head+4].dataset.templateField};})()`),
+      { first: 'feature-filter-setting', second: 'currency-value-mapping', next: 'date-format', text: '存在特殊日期格式', tips: DATE_FORMAT_TIPS, after: '按字段区分发生额' });
     assert.deepEqual(await js('cfg.dateState()'), { checked: false, button: null, preview: null });
     // 勾选 → 立即弹窗，默认月在前；首次【取消】恢复不勾选
     await js(`cfg.setDate(true);cfg.dateDialog=cfg.top();void 0;`);
@@ -4509,7 +4512,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       value:cfg.dateDialog.querySelector('[data-role=date-format-select]').value,
       hints:cfg.dateDialog.querySelector('.date-format-label .title-tips').dataset.floatingTips.split('\\n').length,
       advice:cfg.dateDialog.querySelector('.date-format-label .title-tips').dataset.floatingTips.includes('原始账单为 mm/dd/yyyy 时请选月在前')})`),
-      { title: '日期格式', options: [['DMY', '日在前（dd/mm/yyyy）'], ['MDY', '月在前（mm/dd/yyyy）']], value: 'MDY', hints: 3, advice: true });
+      { title: '日期格式', options: [['DMY', '日在前（dd/mm/yyyy）'], ['MDY', '月在前（mm/dd/yyyy）'], ['YMDHMS', '年月日时分秒（yyyymmddhhmmss）']], value: 'MDY', hints: 4, advice: true });
     await js(`cfg.dateDialog.querySelector('[data-action=cancel]').click();`); await tick();
     assert.equal(await js('cfg.top()===cfg.overlay'), true);
     assert.deepEqual(await js('cfg.dateState()'), { checked: false, button: null, preview: null });
@@ -4535,6 +4538,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.dateState()'), { checked: false, button: null, preview: null });
     await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedDate()'), [{ has: true, value: 'auto', rows: 0 }]);
+    // v3.2.38：选「年月日时分秒」后提交 YMDHMS；重新打开时勾选并回显，不动它直接保存也不会变回自动
+    await openDateFormatMapping();
+    await js(`cfg.setDate(true);cfg.top().querySelector('[data-role=date-format-select]').value='YMDHMS';cfg.top().querySelector('[data-action=save]').click();`); await tick();
+    assert.deepEqual(await js('cfg.dateState()'), { checked: true, button: '设置', preview: '年月日时分秒（yyyymmddhhmmss）' });
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedDate()'), [{ has: true, value: 'YMDHMS', rows: 0 }]);
+    await openDateFormatMapping('YMDHMS');
+    assert.deepEqual(await js('cfg.dateState()'), { checked: true, button: '设置', preview: '年月日时分秒（yyyymmddhhmmss）' });
+    await js(`cfg.dateRow().querySelector('.mapping-date-format-btn').click();cfg.reopened=cfg.top().querySelector('[data-role=date-format-select]').value;cfg.top().querySelector('[data-action=cancel]').click();`); await tick();
+    assert.equal(await js('cfg.reopened'), 'YMDHMS');
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedDate()'), [{ has: true, value: 'YMDHMS', rows: 0 }]);
     // 缺省与未知值：不勾选，按 auto 提交
     for (const value of [undefined, 'auto', 'XYZ']) {
       await openDateFormatMapping(value);
@@ -4642,8 +4657,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js('cfg.host.closeAll?.();');
   });
 
+  // v3.2.38：按最长的一项（年月日时分秒）核对预览与下拉框放得下
   for (const theme of ['light', 'dark']) await test(`日期格式布局（${theme}）：Tips 图案在行名右上方、勾选框在图案右侧，【设置】与预览同一行；弹窗控件同一行、说明在下拉框下方且正文无滚动条、【保存】在【取消】左侧`, async () => {
-    await openDateFormatMapping('MDY', { layoutOptions: { width: 1440, height: 900, theme, zoom: 1 } });
+    await openDateFormatMapping('YMDHMS', { layoutOptions: { width: 1440, height: 900, theme, zoom: 1 } });
     await layout.settle();
     const rowGeometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
       const row=cfg.dateRow(),other=cfg.overlay.querySelector('tr[data-template-field="按字段区分发生额"]');
@@ -4673,7 +4689,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         compact:rect(card).height<300,
         saveLeftOfCancel:actions[0].right<=actions[1].left,
         insideCard:items.every(item=>item.left>=rect(card).left&&item.right<=rect(card).right),
-        selectTextFits:select.scrollWidth<=select.clientWidth,
+        selectTextFits:(()=>{const style=getComputedStyle(select),canvas=document.createElement('canvas').getContext('2d');canvas.font=style.font;
+          const text=canvas.measureText(select.selectedOptions[0].textContent).width,room=select.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight);
+          return text<=room||{text,room};})(),
         noHorizontalOverflow:body.scrollWidth<=body.clientWidth,
         noVerticalScroll:body.scrollHeight<=body.clientHeight+1};})()`);
     assert.deepEqual(geometry, { visible: true, rowOneLine: true, compact: true, saveLeftOfCancel: true, insideCard: true, selectTextFits: true, noHorizontalOverflow: true, noVerticalScroll: true });
@@ -4686,8 +4704,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
   // v3.2.35：新增「存在Pending账单」；三个下拉框行移到「采用双向子串识别账户号」下方；v3.2.37：新增「需要生成自有及其他账户账单」
   // v3.2.37：新增「模板表头字段不固定」（不是映射字段）与固定在「优先识读文件名/sheet名」正上方的「只识读文件名」，专项用例见 variable-header-dialog.js
-  // v3.2.38：新增「原始账单为CP932 编码」
-  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '模板表头字段不固定', '存在Pending账单',
+  // v3.2.38：新增「原始账单为CP932 编码」与「需要币种映射」（不是映射字段），专项用例见 currency-value-mapping-dialog.js
+  const PERSONALIZED_ORDER = ['特征值设置', '需要币种映射', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '模板表头字段不固定', '存在Pending账单',
     '需要生成自有及其他账户账单', '原始账单为CP932 编码', '只识读文件名', '优先识读文件名/sheet名', '采用双向子串识别账户号', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
@@ -4711,17 +4729,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
-  await test('个性化映射设置：勾选行按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在勾选行最后，其下是三个下拉框行；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
-    assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式', '模板表头字段不固定'].includes(name)).sort());
+  await test('个性化映射设置：勾选行按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在勾选行最后，其下是三个下拉框行；余额账单模板这一组只显示「需要币种映射」「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
+    assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '需要币种映射', '存在特殊日期格式', '模板表头字段不固定'].includes(name)).sort());
     await openPersonalizedMapping();
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 9, 11, 13, 13, 6, 14, 11, 10, 11, 12]);
+    assert.deepEqual(lengths, [5, 6, 7, 8, 8, 8, 9, 11, 13, 13, 6, 14, 11, 10, 11, 12]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
-    assert.deepEqual(await js(`cfg.group().filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(cfg.rowName)`), ['存在特殊日期格式']);
+    assert.deepEqual(await js(`cfg.group().filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(cfg.rowName)`), ['需要币种映射', '存在特殊日期格式']);
     await openPersonalizedMapping({ advanced: MAIN_ADVANCED_FIELDS.filter(field => field !== '按字段区分发生额') });
     assert.equal(await js(`Boolean(cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]'))`), false);
     assert.deepEqual(await js('cfg.group().map(cfg.rowName)'), PERSONALIZED_ORDER.filter(name => !['特征值设置', '按字段区分发生额'].includes(name)));

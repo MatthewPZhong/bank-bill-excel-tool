@@ -22,7 +22,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const acorn = require('acorn');
-const { completeStatementMain, pendingBillDeps } = require('../../tests/helpers/statement-main-defaults');
+const { completeStatementMain, currencyValueMappingDeps, pendingBillDeps } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -236,6 +236,7 @@ function loadTemplateHandlers(database, main) {
   };
   const scope = {
     ...pendingBillDeps(),
+    ...currencyValueMappingDeps(),
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
     ...main,

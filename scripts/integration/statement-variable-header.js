@@ -2,11 +2,12 @@
 //   spec：changes/v3.2.37/feat/statement-variable-header-filename-only/spec.md）
 //   在真实应用（Main + Preload + Renderer）里验证：
 //   变动列：原表头、换了表头的 xlsx / csv 各导入一份，明细行数、金额、币种与余额一致；按表头自动识别模板；多一列、变动列没有
-//     表头文字、有一段少了固定列时拒绝；专用模板只对上其中一段时不自动选它；取消勾选后换了表头的文件仍对不上；模板【更新】只有变动列不同时视为没有变化；日志写出实际列名。
+//     表头文字、有一段少了固定列时拒绝；专用模板只对上其中一段时不自动选它；最匹配的模板因有一段少了
+//     固定列而不能用时，不改用列数更少的模板（v3.2.38）；取消勾选后换了表头的文件仍对不上；模板【更新】只有变动列不同时视为没有变化；日志写出实际列名。
 //   只识读文件名：账单里是别的账号、别的币种时仍按文件名入账；文件名识别不出、一份文件多段时进确认页；只有一个大账号的渠道
 //     同样按文件名识别；「优先识读文件名/sheet名」遇到同样的内容仍进确认页；两项同时提交时以「只识读」为准。
-//   Billflow：换了表头、按文件名识别的任务成功，账单行里映射不了的币种不影响结果；识别不出、多段、专用模板只对上一段的任务失败
-//     且没有产物。
+//   Billflow：换了表头、按文件名识别的任务成功，账单行里映射不了的币种不影响结果；识别不出、多段、专用模板只对上一段、最匹配的
+//     模板不能用的任务失败且没有产物。
 //   模板包：v19 往返一致，高于支持版本的整包拒绝。
 //
 // 用法：node scripts/integration/statement-variable-header.js
@@ -25,13 +26,18 @@ const VAR_HEADERS = ['交易日期', '账号', '币种', '收入', '支出'];
 const CHANGED = ['交易日期', '账号', '币种', '12月入账(Dec)', 'Withdrawal 2026/12'];
 // 同一银行另有一个表头写死的专用模板
 const DEDICATED = ['交易日期', '账号', '币种', '11月入账(Nov)', 'Withdrawal 2026/11'];
+// 列数更多的变动表头模板，与一个只对得上它前 5 列的模板
+const WIDE = [...VAR_HEADERS, '余额'];
+const WIDE_CHANGED = ['交易日期', '账号', '币种', 'In', 'Out', '余额'];
+const NARROW = WIDE_CHANGED.slice(0, 5);
 const NAME_HEADERS = {
   FNO: ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'],
   ONE: ['Value Date', 'Ccy', 'In', 'Out'],
   FPR: ['Txn Date', 'Txn Ccy', 'Paid In', 'Paid Out']
 };
 const ACCOUNTS = {
-  VAR: '6001000000000001', FNO_A: '7001000000000001', FNO_B: '7001000000000002', ONE: '7101000000000001', FPR_A: '7201000000000001', FPR_B: '7201000000000002'
+  VAR: '6001000000000001', FNO_A: '7001000000000001', FNO_B: '7001000000000002', ONE: '7101000000000001', FPR_A: '7201000000000001', FPR_B: '7201000000000002',
+  NAR: '7301000000000001'
 };
 const VARIABLE_CONFIG = { enabled: true, fields: [{ header: '收入', slot: 1 }, { header: '支出', slot: 2 }] };
 const ONLY = '只识读文件名';
@@ -97,15 +103,24 @@ function parent() {
     const create = (name, headers) => database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers }).id;
     const varId = create('VAR-US', VAR_HEADERS);
     create('VAR-US-NOV', DEDICATED);
+    const wideId = create('WID-US', WIDE);
+    const narrowId = create('NAR-US', NARROW);
     const nameIds = Object.fromEntries(Object.entries(NAME_HEADERS).map(([key, headers]) => [key, create(`${key}-US`, headers)]));
+    // 同一个银行账号在两个渠道里映射到不同的清结算账号：选错模板就记错账号
+    database.saveAccountMappings({ templateId: narrowId }, [{ bankAccountId: ACCOUNTS.VAR, clearingAccountId: ACCOUNTS.NAR }]);
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'VAR', ownerKind: 'template', ownerId: varId },
-      { institutionCode: 'FNO', ownerKind: 'template', ownerId: nameIds.FNO }
+      { institutionCode: 'FNO', ownerKind: 'template', ownerId: nameIds.FNO },
+      { institutionCode: 'NAR', ownerKind: 'template', ownerId: narrowId }
     ]);
     database.close();
 
     const varMappings = [
       map('BillDate', '交易日期'), map('MerchantId', '账号'), map('Currency', '币种'), map('Credit Amount', '收入'), map('Debit Amount', '支出'),
+      map('Balance', '通过发生额计算')
+    ];
+    const narrowMappings = [
+      map('BillDate', '交易日期'), map('MerchantId', '账号'), map('Currency', '币种'), map('Credit Amount', 'In'), map('Debit Amount', 'Out'),
       map('Balance', '通过发生额计算')
     ];
     const nameMappings = (key, toggles) => {
@@ -136,11 +151,16 @@ function parent() {
     seed('ONE-US', ACCOUNTS.ONE, 'USD', 300);
     seed('FPR-US', ACCOUNTS.FPR_A, 'USD', 400);
     seed('FPR-US', ACCOUNTS.FPR_B, 'EUR', 500);
+    seed('WID-US', ACCOUNTS.VAR, 'USD', 1000);
+    seed('NAR-US', ACCOUNTS.NAR, 'USD', 600);
 
     // ===== 账单 =====
     // 同一组交易，只有日期与表头不同
     const varRows = (date) => [[date, ACCOUNTS.VAR, 'USD', 100.5, ''], [date, ACCOUNTS.VAR, 'USD', '', 30], [date, ACCOUNTS.VAR, 'USD', 2, '']];
     const varExpected = [[ACCOUNTS.VAR, 'USD', 100.5, 0], [ACCOUNTS.VAR, 'USD', 0, 30], [ACCOUNTS.VAR, 'USD', 2, 0]];
+    // 表头上方只有余额小表与起止日期；前面另有一段少了「账号」
+    const wideRows = (date) => [WIDE_CHANGED, ...varRows(date).map((row) => [...row, ''])];
+    const blockedRows = (date) => [WIDE_CHANGED.filter((name) => name !== '账号'), [date, 'USD', 9, '', ''], ...wideRows(date)];
     const varFiles = {
       original: writeSource('VAR-original.xlsx', [VAR_HEADERS, ...varRows('2026-12-03')]),
       changed: writeSource('VAR-changed.xlsx', [CHANGED, ...varRows('2026-12-04')]),
@@ -150,7 +170,9 @@ function parent() {
       // 后一段少了「币种」：按前一段的列位置取数，支出 30 会读成收入
       missingColumn: writeSource('VAR-missing.csv', [CHANGED, ...varRows('2026-12-06'), CHANGED.filter((name) => name !== '币种'), ['2026-12-06', ACCOUNTS.VAR, '', 30]]),
       split: writeSource('VAR-split.xlsx', [DEDICATED, ...varRows('2026-11-28'), CHANGED, ...varRows('2026-12-06')]),
-      disabled: writeSource('VAR-disabled.xlsx', [CHANGED, ...varRows('2026-12-06')])
+      disabled: writeSource('VAR-disabled.xlsx', [CHANGED, ...varRows('2026-12-06')]),
+      wide: writeSource('WID-range.xlsx', [['交易日期', '币种', '期初余额'], ['查询日期', '2026-12-01', '20261231'], ...wideRows('2026-12-02')]),
+      blocked: writeSource('WID-blocked.xlsx', blockedRows('2026-12-06'))
     };
     // 表头上方写着另一个大账号、行里也是另一个币种
     const other = (key, account, date, currency = 'USD') => [[`Account: ${account}`], [account], NAME_HEADERS[key], [date, currency, 10, ''], [date, currency, '', 4]];
@@ -187,6 +209,7 @@ function parent() {
       named: stageTask('FNO', 'named', `Daily_${ACCOUNTS.FNO_B}_EUR.xlsx`, other('FNO', ACCOUNTS.FNO_A, '2026-12-02', '查不到的币种')),
       extraColumn: stageTask('VAR', 'extra', 'Var-extra.xlsx', [['交易日期', '账号', '币种', '手续费', 'A', 'B'], ['2026-12-02', ACCOUNTS.VAR, 'USD', 1, 2, '']]),
       split: stageTask('VAR', 'split', 'Var-split.xlsx', [DEDICATED, ...varRows('2026-12-02'), CHANGED, ...varRows('2026-12-02')]),
+      blocked: stageTask('NAR', 'blocked', 'Nar-blocked.xlsx', blockedRows('2026-12-02')),
       variable: stageTask('VAR', 'variable', 'Var-daily.xlsx', [CHANGED, ...varRows('2026-12-02')])
     };
     const deliver = (folder) => ({ op: 'deliver', folder });
@@ -202,6 +225,8 @@ function parent() {
       save('invalidConfig', varId, varMappings, { variableHeaderConfig: { enabled: true, fields: [] } }),
       save('saveVar', varId, varMappings, { variableHeaderConfig: VARIABLE_CONFIG }),
       save('saveVarAgain', varId, varMappings),
+      save('saveWide', wideId, varMappings, { variableHeaderConfig: VARIABLE_CONFIG }),
+      save('saveNarrow', narrowId, narrowMappings),
       save('saveFno', nameIds.FNO, nameMappings('FNO', [PRIORITY, ONLY])),
       save('saveOne', nameIds.ONE, nameMappings('ONE', [ONLY])),
       save('saveFpr', nameIds.FPR, nameMappings('FPR', [PRIORITY])),
@@ -220,6 +245,8 @@ function parent() {
       { op: 'import', id: 'blankHeader', file: varFiles.blankHeader, templateId: varId },
       { op: 'import', id: 'missingColumn', file: varFiles.missingColumn, templateId: varId },
       { op: 'import', id: 'split', file: varFiles.split, templateId: '__FILENAME_MAPPING__' },
+      { op: 'import', id: 'wide', file: varFiles.wide, templateId: '__FILENAME_MAPPING__' },
+      { op: 'import', id: 'blocked', file: varFiles.blocked, templateId: '__FILENAME_MAPPING__' },
       { op: 'files', files: [varFiles.changed] },
       { op: 'call', id: 'headerUpdate', api: 'templates.previewHeaderUpdate', args: [varId] },
       // 只识读文件名
@@ -270,7 +297,7 @@ function parent() {
     equal(state.commit.status, 'success', '导入银行账户信息');
     equal(state.invalidConfig.status, 'error', '勾选了却没有变动字段：不保存');
     check(/请点击【字段配置】/.test(state.invalidConfig.message), '提示去【字段配置】', state.invalidConfig);
-    ['saveVar', 'saveVarAgain', 'saveFno', 'saveOne', 'saveFpr', 'disableVar'].forEach((id) => equal(state[id].status, 'success', `${id} ${state[id].message || ''}`));
+    ['saveVar', 'saveVarAgain', 'saveWide', 'saveNarrow', 'saveFno', 'saveOne', 'saveFpr', 'disableVar'].forEach((id) => equal(state[id].status, 'success', `${id} ${state[id].message || ''}`));
     equal(state.varMappings.template.variableHeaderConfig, VARIABLE_CONFIG, '变动字段随映射保存，之后不带这项的保存不会清掉');
     const toggleOf = (mappings, field) => (mappings.find((item) => item.templateField === field) || {}).mappedField || '';
     equal([ONLY, PRIORITY].map((field) => toggleOf(state.fnoMappings.mappings, field)), ['是', ''], '两个文件名勾选互斥，以「只识读文件名」为准');
@@ -288,6 +315,11 @@ function parent() {
     check(state.blankHeader.status === 'error' && /「支出」的位置没有表头文字/.test(state.blankHeader.message), '变动列没有表头文字：拒绝', state.blankHeader);
     check(state.missingColumn.status === 'error' && /第 5 行像另一段表头.*「币种」/.test(state.missingColumn.message), '后一段少了固定列：拒绝，指出行号与列名', state.missingColumn);
     check(state.split.status === 'error' && /同时匹配到多个模板：.*「?VAR-US、VAR-US-NOV|同时匹配到多个模板：VAR-US-NOV、VAR-US/.test(state.split.message), '专用模板只对上其中一段：不自动选它，请手动选择', state.split);
+    equal(state.wide.status, 'success', `表头上方有起止日期：照常自动选用列数最多的模板 ${state.wide.message || ''}`);
+    equal(detailRows(exportOf('WID', 'COMMON', '2026-12-02')), varExpected, '表头上方有起止日期：明细');
+    check(state.blocked.status === 'error'
+      && /最匹配的是模板「WID-US」，但.*第 1 行像另一段表头、下面还有交易，但没有固定列「账号」.*模板「NAR-US」只对得上其中几列，没有自动改用/.test(state.blocked.message),
+    '最匹配的模板因有一段少了固定列而不能用：整份拒绝，不改用列数更少的模板', state.blocked);
     equal(state.exports.filter((file) => /-2026-12-06\.xlsx$/.test(file)), [], '拒绝的账单没有生成');
     equal([state.headerUpdate.status, state.headerUpdate.diff && state.headerUpdate.diff.identical], ['success', true], '模板【更新】：只有变动列不同时没有变化');
     equal(state.disabledMappings.template.variableHeaderConfig, { ...VARIABLE_CONFIG, enabled: false }, '取消勾选保留变动字段');
@@ -314,6 +346,7 @@ function parent() {
     failure(tasks.segments, /大账号/, 'Billflow 一份文件两段');
     failure(tasks.extraColumn, /6 列表头，模板是 5 列/, 'Billflow 多一列');
     failure(tasks.split, /同时匹配到多个模板/, 'Billflow 专用模板只对上其中一段');
+    failure(tasks.blocked, /最匹配的是模板「WID-US」.*没有自动改用/, 'Billflow 最匹配的模板不能用');
     const named = readResult(tasks.named);
     equal([named.status, named.files.map((file) => [file.billType, file.rows])], ['ok', [['TRANSACTION', 2], ['BALANCE', 2]]], `Billflow 按文件名 ${named.message || ''}`);
     equal(detailRows(outbox(tasks.named, named.files[0].name)), [[ACCOUNTS.FNO_B, 'EUR', 10, 0], [ACCOUNTS.FNO_B, 'EUR', 0, 4]], 'Billflow：账号与币种都取文件名');
@@ -405,7 +438,7 @@ function child() {
         },
         futureBundle: async ({ from, to }) => {
           const bundle = JSON.parse(fs.readFileSync(from, 'utf8'));
-          fs.writeFileSync(to, JSON.stringify({ ...bundle, bundleVersion: 21 })); // v3.2.38 起可读到 v20
+          fs.writeFileSync(to, JSON.stringify({ ...bundle, bundleVersion: 999 }));
         },
         deliver: async ({ folder }) => {
           fs.writeFileSync(path.join(exchange, 'inbox', folder, 'READY'), '');
