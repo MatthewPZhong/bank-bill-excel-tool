@@ -964,14 +964,14 @@ test('来源跟着明细走：复制、按地区拆开、多次合并之后，�
   assert.deepEqual([cloned.sourceFiles[0] === first.detailRows.sourceFiles[0], cloned.sourceFiles === first.detailRows.sourceFiles], [true, false]);
 
   const pieces = splitEntriesByLocation({
-    entries: [first, second], locations: ['GB', 'HK'], locate: (merchantId) => (merchantId === 'ACC2' ? 'HK' : 'GB')
+    entries: [first, second], locations: ['GB', 'SG'], locate: (merchantId) => (merchantId === 'ACC2' ? 'SG' : 'GB')
   });
   assert.deepEqual(pieces.map(({ location, entries }) => {
     const merged = mergeMappedDetailRows(entries.map((entry) => entry.detailRows));
     return [location, merged.rowMetas.map((meta) => [meta.sourceFile.name, meta.sourceRowNumber]), merged.sourceFiles.map((file) => file.name)];
   }), [
     ['GB', [['上午.csv', 2], ['下午.csv', 2]], ['上午.csv', '下午.csv']],
-    ['HK', [['上午.csv', 3]], ['上午.csv']]
+    ['SG', [['上午.csv', 3]], ['上午.csv']]
   ]);
 
   const once = mergeMappedDetailRows([first.detailRows, dropSourceRows(second.detailRows, new Set([2]))]);
