@@ -66,7 +66,7 @@ function setStatus(message, tone = 'info', options = {}) {
     errorReportReady: state.hasErrorReport,
     detailAlertReady: Boolean(state.detailAlertText),
     manualBalancePromptReady: state.manualBalancePromptReady,
-    manualBalancePromptTitle: ({ gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': (state.manualBalancePrompt?.replacements||[]).some((item)=>item&&item.generationMethod==='余额账单') ? '点击处理余额替换' : '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
+    manualBalancePromptTitle: ({ source: '点击处理当天余额覆盖', gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': (state.manualBalancePrompt?.replacements||[]).some((item)=>item&&item.generationMethod==='余额账单') ? '点击处理余额替换' : '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
       || (state.manualBalancePrompt?.seedMismatch ? '点击核对上一账单日余额' : ''),
     idleTitle: options.idleTitle ?? getStatusBoxTitle(config.getAccountMappingCount()),
     logMessage: options.logMessage
@@ -473,8 +473,8 @@ async function handleOpenAccountMappings() {
           openInteraction(kind,result,()=>createAlertDialog(text,{skipLogReport:true})); return;
         }
         applyStatementResult(result);
-        // 账单日期断档、余额校验不一致、人工补录替换直接弹出确认；关闭后仍可点击状态框重新打开。
-        if(['gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
+        // 当天余额覆盖、账单日期断档、余额校验不一致、人工补录替换直接弹出确认；关闭后仍可点击状态框重新打开。
+        if(['source','gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
         return;
       }
       if(result.status==='select-export-scope') {
@@ -485,7 +485,7 @@ async function handleOpenAccountMappings() {
       }
       if(kind==='balance'&&(result.manualBalancePromptReady||result.status==='manual-balance-required')) {
         applyManualBalancePromptStatus(result);
-        if(['gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
+        if(['source','gap','mismatch','seed-replace'].includes(result.manualBalancePrompt?.reason)) openModal(()=>createManualBalanceSeedDialog(result.manualBalancePrompt));
         return;
       }
       if(kind==='monthly'&&['MONTHLY_BALANCE_NO_PENDING','MONTHLY_BALANCE_FILE_MISSING'].includes(result.errorCode)) {

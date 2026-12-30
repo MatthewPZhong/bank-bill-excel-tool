@@ -173,6 +173,7 @@ function createStatementGenerationHelpers(deps) {
     buildImportWarningDetailLines,
     buildImportWarningMessage,
     buildManualBalanceRequiredResult,
+    buildBalanceSourceConfirmResult,
     buildBalanceGapConfirmResult,
     buildBalanceMismatchConfirmResult,
     buildBalanceSeedReplaceConfirmResult,
@@ -566,7 +567,7 @@ function createStatementGenerationHelpers(deps) {
           templateBankName
         );
 
-        // 断档“不补录”与余额不一致“确认继续”共用会话确认集合（键以类型前缀区分）。
+        // 断档“不补录”、余额不一致“确认继续”与各类“确认覆盖”共用会话确认集合（键以类型前缀区分）。
         const acknowledgedBalanceKeys = typeof getAcknowledgedBalanceGapKeys === 'function'
           ? getAcknowledgedBalanceGapKeys()
           : null;
@@ -587,6 +588,9 @@ function createStatementGenerationHelpers(deps) {
             ? readBalanceSeedRecords(seedStorageRoot, templateBankName)
             : [],
           seenManualBalanceSeeds,
+          importSourceFiles: preparedBatch.importSourceFiles || [],
+          droppedSourceRows: preparedBatch.detailRows.droppedSourceRows || [],
+          acknowledgedBalanceSourceKeys: acknowledgedBalanceKeys,
           filteredDays: preparedBatch.detailRows.singleDateDroppedDays || null,
           resolvePreviousBalanceSeed: ({ bankName, merchantId, currency, targetBillDate, generationMethod }) => (
             findPreviousBalanceSeed(ensureStorageRoot(), {
@@ -598,6 +602,9 @@ function createStatementGenerationHelpers(deps) {
             })
           )
         });
+        if (Array.isArray(balanceResult.confirmedBalanceSourceConflicts) && balanceResult.confirmedBalanceSourceConflicts.length) {
+          warnings.push({ type: 'balance-source-confirmed', sourceConflicts: balanceResult.confirmedBalanceSourceConflicts });
+        }
         if (balanceResult.skippedBalanceGaps.length) {
           warnings.push({ type: 'balance-gap-skipped', gaps: balanceResult.skippedBalanceGaps });
         }
@@ -692,6 +699,12 @@ function createStatementGenerationHelpers(deps) {
                     }
                   : {})
               }
+            });
+          } else if (error.code === 'BALANCE_SOURCE_CONFIRM_REQUIRED') {
+            warnings.push({
+              type: 'balance-source-confirm',
+              message: error.message,
+              sourceConflicts: Array.isArray(error.context?.sourceConflicts) ? error.context.sourceConflicts : []
             });
           } else if (error.code === 'BALANCE_GAP_CONFIRM_REQUIRED') {
             warnings.push({
@@ -809,7 +822,9 @@ function createStatementGenerationHelpers(deps) {
     return emptyFiles;
   }
 
-  function buildPreparedStatementBatchFromEntries({ config, fileEntries = [] }) {
+  // importSourceFiles（v3.2.38）：这次导入的全部文件（statement-session.js collectSourceFiles），多模板分组生成时由调用方给出；
+  //   缺省为本批的文件。导入时模板还不出余额的条目没有文件信息，按来源不明核对
+  function buildPreparedStatementBatchFromEntries({ config, fileEntries = [], importSourceFiles = null }) {
     if (typeof assertEntryRowCurrencies === 'function') assertEntryRowCurrencies({ config, fileEntries });
     const unmatchedFiles = collectUnmatchedAmountSplitFiles(fileEntries);
     const unmatchedBillSplitFiles = collectUnmatchedBillSplitFiles(fileEntries);
@@ -865,6 +880,7 @@ function createStatementGenerationHelpers(deps) {
       balanceMode: config.balanceMode,
       selectedMerchantId,
       selectedCurrency,
+      importSourceFiles: importSourceFiles || detailRows.sourceFiles || [],
       inputFilePaths: fileEntries.map((entry) => entry.filePath),
       unmatchedAmountSplitFiles: unmatchedFiles,
       unmatchedBillSplitFiles,
@@ -927,6 +943,13 @@ function createStatementGenerationHelpers(deps) {
 
   function extractManualBalancePromptWarning(warnings = []) {
     return warnings.find((warning) => warning.type === 'balance-seed-required') || null;
+  }
+
+  // 多个模板组各自返回的、当天余额已由别的账单算出的账户日期合并成一次确认（在补录之后、断档之前处理，v3.2.38）。
+  function extractBalanceSourceConfirmItems(warnings = []) {
+    return warnings
+      .filter((warning) => warning.type === 'balance-source-confirm')
+      .flatMap((warning) => (Array.isArray(warning.sourceConflicts) ? warning.sourceConflicts : []));
   }
 
   // 多个模板组各自返回的断档合并成一次确认。
@@ -1091,6 +1114,24 @@ function createStatementGenerationHelpers(deps) {
       }
       return attachCrossSheetBackfillSkipped(
         attachDuplicateDropped(manualResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
+        generatedFiles.warnings
+      );
+    }
+
+    const balanceSourceConflicts = extractBalanceSourceConfirmItems(generatedFiles.warnings);
+    if (balanceSourceConflicts.length && typeof buildBalanceSourceConfirmResult === 'function') {
+      const sourceResult = buildBalanceSourceConfirmResult(balanceSourceConflicts, generatedFiles);
+      if (unmatchedAmountSplitFiles.length) {
+        sourceResult.unmatchedAmountSplitFiles = unmatchedAmountSplitFiles;
+      }
+      if (unmatchedBillSplitFiles.length) {
+        sourceResult.unmatchedBillSplitFiles = unmatchedBillSplitFiles;
+      }
+      if (emptyPreprocessedFiles.length) {
+        sourceResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
+      }
+      return attachCrossSheetBackfillSkipped(
+        attachDuplicateDropped(sourceResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
     }
@@ -1418,6 +1459,7 @@ function createStatementGenerationHelpers(deps) {
     countNegativeAmountConvertedRows,
     createGenerationContext,
     extractManualBalancePromptWarning,
+    extractBalanceSourceConfirmItems,
     extractBalanceGapConfirmGaps,
     extractBalanceMismatchConfirmItems,
     extractBalanceSeedReplaceConfirmItems,

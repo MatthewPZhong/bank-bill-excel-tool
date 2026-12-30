@@ -441,6 +441,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.top().querySelector('.icon-close').click()`); await tick();
     await js(`document.getElementById('statusBox').click()`); await tick();
     assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-seed-replace-card'))`), true);
+    await js(`statementFixture.host.dispose();`);
+    await setup();
+    // v3.2.38 当天余额由别的账单算出：导入后直接弹确认；关闭后状态框可重新打开；【导出余额】选全部批次后仍待确认时同样弹出。
+    await js(`statementFixture.pendingSource=statementFixture.next.import={status:'manual-balance-required',message:'当天已有余额，这次的账单可能没有包含当天的全部交易（1 处），请返回重选或确认覆盖',manualBalancePromptReady:true,
+      manualBalancePrompt:{reason:'source',merchantId:'SRC',currency:'USD',targetBillDate:'2026-12-01',
+        sourceConflicts:[{key:'S1',merchantId:'SRC',currency:'USD',billDate:'2026-12-01',detail:'已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'}]},
+      detailReady:true,balanceReady:false};
+      statementFixture.controller.commands.importFile();`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    assert.equal(await js(`statementFixture.feedback.at(-1).options.manualBalancePromptTitle`), '点击处理当天余额覆盖');
+    await js(`statementFixture.top().querySelector('.icon-close').click()`); await tick();
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    await js(`statementFixture.top().querySelector('[data-action="review"]').click()`); await tick();
+    await js(`statementFixture.next.balance={status:'select-export-scope'};statementFixture.controller.commands.exportBalance()`); await tick();
+    await js(`statementFixture.next.balance=statementFixture.pendingSource;statementFixture.top().querySelector('[data-scope="all"]').click()`); await tick();
+    assert.equal(await js(`Boolean(statementFixture.top()?.querySelector('.balance-source-card'))`), true);
+    assert.equal(await js(`statementFixture.calls.filter(call=>call.name==='error').length`), 0);
   });
   await test('导出余额范围公共工厂准确传 current/all；导出明细固定 current 不弹范围；错误报告成功后仍可再次导出', async () => {
     await setup(); await js(`statementFixture.controller.commands.importFile()`);

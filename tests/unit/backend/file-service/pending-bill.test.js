@@ -95,6 +95,17 @@ test('逐行判定：三类状态、不匹配、命中多类规则', () => {
   assert.deepEqual(state({ 状态: 'cancel', 摘要: '结清' }), ['', ['clear', 'reverse']]);
 });
 
+test('判定规则读取的源列：三类规则都算，特征值按它的源字段；不含识别字段（v3.2.38 比较账单内容时不看这些列）', () => {
+  const columnsOf = (rules) => {
+    const { stateColumns } = compilePendingBillConfig(config({ rules }), {
+      sourceIndexByField: indexOf(), featureFilters: [STATUS_FEATURE], hasFeatureValues: true
+    });
+    return Array.from(new Set(stateColumns)).sort((left, right) => left - right).map((index) => HEADERS[index]);
+  };
+  assert.deepEqual(columnsOf(config().rules), ['状态']);
+  assert.deepEqual(columnsOf({ pending: rule(statusRef, 'pen'), clear: rule('摘要', '入账'), reverse: rule('状态', 'cancel') }), ['状态', '摘要']);
+});
+
 test('识别值：取源字段原文、只去首尾空白，按顺序拼接；特征值取筛选后的值', () => {
   const { classify } = compilePendingBillConfig(config({ identityFields: ['流水号', '摘要'] }), { sourceIndexByField: indexOf() });
   assert.deepEqual(classify(rowOf({ 流水号: ' 0012 ', 摘要: 'A' })).parts, ['0012', 'A']);

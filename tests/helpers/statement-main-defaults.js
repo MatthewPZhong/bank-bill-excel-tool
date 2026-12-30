@@ -5,6 +5,7 @@
 
 const { buildAccountMappingByBankId, resolveClearingAccountByCurrency } = require('../../src/backend/file-service/account-mapping-lookup');
 const { PENDING_BILL_LABEL } = require('../../src/backend/file-service/pending-bill');
+const { collectSourceFiles } = require('../../src/main-process/statement-session');
 
 const normalizeCell = (value) => String(value == null ? '' : value).trim();
 
@@ -22,6 +23,7 @@ function statementMainDefaults(functionSource) {
     splitGenerationGroupByLocation: (group) => [group],
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
     restoreSplitEntries: (entries) => entries,
+    collectSourceFiles,
     readCurrencyAccountMapping: () => null,
     // v3.2.37：账单声明范围偏小时的日志；没有勾选「需要生成自有及其他账户账单」，全部候选都是未勾选时的候选
     logStatementRangeExpansion: () => {},
@@ -102,6 +104,7 @@ function allAccountsDeps() {
 
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
+    collectSourceFiles,
     logStatementRangeExpansion: () => {},
     ...require('../../src/main-process/opened-big-account-recognition'),
     buildAccountMappingByBankId,

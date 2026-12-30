@@ -183,7 +183,8 @@ function collectPendingBillTargets({ config, lookups = [], extraSources = [], fe
 }
 
 // 生成前编译一次。sourceIndexByField：源表头 → 列下标；featureFilters 为本次启用的特征值。字段不在源文件表头中时拒绝生成。
-//   返回 { classify(row, featureValues, { originals, isUnreadable }) }，结果 { state, matched, parts, unverified, stateText }：
+//   返回 { classify(row, featureValues, { originals, isUnreadable }), stateColumns }，stateColumns 为判定规则读取的源列下标；
+//   classify 的结果 { state, matched, parts, unverified, stateText }：
 //   matched 多于一项即命中多类规则（由处理计划拒绝）；parts 为识别字段各部分的原文；unverified 为识别值无法核对原值；
 //   identityMissed 为识别字段里有内容、却一部分都没取到（如不足部分值的起始位）。
 //   判定规则与「过滤账单」一样按读到的值比较；识别值取单元格原文 originals（文本型工作簿的 00123 会被读成数字 123），
@@ -237,7 +238,8 @@ function compilePendingBillConfig(rawConfig, { sourceIndexByField, featureFilter
       stateText: Array.from(new Set(stateIndexes.map((index) => normalizeCell(cells[index])).filter(Boolean))).join(' / ')
     };
   }
-  return { classify };
+  const stateColumns = collectPendingBillRuleRefs(config).map((ref) => (sourceIndexByRef.has(ref) ? sourceIndexByRef.get(ref) : indexOfRef(ref)));
+  return { classify, stateColumns };
 }
 
 // 识别值：各部分按顺序序列化，不会把「A|B」与「A」「B」认成相同；各部分都为空时返回 ''

@@ -207,7 +207,7 @@ function writeSource(filePath, rows) {
 }
 
 function mapSource(filePath) {
-  return buildMappedRows({ inputFilePath: filePath, orderedTargetFields: ORDERED_FIELDS, mappingByField: MAPPING });
+  return buildMappedRows({ inputFilePath: filePath, orderedTargetFields: ORDERED_FIELDS, mappingByField: MAPPING, trackSourceFile: true });
 }
 
 function readBalanceSheet(filePath) {

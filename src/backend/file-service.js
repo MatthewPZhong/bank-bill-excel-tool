@@ -70,6 +70,7 @@ const {
   validatePendingBillConfig
 } = require('./file-service/pending-bill');
 const { hasPendingBill } = require('./file-service/pending-bill-plan');
+const { digestSourceRows, findOrdinalColumns } = require('./file-service/source-row-digests');
 const {
   VARIABLE_HEADER_LABEL,
   alignVariableHeadersToTemplate,
@@ -341,6 +342,9 @@ function buildMappedRows({
   // v3.2.35：「存在Pending账单」的设置（main.js 只在勾选且设置有效时下发，否则为 null）——每个源行的状态、识别值与源行引用
   //   写入 rowMetas[i].pendingBill（同一源行拆出的多行共用一个对象），由 pending-bill-plan.js 处理后去掉。不改映射结果。
   pendingBillConfig = null,
+  // v3.2.38：余额记录写明来自哪些文件——为 true 时结果带 sourceFiles（[{ name, sha256, rowDigests }]，rowDigests 为各源行的
+  //   内容指纹，见 source-row-digests.js）。不改映射结果
+  trackSourceFile = false,
   // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
   //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
   //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
@@ -3712,6 +3716,15 @@ function buildMappedRows({
     Object.defineProperty(mappedRows, 'variableHeaderSegments', { value: sourceVariableHeaderSegments, enumerable: false });
   }
 
+  // 源文件的内容指纹，在同一读取守卫内计算：导入确认后文件有变化时与读取一样拒绝
+  const readSourceFingerprint = () => {
+    const readGuard = readOptions && readOptions.readGuard;
+    const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(inputFilePath) : undefined;
+    const fingerprint = computeFileFingerprint(inputFilePath);
+    if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, inputFilePath);
+    return fingerprint;
+  };
+
   if (crossSheetBackfill.enabled) {
     // v3.2.21：跨 Sheet 回填统计（导入提示）与补丁（导出明细时写出回填后的原始账单，见 cross-sheet-backfill-writer.js）
     // skippedTransactionRowNumbers：因未能回填而跳过、但带发生额（即本会作为交易行）的源行号。多账户分段文件识别下一段
@@ -3730,11 +3743,7 @@ function buildMappedRows({
     mappedRows.crossSheetBackfillPatches = crossSheetBackfill.patches;
     if (crossSheetBackfill.patches.length) {
       // 写出回填后的原始账单所需：主表名、物理列偏移、模板日期顺序，以及源文件指纹（导出前重算，不一致时不写出）。
-      //   指纹在同一读取守卫内计算：导入确认后文件有变化时与读取一样拒绝。
-      const readGuard = readOptions && readOptions.readGuard;
-      const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(inputFilePath) : undefined;
-      const fingerprint = computeFileFingerprint(inputFilePath);
-      if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, inputFilePath);
+      const fingerprint = readSourceFingerprint();
       mappedRows.crossSheetBackfillSource = {
         mainSheetName: (Array.isArray(workbookSheetNames) ? workbookSheetNames : listSheetNames(inputFilePath))[0] || '',
         columnOffset: sourceColumnOffset,
@@ -3743,6 +3752,19 @@ function buildMappedRows({
         sha256: fingerprint.sha256
       };
     }
+  }
+
+  if (trackSourceFile) {
+    // 「存在Pending账单」的状态列不算交易内容：同一天重新下载后只是状态变了，仍是同一笔
+    const ordinalColumns = findOrdinalColumns(sourceRows, new Set(sourceHeaders
+      .map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1))));
+    mappedRows.sourceFiles = [{
+      name: path.basename(String(inputFilePath || '')),
+      sha256: readSourceFingerprint().sha256,
+      rowDigests: digestSourceRows({
+        rows, rowNumbers, ignoredColumns: ordinalColumns.concat(pendingBillClassifier ? pendingBillClassifier.stateColumns : [])
+      })
+    }];
   }
 
   return mappedRows;

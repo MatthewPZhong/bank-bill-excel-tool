@@ -315,6 +315,25 @@ test('分配大账号可只返回指定条目：其余条目只计入账号块�
   assert.equal(countSelectionRowsByFile(undefined, entries), null);
 });
 
+// v3.2.38：分配大账号会重建明细；来自哪个文件、处理时去掉了哪些行要一起带过去，否则写进余额记录的来源不完整
+test('分配大账号后明细仍带着来自哪个文件与处理时去掉的行，行信息里的源行号不变', () => {
+  const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
+  deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
+  deps.buildFieldIndexMap = load('buildFieldIndexMap');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
+  const assign = load('applyBigAccountAssignmentsToFileEntries');
+  const sourceFile = { name: 'a.xlsx', sha256: 'a'.repeat(64), rowDigests: Buffer.alloc(32) };
+  const droppedRow = ['2026-12-01', '', '', '2', ''];
+  const detailRows = Object.assign([
+    ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['2026-12-01', '', '', '1', '']
+  ], { rowMetas: [{ sourceRowNumber: 2 }], sourceFiles: [sourceFile], droppedSourceRows: [{ row: droppedRow, sourceRowNumber: 3 }] });
+  const [assigned] = assign([{ filePath: '/synthetic/a.xlsx', matchedTemplateId: 1, detailRows }], [{ merchantId: 'M1', currency: 'USD', rowIndex: 0 }]);
+  assert.deepEqual(assigned.detailRows.slice(1), [['2026-12-01', 'M1', 'USD', '1', '']]);
+  assert.equal(assigned.detailRows.sourceFiles[0], sourceFile);
+  assert.deepEqual(assigned.detailRows.droppedSourceRows, [{ row: droppedRow, sourceRowNumber: 3 }]);
+  assert.equal(assigned.detailRows.rowMetas[0].sourceRowNumber, 2);
+});
+
 test('v3.2.22 只有表头的文件不占分配位置：选择窗口、分配执行与按文件计数编号一致；只有余额行的文件仍占一个', () => {
   const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
   deps.cloneRowsWithMetadata = cloneRowsWithMetadata;

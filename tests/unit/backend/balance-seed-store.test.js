@@ -1223,6 +1223,44 @@ test('结转标记：其他记录被写入时保留；本条被生成或修改�
   assert.equal(formatBalanceSeedRecordMethod(manual), '人工录入');
 });
 
+// v3.2.38 当天余额由哪些文件算出（spec：changes/v3.2.38/fix/statement-same-day-balance/spec.md §5）
+test('来源文件：只写在工具生成、不是自动结转的记录上；其他记录被写入时原样保留，本条被改写后去掉', () => {
+  const { appendMissingBalanceSeedRecords, importBalanceSeedRecords, readBalanceSeedRecordsStrict } = require('../../../src/backend/balance-seed-store');
+  const sourceFiles = [
+    { name: '上午 (1).csv', sha256: '0123456789abcdef'.repeat(2), rowCount: 3, rowsDigest: '00000000000000ff' },
+    { name: '下午.csv', sha256: 'f'.repeat(32), rowCount: 1, rowsDigest: 'a'.repeat(16) }
+  ];
+  const upsert = (merchantId, fields) => upsertBalanceSeedRecord(tmpRoot, {
+    templateName: 'CITI-GB', merchantId, currency: 'USD', billDate: '2026-12-01', endBalance: 100,
+    generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated, overwrite: true, ...fields
+  });
+  const sourcesOf = (merchantId) => {
+    const pick = (records) => records.find((record) => record.merchantId === merchantId).sourceFiles;
+    assert.deepEqual(pick(readBalanceSeedRecordsStrict(tmpRoot, 'CITI')), pick(readBalanceSeedRecords(tmpRoot, 'CITI')));
+    return pick(readBalanceSeedRecords(tmpRoot, 'CITI'));
+  };
+  upsert('A001', { sourceFiles });
+  upsert('A002', { sourceFiles: [], generationMethod: BALANCE_SEED_GENERATION_METHODS.statement });
+  const [persisted] = JSON.parse(fs.readFileSync(getBalanceSeedFilePath(tmpRoot, 'CITI'), 'utf8'));
+  assert.deepEqual([persisted.sourceFiles, persisted['生成方式']], [sourceFiles, '通过发生额计算']);
+  assert.deepEqual([sourcesOf('A001'), sourcesOf('A002')], [sourceFiles, []], '没有取自文件的交易时为空数组，与没有这一项不同');
+
+  // 其他记录被生成、结转、导入时，这两条的来源仍在
+  upsert('A003', {});
+  appendMissingBalanceSeedRecords(tmpRoot, 'CITI', [
+    { templateName: 'CITI-GB', merchantId: 'A004', currency: 'USD', billDate: '2026-12-01', endBalance: 1, carryForward: true, sourceFiles }
+  ], { generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated });
+  importBalanceSeedRecords(tmpRoot, 'CITI', [
+    { templateName: 'CITI-GB', merchantId: 'A005', currency: 'USD', billDate: '2026-12-01', endBalance: 1, expected: null }
+  ], { generationMethod: BALANCE_SEED_GENERATION_METHODS.manual, now: new Date('2026-12-02T00:00:00.000Z') });
+  assert.deepEqual([sourcesOf('A001'), sourcesOf('A002'), sourcesOf('A003'), sourcesOf('A004')], [sourceFiles, [], undefined, undefined]);
+
+  // 本条被人工修改、或由说不清来源的生成改写
+  upsert('A001', { generationMethod: BALANCE_SEED_GENERATION_METHODS.manual, sourceFiles });
+  upsert('A002', {});
+  assert.deepEqual([sourcesOf('A001'), sourcesOf('A002')], [undefined, undefined]);
+});
+
 // ========================================================================
 // v3.2.25 余额管理【导入余额】：整批导入（新增 + 替换，要么全部写入要么一条不写）
 // ========================================================================

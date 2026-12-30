@@ -852,6 +852,7 @@ const {
   applyBalanceGapConfirmDialogPreviewState,
   applyBalanceMismatchConfirmDialogPreviewState,
   applyBalanceSeedReplaceConfirmDialogPreviewState,
+  applyBalanceSourceConfirmDialogPreviewState,
   applyBalanceAddonManagerPreviewState,
   applyExportScopeDialogPreviewState,
   applyAmountSplitRulesDialogPreviewState,
@@ -2074,6 +2075,10 @@ async function applyFullInfo(info) {
   } else if (info.previewModal === 'balance-seed-replace-confirm-dialog') {
     setTimeout(() => {
       applyBalanceSeedReplaceConfirmDialogPreviewState();
+    }, 120);
+  } else if (info.previewModal === 'balance-source-confirm-dialog') {
+    setTimeout(() => {
+      applyBalanceSourceConfirmDialogPreviewState();
     }, 120);
   } else if (info.previewModal === 'balance-addon-manager') {
     setTimeout(() => {

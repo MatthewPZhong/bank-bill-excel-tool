@@ -200,6 +200,26 @@ function findBlockingBalanceWarning(warnings, request = null) {
     );
   }
 
+  // 当天的余额已由别的账单算出、这次的账单没有包含那些交易（v3.2.38）：多半是同一天的几份账单分在了几个任务里
+  const sourceConflicts = ofType('balance-source-confirm')
+    .flatMap((warning) => (Array.isArray(warning.sourceConflicts) ? warning.sourceConflicts : []));
+  if (sourceConflicts.length) {
+    const namesOf = (names) => names.join('、') || '未记录的文件';
+    return new AutomationTaskError(
+      'AUTOMATION_BALANCE_SOURCE_CONFLICT',
+      `当天已有余额，这次的账单可能没有包含当天的全部交易（${summarizeAccounts(sourceConflicts)}）：请把同一天的账单放进同一个任务重新投递；`
+        + '这次的账单已是当天的全部交易时，先在「设置 → 余额管理」删除这些账号当天的余额再投递',
+      {
+        detailLines: sourceConflicts.map((item) => (
+          `当天已有余额：账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}，${item.billDate}，`
+            + `已有 ${item.existingBalance}（来自 ${namesOf(item.existingFileNames)}），`
+            + `本次 ${item.balance === null ? '无法算出' : item.balance}（来自 ${namesOf(item.fileNames)}）`
+        )),
+        logLines: sourceConflicts.map((item) => `当天已有余额：${describeAccount(item.merchantId, item.currency)}，${item.billDate}`)
+      }
+    );
+  }
+
   const gaps = ofType('balance-gap-confirm').flatMap((warning) => (Array.isArray(warning.gaps) ? warning.gaps : []));
   // 上一条余额就是本次账单里前一个有交易的日子，缺的日期又都在任务区间内：不是漏跑，是同一个任务里隔天有交易。
   //   「通过发生额计算」的账号要逐日接着算，中间无交易的日子须先有余额，目前一个任务里做不到，请按天投递。

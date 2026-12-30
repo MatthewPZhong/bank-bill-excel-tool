@@ -195,7 +195,7 @@
 
         if (kind === 'balance' && (result.manualBalancePromptReady || result.status === 'manual-balance-required')) {
           applyManualBalancePromptStatus(result);
-          if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+          if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
             openModal(() => createManualBalanceSeedDialog(result.manualBalancePrompt));
           }
           return;
@@ -408,9 +408,69 @@
       pushAlert(overlay, () => createAlertDialog(escapeHtml(balanceSeedBusyMessage(result)), { onConfirm: null }));
     }
 
+    // 断档「不补录」与各类「确认」共用的按钮行为：提交 payload，按结果换成下一个提示、报错或关闭；提交期间两个按钮停用、弹窗不能关闭。
+    //   onOther 为另一个按钮（补录、返回）的动作，缺省为关闭弹窗。
+    function bindBalanceConfirmActions({ overlay, dialog, confirmBtn, otherBtn, payload, onOther = () => closeModal(overlay) }) {
+      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+      let saveInProgress = false;
+      registerModal(overlay, { canClose: () => !saveInProgress });
+
+      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      otherBtn.addEventListener('click', () => {
+        const handle = modalBridge.host.getHandle(overlay);
+        if (saveInProgress || !handle?.isOpen()) return;
+        onOther(handle);
+      });
+      confirmBtn.addEventListener('click', async () => {
+        const handle = modalBridge.host.getHandle(overlay);
+        if (saveInProgress || !handle?.isOpen()) return;
+        saveInProgress = true;
+        confirmBtn.disabled = true;
+        otherBtn.disabled = true;
+        let result = null;
+        try {
+          result = await api.files.saveBalanceSeed(payload);
+          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
+        } catch (error) {
+          if (handle.isOpen()) {
+            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
+              onConfirm: null
+            }));
+          }
+          return;
+        } finally {
+          saveInProgress = false;
+          if (handle.isOpen()) {
+            confirmBtn.disabled = false;
+            otherBtn.disabled = false;
+          }
+        }
+
+        if (result.status === 'busy') {
+          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
+          return;
+        }
+        applyStatementResult(result);
+        if (!handle.isOpen()) return;
+        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
+          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
+          return;
+        }
+        if (['error', 'failed'].includes(result.status)) {
+          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
+          if (statementErrorDetailsAlerted(result)) {
+            closeModal(overlay, { status: 'submitted', value: result });
+            return;
+          }
+          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
+          return;
+        }
+        closeModal(overlay, { status: 'submitted', value: result });
+      });
+    }
+
     // 发生额计算余额的日期断档：先确认补录或不补录，补录时转入补录弹窗。
     function createBalanceGapConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card';
@@ -439,62 +499,13 @@
         </div>
       `;
 
-      const skipBtn = dialog.querySelector('[data-action="skip-all"]');
-      const fillBtn = dialog.querySelector('[data-action="fill"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
-
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      fillBtn.addEventListener('click', () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        replaceModal(handle, () => createManualBalanceSeedDialog(prompt, {}, { gapConfirmed: true }));
-      });
-      skipBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        skipBtn.disabled = true;
-        fillBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({ skipBalanceGapKeys: gaps.map((gap) => gap.key) });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            skipBtn.disabled = false;
-            fillBtn.disabled = false;
-          }
-        }
-
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="skip-all"]'),
+        otherBtn: dialog.querySelector('[data-action="fill"]'),
+        onOther: (handle) => replaceModal(handle, () => createManualBalanceSeedDialog(prompt, {}, { gapConfirmed: true })),
+        payload: { skipBalanceGapKeys: gaps.map((gap) => gap.key) }
       });
 
       overlay.appendChild(dialog);
@@ -617,7 +628,6 @@
 
     // 账单里的余额逐日校验不一致：返回核查，或确认按账单余额生成（v3.2.16）。
     function createBalanceMismatchConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-mismatch-card';
@@ -646,60 +656,12 @@
         </div>
       `;
 
-      const reviewBtn = dialog.querySelector('[data-action="review"]');
-      const confirmBtn = dialog.querySelector('[data-action="confirm"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
-
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      reviewBtn.addEventListener('click', () => closeModal(overlay));
-      confirmBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        reviewBtn.disabled = true;
-        confirmBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({
-            confirmBalanceMismatchKeys: mismatches.map((mismatch) => mismatch.key)
-          });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            reviewBtn.disabled = false;
-            confirmBtn.disabled = false;
-          }
-        }
-
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceMismatchKeys: mismatches.map((mismatch) => mismatch.key) }
       });
 
       overlay.appendChild(dialog);
@@ -708,7 +670,6 @@
 
     // 同一账单日人工补录的期末余额与本次余额不一致：返回核查，或确认替换并生成（v3.2.16）。
     function createBalanceSeedReplaceConfirmDialog(prompt) {
-      const { applyStatementResult } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-seed-replace-card';
@@ -752,60 +713,55 @@
         </div>
       `;
 
-      const reviewBtn = dialog.querySelector('[data-action="review"]');
-      const confirmBtn = dialog.querySelector('[data-action="confirm"]');
-      let saveInProgress = false;
-      registerModal(overlay, { canClose: () => !saveInProgress });
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceSeedReplaceKeys: replacements.map((item) => item.key) }
+      });
 
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
-      reviewBtn.addEventListener('click', () => closeModal(overlay));
-      confirmBtn.addEventListener('click', async () => {
-        const handle = modalBridge.host.getHandle(overlay);
-        if (saveInProgress || !handle?.isOpen()) return;
-        saveInProgress = true;
-        reviewBtn.disabled = true;
-        confirmBtn.disabled = true;
-        let result = null;
-        try {
-          result = await api.files.saveBalanceSeed({
-            confirmBalanceSeedReplaceKeys: replacements.map((item) => item.key)
-          });
-          if (!result || typeof result !== 'object') throw new Error('余额生成未返回有效结果');
-        } catch (error) {
-          if (handle.isOpen()) {
-            pushAlert(overlay, () => createAlertDialog(`余额生成失败：${escapeHtml(error?.message || String(error || '未知错误'))}`, {
-              onConfirm: null
-            }));
-          }
-          return;
-        } finally {
-          saveInProgress = false;
-          if (handle.isOpen()) {
-            reviewBtn.disabled = false;
-            confirmBtn.disabled = false;
-          }
-        }
+      overlay.appendChild(dialog);
+      return overlay;
+    }
 
-        if (result.status === 'busy') {
-          if (handle.isOpen()) alertBalanceSeedBusy(overlay, result);
-          return;
-        }
-        applyStatementResult(result);
-        if (!handle.isOpen()) return;
-        if (result.manualBalancePromptReady && result.manualBalancePrompt) {
-          replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
-          return;
-        }
-        if (['error', 'failed'].includes(result.status)) {
-          // 已弹窗列出明细的终态错误（主进程已清除待补录提示）：关闭这个已失效的窗口，不再弹摘要
-          if (statementErrorDetailsAlerted(result)) {
-            closeModal(overlay, { status: 'submitted', value: result });
-            return;
-          }
-          pushAlert(overlay, () => createAlertDialog(result.message || '余额生成失败'));
-          return;
-        }
-        closeModal(overlay, { status: 'submitted', value: result });
+    // 当天的余额已由别的账单算出、这次的账单没有包含那些交易：返回重选，或确认只按这次的账单覆盖（v3.2.38）。
+    //   detail 由主进程给出（已有余额、这次的余额及各自来自哪些文件）
+    function createBalanceSourceConfirmDialog(prompt) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card manual-balance-card balance-gap-card balance-source-card';
+      const conflicts = Array.isArray(prompt?.sourceConflicts) ? prompt.sourceConflicts : [];
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">当天余额将被覆盖</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="balance-gap-body">
+          <p class="balance-gap-intro">以下账单日已有余额，这次的账单可能没有包含当天的全部交易，共 ${conflicts.length} 处：</p>
+          <ul class="balance-gap-list">
+            ${conflicts.map((item) => `
+              <li class="balance-gap-item">
+                <span class="balance-gap-account">银行账号 ${escapeHtml(item.merchantId)}（${escapeHtml(item.currency || '(空)')}）</span>
+                <span class="balance-gap-detail">${escapeHtml(`${item.billDate}：${item.detail}`)}</span>
+              </li>
+            `).join('')}
+          </ul>
+          <p class="balance-gap-question">同一天的账单有几份时，请返回重选，把几份一起选中再导入。</p>
+          <p class="balance-gap-warning">确认覆盖的话，当天余额只按这次的账单计算，并覆盖已有的余额，之后导入从它接着计算。这次的账单已是当天的全部交易时才选它。</p>
+        </div>
+        <div class="dialog-actions right">
+          <button class="secondary-btn small" type="button" data-action="review">返回重选</button>
+          <button class="primary-btn small" type="button" data-action="confirm">确认覆盖</button>
+        </div>
+      `;
+
+      bindBalanceConfirmActions({
+        overlay,
+        dialog,
+        confirmBtn: dialog.querySelector('[data-action="confirm"]'),
+        otherBtn: dialog.querySelector('[data-action="review"]'),
+        payload: { confirmBalanceSourceKeys: conflicts.map((item) => item.key) }
       });
 
       overlay.appendChild(dialog);
@@ -821,7 +777,7 @@
     }
 
     // 缺种子的普通补录与「核对上一账单日余额」（v3.2.22 D1）prompt 可导入余额文件、可被确认后连续保存
-    //   （断档、余额不一致、人工补录替换确认都不行）。
+    //   （断档与各类确认都不行）。
     function isImportableManualBalancePrompt(prompt) {
       return Boolean(prompt) && !prompt.reason;
     }
@@ -984,9 +940,12 @@
     }
 
     function createManualBalanceSeedDialog(prompt, draft = {}, queueState = null) {
-      // 余额不一致、人工补录替换只有确认框，不进入补录。
+      // 余额不一致、人工补录替换、当天余额覆盖只有确认框，不进入补录。
       if (prompt?.reason === 'mismatch') {
         return createBalanceMismatchConfirmDialog(prompt);
+      }
+      if (prompt?.reason === 'source') {
+        return createBalanceSourceConfirmDialog(prompt);
       }
       if (prompt?.reason === 'seed-replace') {
         return createBalanceSeedReplaceConfirmDialog(prompt);
@@ -2787,7 +2746,7 @@
           closeModal(handle, { status: 'submitted', value: next });
         } else if (next.status === 'error' && !next.manualBalancePromptReady) {
           replaceModal(handle, () => createAlertDialog(escapeHtml(next.message || '生成网银账单失败')));
-        } else if (['gap', 'mismatch', 'seed-replace'].includes(next.manualBalancePrompt?.reason)) {
+        } else if (['source', 'gap', 'mismatch', 'seed-replace'].includes(next.manualBalancePrompt?.reason)) {
           replaceModal(handle, () => createManualBalanceSeedDialog(next.manualBalancePrompt));
         } else {
           closeModal(handle, { status: 'submitted', value: next });
@@ -2866,7 +2825,7 @@
           if (!writeScope.isCurrent(handle)) return;
           if (result.status === 'error' && !result.manualBalancePromptReady) {
             replaceModal(handle, () => createAlertDialog(result.message));
-          } else if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+          } else if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
             replaceModal(handle, () => createManualBalanceSeedDialog(result.manualBalancePrompt));
           } else closeModal(handle, { status: 'submitted', value: result });
         });
@@ -3895,7 +3854,7 @@
         selectionClosed = true;
         closeModal(overlay, { status: 'submitted', value: result });
         applyStatementResult(result);
-        if (['gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
+        if (['source', 'gap', 'mismatch', 'seed-replace'].includes(result.manualBalancePrompt?.reason)) {
           openModal(() => createManualBalanceSeedDialog(result.manualBalancePrompt));
         }
         } catch (error) {

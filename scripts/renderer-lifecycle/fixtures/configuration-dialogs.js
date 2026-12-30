@@ -1381,6 +1381,33 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`cfg.top().querySelector('[data-action="review"]').click();`); await tick();
     assert.deepEqual(await js('cfg.errors'), []);
   });
+  // v3.2.38：当天的余额已由别的账单算出，覆盖前确认。
+  const SOURCE_PROMPT_JS = `cfg.sourcePrompt={reason:'source',templateName:'模板 A',merchantId:'M001',currency:'USD',targetBillDate:'2026-12-01',
+    sourceConflicts:[{key:'S1',merchantId:'M001',currency:'USD',billDate:'2026-12-01',detail:'已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'},
+      {key:'S2',merchantId:'M002',currency:'',billDate:'2026-12-02',detail:'已有余额 5.00（来自 <b>账单</b>.csv），本次余额 无法算出'}]};
+    cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createManualBalanceSeedDialog(cfg.sourcePrompt)).handle;void 0;`;
+  await test('当天余额将被覆盖：逐条列出已有与本次的余额及来源；返回重选不提交；确认覆盖一次提交全部键，提交期间锁定，之后转入下一个确认', async () => {
+    await setup();
+    await js(SOURCE_PROMPT_JS);
+    assert.deepEqual(await js(`({card:Boolean(cfg.top().querySelector('.balance-source-card')),date:Boolean(cfg.top().querySelector('.manual-balance-date-input')),
+      title:cfg.top().querySelector('.dialog-title').textContent,buttons:[...cfg.top().querySelectorAll('.dialog-actions button')].map(button=>button.textContent),
+      items:[...cfg.top().querySelectorAll('.balance-gap-item')].map(item=>[...item.children].map(child=>child.textContent)),markup:cfg.top().querySelectorAll('.balance-gap-item b').length})`), {
+      card: true, date: false, title: '当天余额将被覆盖', buttons: ['返回重选', '确认覆盖'], markup: 0,
+      items: [['银行账号 M001（USD）', '2026-12-01：已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）'],
+        ['银行账号 M002（(空)）', '2026-12-02：已有余额 5.00（来自 <b>账单</b>.csv），本次余额 无法算出']]
+    });
+    assert.match(await js('cfg.top().textContent'), /共 2 处[\s\S]*请返回重选，把几份一起选中再导入[\s\S]*当天余额只按这次的账单计算，并覆盖已有的余额/);
+    await js(`cfg.top().querySelector('[data-action="review"]').click();`); await tick();
+    assert.deepEqual(await js(`({open:cfg.handle.isOpen(),calls:cfg.calls.filter(call=>call.name==='seed').length})`), {open:false,calls:0});
+
+    await js(`${SOURCE_PROMPT_JS}${MISMATCH_PROMPT_JS.replace(/cfg\.handle=[\s\S]*$/, '')}`);
+    await js(`cfg.write=cfg.defer();cfg.next.seed=cfg.write;cfg.action=cfg.top().querySelector('[data-action="confirm"]');
+      cfg.action.click();cfg.action.dispatchEvent(new Event('click'));`);
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='seed').map(call=>call.args[0])`), [{confirmBalanceSourceKeys:['S1','S2']}]);
+    assert.equal(await js('cfg.handle.close().status'), 'blocked');
+    await js(`cfg.write.resolve({status:'manual-balance-required',manualBalancePromptReady:true,manualBalancePrompt:cfg.mismatchPrompt});`); await tick();
+    assert.deepEqual(await js(`({mismatch:Boolean(cfg.top().querySelector('.balance-mismatch-card')),count:document.getElementById('modalRoot').children.length})`), {mismatch:true,count:1});
+  });
   await test('余额不一致确认后转入人工补录替换：确认框换成替换确认', async () => {
     await setup();
     await js(`${MISMATCH_PROMPT_JS}${REPLACE_PROMPT_JS.replace(/cfg\.handle=[\s\S]*$/, '')}

@@ -86,6 +86,10 @@ function cloneRowsWithMetadata(rows = []) {
     clonedRows.pendingBill = rows.pendingBill;
   }
 
+  // v3.2.38：来自哪些文件（只读，共用同一对象，rowMetas[].sourceFile 指向其中一个），以及处理时去掉的行
+  if (Array.isArray(rows.sourceFiles)) clonedRows.sourceFiles = rows.sourceFiles.slice();
+  if (Array.isArray(rows.droppedSourceRows)) clonedRows.droppedSourceRows = rows.droppedSourceRows.slice();
+
   if (Array.isArray(rows.singleDateDroppedDays)) {
     clonedRows.singleDateDroppedDays = rows.singleDateDroppedDays.map((day) => ({ ...day }));
     if (rows.singleDateBankName !== undefined) clonedRows.singleDateBankName = rows.singleDateBankName;
@@ -328,6 +332,14 @@ function dropDetailRowsWhere(entries, isDropped) {
   });
 }
 
+// v3.2.38：这些条目来自哪些文件（buildMappedRows 的 sourceFiles）
+function collectSourceFiles(entries) {
+  return Array.from(new Set((Array.isArray(entries) ? entries : []).flatMap((entry) => (
+    (entry && entry.detailRows && entry.detailRows.sourceFiles) || []
+  ))));
+}
+
+// v3.2.38：合并后各文件的源行号会重复，逐行记下来自哪个文件（rowMetas[].sourceFile）；已合并过的行沿用原来记下的
 function mergeMappedDetailRows(mappedRowsList = []) {
   const nonEmptyRows = mappedRowsList.filter((rows) => Array.isArray(rows) && rows.length > 0);
 
@@ -338,16 +350,24 @@ function mergeMappedDetailRows(mappedRowsList = []) {
   const mergedRows = [Array.isArray(nonEmptyRows[0][0]) ? nonEmptyRows[0][0].slice() : []];
   const mergedRowMetas = [];
   const mergedIssues = [];
+  const sourceFiles = new Set();
+  const droppedSourceRows = [];
   const isSuperseded = createPendingBillSupersededCheck(nonEmptyRows) || (() => false);
 
   nonEmptyRows.forEach((rows) => {
     const metas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+    const rowsSourceFiles = Array.isArray(rows.sourceFiles) ? rows.sourceFiles : [];
+    const withSourceFile = (item) => ({
+      ...item, ...(rowsSourceFiles.length === 1 && !item.sourceFile ? { sourceFile: rowsSourceFiles[0] } : {})
+    });
+    rowsSourceFiles.forEach((sourceFile) => sourceFiles.add(sourceFile));
+    (rows.droppedSourceRows || []).forEach((item) => droppedSourceRows.push(withSourceFile(item)));
     rows.slice(1).forEach((row, index) => {
       if (isSuperseded(rows, metas[index])) return;
       mergedRows.push(Array.isArray(row) ? row.slice() : row);
     });
     metas.forEach((meta) => {
-      if (!isSuperseded(rows, meta)) mergedRowMetas.push(meta ? { ...meta } : meta);
+      if (!isSuperseded(rows, meta)) mergedRowMetas.push(meta ? withSourceFile(meta) : meta);
     });
 
     if (Array.isArray(rows.issues)) {
@@ -359,6 +379,8 @@ function mergeMappedDetailRows(mappedRowsList = []) {
 
   mergedRows.rowMetas = mergedRowMetas;
   mergedRows.issues = mergedIssues;
+  if (sourceFiles.size) mergedRows.sourceFiles = Array.from(sourceFiles);
+  if (droppedSourceRows.length) mergedRows.droppedSourceRows = droppedSourceRows;
   return mergedRows;
 }
 
@@ -415,6 +437,7 @@ module.exports = {
   buildStatementFileEntry,
   clearStatementExportCache,
   cloneRowsWithMetadata,
+  collectSourceFiles,
   createStatementImportSession,
   dropSupersededPendingBillRows,
   getOrCreateStatementImportSession,

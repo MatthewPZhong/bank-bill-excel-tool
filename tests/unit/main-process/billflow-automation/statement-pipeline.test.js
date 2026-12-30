@@ -179,11 +179,44 @@ test('需人工确认的余额环节一律判失败：断档、余额不一致�
   assert.equal(failed.message, '余额生成失败：账号 （16位数字） 2026-11-25 未找到期末余额');
 });
 
+// v3.2.38
+test('当天的余额已由别的账单算出：判失败，回执写明放进同一个任务，不写文件名与金额；先于断档等，后于缺上一日余额', () => {
+  const conflict = {
+    merchantId: ACCOUNT, currency: 'USD', billDate: '2026-12-01', existingBalance: 13000, existingFileNames: ['收入.csv'],
+    missingFileNames: ['收入.csv'], sourceUnknown: false, fileNames: ['支出.csv'], balance: 9500, difference: -3500
+  };
+  const source = { type: 'balance-source-confirm', sourceConflicts: [
+    conflict,
+    // 升级前生成的余额没有来源；上一日余额与账单对不上时算不出本次余额
+    { ...conflict, currency: '', existingFileNames: [], missingFileNames: [], sourceUnknown: true, balance: null, difference: null }
+  ] };
+  const gap = { type: 'balance-gap-confirm', gaps: [{
+    merchantId: ACCOUNT, currency: 'USD', anchorDate: '2026-11-21', missingFrom: '2026-11-22', missingTo: '2026-11-24', targetBillDate: '2026-11-25'
+  }] };
+  const error = findBlockingBalanceWarning([gap, source]);
+  assert.equal(error.code, 'AUTOMATION_BALANCE_SOURCE_CONFLICT');
+  assert.equal(
+    error.message,
+    '当天已有余额，这次的账单可能没有包含当天的全部交易（****5678（USD）、****5678）：请把同一天的账单放进同一个任务重新投递；'
+      + '这次的账单已是当天的全部交易时，先在「设置 → 余额管理」删除这些账号当天的余额再投递'
+  );
+  assert.deepEqual(error.detailLines, [
+    `当天已有余额：账号 ${ACCOUNT}（USD），2026-12-01，已有 13000（来自 收入.csv），本次 9500（来自 支出.csv）`,
+    `当天已有余额：账号 ${ACCOUNT}，2026-12-01，已有 13000（来自 未记录的文件），本次 无法算出（来自 支出.csv）`
+  ]);
+  assert.deepEqual(error.logLines, ['当天已有余额：****5678（USD），2026-12-01', '当天已有余额：****5678，2026-12-01']);
+  assertNoSensitive(error);
+
+  const seedRequired = { type: 'balance-seed-required', prompt: { merchantId: ACCOUNT, currency: 'USD', targetBillDate: '2026-12-01' } };
+  assert.equal(findBlockingBalanceWarning([source, seedRequired]).code, 'AUTOMATION_BALANCE_SEED_REQUIRED');
+});
+
 test('不阻断的导入提示（零金额行跳过、已确认类提示）不判失败', () => {
   assert.equal(findBlockingBalanceWarning([
     { type: 'detail-row-skipped', rowNumber: 3 },
     { type: 'currency-unmapped', rowNumber: 4 },
-    { type: 'balance-gap-skipped', gaps: [] }
+    { type: 'balance-gap-skipped', gaps: [] },
+    { type: 'balance-source-confirmed', sourceConflicts: [] }
   ]), null);
   assert.equal(findBlockingBalanceWarning([]), null);
   assert.equal(findBlockingBalanceWarning(null), null);
@@ -227,4 +260,6 @@ test('余额记录标记：同一条记录稳定；任一字段（含修改时�
   ]) assert.notEqual(seedMarkOf('自动行.json', changed), mark);
   assert.notEqual(seedMarkOf('其他行.json', record), mark);
   assert.equal(mark.includes(ACCOUNT) || mark.includes('987654'), false);
+  // v3.2.38 记录新增来源文件：不计入标记，升级前后账本里的标记通用
+  assert.equal(seedMarkOf('自动行.json', { ...record, sourceFiles: [{ name: 'a.csv', sha256: 'a'.repeat(32), rowCount: 1, rowsDigest: 'b'.repeat(16) }] }), mark);
 });
