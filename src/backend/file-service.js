@@ -80,6 +80,7 @@ const {
   reconcileVariableHeaderConfig,
   validateVariableHeaderConfig
 } = require('./file-service/variable-headers');
+const { assertNoMisreadSegments } = require('./file-service/statement-segments');
 const {
   CROSS_SHEET_BACKFILL_LABEL,
   applyCrossSheetBackfill,
@@ -379,6 +380,8 @@ function buildMappedRows({
     beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
     // v3.2.37（B161）：工作表声明的范围小于实际数据、已按内容扩展时为 { declared, actual }
     rangeExpansion: sourceRangeExpansion = null,
+    // v3.2.38：有内容的全部行与命中的位置（includeSheetRows），见下方 assertNoMisreadSegments
+    sheet: sourceSheet = null,
     // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
     suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
     // v3.2.24 余额校验：与模板表头不完全相同、却含多个模板列名的行（见 readers.js headerLayoutRowNumbers）
@@ -421,6 +424,8 @@ function buildMappedRows({
       ...readOptions,
       exactIsoDates: true,
       exactSourceText: true,
+      // v3.2.38：余额账单与生成后的自动核对（keepInvalidBillDateRows）各有自己的表头核对，照旧
+      ...(balanceStatement || keepInvalidBillDateRows ? {} : { includeSheetRows: true }),
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
       ...(rawSourceTextField ? { includeHeaderRows: true } : {}),
       ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
@@ -941,6 +946,36 @@ function buildMappedRows({
     };
   }
 
+  // v3.2.38（B386、B388 ⚠️ 资金口径）：有一段表头与模板不同、或汇总行以后还有交易时整份拒绝，不再漏读或按别的段的列取数
+  if (sourceSheet) {
+    const columnsOf = (mappingValues) => mappingValues
+      .flatMap((mappingValue) => balanceStatementSourcePlan(mappingValue, { tagFeatureFilters: true }))
+      .flatMap((entry) => entry.logic || [entry])
+      .map(({ index, featureFilterId }) => ({ index, isText: featureFilterId !== undefined }));
+    const rowFilter = Array.isArray(preprocessRowFilterRules) && preprocessRowFilterRules.length
+      ? compileRowFilterRules(preprocessRowFilterRules, sourceIndexByField, { missingMessage: PREPROCESS_ROW_FILTER_MISSING_MESSAGE })
+      : null;
+    assertNoMisreadSegments({
+      fileName: path.basename(String(inputFilePath || '')),
+      sheet: sourceSheet,
+      headers: sourceHeaders,
+      headerRowNumbers: [sourceRowNumbers[0], ...headerBreaks],
+      summaryBreak: sourceSummaryBreak,
+      dateColumns: columnsOf([(mappingByField || {}).BillDate].concat(billSplitReuseModuleMapping ? [] : [billSplitMappingByField.BillDate])),
+      amountColumns: columnsOf(amountValueSources.filter((source) => !source.matches && !source.rowFilter)
+        .map((source) => (source.mapping !== undefined ? source.mapping : source.field))),
+      // 收、支分两列直接取值时，一行只会有一侧有数（两侧都有的，生成时整份拒绝）
+      amountSides: billSplitEnabled || amountSplitEnabled || signedAmountSourceField ? null
+        : ['Credit Amount', 'Debit Amount'].map((field) => columnsOf([(mappingByField || {})[field]]).map(({ index }) => index)),
+      // 被「过滤账单」排除的行不生成明细，不算
+      hasReadAmount: (row) => (!rowFilter || matchesRowFilterRules(row, rowFilter)) && rowHasMappedAmount(row),
+      hasReadDate: (row) => resolveRowBillDate(row) !== '',
+      excelDateSystem
+    });
+    // 核对完就放掉，不在映射期间占着内存
+    sourceSheet.rows = null;
+  }
+
   // v3.2.21：原始账单预处理「跨 Sheet 回填」——在「过滤账单」之前，按配对值从同一工作簿的来源 sheet 回填待回填行的
   //   空单元格；配不上的行移除（不进入之后的过滤、映射与统计）并记入 issues。查重指纹仍取读到的原始单元格
   //   （fullSourceRowByNumber）。依赖特征值（账单日期区间提示按映射取日期），故放在特征值初始化之后。
@@ -1038,15 +1073,28 @@ function buildMappedRows({
   );
   const { rows, rowNumbers } = preprocessed;
 
+  // 该行是否按拆分映射取值（与主循环 rowUsesBillSplit 同一判定）
+  function rowUsesBillSplitPath(row) {
+    return billSplitEnabled && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
+  }
+
+  // 该行按实际走的映射取到的账单日期（yyyy-mm-dd），认不出时为空串
+  function resolveRowBillDate(row) {
+    const mappingValue = rowUsesBillSplitPath(row) && !billSplitReuseModuleMapping ? billSplitMappingByField.BillDate : (mappingByField || {}).BillDate;
+    const result = normalizeDateExportValue(
+      resolveDateRawValueByMapping(mappingValue, row, extractRowFeatureValues(row)),
+      { dateParseOrder, excelDateSystem }
+    );
+    return result.date ? formatIsoDate(result.date) : '';
+  }
+
   // 跨 Sheet 回填用到的映射口径：日期目标列（BillDate / ValueDate 所用源列，含拆分映射）、每行实际走的映射（主映射或
   //   拆分映射，与主循环 rowUsesBillSplit 同一判定）对应的 BillDate 源列与币种列，以及不能回填的源列——发生额、余额、
   //   币种、账户（MerchantId）所用的源列，含按正负号 / 按字段区分发生额、拆分行的收支 / 币种 / 金额列、拆分的正负号与
   //   按字段区分发生额、费用账单公式用到的字段（金额与币种由银行原值决定，D10）。
   // 按该行实际走的映射求发生额（含按字段区分发生额的条件、特征值取值、费用公式），与生成明细同一口径（v3.2.21）
   function rowHasMappedAmount(row) {
-    const usesBillSplit = billSplitEnabled
-      && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
-    if (usesBillSplit) {
+    if (rowUsesBillSplitPath(row)) {
       return billSplitRows.some((splitRow) => {
         const amounts = resolveBillSplitRowAmounts(row, splitRow);
         return amounts.feeDivisionByZero
@@ -1130,8 +1178,6 @@ function buildMappedRows({
     const billSplitBillDateFields = billSplitMappingActive
       ? collectSourceFields([billSplitMappingByField], ['BillDate'])
       : mainBillDateFields;
-    const rowUsesBillSplitPath = (row) => billSplitEnabled
-      && (!compiledBillSplitRowFilter || matchesBillSplitRowFilter(row, compiledBillSplitRowFilter));
     return {
       dateTargetFields: collectSourceFields(effectiveMappings, ['BillDate', 'ValueDate']),
       excludedTargetFields: Array.from(excludedTargetFields),
@@ -1191,16 +1237,7 @@ function buildMappedRows({
       resolveRowContext: (row) => (rowUsesBillSplitPath(row)
         ? { route: 'bill-split', currencyField: '', billDateFields: billSplitBillDateFields }
         : { route: 'main', currencyField: mainCurrencyField, billDateFields: mainBillDateFields }),
-      resolveRowBillDate: (row) => {
-        const mappingValue = rowUsesBillSplitPath(row) && billSplitMappingActive
-          ? billSplitMappingByField.BillDate
-          : mainMapping.BillDate;
-        const result = normalizeDateExportValue(
-          resolveDateRawValueByMapping(mappingValue, row, extractRowFeatureValues(row)),
-          { dateParseOrder, excelDateSystem }
-        );
-        return result.date ? formatIsoDate(result.date) : '';
-      }
+      resolveRowBillDate
     };
   }
 

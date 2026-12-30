@@ -4810,7 +4810,10 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
     maxRows = 0,
     // rejectAmbiguousCsvQuotes（v3.2.33 线下调拨单）：csv 里引号的写法会把后面的列、行并进一格时报错，见 csv-row-parser.js
-    rejectAmbiguousCsvQuotes = false
+    rejectAmbiguousCsvQuotes = false,
+    // includeSheetRows（v3.2.38 网银账单）：按表头定位时另给有内容的全部行与命中的位置（sheet，不可枚举），核对有没有读不准的
+    //   一段（见 statement-segments.js）。占内存，用完即放掉
+    includeSheetRows = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
@@ -5065,6 +5068,11 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       enumerable: false
     });
     if (rawRows.rangeExpansion) Object.defineProperty(matched, 'rangeExpansion', { value: rawRows.rangeExpansion, enumerable: false });
+    if (includeSheetRows) {
+      Object.defineProperty(matched, 'sheet', {
+        value: { rows: rowsForCollect, headerIndex: matchedRowIndex, columnIndex: matchedColumnIndex }, enumerable: false
+      });
+    }
     // v3.2.24 余额校验：表头以下、有效范围之后只有无缓存公式的行号（读取结果里没有这些行），余额校验据此整份拒绝
     const beyondRangeRowNumbers = rawRows.beyondRangeContentRows instanceof Set
       ? Array.from(rawRows.beyondRangeContentRows).filter((rawIndex) => rawIndex > headerRawIndex)
