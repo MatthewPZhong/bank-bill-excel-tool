@@ -1,5 +1,20 @@
 # 版本功能变更清单
 
+## v3.2.38（2026-12-30）
+
+本轮包含 5 个分支，均以 `v3.2.37` 标签（`231b808b`）为基线。release 先合入 `origin/main` 的 `533f6ac4`（v3.2.37 发布记录，`6a778044`），再依次 `--no-ff` 合入：`perf/table-file-processing-speed`（`3a3be3f3` → `d262822d`）、`fix/statement-multi-segment-misread`（`43a9817b` → `343e667d`）、`feat/statement-cp932-source`（`c816f882` → `1551a2b1`）、`feat/statement-date-account-currency`（`d3cc03b2` → `a9b65468`）、`fix/statement-same-day-balance`（本地分支名 `claude/blissful-goldberg-408160`，`0eca6f89` → `f6d5f729`）。集成后由 Codex 审查一轮，经过见 `changes/v3.2.38/release.md`「审查」。
+
+- **同一天的账单分次导入先提示**（[spec](../changes/v3.2.38/fix/statement-same-day-balance/spec.md)，[TechDoc](../changes/v3.2.38/fix/statement-same-day-balance/techdoc.md)）：导入时给每个源行算内容指纹（`src/backend/file-service/source-row-digests.js`），余额记录存来源文件，覆盖前由 `src/main-process/statement-balance-sources.js` 核对这次的文件有没有包含当时的交易。
+- **分几段的账单有一段读不准时整份不导入**（[spec](../changes/v3.2.38/fix/statement-multi-segment-misread/spec.md)，[TechDoc](../changes/v3.2.38/fix/statement-multi-segment-misread/techdoc.md)）：判断在 `src/backend/file-service/statement-segments.js`，错误码 `STATEMENT_SEGMENT_MISREAD`。
+- **原始账单为CP932 编码**（[spec](../changes/v3.2.38/feat/statement-cp932-source/spec.md)，[TechDoc](../changes/v3.2.38/feat/statement-cp932-source/techdoc.md)）：解码在 `src/backend/file-service/csv-encoding.js`；乱码列名用原始账单按位置改正，模板里引用它们的地方一次写入。
+- **14 位日期、银行内部户、需要币种映射**（[spec](../changes/v3.2.38/feat/statement-date-account-currency/spec.md)，[TechDoc](../changes/v3.2.38/feat/statement-date-account-currency/techdoc.md)）：币种换算在取行之后、找大账号之前；合并明细按各行实际输出的币种核对（B403、B413）。
+- **表格文件数据处理多线程提速**（[spec](../changes/v3.2.38/perf/table-file-processing-speed/spec.md)，[TechDoc](../changes/v3.2.38/perf/table-file-processing-speed/techdoc.md)）：数据行直接拼成工作表 XML；一个协调线程加 2～6 个处理线程，内存档位 `table-file-x6-v1`、`-x4-v1`、`-x2-v1`，申请不到内存或不能安全切块时退回单线程。Windows 实测（B401）按用户决定放到发布之后。
+- **模板包 v20**：CP932 编码、需要币种映射、年月日时分秒三项共用。
+- **数据**：主库表结构不变，新开关存为映射行或现有设置列；余额记录文件新增可选的 `sourceFiles`。
+- **测试**：新增集成脚本 `statement-multi-segment-misread`、`statement-cp932-source`、`statement-currency-value-mapping`、`statement-same-day-balance`，与多线程的随机对照用例。
+
+已知限制与顺延：见 `changes/v3.2.38/release.md`「遗留项处置」。
+
 ## v3.2.37（2026-12-28）
 
 本轮包含 4 个分支，均以 `v3.2.36` 标签（`ec87c1bd`）为基线。release 先合入 `origin/main` 的 `4d524758`（v3.2.36 发布记录与界面用例修正，`057a713a`），再依次 `--no-ff` 合入：`feat/position-fee-inclusive-amount`（`4573648c` → `d630314f`）、`feat/template-config-data-delete`（`eb5b0b64` → `78e5ee3a`）、`feat/statement-variable-header-filename-only`（`aeef6883` → `f5457666`）、`feat/statement-range-all-accounts`（`921c7e57` → `9d9e28cf`）。集成后由 Codex 审查三轮，5 条 P1 都已修复，经过见 `changes/v3.2.37/release.md`「审查」。spec 与 TechDoc 见 `changes/v3.2.37/feat/<分支>/`。
