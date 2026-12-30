@@ -416,7 +416,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([{ mappings: [{ templateField: TOGGLE, mappedField: '是' }] }]),
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 12, 12, 19], '③ 勾选时写 v12，未勾选时版本不变（v3.2.37 起可读到 v19）');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 12, 12, 20], '③ 勾选时写 v12，未勾选时版本不变（v3.2.38 起可读到 v20）');
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
@@ -610,7 +610,7 @@ function verifyRowCurrencyFromContent(dir, database, main) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 19], '⑥ 模板包：勾选时写 v16，未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 20], '⑥ 模板包：勾选时写 v16，未勾选时版本不变');
   const bundlePath = path.join(dir, 'row-currency-bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   assertEq(main.readTemplateBundleFile(bundlePath).templates[0].mappings.find((mapping) => mapping.templateField === ROW_CURRENCY_TOGGLE).mappedField,

@@ -470,7 +470,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 15, 15, 15, 19], '④ 勾选时写 v15（v3.2.37 起可读最高版本为 19），未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 15, 15, 15, 20], '④ 勾选时写 v15（v3.2.38 起可读最高版本为 20），未勾选时版本不变');
   // 与其他新功能同时勾选时取最高版本：v15 判断在最前
   assertEq(main.resolveTemplateBundleVersion([{ mappings: [
     { templateField: CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD, mappedField: '是' },

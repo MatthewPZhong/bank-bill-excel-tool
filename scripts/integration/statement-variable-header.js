@@ -405,7 +405,7 @@ function child() {
         },
         futureBundle: async ({ from, to }) => {
           const bundle = JSON.parse(fs.readFileSync(from, 'utf8'));
-          fs.writeFileSync(to, JSON.stringify({ ...bundle, bundleVersion: bundle.bundleVersion + 1 }));
+          fs.writeFileSync(to, JSON.stringify({ ...bundle, bundleVersion: 999 }));
         },
         deliver: async ({ folder }) => {
           fs.writeFileSync(path.join(exchange, 'inbox', folder, 'READY'), '');

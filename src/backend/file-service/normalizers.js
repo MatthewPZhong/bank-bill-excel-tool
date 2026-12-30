@@ -670,8 +670,18 @@ function resolveExcelSerial(serial, excelDateSystem) {
   return excelDateSystem === '1904' ? serial + EXCEL_1904_SERIAL_OFFSET : serial;
 }
 
+// v3.2.38：日期顺序「年月日时分秒」（模板 date_format = YMDHMS）认的 14 位数字 yyyymmddhhmmss，只取日期。日期须真实存在，
+//   时 0–23、分与秒 0–59，否则返回 null，由后面的分支按无法识别处理
+const COMPACT_DATE_TIME_ORDER = 'YMDHMS';
+
+function parseCompactDateTime(value) {
+  const parts = /^(\d{4})(\d{2})(\d{2})(?:[01]\d|2[0-3])(?:[0-5]\d){2}$/.exec(normalizeCell(value));
+  return parts ? buildDateObject(parts[1], parts[2], parts[3]) : null;
+}
+
 // v3.2.21：looseFallback 为 false 时不回退到 JavaScript Date 解析（其会把 02/30/2026 这类不存在的日期滚入下月），
 //   只采用上方明确的写法；默认 true 即原行为。跨 Sheet 回填解析来源日期时关闭。
+// dateParseOrder：MDY 月在前；YMDHMS 另认 14 位的年月日时分秒，其余写法同 auto；auto / DMY 日在前。
 function normalizeDateExportValue(value, { dateParseOrder = 'auto', excelDateSystem = '1900', looseFallback = true } = {}) {
   if (value === null || value === undefined || value === '') {
     return buildNormalizedDateResult(null, 'yyyy-mm-dd', '');
@@ -684,6 +694,12 @@ function normalizeDateExportValue(value, { dateParseOrder = 'auto', excelDateSys
       'yyyy-mm-dd',
       `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
     );
+  }
+
+  const compactDate = dateParseOrder === COMPACT_DATE_TIME_ORDER ? parseCompactDateTime(value) : null;
+
+  if (compactDate) {
+    return buildNormalizedDateResult(compactDate, 'yyyy-mm-dd', formatIsoDateValue(compactDate));
   }
 
   if (typeof value === 'number' && Number.isFinite(value)) {

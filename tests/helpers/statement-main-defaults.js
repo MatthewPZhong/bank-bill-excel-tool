@@ -26,6 +26,8 @@ function statementMainDefaults(functionSource) {
     // v3.2.37：账单声明范围偏小时的日志；没有勾选「需要生成自有及其他账户账单」，全部候选都是未勾选时的候选
     logStatementRangeExpansion: () => {},
     standardBigAccountsOf: (config) => (config && config.bigAccounts) || [],
+    // v3.2.38：渠道没有银行内部户
+    clientBigAccountsOf: (config) => (config && config.bigAccounts) || [],
     recognizeOpenedBigAccount: () => null,
     // v3.2.35：没有勾选「存在Pending账单」
     buildPendingBillConfig: () => null,
@@ -40,6 +42,9 @@ function statementMainDefaults(functionSource) {
     // v3.2.37：没有勾选「模板表头字段不固定」「只识读文件名」
     ...variableHeaderDeps(),
     isFileNameOnlyRecognitionEnabled: () => false,
+    // v3.2.38：没有勾选「需要币种映射」
+    ...currencyValueMappingDeps(),
+    buildCurrencyValueMappingConfig: () => null,
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -63,7 +68,7 @@ const MAIN_FUNCTIONS = [
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
   'isDetailedImportErrorCode', 'assertPendingBillSavable',
   'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile', 'isAllAccountsEnabled',
-  'standardBigAccountsOf', 'recognizeOpenedBigAccount'
+  'standardBigAccountsOf', 'clientBigAccountsOf', 'recognizeOpenedBigAccount', 'buildCurrencyValueMappingConfig', 'describeCurrencyValueMapping'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -100,6 +105,17 @@ function allAccountsDeps() {
   return { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD, ALL_ACCOUNTS_BUNDLE_VERSION: 19 };
 }
 
+// v3.2.38「需要币种映射」与日期顺序「年月日时分秒」：设置的规范化与校验用真实模块
+function currencyValueMappingDeps() {
+  const {
+    CURRENCY_VALUE_MAPPING_LABEL, normalizeCurrencyValueMappingConfig, validateCurrencyValueMappingConfig
+  } = require('../../src/backend/file-service');
+  return {
+    CURRENCY_VALUE_MAPPING_LABEL, normalizeCurrencyValueMappingConfig, validateCurrencyValueMappingConfig,
+    CURRENCY_VALUE_MAPPING_BUNDLE_VERSION: 20, COMPACT_DATE_TIME_BUNDLE_VERSION: 20, COMPACT_DATE_TIME_FORMAT: 'YMDHMS'
+  };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
     logStatementRangeExpansion: () => {},
@@ -116,6 +132,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     ...pendingBillDeps(),
     ...variableHeaderDeps(),
     ...allAccountsDeps(),
+    ...currencyValueMappingDeps(),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -136,4 +153,6 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
   return result;
 }
 
-module.exports = { allAccountsDeps, completeStatementMain, pendingBillDeps, statementMainDefaults, variableHeaderDeps, withStatementMainDefaults };
+module.exports = {
+  allAccountsDeps, completeStatementMain, currencyValueMappingDeps, pendingBillDeps, statementMainDefaults, variableHeaderDeps, withStatementMainDefaults
+};

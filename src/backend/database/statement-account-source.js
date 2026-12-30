@@ -6,7 +6,8 @@
 //   - 可用 = 账户状态「正常」、是否参与对账「是」，银行账号与币种都不为空；
 //   - v3.2.37 模板勾选「需要生成自有及其他账户账单」（allAccounts）时，正常状态的客资、自有账户都可用，不看是否参与对账 ⚠️ 资金口径；
 //   - 月度余额另取已停用的账户（includeInactive）：历史月份的余额不因账户后来销户、不参与对账而漏掉；
-//   - 账户性质「客资」作大账号候选（client），「自有」只用于月度余额等（own），与 bank-account-import.js 同口径。
+//   - 账户性质「客资」作大账号候选（client），「自有」只用于月度余额等（own）；
+//   - v3.2.38「银行内部户」与客资同样作大账号候选，要求也相同（正常、参与对账） ⚠️ 资金口径。
 const { normalizeText } = require('./utils');
 
 const HEADERS = Object.freeze({
@@ -18,7 +19,8 @@ const HEADERS = Object.freeze({
   status: '账户状态',
   recon: '是否参与对账'
 });
-const NATURES = Object.freeze({ 客资: 'client', 自有: 'own' });
+const BANK_INTERNAL_NATURE = '银行内部户';
+const NATURES = Object.freeze({ 客资: 'client', [BANK_INTERNAL_NATURE]: 'client', 自有: 'own' });
 
 function identityPart(value) {
   return normalizeText(value).normalize('NFC').toLowerCase();
@@ -46,7 +48,8 @@ function buildStatementAccountIndex(snapshot, rows) {
       location: cell('location'),
       merchantId: cell('merchantId'),
       currency: cell('currency').toUpperCase(),
-      accountNature: NATURES[cell('nature')] || ''
+      accountNature: NATURES[cell('nature')] || '',
+      bankInternal: cell('nature') === BANK_INTERNAL_NATURE
     };
     const complete = missingHeaders.length === 0 && account.merchantId !== '' && account.currency !== '';
     const normal = complete && cell('status') === '正常';
@@ -79,17 +82,25 @@ function scopeKeys(scope) {
 }
 
 // 归属范围内可用的账户行：[{ merchantId, currency, accountNature, bankName, location, rowIndex }]，同账号同币种同地区只留一条。
-//   allAccounts：正常状态的客资、自有账户全部列出，原来就可用的客资账户排在前面；
+//   银行内部户排在同样可用的其他账户之后；includeBankInternal 为 false 时不列（只数客资账户时用，v3.2.38）；
+//   allAccounts：正常状态的客资、自有账户与银行内部户全部列出，不勾选也可用的排在前面；
 //   includeInactive（不看 allAccounts）：另加状态不是「正常」或不参与对账的账户，带 inactive: true，排在可用的之后
-function listScopeAccountRows(index, scope, { includeOwn = false, includeInactive = false, allAccounts = false } = {}) {
+function listScopeAccountRows(index, scope, {
+  includeOwn = false, includeInactive = false, allAccounts = false, includeBankInternal = true
+} = {}) {
   const keys = scopeKeys(scope);
   const seen = new Set();
   const result = [];
   const opensAll = allAccounts && !includeInactive;
   const isStandard = (account) => account.usable && (!opensAll || account.accountNature === 'client');
   const isExtra = (account) => !isStandard(account) && ((includeInactive && account.complete) || (opensAll && account.normal));
-  const accounts = [...index.accounts.filter(isStandard), ...index.accounts.filter(isExtra)];
+  const accounts = [
+    ...index.accounts.filter((account) => isStandard(account) && !account.bankInternal),
+    ...index.accounts.filter((account) => isStandard(account) && account.bankInternal),
+    ...index.accounts.filter(isExtra)
+  ];
   accounts.forEach((account) => {
+    if (account.bankInternal && !includeBankInternal) return;
     if (!keys.has(identityKey(account.bankName, account.location))) return;
     if (account.accountNature !== 'client' && !((includeOwn || opensAll) && account.accountNature === 'own')) return;
     const key = JSON.stringify([account.merchantId, account.currency, account.accountNature, identityPart(account.location)]);
@@ -116,11 +127,11 @@ function canonicalLocation(scope, location) {
 // 账号（+ 币种）在账户表里属于哪个地区，生成前核对与按地区拆分同一口径。status：
 //   ok（location）/ account-not-found / account-unusable / currency-not-found / out-of-scope（channels 列出所属渠道）/
 //   ambiguous（同一账号 + 币种在范围内属于多个地区）
-//   / not-client（clientOnly：MerchantId 取账户表的模板只用客资账户）
-//   / nature-unsupported（allAccounts：性质不是客资或自有）/ account-inactive（allAccounts：账户状态不是「正常」）。
+//   / not-client（clientOnly：MerchantId 取账户表的模板只用客资账户与银行内部户）
+//   / nature-unsupported（allAccounts：性质不是客资、自有或银行内部户）/ account-inactive（allAccounts：账户状态不是「正常」）。
 //   currency 为空时按账号全部币种判断。
-//   allAccounts（v3.2.37）：先按原口径，定不出时依次放开到参与对账的客资、自有账户，再到不参与对账的，取第一个能定出地区的结果——
-//   原来能确定的账号不会因为多看了几行变成「同时属于多个地区」。性质不是客资、自有的账户放开后不能用，每一步都不看；
+//   allAccounts（v3.2.37）：先按原口径，定不出时依次放开到参与对账的客资、自有账户与银行内部户，再到不参与对账的，取第一个能定出
+//   地区的结果——原来能确定的账号不会因为多看了几行变成「同时属于多个地区」。性质不是这三种的账户放开后不能用，每一步都不看；
 //   keepsOriginal：都定不出时再按没有放开的口径（只问账户属于哪个地区时用，同渠道没有勾选的子模板原来定得出的地区不变）
 function resolveAccountLocation(index, scope, merchantId, currency = '', { clientOnly = false, allAccounts = false, keepsOriginal = false } = {}) {
   const rows = index.accountsById.get(normalizeText(merchantId)) || [];

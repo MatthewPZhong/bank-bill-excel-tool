@@ -178,15 +178,15 @@ function describeVariableHeaderMismatch(cells, expectedHeaders, { errorCells = [
     : `有 ${actualCount} 列表头，模板是 ${expectedCount} 列`;
 }
 
-// 像一笔交易的行：有一格是日期（能当账单日期读出来的写法），另有一格带数字
-function isTransactionLike(cells) {
+// 像一笔交易的行：有一格是日期（能当账单日期读出来的写法，dateParseOrder 与正式映射一致），另有一格带数字
+function isTransactionLike(cells, dateParseOrder) {
   let dates = 0;
   let numbers = 0;
   let either = 0; // 数值单元格：日期、金额都说得通
   cells.forEach((cell) => {
     const text = normalizeCell(cell);
     if (!/\d/.test(text)) return;
-    const isDate = Boolean(parseDateValue(text, { excelDateSystem: 'unknown' }));
+    const isDate = Boolean(parseDateValue(text, { excelDateSystem: 'unknown', dateParseOrder }));
     if (typeof cell === 'number' && (isDate || (cell >= DATE_SERIAL_FROM && cell < DATE_SERIAL_UNTIL))) either += 1;
     else if (isDate) dates += 1;
     else numbers += 1;
@@ -194,7 +194,8 @@ function isTransactionLike(cells) {
   return dates + either > 0 && numbers + either > 0 && dates + numbers + either > 1;
 }
 
-// 账号那样的长数字（7 位以上，可以带空格、星号，不是日期）：带着它的行是「账号,1234567,币种,USD」这种标签和值，不是表头
+// 账号那样的长数字（7 位以上，可以带空格、星号，不是日期）：带着它的行是「账号,1234567,币种,USD」这种标签和值，不是表头。
+//   14 位的年月日时分秒同样是值，不会是列名，不按 dateParseOrder 当成日期
 function isAccountNumber(cell) {
   const text = normalizeCell(cell);
   return /^\*?\d[\d\s*]{6,}$/.test(text) && !parseDateValue(text, { excelDateSystem: 'unknown' });
@@ -204,7 +205,7 @@ function isAccountNumber(cell) {
 //   列位置取数，支出会读成收入。固定列名对得上至少两个；模板只有两个固定列时对上一个，其余各列也要都在原位。
 //   它与下一段表头之间还要有像交易的行：小汇总表、表尾的合计同样带着列名，下面没有交易，不算。
 //   返回 [{ rowNumber, missing }]，missing 为对不上的固定列名
-function findHeadersWithoutFixedColumns(rows, expectedHeaders) {
+function findHeadersWithoutFixedColumns(rows, expectedHeaders, dateParseOrder) {
   const fixed = Array.from(new Set(expectedHeaders.filter((expected) => expected !== '' && !isVariableHeaderToken(expected))));
   // 只差一个固定列的三种写法：少了这一列，这一列换了名字，这一列的列名是空白
   const nearHeaders = fixed.length > VARIABLE_HEADER_MIN_FIXED_COUNT ? [] : expectedHeaders.flatMap((expected, index) => (
@@ -229,7 +230,7 @@ function findHeadersWithoutFixedColumns(rows, expectedHeaders) {
   let hasTransaction = false; // 从后往前：这一行与下一段表头（或文件末尾）之间有没有像交易的行
   rows.toReversed().forEach((row) => {
     if (versionsOf(row).some((cells) => isAt(cells, expectedHeaders))) hasTransaction = false;
-    else if (isTransactionLike(row.cells)) hasTransaction = true;
+    else if (isTransactionLike(row.cells, dateParseOrder)) hasTransaction = true;
     else if (hasTransaction && suspects.has(row)) found.push({ rowNumber: row.rowNumber, missing: suspects.get(row) });
   });
   return found.reverse();
@@ -246,9 +247,10 @@ function assertNoHeaderAfterSummary(segments, summaryBreak) {
 }
 
 // 逐行检查（rows：[{ rowNumber, cells, legacyCells?, errorCells? }]），有对不上的表头行时整份拒绝。没有命中任何一段表头（firstHeader
-//   为空）时不找少了固定列的表头：那多半是别的渠道的账单，照旧报没有匹配到表头
-function assertVariableHeaderLayout(rows, expectedHeaders, { firstHeader = null } = {}) {
-  const found = new Map((firstHeader ? findHeadersWithoutFixedColumns(rows, expectedHeaders) : [])
+//   为空）时不找少了固定列的表头：那多半是别的渠道的账单，照旧报没有匹配到表头。
+//   dateParseOrder：模板的日期顺序。选了「年月日时分秒」的账单要按它认日期，不然看不出那一段下面有交易（v3.2.38）
+function assertVariableHeaderLayout(rows, expectedHeaders, { firstHeader = null, dateParseOrder = 'auto' } = {}) {
+  const found = new Map((firstHeader ? findHeadersWithoutFixedColumns(rows, expectedHeaders, dateParseOrder) : [])
     .map(({ rowNumber, missing }) => [rowNumber, `像另一段表头、下面还有交易，但没有固定列「${missing.join('」「')}」（这里如果是汇总表，请删去后再导入）`]));
   const problems = [];
   rows.forEach((row) => {

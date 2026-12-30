@@ -96,13 +96,13 @@ function getStatusBoxTitle(accountMappingCount) {
 }
 
 // v3.2.16：「原始账单仅有币种无账户号」币种未维护大账号；v3.2.21：渠道同一账户命中余额方式不同的子模板、渠道出余额的
-//   子模板有交易缺账单日期或 MerchantId。这几类整批阻断须逐项处理，弹窗列出明细
+//   子模板有交易缺账单日期或 MerchantId；v3.2.38：币种写法没有在【映射设置】中配置。这几类整批阻断须逐项处理，弹窗列出明细
 const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
   return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-    || code.startsWith('PENDING_BILL_') || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+    || code.startsWith('PENDING_BILL_') || code === 'CURRENCY_VALUE_UNMAPPED' || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }

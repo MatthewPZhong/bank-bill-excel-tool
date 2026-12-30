@@ -797,8 +797,8 @@ function verifyBundle(dir, database, main, sourcePath) {
   [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 10, 10, 10], '⑥ 用到回填（勾选或有规则）时写 v10，未用到时版本不变');
   // v3.2.24：含余额账单模板的模板包为 v11；v3.2.25：勾选「优先识读文件名/sheet名」的模板包为 v12，可读版本随之
   //   升到 12；v3.2.26：勾选「单一日期文件过滤原始账单」的模板包为 v13；v3.2.27：含「明细+余额账单」模板的模板包为 v14；
-  //   v3.2.28：勾选「发生额存在负数」的模板包为 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的模板包为 v16；v3.2.31：不同地区共用模板或按币种维护账户映射的为 v17；v3.2.35：勾选「存在Pending账单」的为 v18；v3.2.37：用到「模板表头字段不固定」「只识读文件名」或「需要生成自有及其他账户账单」的为 v19；跨 Sheet 回填仍写 v10
-  assertEq([CONSTANTS.SUPPORTED_BUNDLE_VERSION, CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION], [19, 10], '⑥ 当前支持读取到 v19，跨 Sheet 回填写 v10');
+  //   v3.2.28：勾选「发生额存在负数」的模板包为 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的模板包为 v16；v3.2.31：不同地区共用模板或按币种维护账户映射的为 v17；v3.2.35：勾选「存在Pending账单」的为 v18；v3.2.37：用到「模板表头字段不固定」「只识读文件名」或「需要生成自有及其他账户账单」的为 v19；v3.2.38：用到「需要币种映射」或年月日时分秒的为 v20；跨 Sheet 回填仍写 v10
+  assertEq([CONSTANTS.SUPPORTED_BUNDLE_VERSION, CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION], [20, 10], '⑥ 当前支持读取到 v20，跨 Sheet 回填写 v10');
 
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');

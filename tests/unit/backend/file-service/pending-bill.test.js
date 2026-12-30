@@ -295,7 +295,7 @@ test('拆分账单第一行没有金额：留占位行，币种照拆分设置�
   const headers = HEADERS.concat('手续费', '手续费币种');
   const [main, fee] = SPLIT.billSplitRows;
   const split = (rows) => ({ ...SPLIT, feeFieldMappings: [], billSplitRows: rows });
-  const map = (rows, billSplitMerge) => {
+  const map = (rows, billSplitMerge, overrides = {}) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-bill-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     const inputFilePath = path.join(directory, 'a.csv');
@@ -303,7 +303,7 @@ test('拆分账单第一行没有金额：留占位行，币种照拆分设置�
     const mapped = buildMappedRows({
       inputFilePath, orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
       mappingByField: { BillDate: '日期', MerchantId: '账号', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': '支出' },
-      expectedSourceHeaders: headers, singleDateFilter: () => true, pendingBillConfig: normalizePendingBillConfig(config()), billSplitMerge
+      expectedSourceHeaders: headers, singleDateFilter: () => true, pendingBillConfig: normalizePendingBillConfig(config()), billSplitMerge, ...overrides
     });
     return mapped.slice(1).map((row, index) => {
       const { lead = false, placeholder = false } = mapped.rowMetas[index].pendingBill;
@@ -329,4 +329,13 @@ test('拆分账单第一行没有金额：留占位行，币种照拆分设置�
   // 合并后有净额：合并出的那一行就是第一行
   const netted = split([{ ...main, mergedGroupSeq: 1 }, { ...fee, mergedGroupSeq: 1, debitSourceField: '手续费' }]);
   assert.deepEqual(map([row('100', '2')], netted).map(([currency, , , ...flags]) => [currency, ...flags]), [['USD', true, false]]);
+  // v3.2.38「需要币种映射」⚠️ 资金口径：占位行按换后的币种认定是哪一笔。写法没有配置时同样整份不生成，否则记录的币种是 CA，
+  //   以后补上配置就认不出是同一笔，取消时不冲销；一行都不输出的不算
+  const currencyMappings = [{ englishCode: 'USD', chineseName: '美元' }, { englishCode: 'EUR', chineseName: '欧元' }];
+  const mapped = { currencyMappings, currencyValueMapping: { templateName: 'T', pairs: [{ source: 'US', currency: 'USD' }] } };
+  assert.deepEqual(map([row('0', '2', 'US')], two, mapped), [['USD', '0', '', true, true], ['EUR', '', '2', false, false]]);
+  assert.throws(() => map([row('0', '2', 'US'), row('0', '2', 'CA')], two, mapped),
+    (error) => /「CA」：第 3 行/.test(error.detailLines.join()) && error.detailLines.length === 1);
+  assert.deepEqual(map([row('0', '0', 'CA')], two, mapped), [['CA', '', '', true, true]]);
+  assert.deepEqual(map([row('0', '2', 'CA')], two, { currencyMappings }), [['CA', '0', '', true, true], ['EUR', '', '2', false, false]]);
 });

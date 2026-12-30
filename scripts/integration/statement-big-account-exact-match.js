@@ -400,7 +400,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16, 19], '④ 勾选时写 v16（可读最高版本为 19），未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16, 20], '④ 勾选时写 v16（可读最高版本为 20），未勾选时版本不变');
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];

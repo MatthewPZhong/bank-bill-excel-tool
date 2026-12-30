@@ -276,6 +276,20 @@ for (const extension of ['xlsx', 'csv']) {
   });
 }
 
+// 日期只写成 14 位数字的账单：按模板的日期顺序才认得出那一段下面有交易（⚠️ 资金口径，认不出就整段漏读、不报错）
+test('读取：日期写成年月日时分秒的账单，漏了固定列的一段同样整份拒绝；没有把日期顺序传进来时认不出', (t) => {
+  const segment = (header) => [header, header.map((name) => (name === '日期' ? '20261228181230' : /In/.test(name) ? '100.5' : name === '流水号' ? 'T1' : ''))];
+  for (const extension of ['xlsx', 'csv']) {
+    const file = writeFile(t, `compact.${extension}`, [...segment(['日期', '币种', 'In', 'Out']), ...segment(['日期', '流水号', '币种', 'In', 'Out'])]);
+    assert.throws(() => readRowsWithMetadata(file, EXPECTED, { dateParseOrder: 'YMDHMS' }),
+      (error) => error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH' && /第 1 行像另一段表头、下面还有交易，但没有固定列「流水号」/.test(error.message), extension);
+    assert.equal(readRowsWithMetadata(file, EXPECTED, { dateParseOrder: 'auto' }).rowNumbers[0], 3, extension);
+  }
+  // 14 位数字不会是列名：「账号,20261228181230」这种标签和值照旧不当成表头
+  const labelled = [['日期', '20261228181230', '币种', 'USD'], ...segment(['日期', '流水号', '币种', 'In', 'Out'])];
+  assert.equal(readRowsWithMetadata(writeFile(t, 'labelled.xlsx', labelled), EXPECTED, { dateParseOrder: 'YMDHMS' }).rowNumbers[0], 2);
+});
+
 test('读取：表头上方的账户信息、小汇总表，表尾的合计虽然带着两个固定列名，下面没有交易，照常读取', (t) => {
   const headers = ['账号', '币种', '日期', '收入', '支出'];
   const expected = buildExpectedSourceHeaders(template({ headers }));

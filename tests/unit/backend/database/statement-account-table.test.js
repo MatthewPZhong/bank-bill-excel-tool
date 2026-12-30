@@ -197,6 +197,43 @@ test('勾选「需要生成自有及其他账户账单」：正常状态的客�
   assert.deepEqual(monthly.filter((row) => row.inactive).map((row) => row.merchantId), ['N1', 'U1', 'U1', 'CLOSED']);
 });
 
+// v3.2.38（spec changes/v3.2.38/feat/statement-date-account-currency/spec.md）⚠️ 资金口径
+test('银行内部户：正常且参与对账的默认就是大账号候选，排在客资之后；另带只含客资账户的候选，没有内部户时不带', () => {
+  const t = template('ZXC-US');
+  const account = (merchantId, nature, extra = {}) => ({ bankName: 'ZXC', location: 'US', merchantId, currency: 'USD', nature, ...extra });
+  const candidates = (rows) => rows && rows.map((item) => [item.merchantId, item.currencies]);
+  const load = () => {
+    const { bigAccounts, standardBigAccounts, clientBigAccounts } = appDb.getTemplateMappings(t.id);
+    return [candidates(bigAccounts), candidates(standardBigAccounts), candidates(clientBigAccounts)];
+  };
+  save(t.id);
+  replaceStatementBankAccounts(appDb, [
+    account('N1', '银行内部户', { currencies: ['USD', 'EUR'] }), account('U1', '客资'), account('N2', '银行内部户', { recon: '否' }),
+    account('N3', '银行内部户', { status: '销户' }), account('O1', '自有'), account('X1', '银行户')
+  ]);
+  assert.deepEqual(load(), [[['U1', ['USD']], ['N1', ['USD', 'EUR']]], undefined, [['U1', ['USD']]]]);
+  save(t.id, {}, [...SELF_INPUT, ALL_ACCOUNTS]);
+  assert.deepEqual(load(), [
+    [['U1', ['USD']], ['N1', ['USD', 'EUR']], ['N2', ['USD']], ['O1', ['USD']]], [['U1', ['USD']], ['N1', ['USD', 'EUR']]], [['U1', ['USD']]]
+  ]);
+  // 清结算账号补全、余额附加值、月度余额同样列出；不参与对账与销户的在月度余额里仍标停用
+  assert.deepEqual(appDb.listStatementScopeAccounts({ templateId: t.id }), ['U1', 'N1', 'N2', 'O1']);
+  save(t.id);
+  assert.deepEqual(appDb.listTemplateBalanceAccounts(t.id).map((row) => row.merchantId), ['U1', 'O1', 'N1', 'N1']);
+  assert.deepEqual(appDb.getTemplateBigAccounts(t.id, { includeOwn: true, includeInactive: true }).map((row) => [row.merchantId, Boolean(row.inactive)]),
+    [['U1', false], ['O1', false], ['N1', false], ['N1', false], ['N2', true], ['N3', true]]);
+
+  // 只有内部户的渠道：只含客资账户的候选为空；没有内部户的渠道：不带这一项，结果与此前相同
+  replaceStatementBankAccounts(appDb, [account('N1', '银行内部户')]);
+  assert.deepEqual(load(), [[['N1', ['USD']]], undefined, []]);
+  assert.equal(appDb.describeStatementAccountAvailability(appDb.getTemplate(t.id)), '');
+  replaceStatementBankAccounts(appDb, [account('U1', '客资'), account('O1', '自有')]);
+  assert.deepEqual(load(), [[['U1', ['USD']]], undefined, undefined]);
+  // 同一账号币种在表里既是客资又是内部户：只算一个候选
+  replaceStatementBankAccounts(appDb, [account('U1', '银行内部户'), account('U1', '客资')]);
+  assert.deepEqual(load(), [[['U1', ['USD']]], undefined, undefined]);
+});
+
 test('勾选「需要生成自有及其他账户账单」后账户属于哪个地区：先看原来可用的，再看其余；渠道内任一子模板勾选即按此判断', () => {
   const t = template('ZXC-US');
   save(t.id, { channelAssignment: { mode: 'create' } });

@@ -202,6 +202,35 @@ test('多个银行模板混用：按币种取账号的文件里账号为空记�
   assert.ok(warning.detailLines.includes('银行文件里账号为空的行未核对，按币种：USD（2 行）'));
 });
 
+// v3.2.38「需要币种映射」：读取时在 rowMetas 里标出币种写法没有配置的行
+test('币种写法没有配置的银行行：不算进任何账户，单独计数并写明去【映射设置】补；其中只有余额的行可能正是相等的那一笔，不判余额不一致', () => {
+  const unconfigured = { currencyValueUnmapped: true };
+  const run = (extraRows, extraMetas) => {
+    const bank = rows(row('ACC1', 'USD', '2026-12-01', '10', '', '110'), ...extraRows);
+    bank.rowMetas = [{}, ...extraMetas].map((meta, index) => ({ sourceRowNumber: index + 2, ...meta }));
+    return runDualTemplateCheck({
+      bankRows: mergeDualTemplateBankRows([{ rows: bank, currencyOnly: true }]),
+      detailRows: rows(row('ACC1', 'USD', '2026-12-01', '10')),
+      balanceSeeds: [seed('ACC1', 'USD', '2026-12-01', 120)]
+    });
+  };
+  const amountRows = [row('ACC1', 'CA', '2026-12-01', '5'), row('', 'CA', '2026-12-02', '', '6'), row('', 'EUR', '2026-12-01', '7'), row('ACC1', 'BR', '2026-12-01')];
+  const check = run(amountRows, [unconfigured, unconfigured, {}, unconfigured]);
+  assert.deepEqual(check.items.map((item) => [item.currency, item.billDate, item.status, item.balance.status]), [['USD', '2026-12-01', 'matched', 'mismatched']]);
+  // 收支、余额都没有的行（BR）不算；没有维护大账号的币种（EUR）仍单独记
+  assert.deepEqual(check.bankRowsWithUnconfiguredCurrency, [{ currency: 'CA', count: 2 }]);
+  assert.deepEqual([check.bankRowsWithUnmappedCurrency, check.bankRowsWithoutAccount], [[{ currency: 'EUR', count: 1 }], []]);
+  const warning = buildDualTemplateCheckWarning({ check });
+  assert.equal(warning.level, 'warning');
+  assert.match(warning.summary, /；银行文件有 1 种币种写法没有在【映射设置】中配置（2 行），未核对；银行文件有 1 个币种未维护大账号（1 行），未核对$/);
+  assert.ok(warning.detailLines.includes('银行文件里以下币种写法没有在「需要币种映射」的【映射设置】中配置，也不是币种代码，未核对：CA（2 行）；'
+    + '请在明细+余额账单模板的映射关系管理中补上'));
+
+  const withBalanceOnly = run([row('ACC1', 'CA', '2026-12-01', '', '', '120')], [unconfigured]);
+  assert.deepEqual(withBalanceOnly.items[0].balance, { status: 'skipped', reason: DUAL_TEMPLATE_BALANCE_SKIP_REASON.bankFileIncomplete });
+  assert.deepEqual(withBalanceOnly.bankRowsWithUnconfiguredCurrency, [{ currency: 'CA', count: 1 }]);
+});
+
 test('银行余额取源值：会计写法的负数按负数比，不被读成正数；写法无法确认的不参与比对、不判一致', () => {
   const BANK_HEADER = ['MerchantId', 'Currency', 'BillDate', 'Credit Amount', 'Debit Amount', 'Balance', DUAL_TEMPLATE_BANK_BALANCE_FIELD];
   const bankOf = (balance) => [BANK_HEADER, ['ACC1', 'USD', '2026-12-01', '10', '', '', balance]];

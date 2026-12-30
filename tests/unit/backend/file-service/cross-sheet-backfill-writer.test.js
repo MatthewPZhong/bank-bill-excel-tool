@@ -164,6 +164,8 @@ test('日期格式随模板日期顺序：月在前写 mm/dd/yyyy；已有同格
   assert.equal(resolveCrossSheetBackfillDateFormat('MDY'), 'mm/dd/yyyy');
   assert.equal(resolveCrossSheetBackfillDateFormat('auto'), 'dd/mm/yyyy');
   assert.equal(resolveCrossSheetBackfillDateFormat('DMY'), 'dd/mm/yyyy');
+  // 年月日时分秒（v3.2.38）：账单的日期年份在前，回填的也写成年份在前
+  assert.equal(resolveCrossSheetBackfillDateFormat('YMDHMS'), 'yyyy-mm-dd');
   assert.equal(isoDateToSerial('2026-09-26', true), 46291 - 1462);
   assert.throws(() => isoDateToSerial('26/09/2026'), /回填日期无法写出/);
 

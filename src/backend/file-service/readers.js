@@ -4810,7 +4810,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
     maxRows = 0,
     // rejectAmbiguousCsvQuotes（v3.2.33 线下调拨单）：csv 里引号的写法会把后面的列、行并进一格时报错，见 csv-row-parser.js
-    rejectAmbiguousCsvQuotes = false
+    rejectAmbiguousCsvQuotes = false,
+    // dateParseOrder（v3.2.38）：模板的日期顺序，只用于核对「模板表头字段不固定」的各段表头，读出的值不变
+    dateParseOrder = 'auto'
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
@@ -5184,7 +5186,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     }
     // v3.2.37「模板表头字段不固定」：先确认没有对不上的表头行，再把各段表头的变动列换回模板列名，之后与普通模板走同一逻辑
     assertVariableHeaderLayout(rowsWithErrorCells(), normalizedExpectedHeaders, {
-      firstHeader: { rowNumber: meaningfulRows[matchedRowIndex].rowNumber, columnIndex: matchedColumnIndex }
+      firstHeader: { rowNumber: meaningfulRows[matchedRowIndex].rowNumber, columnIndex: matchedColumnIndex },
+      dateParseOrder
     });
     const restored = restoreTemplateHeaderNames(rowsForCollect, {
       matchedRowIndex, matchedColumnIndex, expectedHeaders: normalizedExpectedHeaders, keepFullCells: includeFullRows
