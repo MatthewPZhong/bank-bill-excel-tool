@@ -33,6 +33,7 @@ const {
 } = require('../../../src/backend/balance-seed-store');
 const { describeOriginalValueSeedSource } = require('../../../src/backend/balance-seed-store');
 const { readBalanceAdjustments, writeBalanceAdjustments } = require('../../../src/backend/balance-adjustment-store');
+const { UNCOUNTED_ROWS_REMEDIES } = require('../../../src/main-process/statement-balance-sources');
 const { createStatementGenerationHelpers } = require('../../../src/main-process/statement-generation');
 const {
   buildDateRangeLabel,
@@ -662,7 +663,9 @@ function writeSourceWorkbook(root, fileName, rows) {
   return filePath;
 }
 
-function createGenerationSeam(storageRoot, { acknowledgedKeys = new Set(), mismatchResults = [], replaceResults = [], overrides = {} } = {}) {
+function createGenerationSeam(storageRoot, {
+  acknowledgedKeys = new Set(), mismatchResults = [], replaceResults = [], upsertSeed = upsertBalanceSeedRecord, overrides = {}
+} = {}) {
   const ensureStorageRoot = () => {
     fs.mkdirSync(storageRoot, { recursive: true });
     return storageRoot;
@@ -673,7 +676,7 @@ function createGenerationSeam(storageRoot, { acknowledgedKeys = new Set(), misma
   const storeGeneratedBalanceSeeds = loadMainFunction(
     'storeGeneratedBalanceSeeds',
     ['ensureStorageRoot', 'upsertBalanceSeedRecord'],
-    [ensureStorageRoot, upsertBalanceSeedRecord]
+    [ensureStorageRoot, upsertSeed]
   );
   const buildOutputFilePath = loadMainFunction(
     'buildOutputFilePath',
@@ -998,7 +1001,7 @@ test('主进程：已有余额对不上时补录提示与日志写明原因；�
 // → 真实种子文件（balance-seeds/CITI.json），逐项证明回写的口径与边界。
 // ---------------------------------------------------------------------------
 
-function generateRows(generation, root, fileName, rows) {
+function generateRows(generation, root, fileName, rows, options = {}) {
   const filePath = writeSourceWorkbook(root, fileName, [['Date', 'Account', 'Curr', 'Credit', 'Debit', 'Balance'], ...rows]);
   const detailRows = buildMappedRows({
     inputFilePath: filePath,
@@ -1017,7 +1020,8 @@ function generateRows(generation, root, fileName, rows) {
   };
   return generation.generateStatementFiles({
     config,
-    preparedBatch: generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [{ filePath, detailRows }] })
+    preparedBatch: generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [{ filePath, detailRows }] }),
+    ...options
   });
 }
 
@@ -1231,6 +1235,42 @@ test('红线-回写8：确认覆盖当天余额后余额文件没写成，余额
   failsToWrite = false;
   assert.deepEqual(generateRows(generation, root, 'evening.xlsx', evening).warnings.map((warning) => warning.type), ['balance-source-confirmed']);
   assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3]]), [['2026-08-31', 1000], ['2026-09-01', 1007]]);
+});
+
+test('红线-回写9：确认覆盖两天的余额、写到一半失败：已经写进去的那天照常提示已覆盖，没写进去的不提示；会整批回滚的抛出、不提示', (t) => {
+  const busy = () => Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+  const unreadable = () => new FileValidationError('FILE_READ', '余额管理文件读取失败，请稍后重试');
+  // writeOutput：多模板分组生成时逐笔写、逐笔登记，写入失败由调用方整批回滚；写之前重读失败不回滚，按余额生成失败告警
+  const direct = {};
+  const journaled = { writeOutput: (_filePath, write) => write() };
+  for (const [label, options, createError, rolledBack] of [['直接写', direct, busy, false], ['逐笔登记、读取失败', journaled, unreadable, false], ['逐笔登记、写入失败', journaled, busy, true]]) {
+    let storesLeft = Infinity;
+    const { root, storageRoot, acknowledgedKeys, generation } = writebackFixture(t, {
+      upsertSeed: (...args) => {
+        if (storesLeft <= 0) throw createError();
+        storesLeft -= 1;
+        return upsertBalanceSeedRecord(...args);
+      },
+      overrides: { appendLog: () => {} }
+    });
+    writeManualSeed(storageRoot, 'M001', 'USD', '2026-08-31', 1000);
+    const twoDays = (amounts) => amounts.map(([credit, balance], index) => [`2026-09-0${index + 1}`, 'M001', 'USD', String(credit), '', String(balance)]);
+    generateRows(generation, root, 'morning.xlsx', twoDays([[100, 1100], [1, 1101]]));
+    const evening = twoDays([[7, 1007], [2, 1009]]);
+    const asked = generateRows(generation, root, 'evening.xlsx', evening, options).warnings[0].sourceConflicts;
+    assert.deepEqual(asked.map((item) => item.billDate), ['2026-09-01', '2026-09-02'], label);
+    asked.forEach((item) => acknowledgedKeys.add(item.key));
+
+    storesLeft = 1;
+    if (rolledBack) {
+      assert.throws(() => generateRows(generation, root, 'evening.xlsx', evening, options), { code: 'EBUSY' }, label);
+      continue;
+    }
+    const failed = generateRows(generation, root, 'evening.xlsx', evening, options);
+    assert.deepEqual([failed.balance, failed.warnings.map((warning) => warning.type)], [null, ['balance-source-confirmed', 'balance-generate-failed']], label);
+    assert.deepEqual(failed.warnings[0].sourceConflicts.map((item) => [item.billDate, item.existingBalance, item.balance]), [['2026-09-01', 1100, 1007]], label);
+    assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3]]), [['2026-08-31', 1000], ['2026-09-01', 1007], ['2026-09-02', 1101]], label);
+  }
 });
 
 function pendingReplacements(generated) {
@@ -1789,7 +1829,7 @@ const SAMPLE_SOURCE_CONFLICT = {
   missingFileNames: ['上午.csv'],
   sourceUnknown: false,
   fileNames: ['下午.csv'],
-  filteredFileNames: [],
+  uncountedFiles: [],
   balance: 9500,
   difference: -3500
 };
@@ -1813,8 +1853,10 @@ test('确认覆盖当天余额：只接受当前 prompt 列出的账户日期，
   assert.equal(crossed.result.errorCode, 'BALANCE_SOURCE_CONFIRMATION_INVALID');
 });
 
-test('主进程：当天余额覆盖的确认结果与确认后的告警写明文件与金额；日志只写账户末 4 位、日期与份数', () => {
-  const describe = loadMainFunction('describeBalanceSourceConflict', ['formatBalanceAmount'], [loadMainFunction('formatBalanceAmount')]);
+test('主进程：当天余额覆盖的确认结果与确认后的告警写明文件与金额；日志只写账户末 4 位、日期与份数，模板名里的账号也不写', () => {
+  const describe = loadMainFunction('describeBalanceSourceConflict', ['formatBalanceAmount', 'UNCOUNTED_ROWS_REMEDIES'], [
+    loadMainFunction('formatBalanceAmount'), UNCOUNTED_ROWS_REMEDIES
+  ]);
   const describeWith = (fields) => describe({ ...SAMPLE_SOURCE_CONFLICT, ...fields });
   assert.equal(describe(SAMPLE_SOURCE_CONFLICT), '已有余额 13,000.00（来自 上午.csv），本次余额 9,500.00（来自 下午.csv）');
   assert.equal(describeWith({ existingFileNames: ['a.csv', 'b.csv'], missingFileNames: ['b.csv'], fileNames: ['a.csv'] }),
@@ -1826,8 +1868,12 @@ test('主进程：当天余额覆盖的确认结果与确认后的告警写明�
   assert.equal(describeWith({ balance: null, difference: null }), '已有余额 13,000.00（来自 上午.csv），本次余额 无法算出（来自 下午.csv）');
   assert.equal(describeWith({ existingFileNames: ['1', '2', '3', '4'], missingFileNames: ['1', '2', '3', '4'], fileNames: [] }),
     '已有余额 13,000.00（来自 1、2、3 等 4 份），本次余额 9,500.00');
-  assert.equal(describeWith({ filteredFileNames: ['两天.csv'], existingFileNames: ['两天.csv'], missingFileNames: ['两天.csv'] }),
-    '已有余额 13,000.00（来自 两天.csv），本次余额 9,500.00（来自 下午.csv）；两天.csv 当天的明细已按「单一日期文件过滤原始账单」去掉，没有计入');
+  // 明细被哪个设置去掉、怎样才能计入：单一日期过滤只能取消勾选，删除当天的余额不起作用
+  const uncountedFiles = [{ setting: '单一日期文件过滤原始账单', fileNames: ['两天.csv'] }, { setting: '存在Pending账单', fileNames: ['早.csv', '晚.csv'] }];
+  assert.equal(describeWith({ uncountedFiles, existingFileNames: ['两天.csv'], missingFileNames: ['两天.csv'] }),
+    '已有余额 13,000.00（来自 两天.csv），本次余额 9,500.00（来自 下午.csv）'
+      + '；两天.csv 当天有明细被「单一日期文件过滤原始账单」去掉，没有计入，要计入请先在模板里取消勾选，再一起导入'
+      + '；早.csv、晚.csv 当天有明细被「存在Pending账单」去掉，没有计入，要计入请先在「设置 → 余额管理」删除当天的余额，再一起导入');
 
   const formatLine = loadMainFunction('formatBalanceSourceConflictLine', ['describeBalanceSourceConflict'], [describe]);
   const line = `银行账号：6222020000001234，币种：USD，账单日期：2026-12-01，${describe(SAMPLE_SOURCE_CONFLICT)}`;
@@ -1840,16 +1886,21 @@ test('主进程：当天余额覆盖的确认结果与确认后的告警写明�
   assert.equal(formatLogLine(SAMPLE_SOURCE_CONFLICT), logLine);
   assert.equal(formatLogLine({ ...SAMPLE_SOURCE_CONFLICT, currency: '', existingFileNames: [], missingFileNames: [], sourceUnknown: true }),
     '账户号：****1234，账单日期：2026-12-01，已有余额没有记录来自哪些文件，本次余额来自 1 份文件');
-  assert.equal(formatLogLine({ ...SAMPLE_SOURCE_CONFLICT, currency: '6222020000001234', filteredFileNames: ['两天.csv'] }),
-    `${logLine.replace('USD', '未识别币种')}，1 份文件当天的明细已按「单一日期文件过滤原始账单」去掉`);
+  assert.equal(formatLogLine({ ...SAMPLE_SOURCE_CONFLICT, currency: '6222020000001234', uncountedFiles }),
+    `${logLine.replace('USD', '未识别币种')}，1 份文件当天有明细被「单一日期文件过滤原始账单」去掉，没有计入，2 份文件当天有明细被「存在Pending账单」去掉，没有计入`);
+  // 模板、渠道可能直接用账号命名：整条日志里都不能有完整账号
+  const maskForLog = loadMainFunction('maskAccountLikeTextForLog');
+  const logDetails = loadMainFunction('balanceSourceLogDetails', ['maskAccountLikeTextForLog', 'formatBalanceSourceConflictLogLine'], [maskForLog, formatLogLine]);
+  assert.deepEqual(logDetails('甲行6222020000001234-GB', [SAMPLE_SOURCE_CONFLICT]), ['模板名：甲行（16位账号）-GB', logLine]);
+  assert.deepEqual(logDetails('甲行 1234 5678 1234-GB', [SAMPLE_SOURCE_CONFLICT]), ['模板名：甲行 （12位数字）-GB', logLine]);
 
   const logs = [];
   let session = null;
   const build = loadMainFunction(
     'buildBalanceSourceConfirmResult',
     ['clearLastErrorReport', 'lastPendingBalanceSeedConfirmation', 'lastManualBalancePrompt', 'appendActivityLogEntry',
-      'describeBalanceSourceConflict', 'formatBalanceSourceConflictLogLine', 'shouldPromptForExportScope', 'getCurrentStatementSession'],
-    [() => {}, null, null, (entry) => logs.push(entry), describe, formatLogLine, loadMainFunction('shouldPromptForExportScope'), () => session]
+      'describeBalanceSourceConflict', 'balanceSourceLogDetails', 'shouldPromptForExportScope', 'getCurrentStatementSession'],
+    [() => {}, null, null, (entry) => logs.push(entry), describe, logDetails, loadMainFunction('shouldPromptForExportScope'), () => session]
   );
   // 会话里已有几批时，等待确认期间仍可导出所有批次的余额
   for (const [importCount, allBalanceReady] of [[1, false], [2, true]]) {
@@ -1887,6 +1938,15 @@ test('主进程：当天余额覆盖的确认结果与确认后的告警写明�
   const title = '以下账单日已有余额，本次账单可能没有包含当天的全部交易，已确认只按本次账单计算并覆盖：';
   assert.deepEqual(detailLines(warnings), [title, line], '报错文件写明细');
   assert.deepEqual(detailLines(warnings, { forLog: true }), [title, logLine]);
+
+  // 告警的活动日志：模板名脱敏，报错文件仍写原名
+  const reports = [];
+  logs.length = 0;
+  loadMainFunction('createWarningResult', ['createErrorReport', 'appendActivityLogEntry', 'maskAccountLikeTextForLog'], [
+    (report) => { reports.push(report); return { fileName: '报错.xlsx' }; }, (entry) => logs.push(entry), maskForLog
+  ])({ step: '导入网银账单', message: '1处已覆盖', detailLines: [line], logDetailLines: [logLine], templateName: '甲行6222020000001234-GB' });
+  assert.deepEqual([reports[0].templateName, reports[0].detailLines], ['甲行6222020000001234-GB', [line]]);
+  assert.deepEqual(logs[0].details, ['模板名：甲行（16位数字）-GB', '告警摘要：1处已覆盖', logLine]);
 });
 
 const SAMPLE_REPLACEMENT = {

@@ -5,6 +5,7 @@
 
 const { buildAccountMappingByBankId, resolveClearingAccountByCurrency } = require('../../src/backend/file-service/account-mapping-lookup');
 const { PENDING_BILL_LABEL } = require('../../src/backend/file-service/pending-bill');
+const { UNCOUNTED_ROWS_REMEDIES } = require('../../src/main-process/statement-balance-sources');
 const { formatLoggedCurrency, maskAccountNumber } = require('../../src/main-process/statement-duplicate-review');
 const { collectSourceFiles } = require('../../src/main-process/statement-session');
 
@@ -25,6 +26,7 @@ function statementMainDefaults(functionSource) {
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
     restoreSplitEntries: (entries) => entries,
     collectSourceFiles,
+    UNCOUNTED_ROWS_REMEDIES,
     formatLoggedCurrency,
     maskAccountNumber,
     readCurrencyAccountMapping: () => null,

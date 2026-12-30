@@ -249,6 +249,9 @@ function balanceSeedReplaceKey({ templateName, merchantId, currency, billDate, m
   ].map((value) => normalizeCell(value)).join('|');
 }
 
+// 两个余额按分比较：各自保留两位小数后不同才算不同
+const isSameToCent = (left, right) => Number(Number(left).toFixed(2)) === Number(Number(right).toFixed(2));
+
 const BALANCE_SOURCE_CONFIRM_MESSAGE = '当天余额已由别的账单算出，这次的账单没有包含那些交易，请返回重选或确认覆盖';
 const BALANCE_SOURCE_KEY_PREFIX = 'source';
 
@@ -385,7 +388,7 @@ function deriveBalanceRecords({
   //   文件里前后两天之间夹着这样的一天时，从余额管理的余额接着算，不从文件里更早的那一天接着算。
   filteredDays = null,
   // v3.2.38：这次导入的全部文件（不分模板组）。给出时核对当天已有余额的来源、余额记录写明来源，见 statement-balance-sources.js；
-  //   droppedSourceRows 为处理时去掉的行 [{ row, sourceFile, sourceRowNumber, uncounted }]
+  //   droppedSourceRows 为处理时去掉的行 [{ row, sourceFile, sourceRowNumber, uncounted }]，uncounted 为去掉它、又没有计入的设置
   importSourceFiles = null,
   droppedSourceRows = [],
   acknowledgedBalanceSourceKeys = null
@@ -505,6 +508,8 @@ function deriveBalanceRecords({
         }) : '',
         sourceFile,
         sourceRowNumber,
+        creditAmount: parseNumericValue(row[indexes.get('Credit Amount')]) || 0,
+        debitAmount: parseNumericValue(row[indexes.get('Debit Amount')]) || 0,
         uncounted
       };
     })
@@ -517,10 +522,9 @@ function deriveBalanceRecords({
   // 当天已有的余额由别的文件算出、这次没有包含那些交易（v3.2.38）。没有来源信息的旧记录只在金额不同时算；
   //   endBalance 为将要写入的余额，算不出时为 null（没有来源信息的此时无从比较，不算）
   const noteBalanceSourceConflict = (group, dateLabel, balanceSource, endBalance) => {
-    const { existing, missing, sourceFiles, filteredFiles } = balanceSource || {};
+    const { existing, missing, sourceFiles, uncountedFiles } = balanceSource || {};
     if (!existing) return;
-    const difference = endBalance === null ? null : sumAmounts([endBalance, -existing.endBalance]);
-    if (missing ? !missing.length : (difference === null || Math.abs(difference) < 0.005)) return;
+    if (missing ? !missing.length : (endBalance === null || isSameToCent(endBalance, existing.endBalance))) return;
     const conflict = {
       templateName,
       bankName: bank.bankName,
@@ -532,10 +536,10 @@ function deriveBalanceRecords({
       missingFileNames: (missing || []).map((file) => file.name),
       sourceUnknown: !missing,
       fileNames: (sourceFiles || []).map((file) => file.name),
-      // 这次也选了、但当天的明细被「单一日期文件过滤原始账单」去掉的文件
-      filteredFileNames: filteredFiles.map((file) => file.name),
+      // 这次也选了、但当天有明细去掉后没有计入的文件，按去掉它的设置归拢 [{ setting, fileNames }]
+      uncountedFiles,
       balance: endBalance,
-      difference
+      difference: endBalance === null ? null : sumAmounts([endBalance, -existing.endBalance])
     };
     conflict.key = balanceSourceKey({ ...conflict, existing, sourceFiles });
     if (acknowledgedBalanceSourceKeys && acknowledgedBalanceSourceKeys.has(conflict.key)) {
@@ -554,7 +558,7 @@ function deriveBalanceRecords({
       const entries = group.dates.get(dateLabel);
       const prompt = balancePrompt(templateName, bank.bankName, group.merchantId, group.currency, dateLabel);
       const seedRecordKey = balanceSeedRecordKey({ merchantId: group.merchantId, currency: group.currency, billDate: dateLabel });
-      const balanceSource = inspectBalanceSource ? inspectBalanceSource(seedRecordKey, entries.map((entry) => entry.meta)) : null;
+      const balanceSource = inspectBalanceSource ? inspectBalanceSource(seedRecordKey, entries) : null;
       const filteredDaySeed = previousDate === null ? null : resolveFilteredDaySeed(group, prompt, previousDate, dateLabel);
       let endBalance;
       if (groupMode === 'calculated') {
@@ -705,7 +709,7 @@ function deriveBalanceRecords({
       if (manualSeed && endBalance !== null) {
         const originalBalance = sumAmounts([endBalance, -cumulative]);
         const difference = sumAmounts([originalBalance, -manualSeed.endBalance]);
-        if (Math.abs(Number(originalBalance.toFixed(2)) - Number(Number(manualSeed.endBalance).toFixed(2))) >= 0.005) {
+        if (!isSameToCent(originalBalance, manualSeed.endBalance)) {
           const replacement = {
             templateName,
             bankName: bank.bankName,

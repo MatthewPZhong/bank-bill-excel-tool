@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { createStatementOutputJournal } = require('../statement-output-rollback');
+const { UNCOUNTED_ROWS_REMEDIES } = require('../statement-balance-sources');
 const {
   BALANCE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
@@ -205,18 +206,18 @@ function findBlockingBalanceWarning(warnings, request = null) {
     .flatMap((warning) => (Array.isArray(warning.sourceConflicts) ? warning.sourceConflicts : []));
   if (sourceConflicts.length) {
     const namesOf = (names) => names.join('、') || '未记录的文件';
-    const hasFiltered = sourceConflicts.some((item) => item.filteredFileNames.length);
+    const settings = Array.from(new Set(sourceConflicts.flatMap((item) => item.uncountedFiles.map(({ setting }) => setting))));
     return new AutomationTaskError(
       'AUTOMATION_BALANCE_SOURCE_CONFLICT',
       `当天已有余额，这次的账单可能没有包含当天的全部交易（${summarizeAccounts(sourceConflicts)}）：请把同一天的账单放进同一个任务重新投递；`
-        + (hasFiltered ? '当天的明细被「单一日期文件过滤原始账单」去掉的，先在模板里取消勾选；' : '')
+        + settings.map((setting) => `当天的明细被「${setting}」去掉的，${UNCOUNTED_ROWS_REMEDIES[setting]}；`).join('')
         + '这次的账单已是当天的全部交易时，先在「设置 → 余额管理」删除这些账号当天的余额再投递',
       {
         detailLines: sourceConflicts.map((item) => (
           `当天已有余额：账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}，${item.billDate}，`
             + `已有 ${item.existingBalance}（来自 ${namesOf(item.existingFileNames)}），`
             + `本次 ${item.balance === null ? '无法算出' : item.balance}（来自 ${namesOf(item.fileNames)}）`
-            + (item.filteredFileNames.length ? `；${item.filteredFileNames.join('、')} 当天的明细已按「单一日期文件过滤原始账单」去掉` : '')
+            + item.uncountedFiles.map(({ setting, fileNames }) => `；${fileNames.join('、')} 当天有明细被「${setting}」去掉，没有计入`).join('')
         )),
         logLines: sourceConflicts.map((item) => `当天已有余额：${describeAccount(item.merchantId, item.currency)}，${item.billDate}`)
       }

@@ -469,6 +469,10 @@
         {
           key: 'source|2', merchantId: '9558800000000008', currency: 'SGD', billDate: '2026-04-01',
           detail: '已有余额 5,180.50（没有记录来自哪些文件，可能是升级前生成的），本次余额 5,230.50（来自 HSBC 支出 0401.csv）'
+        },
+        {
+          key: 'source|3', merchantId: '9558800000000009', currency: 'SGD', billDate: '2026-04-01',
+          detail: '已有余额 8,000.00（来自 HSBC 0402.csv），本次余额 7,900.00（来自 HSBC 支出 0401.csv）；HSBC 0402.csv 当天有明细被「存在Pending账单」去掉，没有计入，要计入请先在「设置 → 余额管理」删除当天的余额，再一起导入'
         }
       ];
       openModal(() => createManualBalanceSeedDialog({

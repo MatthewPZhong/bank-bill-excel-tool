@@ -1,8 +1,8 @@
 'use strict';
 
 // v3.2.38 账单源行的内容指纹（spec：changes/v3.2.38/fix/statement-same-day-balance/spec.md §2、§5）：
-//   - 指纹只看交易内容：首尾空白、行尾空单元格、所在行号、序号列、「存在Pending账单」的状态列都不影响；算出的收支、模板没有取的列
-//     一律算进去；
+//   - 指纹只看交易内容：首尾空白、行尾空单元格、所在行号、序号列、「存在Pending账单」的状态列都不影响；模板没有取的列、计入当天的
+//     收支一律算进去；
 //   - buildMappedRows 只在 trackSourceFile 时记下来源文件，不改映射结果；处理时去掉的行另存下来。
 
 const assert = require('node:assert/strict');
@@ -54,9 +54,10 @@ test('序号列：模板列后面没有列名的列也看，宽度按最宽的�
   assert.deepEqual(findOrdinalColumns([['日期'], ['2026-12-01', '1', 'T1'], ['2026-12-01', '2'], ['2026-12-01', '3', 'T3']]), [1]);
 });
 
+const AMOUNTS = [[100, 0]];
 const digestsOf = (rows, options) => {
   const digests = digestSourceRows({ rows, ...options });
-  return rows.slice(1).map((_row, index) => readRowDigest(digests, (options && options.rowNumbers ? options.rowNumbers[index + 1] : index + 2)));
+  return rows.slice(1).map((_row, index) => readRowDigest(digests, (options && options.rowNumbers ? options.rowNumbers[index + 1] : index + 2), AMOUNTS));
 };
 
 test('指纹：首尾空白、行尾空单元格不影响；任一单元格不同即不同；前面的空单元格算位置', () => {
@@ -79,13 +80,11 @@ test('指纹：不参与比较的列有没有内容都一样；序号列只看�
   assert.deepEqual(digestsOf(rows, { rowNumbers: [4, 5, 9] }), digestsOf(rows));
 });
 
-test('指纹：算出的收支不同就不同，哪怕各列内容都一样', () => {
-  const rows = [HEADER, ['', '2026-12-01', '货款'], ['', '2026-12-01', '货款'], ['', '2026-12-01', '货款'], ['', '2026-12-01', '货款']];
-  const [income, same, expense, none] = digestsOf(rows, {
-    amountsByRow: new Map([[2, [['100', '']]], [3, [['100', '']]], [4, [['', '100']]]])
-  });
-  assert.equal(income, same);
-  assert.equal(new Set([income, expense, none]).size, 3);
+test('指纹：计入的收支不同就不同，哪怕各列内容都一样；拆分成几行的按各行依次比', () => {
+  const digests = digestSourceRows({ rows: [HEADER, ['', '2026-12-01', '货款'], ['', '2026-12-01', '货款']] });
+  assert.equal(readRowDigest(digests, 2, [[100, 0]]), readRowDigest(digests, 3, [[100, 0]]));
+  const lists = [[[100, 0]], [[0, 100]], [[100, 0], [0, 5]], [[0, 5], [100, 0]], [[100, 0], [100, 0]], [[1001, 0]], [[100, 10]]];
+  assert.equal(new Set(lists.map((amounts) => readRowDigest(digests, 2, amounts))).size, lists.length);
 });
 
 function tempDirectory(t) {
@@ -130,10 +129,17 @@ test('buildMappedRows：只在要求时记下来源文件（文件名、文件�
   const [{ name, sha256, rowDigests }] = tracked.sourceFiles;
   assert.equal(name, '甲行 明细.xlsx');
   assert.equal(sha256, createHash('sha256').update(fs.readFileSync(filePath)).digest('hex'));
-  const [first, second] = tracked.rowMetas.map((meta) => readRowDigest(rowDigests, meta.sourceRowNumber));
+  const [first, second] = tracked.rowMetas.map((meta) => rowDigests.readBigUInt64BE(meta.sourceRowNumber * 8));
   assert.notEqual(first, second);
   assert.ok(first !== 0n && second !== 0n);
 });
+
+// 某个源行各输出行的 [收入, 支出]，与推导余额同口径
+const amountsOf = (mapped, rowNumber) => mapped.slice(1)
+  .filter((_row, index) => mapped.rowMetas[index].sourceRowNumber === rowNumber).map((row) => [Number(row[3]) || 0, Number(row[4]) || 0]);
+const digestAt = (mapped, rowNumber) => readRowDigest(mapped.sourceFiles[0].rowDigests, rowNumber, amountsOf(mapped, rowNumber));
+// 各源行（第 2 行起）的指纹
+const rowDigestsOf = (mapped, count) => Array.from({ length: count }, (_item, index) => digestAt(mapped, index + 2));
 
 test('buildMappedRows：重新下载的账单序号变了、或「存在Pending账单」的状态变了，同一笔的指纹不变；金额变了就不同', (t) => {
   const directory = tempDirectory(t);
@@ -141,8 +147,7 @@ test('buildMappedRows：重新下载的账单序号变了、或「存在Pending�
   const pendingBillConfig = { identityFields: ['流水号'], rules: { pending: rule('pending'), clear: rule('paid'), reverse: rule('cancel') } };
   const digestOf = (name, rows, transactionId, options) => {
     const mapped = mapRows(writeWorkbook(directory, name, [SOURCE_HEADER, ...rows]), { trackSourceFile: true, ...options });
-    const index = rows.findIndex((row) => row[7] === transactionId);
-    return readRowDigest(mapped.sourceFiles[0].rowDigests, mapped.rowMetas[index].sourceRowNumber);
+    return digestAt(mapped, rows.findIndex((row) => row[7] === transactionId) + 2);
   };
   const early = [['1', '2026-12-01', 'ACC1', 'USD', 100, '', 1100, 'T1', 'pending']];
   const later = [['1', '2026-11-30', 'ACC1', 'USD', 5, '', 1000, 'T0', 'paid'], ['2', '2026-12-01', 'ACC1', 'USD', 100, '', 1100, 'T1', 'pending']];
@@ -154,9 +159,6 @@ test('buildMappedRows：重新下载的账单序号变了、或「存在Pending�
   const corrected = [['1', '2026-12-01', 'ACC1', 'USD', 120, '', 1100, 'T1', 'pending']];
   assert.notEqual(digestOf('更正.xlsx', corrected, 'T1', { pendingBillConfig }), digestOf('原来-4.xlsx', early, 'T1', { pendingBillConfig }));
 });
-
-// 各源行（第 2 行起）的指纹
-const rowDigestsOf = (mapped, count) => Array.from({ length: count }, (_item, index) => readRowDigest(mapped.sourceFiles[0].rowDigests, index + 2));
 
 test('buildMappedRows：模板没有取的列也算交易内容——只有模板表头以外的流水号不同，不是同一笔；模板表头以外的序号照样略过', (t) => {
   const directory = tempDirectory(t);
@@ -182,7 +184,33 @@ test('buildMappedRows：表头重复出现、每段序号各自从 1 起时，�
   const [t3] = rowDigestsOf(map('一段.xlsx', [SOURCE_HEADER, line(1, 'T3')]), 1);
   const twoPages = map('两段.xlsx', [SOURCE_HEADER, line(1, 'T1'), line(2, 'T2'), SOURCE_HEADER, line(1, 'T4'), line(2, 'T3')]);
   assert.deepEqual(twoPages.rowMetas.map((meta) => meta.sourceRowNumber), [2, 3, 5, 6]);
-  assert.equal(readRowDigest(twoPages.sourceFiles[0].rowDigests, 6), t3);
+  assert.equal(digestAt(twoPages, 6), t3);
+});
+
+test('buildMappedRows：网页表格与分隔符文本的 .xls 按单元格原文比较——写法不同的编号读出来是同一个数，也不是同一笔；模板第一列前面的列同样', (t) => {
+  const directory = tempDirectory(t);
+  const inside = ['日期', '账号', '币种', '收入', '支出'];
+  const formats = {
+    网页: (rows) => `<html><body><table>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('')}</table></body></html>`,
+    文本: (rows) => `\ufeff${rows.map((row) => row.join('\t')).join('\r\n')}`
+  };
+  Object.entries(formats).forEach(([format, render]) => {
+    const map = (name, lines) => {
+      const filePath = path.join(directory, `${format}-${name}.xls`);
+      fs.writeFileSync(filePath, render([['备注', ...inside, '编号'], ...lines]));
+      return mapRows(filePath, { expectedSourceHeaders: inside, trackSourceFile: true });
+    };
+    const line = (id, note = '') => [note, 20261201, 'ACC1', 'USD', 100, '', id];
+    const ids = ['1E05', '100000', '00012345', '12345', '12345.0', 'X9'];
+    const mapped = map('编号', ids.map((id) => line(id)));
+    assert.deepEqual(Array.from(mapped.slice(1), (row) => row.slice(1)), ids.map(() => ['ACC1', 'USD', '100', '']), format);
+    const digests = rowDigestsOf(mapped, ids.length);
+    assert.equal(new Set(digests).size, ids.length, `${format}：编号在模板最后一列后面`);
+    const [reordered] = rowDigestsOf(map('重新下载', [line('00012345')]), 1);
+    assert.equal(reordered, digests[2], `${format}：同一笔仍认得出`);
+    const notes = rowDigestsOf(map('前面的列', [line('X9', '1E05'), line('X9', '100000')]), 2);
+    assert.equal(new Set(notes).size, 2, `${format}：编号在模板第一列前面`);
+  });
 });
 
 test('buildMappedRows：收支方向算进指纹——借贷方向 1 / 0、1 / 2 看起来像序号时、两个子模板收支列先后相反时，收入与支出都不会认成同一笔', (t) => {
@@ -268,7 +296,7 @@ test('处理时去掉的行：记有来源文件时留下输出行与源行号�
   assert.equal(tracked.droppedSourceRows, undefined, '不改原数组');
   assert.equal(dropSourceRows(tracked, new Set([99])).droppedSourceRows, undefined);
   assert.equal(dropSourceRows(mapRows(filePath), new Set([3])).droppedSourceRows, undefined);
-  assert.deepEqual(dropSourceRows(once, new Set([4]), { uncounted: true }).droppedSourceRows.map((item) => item.uncounted), [undefined, true]);
+  assert.deepEqual(dropSourceRows(once, new Set([4]), { uncounted: '某设置' }).droppedSourceRows.map((item) => item.uncounted), [undefined, '某设置']);
 });
 
 test('「重复账单过滤」去掉的行同样留下', (t) => {

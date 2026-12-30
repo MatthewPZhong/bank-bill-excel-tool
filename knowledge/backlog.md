@@ -33,14 +33,15 @@
 
 - **来源**：2026-12-29 `fix/statement-same-day-balance`（v3.2.38），[spec](../changes/v3.2.38/fix/statement-same-day-balance/spec.md) §7
 - **影响**：
-  1. 只用虚构账单、在 macOS 开发版验证过
+  1. 只用虚构账单、在 macOS 开发版验证过。两轮 Codex 审查查出的问题都已修改并补了用例，第二轮的修复没有再审
   2. ⚠️ 资金红线——v3.2.37 及以前分次导入过的日期，余额可能已经是错的，后面几天接着它算，也是错的。升级不会改正，软件也查不出是哪几天
   3. 重新下载的账单如果改写了摘要、换了排序方式，会多提示
 - **关闭条件**：
   1. 用一天给几份账单的银行（如乐天）的真实账单，分次、一起各导入一次，核对提示与余额；同一天先后下载两次的账单，看后一份是否不提示
   2. 找出以前分次导入过的日期，按手册第 54 条从最早一天起重新导入，核对余额
-  3. 复核口径：什么算“已包含”（含审查后补充的收支比较、序号列与状态列、单一日期过滤、Pending 更正）、旧余额提示一次、Billflow 按失败回执
-  4. Windows 安装包看一次弹窗（浅色、深色、最小窗口）；Billflow 把同一天拆成两个任务投递一次，看回执
+  3. 复核口径：什么算“已包含”（含审查后补充的收支比较、序号列与状态列、单一日期过滤与 Pending 去掉的明细、Pending 更正）、确认只管当前这一次、旧余额提示一次、Billflow 按失败回执
+  4. 勾选「存在Pending账单」的渠道用真实账单走一遍：同一天分两次导入，返回重选后导出所有批次余额，看提示；照提示删除当天余额再一起导入，核对余额
+  5. Windows 安装包看一次弹窗（浅色、深色、最小窗口）；Billflow 把同一天拆成两个任务投递一次，看回执
 - **目标版本**：v3.2.38 发布前后
 
 ### B410（P2 · 未做）合入 release/v3.2.38 时：B400 移到已完成，核对「同一天的账单分次导入先提示」与三个网银账单分支合在一起的结果（资金口径 · 须人工复核）
@@ -49,9 +50,15 @@
 - **影响**：
   1. B400 登记在 `feat/statement-cp932-source`，本分支已经修了。它的「避开办法」指的是手册第 53 条，修复后的说明在第 54 条
   2. 2026-12-29 与三个分支分别试合，源码能自动合并，lint、网银账单单测、本分支与对方各自的集成脚本都通过。三个分支合在一起没有试过：`feat/statement-cp932-source` 与 `feat/statement-date-account-currency` 彼此在 `main.js`、`file-service.js`、`readers.js` 等文件上有冲突
-  3. 解决这些冲突时，`buildMappedRows` 的 `trackSourceFile`、`includeOutsideCells` 要留住。漏了不会报错：前者退回按金额比较，后者不再比较模板表头以外的流水号，都可能不提示就覆盖余额。`statement-same-day-balance.js` 的 ①、⑨ 会查出来
-  4. `statement-balance-gap.test.js` 有一处冲突：`feat/statement-cp932-source` 在同一位置新增了一条「等待余额处理的结果同样提示有读不出的文字的文件」，两边都保留，并把 `balance-source-confirm` 加进它的列表
-  5. 手册第 51～53 条、backlog B390～B407 由其他分支使用，本分支用手册第 54 条、B408～B412
+  3. 解决这些冲突时，下面几处要留住。漏了不会报错，但可能不提示就覆盖余额。前三处 `statement-same-day-balance.js` 的 ①、⑨ 会查出来，最后一处由 `statement-balance-sources.test.js` 查
+     - `buildMappedRows` 的 `trackSourceFile`：漏了退回按金额比较
+     - 读取选项 `includeOutsideCells`：漏了不比较模板表头以外的流水号
+     - 网页表格与 `.xls` 文本另取原文的 `readTextWorkbookRows`：漏了 `1E05` 与 `100000` 认作同一个编号
+     - 序号列按「跨 Sheet 回填」之后的行判断：漏了回填的流水号会被当成序号
+  4. `statement-balance-gap.test.js` 与 `feat/statement-cp932-source` 有两处冲突，两边都保留：
+     - 对方新增的一条「等待余额处理的结果同样提示有读不出的文字的文件」：把 `balance-source-confirm` 加进它的列表
+     - 连续确认的那条：用本分支的写法，`warnings` 里加上对方的 `source-text-undecodable`
+  5. 手册第 51～53 条、backlog B390～B407 与 B413 由其他分支使用，本分支用手册第 54 条、B408～B412
 - **关闭条件**：B400 移到已完成；合入后跑通 `statement-same-day-balance.js` 与三个分支各自的集成脚本
 - **目标版本**：v3.2.38
 
@@ -1934,7 +1941,7 @@
 - **来源**：2026-11-20 分支 `fix/statement-long-number-precision`（v3.2.21）审查发现。v3.2.18 起 `feature-value-unmatched` 逐项写「原值“…”」（`file-service.js` recordFeatureValueMiss → `main.js` buildImportWarningDetailLines）；余额补录、断档、余额不一致的提示与日志按设计写「银行账号：MerchantId」（`main.js` buildManualBalanceRequiredResult 等，MerchantId 未映射到清算账号时为银行原号）；导入日志写「源文件：路径」，B112 的长数字提示逐行写「文件“名称”」以区分多文件，银行以完整账号命名文件时文件名即账号
 - **影响**：特征值的源列是卡号、账号且原值为文本（真 CSV、文本单元格），或银行原号作 MerchantId 时，完整号码进入报错文件与本机活动日志（`logs/{YYYY-MM}/{MM-DD}/{level}.log`，见 `src/backend/logger.js`）。B112 后长账号按原文读取，这类日志由近似值变为完整原号；B112 写原值的导入诊断中，按原文还原的长数字只写位数（[spec](../changes/v3.2.21/fix/statement-long-number-precision/spec.md) §3.3），余额诊断与文件名未改
 - **补充（2026-11-24，`fix/statement-multi-template-rollback` Codex 第十轮）**：多模板（按文件名映射）导入的输出文件名冲突明细（`findGenerationGroupOutputPathConflicts`，v3.2.21 起即有）按「渠道名 + 账号」拼出的文件名列出冲突，完整账号随明细进入报错文件与活动日志；B45 只把报错文件名与上下文中的模板名改为固定名称，明细行的脱敏随本条统一处理
-- **补充（2026-12-29，`fix/statement-same-day-balance` Codex 审查）**：补录成功、余额不一致、替换人工补录的日志除完整账号外还写了余额金额。v3.2.38 新增的当天余额来源提示已改为只写账户末 4 位、日期和文件份数（`main.js` `formatBalanceSourceConflictLogLine`），统一口径时可以照用
+- **补充（2026-12-29，`fix/statement-same-day-balance` Codex 审查）**：补录成功、余额不一致、替换人工补录的日志除完整账号外还写了余额金额。v3.2.38 新增的当天余额来源提示已改为只写账户末 4 位、日期和文件份数（`main.js` `formatBalanceSourceConflictLogLine`），统一口径时可以照用。模板、渠道以账号命名时，「模板名：」一行也是完整账号：这类提示与告警日志（`createWarningResult`）已脱敏，导入成功、导出成功、补录成功、余额不一致等日志仍写原名
 - **关闭条件**：确定导入提示、余额诊断与日志中卡号、账号、源文件名的脱敏口径（如只保留首尾几位，余额诊断是否仍需完整账号供核对，日志是否改写文件序号），统一实现（含多模板输出文件名冲突明细）；更新相关单测与集成断言
 - **目标版本**：未定
 

@@ -567,7 +567,7 @@ function createStatementGenerationHelpers(deps) {
           templateBankName
         );
 
-        // 断档“不补录”、余额不一致“确认继续”与各类“确认覆盖”共用会话确认集合（键以类型前缀区分）。
+        // 断档“不补录”与余额不一致“确认继续”共用会话确认集合（键以类型前缀区分）；当天余额“确认覆盖”只在补录通道重新生成时有
         const acknowledgedBalanceKeys = typeof getAcknowledgedBalanceGapKeys === 'function'
           ? getAcknowledgedBalanceGapKeys()
           : null;
@@ -611,6 +611,14 @@ function createStatementGenerationHelpers(deps) {
         if (Array.isArray(balanceResult.confirmedBalanceSeedReplacements) && balanceResult.confirmedBalanceSeedReplacements.length) {
           warnings.push({ type: 'balance-seed-replace-confirmed', replacements: balanceResult.confirmedBalanceSeedReplacements });
         }
+        // 当天已有的余额写进去了才算已覆盖（v3.2.38）：没写进去的，余额管理里还是原来的
+        const confirmedSourceConflicts = balanceResult.confirmedBalanceSourceConflicts || [];
+        const noteOverwritten = (sourceConflicts) => {
+          if (sourceConflicts.length) warnings.push({ type: 'balance-source-confirmed', sourceConflicts });
+        };
+        const storedDays = new Set();
+        const dayKeyOf = ({ merchantId, currency, billDate }) => JSON.stringify([merchantId, currency, billDate]);
+        const onStored = (record) => storedDays.add(dayKeyOf(record));
         let balanceOutput;
         try {
           // 路径准备会建导出目录（ensureStorageRoot），与写出同样经下面的异常处理：分组生成时失败整批回滚，
@@ -638,12 +646,14 @@ function createStatementGenerationHelpers(deps) {
             const seedFilePath = getBalanceSeedFilePath(seedStorageRoot, templateBankName);
             seedRecords.forEach((record) => writeThrough(seedFilePath, () => storeGeneratedBalanceSeeds({
               templateName: statementOutputName(config),
-              seedRecords: [record]
+              seedRecords: [record],
+              onStored
             })));
           } else {
             storeGeneratedBalanceSeeds({
               templateName: statementOutputName(config),
-              seedRecords
+              seedRecords,
+              onStored
             });
           }
         } catch (writeError) {
@@ -651,14 +661,13 @@ function createStatementGenerationHelpers(deps) {
           //   按「余额生成失败」告警处理，不整批回滚（spec D3，Codex 第六轮）
           const readFailure = writeError instanceof FileValidationError && writeError.code === 'FILE_READ';
           if (journaled && !readFailure) throw new StatementOutputWriteFailure(writeError);
+          // 不回滚：写到一半失败时，已写进去的几处仍然覆盖了
+          noteOverwritten(confirmedSourceConflicts.filter((conflict) => storedDays.has(dayKeyOf(conflict))));
           throw writeError;
         }
         // 已确认替换的人工补录写入后不再按它比对：用户已同意替换（D11）。
         (balanceResult.confirmedBalanceSeedReplacementKeys || []).forEach((key) => seenManualBalanceSeeds.delete(key));
-        // 当天已有的余额写入成功后才算已覆盖（v3.2.38）：上面没写成时余额管理里还是原来的
-        if (Array.isArray(balanceResult.confirmedBalanceSourceConflicts) && balanceResult.confirmedBalanceSourceConflicts.length) {
-          warnings.push({ type: 'balance-source-confirmed', sourceConflicts: balanceResult.confirmedBalanceSourceConflicts });
-        }
+        noteOverwritten(confirmedSourceConflicts);
 
         result.balance = {
           filePath: balanceOutput.outputFilePath,

@@ -8,24 +8,28 @@
 
 1. `buildMappedRows`（`trackSourceFile`）给结果挂 `sourceFiles = [{ name, sha256, rowDigests }]`。不出余额的模板也记：之后改为出余额时，导出所有批次会用到先前导入的条目。
 2. `cloneRowsWithMetadata`、`splitEntriesByLocation`、`applyBigAccountAssignmentsToFileEntries` 原样带过去；`mergeMappedDetailRows` 合并时在每行的 `rowMetas` 上记 `sourceFile`，说不清的记 `null`，已经记过的不改。
-3. `dropSourceRows` 把处理时去掉的输出行留在 `droppedSourceRows`（重复账单过滤、单一日期过滤、已取消的 Pending 账单）；单一日期过滤的带 `uncounted`，表示当天的余额没有计入它们。
+3. `dropSourceRows` 把处理时去掉的输出行留在 `droppedSourceRows`（重复账单过滤、单一日期过滤、Pending 已取消的与旧日期的）。几次导入合并时，被之后那次作废的 Pending 账单由 `statement-session.js` 的 `dropSupersededRows` 去掉，同样记进去。去掉后当天的余额里就没有了的，`uncounted` 写明是哪个设置去掉的。
 4. `deriveBalanceRecords` 收到 `importSourceFiles`（这次导入的全部文件，`collectSourceFiles`）时逐个 账户 + 日期 核对，并把来源写进 `seedRecords`。
 5. `upsertBalanceSeedRecord` 存成 `sourceFiles: [{ name, sha256（前 32 位）, rowCount, rowsDigest（16 位十六进制）}]`。
 
 以后新增会重建明细行的步骤，要把 `sourceFiles`、`droppedSourceRows` 与 `rowMetas[].sourceFile` 一起带过去。漏带时按来源不明处理：只比金额，写入的记录也没有来源。
 
+Pending 处理用同批另一份文件的内容换掉某一行时，那一行的 `sourceFile` 记为 `null`：行号是原来的，内容却不是。作废的标记（`pendingBill.voided`、`rowMetas[].pendingBillVoided`）在覆盖旧记录、移除文件之后也要留在更早那次导入的行上，否则导出所有批次时会当成已包含。
+
 按文件名映射时，`importSourceFiles` 要等各组的条目都定下来再收集：选定大账号后会从原文件重建条目，来源也换成重建时读的那一份，提前收集会对不上，误报缺少。
 
 ## 2. 源行指纹
 
-`src/backend/file-service/source-row-digests.js` 的 `digestMappedSourceRows`：每个源行取 8 字节，存在一块缓冲区里，按源行号取。一行的指纹由两部分算出：
+`src/backend/file-service/source-row-digests.js`。一行的指纹分两步算出：
 
-- **算出的收支**：该源行每条输出行的收入、支出（拆分成几行的依次列出）。所以指纹相同的两行收支一定相同，与方向由哪一列决定、各列怎么排、哪几列略过不比都无关。
-- **全部单元格**：「过滤账单」和「跨 Sheet 回填」之后的行，去首尾空白、去掉行尾空格子；模板表头范围以外的单元格（`readers.js` 的 `includeOutsideCells`）接在后面。
+- **映射时**，`digestMappedSourceRows` 按全部单元格给每个源行取 8 字节，存在一块缓冲区里，按源行号取。
+  - 取「过滤账单」和「跨 Sheet 回填」之后的行，去首尾空白、去掉行尾空格子；模板表头范围以外的单元格（`readers.js` 的 `includeOutsideCells`）接在后面。
+  - 网页表格、扩展名为 `.xls` 的分隔符文本另读一遍原文（`readTextWorkbookRows`），整行用原文：读取库会把写法不同的编号读成同一个数（`1E05` 与 `100000`、`0012` 与 `12`）。
+- **核对某个 账户 + 币种 + 日期 时**，`readRowDigest` 再合上该行计入其中的收入与支出（拆分成几行的依次列出）。所以指纹相同的两行，计入的收支一定相同，与方向由哪一列决定、币种列取自哪里、各列怎么排、哪几列略过不比都无关。
 
 两种列另作处理：
 
-- 序号列由 `findOrdinalColumns` 按内容认，不看列名；指纹里只记有没有内容。只有后面还有真实的表头（`headerBreaks`）时才能重新从 1 起。发生额、余额取值的列和 Pending 的识别字段不当序号：只有一笔 1 元的账单看起来也像序号。
+- 序号列由 `findOrdinalColumns` 按回填之后的内容认，不看列名；指纹里只记有没有内容。只有后面还有真实的表头（`headerBreaks`）时才能重新从 1 起。发生额、余额取值的列和 Pending 的识别字段不当序号：只有一笔 1 元的账单看起来也像序号。
 - Pending 状态列由 `compilePendingBillConfig` 的 `stateColumns` 给出，已去掉同时用作识别字段的列。
 
 文件指纹在读取守卫内计算，导入确认后文件有变化时照旧拒绝。
@@ -34,24 +38,33 @@
 
 `src/main-process/statement-balance-sources.js` 的 `findMissingSources`，对已有余额的每个来源：
 
-1. sha256 在这次的文件里：算包含，一个文件只能认领一次。文件当天有明细被单一日期过滤去掉的不算（`filteredFiles`）。
+1. sha256 在这次的文件里：算包含，一个文件只能认领一次。当天有明细去掉后没有计入的文件不算（`uncountedFiles`），只能靠第 2 步。
 2. 否则在没有被认领的文件里，找当天行数与指纹之和都相同的一段。先看计入余额的行，再加上处理时去掉的行（`uncounted` 的除外）；首尾相接着找，所以中间插进一段也能认出；和与先后无关，所以倒序也能认出。
-3. 各来源的那一段不能重叠。`assignRowRuns` 从行数多的开始放，后面的放不下时退回去给前一个换一段；换来换去白费的行数累计到 200 万（`REASSIGN_ROW_LIMIT`）为止，仍放不下就按缺少处理。
+3. 各来源的那一段不能重叠（`assignRowRuns`）：
+   - 能落的位置少的先放，再按行数从多到少；放不下时退回去给前一个换一段。
+   - 内容相同的几个来源谁在前都一样，只按位置先后放，不逐一试。否则 8 份内容相同的来源就有 8! 种排法。
+   - 放不下全部时逐个加进去，加不进去的才是缺的，不连累其他来源。
+   - 换来换去白费的行数累计到 200 万（`REASSIGN_ROW_LIMIT`）为止，仍放不下就按缺少处理。
 
+- 来源未知时比较金额：两边各自按分取整后不同才提示（`isSameToCent`），与替换人工补录同一口径。
 - `sourceFiles: []` 表示当天只有「存在Pending账单」补进来的行，与没有这一项（来源未知）不同。
 - 确认键含已有余额的来源（旧记录为金额）与这次的来源，不含这次的余额：确认之后才补录上一日余额的，不重复询问。
 - 「账单里的余额」遇到 `unresolved`（多个候选都不符）时，先抛来源确认，再走原来的「核对上一账单日余额」。
 
 ## 4. 确认
 
-沿用断档、不一致、替换人工补录的同一条链路：`BALANCE_SOURCE_CONFIRM_REQUIRED` → warning `balance-source-confirm` → `buildBalanceSourceConfirmResult`（prompt 的 `reason` 为 `source`）→ 弹窗 → `file:save-balance-seed` 带 `confirmBalanceSourceKeys` → 会话的确认集合 → 重算，结果带 `balance-source-confirmed`。
+沿用断档、不一致、替换人工补录的同一条链路：`BALANCE_SOURCE_CONFIRM_REQUIRED` → warning `balance-source-confirm` → `buildBalanceSourceConfirmResult`（prompt 的 `reason` 为 `source`）→ 弹窗 → `file:save-balance-seed` 带 `confirmBalanceSourceKeys` → 重算，结果带 `balance-source-confirmed`。
 
-- `balance-source-confirmed` 在余额文件与余额记录都写成之后才加。
+- 与断档、不一致、替换人工补录的确认不同，来源确认**不记在会话上**，只在当前这次导入或导出内有效：键存在 `importContext.confirmedBalanceSourceKeys`（还有别的待确认时接着用），只有补录通道重新生成时由 `withConfirmedBalanceSources` 放出来。原因有两个：
+  - 首次生成在 `rememberLastFileImportContext` 之前，这时查到的还是上一次操作的确认，会直接覆盖，提示也来不及加上。
+  - 先后确认按第 2 份、按第 1 份覆盖之后，情形与第一次确认时完全相同，键也相同；沿用旧确认就会不提示。
+- 覆盖之后来源改为这次的文件，再导同一份不再提示。从「导出所有批次」里确认的，再导出时给出确认时生成的那一份，不重算。
+- `balance-source-confirmed` 在余额文件与余额记录都写成之后才加。余额记录逐条写入，写到一半失败而不回滚时，只提示已经写成的几条（`storeGeneratedBalanceSeeds` 的 `onStored`）；多模板分组生成会整批回滚，不提示。
 - 按文件名映射时各组分别写入，连续确认几处的，先写入的那处重算时不再是冲突，所以记在 `importContext.writtenBalanceOverwrites` 上，处理完一并提示。
 - 等待确认的结果带 `allBalanceReady`（会话里已有两批及以上），渲染层据此保持【导出余额】可点。范围弹窗里的「当前批次」没有停用：选了只会提示没有可导出的余额账单，确认入口保留。
 - 新增一种待确认类型时，要同步 `generateMultiTemplateGroupFiles` 的 `balancePending`、`DUAL_TEMPLATE_CHECK_PENDING_WARNING_TYPES`、`withAcceptedBalanceRiskWarnings`、`planVirtualTemplateBalanceRegeneration` 一侧的返回，以及渲染层六处 `reason` 判断（`configuration.js` 四处、`controllers/statement.js` 两处）。
 - 断档「不补录」与三种确认弹窗的按钮行为收成 `bindBalanceConfirmActions`，行为没有变。
-- 确认只在这次打开软件期间有效。覆盖之后来源改为这次的文件，重启后再导同一份不再提示。
+- 活动日志另用一套格式（`balanceSourceLogDetails`）：账户只写末 4 位，不写金额与文件名，模板名经 `maskAccountLikeTextForLog`——渠道名可能就是账号。通用告警日志（`createWarningResult`）的模板名同样处理。
 
 ## 5. 没有接来源核对的路径
 
@@ -64,9 +77,10 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| 读取并映射一份 csv，20 列 | 10 万行 0.6 → 0.95 秒，30 万行 1.8 → 2.7 秒 |
-| 同一天 10 万行核对来源 | 0.02 秒 |
-| 内容全同的 2 万行分给 10 个来源（要换位重试） | 0.04 秒 |
+| 读取并映射一份 csv，20 列 | 10 万行 0.7 → 1.0 秒，30 万行 2.0 → 2.9 秒 |
+| 读取并映射一份网页表格 `.xls`，7 列 3 万行（要另读一遍原文） | 0.18 → 0.31 秒 |
+| 同一天 10 万行核对来源 | 0.15 秒 |
+| 内容全同的 2 万行分给 10 个来源；5,000 行分给 50 个来源、放不下 | 0.05 秒；0.33 秒 |
 | 余额文件，50 个账号一年 | 3.0 MB → 5.6 MB；一次导入写 50 条，约 0.9 秒 → 1.6 秒 |
 | 余额文件，50 个账号两年 | 8.8 MB → 16.4 MB；写 50 条，约 2.6 秒 → 6.7 秒 |
 
@@ -91,6 +105,12 @@
 - 事实：与现状一致，spec §6 列为不做。
 - 处置：已由 spec 明确；手册写明按日期先后重做。
 
+### [Minor] 确认覆盖之后，作废的 Pending 账单一直不计入
+
+- 场景：模板勾选「存在Pending账单」。第 1 份里有一笔过渡态的收入 3,000；单独导入第 2 份，提示后点了【确认覆盖】。
+- 事实：第 2 份里没有这一笔，按 v3.2.35 的规则记录作废（以最后一次重做为准）。之后导出所有批次余额，这一笔不计入，也不再提示：当天的来源已经是第 2 份。
+- 处置：ASSUME。用户确认了“这次已是当天的全部交易”，结果与确认一致；没有确认时，导出所有批次会再提示（§8 第二轮第 5 条）。两份一起重选可以算回来。
+
 ### [Minor] 同一份文件在这次导入里，但交易记到了别的账户
 
 - 场景：两份账单一起选，其中一份在大账号确认页选成了别的账号，或模板改过、日期映射变了。
@@ -101,6 +121,7 @@
 
 - 重新下载的账单改写了单元格、换了排序方式，或在两处以上插进新行；更早已取消的行夹在中间、另有一笔新取消。
 - 发生额映射改过，又换了另一份文件；旧账单只有一笔，其中有“1/01”这类每行都一样的列，看起来像序号。
+- 重新下载的账单里过渡态那一笔还在、金额变成 0：按“作废、没有计入”提示一次。
 - 银行更正过的账单先提示；Billflow 要先删除当天余额再投递。
 - 「账单里的余额」核对通过、但来自别的文件时仍提示。
 - 处置：方向是多提示，不会漏。
@@ -112,20 +133,32 @@
 | 重启之后、导出所有批次、只重导其中一份 | 集成 ①、⑧ |
 | 上一日余额改过、模板改过、人工改过的余额 | 集成 ②、单测 |
 | 带上前一天、倒序、序号重排、金额更正、同名不同内容 | 集成 ③、单测 |
+| 先后确认按两份覆盖之后，再导入确认过的那一份 | 集成 ①、单测 |
+| 几条余额写到一半失败；整批回滚 | 单测（注入写入失败） |
 | 旧记录、自动结转、人工录入、余额账单补入 | 集成 ④、单测 |
 | 渠道子模板、按文件名映射、选大账号、重复账单过滤、Pending | 集成 ⑥、单测 |
-| 收支列先后相反、模板表头以外的流水号、单一日期过滤、模板改为出余额、连续确认 | 集成 ⑨、单测 |
+| 收支列先后相反、模板表头以外的流水号、网页表格编号、单一日期过滤、模板改为出余额、连续确认 | 集成 ⑨、单测 |
+| 买卖币种列先后相反的拆分账单、「跨 Sheet 回填」补上的流水号 | 单测（真实文件读取与映射） |
+| Pending 旧日期、作废：导出所有批次再提示；照提示删除当天余额后一起导入，余额正确 | 集成 ⑨、单测 |
 | 多模板时一组等待确认、其他组已写入：返回重选后重做结果相同，确认后全部重算 | 既有行为，代码核对 |
 | Billflow：失败时余额与产物不动；合进一个任务正确；重投先撤回；放回的原记录仍带来源 | 集成 ⑦ |
 | 币种、金额精度：键按 账户 + 币种原文 + 日期，金额按分比较，两边都含附加值 | 单测、代码核对 |
 | 真缺了交易却当成“已包含”：随机造 6 万组账单（大量完全相同的行、处理时去掉的行）与逐笔计数比较，0 组；同一份、接在前后、倒序、中间插入、少一笔 14 万组，判断都对。只验证匹配，不验证指纹取哪些内容 | 开发时的一次性脚本；单测保留 4,000 组 |
+| 余额与账单本身对账：随机生成交易，写成 csv、网页表格等四种写法，按交易编号另算应有的余额。少一笔必提示，齐全不提示，写入的余额等于计入的收支 | 单测，60 轮；放到第一轮修复后的代码上，第 1 轮就查出漏提示 |
 | 等待确认时不跑「明细+余额账单」的自动核对，不会拿旧余额去比 | 代码核对 |
-| 来源提示写进活动日志与回执的内容：账号只写末 4 位，没有金额与文件名 | 集成 ⑦、⑧ |
+| 来源提示写进活动日志与回执的内容：账号只写末 4 位，没有金额与文件名；模板名里带账号时整条日志也没有完整账号 | 集成 ⑦、⑧ |
 | 旧版本读到新字段会忽略 | 单测、代码核对 |
 
-## 8. Codex 审查（2026-12-29，一轮，只读）
+## 8. Codex 审查（2026-12-29，两轮，只读）
 
-对第一次提交审查，P0 3 条、P1 3 条、P2 6 条、P3 1 条，都已改并补了用例，修复之后没有再审。
+| 轮次 | 审查对象 | P0 | P1 | P2 | P3 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 第一次提交 | 3 | 3 | 6 | 1 |
+| 2 | 第一轮修复之后 | 3 | 3 | 7 | 1 |
+
+都已核实、修改并补了用例。第二轮的问题要更少见的数据才会出现，但各级条数没有减少；第二轮的修复之后没有再审。
+
+### 第一轮
 
 | # | 评级 | 问题 | 处理 |
 | --- | --- | --- | --- |
@@ -144,19 +177,43 @@
 | 13 | P3 | 算不出本次余额时，弹窗没写本次的文件名 | 照常写出 |
 | 自查 | — | 单一日期过滤去掉的明细没有计入，却算作已包含 | 标 `uncounted`，提示写明是哪个文件 |
 
-两处没有照建议的做法改：
+### 第二轮
 
-- 第 3 条建议把列名算进指纹。同一渠道有几个只差表头文字的子模板时，这样会多提示、Billflow 会失败；收支算进指纹已能区分。
-- 第 7 条建议保留更正内容的真实来源。那份文件已不在会话的文件集合里，记下来也核对不了。
+| # | 评级 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| 1 | P0 | 「跨 Sheet 回填」补上的不同流水号在判断序号列时看不到，两笔认作同一笔 | 序号列按回填之后的内容判断 |
+| 2 | P0 | 拆分账单只比较整行的收支列表：两个子模板的买卖币种列先后相反时，每个币种的收支正好相反也认作同一笔 | 改为核对时按 账户 + 币种 + 日期 合上计入的收支 |
+| 3 | P0 | 网页表格、扩展名为 `.xls` 的文本里，`1E05` 与 `100000` 读成同一个数 | 整行取文件里的原文 |
+| 4 | P1 | 只勾选「存在Pending账单」时，旧日期去掉的明细没有计入却算作已包含：返回重选后导出所有批次，直接写成 9,500（应为 12,500） | 标 `uncounted`，提示写明怎样才能计入 |
+| 5 | P1 | 单独导入另一份时，过渡态的那笔被作废；导出所有批次没有计入，也不提示 | 同上。作废本身仍按 v3.2.35 的规则，不改 |
+| 6 | P1 | 模板名、渠道名就是账号时，活动日志里有完整账号 | 等待确认、确认覆盖、告警三处的模板名脱敏 |
+| 7 | P2 | 同批两份里的同一笔，留下的行换成另一份的内容后，来源仍写原文件 | 换过的行记为说不清来源 |
+| 8 | P2 | 来源说不清的几种结果确认键相同，之后的操作会沿用旧确认、不再提示。查证时发现，先后确认按两份覆盖后再导入其中一份也一样 | 确认只在当前这次操作内有效 |
+| 9 | P2 | 来源未知时拿差额与半分比，与“按分比较”不一致：两边按分取整后相同也会提示，不同也可能不提示 | 两边先按分取整再比 |
+| 10 | P2 | 8 份以上内容相同的来源排在前面时，换位重试的次数用完，误报缺少 | 内容相同的只按位置先后放；位置少的先放 |
+| 11 | P2 | 确实缺一份时，把已经包含的几份也列为缺少 | 放不下全部时逐个加进去 |
+| 12 | P2 | 首次生成就用上旧确认时，余额已覆盖，提示里却没有 | 随第 8 条解决 |
+| 13 | P2 | 几条余额写到一半失败，已经覆盖的那几条没有提示 | 写成一条记一条，只提示写成的 |
+| 14 | P3 | 部分用例拿实现自身当依据；有的用例名已不符 | 补按交易编号独立对账的随机用例，改用例名 |
+
+### 没有照建议改的地方
+
+- 第一轮第 3 条建议把列名算进指纹。同一渠道有几个只差表头文字的子模板时，这样会多提示、Billflow 会失败；收支算进指纹已能区分。
+- 第一轮第 7 条建议保留更正内容的真实来源。那份文件已不在会话的文件集合里，记下来也核对不了。
 
 ## 9. 验证
 
 - 单测：`source-row-digests.test.js`、`statement-balance-sources.test.js`（真实 csv → 映射 → 推导 → 余额文件）、`balance-seed-store.test.js`、`balance-seed-import.test.js`、`pending-bill.test.js`、`pending-bill-plan.test.js`、`statement-pipeline.test.js`、`statement-balance-gap.test.js`、`statement-balance-verify.test.js`、`statement-big-account-maintenance.test.js`。
+- 用例管不管用：逐个撤掉 16 处关键修复（指纹取法、没有计入的明细、确认的有效范围、来源分配、日志脱敏等），上面的单测都能查出来（开发时的一次性脚本）。
 - 集成：`scripts/integration/statement-same-day-balance.js`（启动真实应用两次，含 Billflow）；`statement-single-date-filter.js`、`statement-pending-bill.js`、`statement-balance-verify.js` 按新口径同步。
 - 界面：`node scripts/test-renderer-lifecycle.js configuration-dialogs.js statement-controller.js`；预览 `node scripts/render-modal-preview.js balance-source-confirm-dialog <文件名>`。
 
 ## 10. 合并与回退
 
-- 2026-12-29 与三个并行分支分别试合：`feat/statement-cp932-source`（c816f882）、`feat/statement-date-account-currency`（33cc820c）、`fix/statement-multi-segment-misread`（尚未提交的工作区）。源码都能自动合并；三份合并结果的 lint、网银账单单测、本分支与对方各自的集成脚本都通过。
-- 有冲突的是手册与 backlog（两边都在末尾追加）、`billflow-automation/README.md` 的「需人工确认的环节」一条、`statement-balance-gap.test.js` 一处，保留两边即可。合并时要留意的写在 B410。
+- 2026-12-29 第二轮修复之后与三个并行分支分别试合：`feat/statement-cp932-source`（c816f882）、`feat/statement-date-account-currency`（69b1a966 加尚未提交的改动）、`fix/statement-multi-segment-misread`（尚未提交的工作区）。源码都能自动合并；三份合并结果的 lint、网银账单单测、本分支与对方各自的集成脚本都通过。
+- 有冲突的都保留两边即可，合并时要留意的写在 B410：
+  - 手册与 backlog：两边都在末尾追加
+  - `rules/integration-test-policy.md`：集成全部通过后自动回写的用例数，合并后重跑一次即可
+  - `billflow-automation/README.md` 的「需人工确认的环节」一条（与 `feat/statement-date-account-currency`）
+  - `statement-balance-gap.test.js` 两处（与 `feat/statement-cp932-source`）
 - 回退代码后，旧版读余额记录时忽略来源，改写过的记录不再带来源；再升级时按“升级前生成的余额”处理。没有表结构变更。

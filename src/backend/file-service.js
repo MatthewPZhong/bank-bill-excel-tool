@@ -57,7 +57,8 @@ const {
   odsSheetNameEntries,
   loadEnumValues,
   readRows,
-  readRowsWithMetadata
+  readRowsWithMetadata,
+  readTextWorkbookRows
 } = require('./file-service/readers');
 const {
   PENDING_BILL_LABEL,
@@ -3758,6 +3759,10 @@ function buildMappedRows({
 
   if (trackSourceFile) {
     const { identityColumns, stateColumns } = pendingBillClassifier || { identityColumns: [], stateColumns: [] };
+    // 按来源表填上了流水号等单元格的行；回填时跳过的行仍是原内容
+    const backfilledRows = new Map(crossSheetBackfill.enabled
+      ? crossSheetBackfill.rowNumbers.map((rowNumber, index) => [rowNumber, crossSheetBackfill.rows[index]])
+      : []);
     mappedRows.sourceFiles = [{
       name: path.basename(String(inputFilePath || '')),
       sha256: readSourceFingerprint().sha256,
@@ -3765,10 +3770,15 @@ function buildMappedRows({
         mappedRows,
         rows,
         rowNumbers,
-        sourceRows,
+        sourceRows: sourceRows.map((cells, index) => backfilledRows.get(sourceRowNumbers[index]) || cells),
         sourceRowNumbers,
         headerBreaks,
         outsideCells: sourceOutsideCells,
+        // .csv 读到的已是原文
+        textRows: textInferredValues && path.extname(inputFilePath).toLowerCase() !== '.csv'
+          ? readTextWorkbookRows(inputFilePath, { ...readOptions })
+          : null,
+        columnOffset: sourceColumnOffset,
         keepColumns: new Set(sourceHeaders.map((header, index) => (amountSourceFields.has(normalizeCell(header)) ? index : -1)).concat(identityColumns)),
         stateColumns
       })

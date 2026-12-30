@@ -41,10 +41,9 @@ function findOrdinalColumns(rows, { keepColumns = new Set(), segments = [], isTr
     .filter((column) => !keepColumns.has(column) && isOrdinalColumn(rows, column, { segments, isTransaction }));
 }
 
-// rows[0] 为表头，rowNumbers 与 rows 对应（缺省为所在位置）。amountsByRow：各行算出的收支（见 collectRowAmounts），一起算进指纹：
-//   指纹相同的两行收支一定相同，与银行用哪一列表示收支方向、各列怎么排、哪几列略过不比都无关 ⚠️ 资金口径
-//   ordinalColumns：序号列，只看有没有内容，不看是几；ignoredColumns：不算交易内容的列
-function digestSourceRows({ rows, rowNumbers = [], amountsByRow = new Map(), ordinalColumns = [], ignoredColumns = [] }) {
+// 各行单元格的指纹。rows[0] 为表头，rowNumbers 与 rows 对应（缺省为所在位置）。ordinalColumns：序号列，只看有没有内容，不看是几；
+//   ignoredColumns：不算交易内容的列
+function digestSourceRows({ rows, rowNumbers = [], ordinalColumns = [], ignoredColumns = [] }) {
   const ordinals = new Set(ordinalColumns);
   const ignored = new Set(ignoredColumns);
   const rowNumberAt = (index) => rowNumbers[index] || index + 1;
@@ -57,55 +56,61 @@ function digestSourceRows({ rows, rowNumbers = [], amountsByRow = new Map(), ord
       return text && ordinals.has(column) ? 0 : text;
     });
     while (cells.length && cells[cells.length - 1] === '') cells.pop();
-    createHash('sha256').update(JSON.stringify([amountsByRow.get(rowNumberAt(index)) || [], cells])).digest()
+    createHash('sha256').update(JSON.stringify(cells)).digest()
       .copy(digests, rowNumberAt(index) * ROW_DIGEST_BYTES, 0, ROW_DIGEST_BYTES);
   }
   return digests;
 }
 
-function readRowDigest(digests, rowNumber) {
-  return digests.readBigUInt64BE(rowNumber * ROW_DIGEST_BYTES);
+// 源行在某个账户某一天的指纹：单元格的指纹合上它那天计入的收支 amounts（[[收入, 支出], …]，拆分成几行的依次列出）。
+//   指纹相同的两行收支一定相同，与银行用哪一列表示收支方向、各列怎么排、哪几列略过不比都无关 ⚠️ 资金口径
+function readRowDigest(digests, rowNumber, amounts) {
+  const offset = rowNumber * ROW_DIGEST_BYTES;
+  return createHash('sha256').update(digests.subarray(offset, offset + ROW_DIGEST_BYTES)).update(JSON.stringify(amounts)).digest()
+    .readBigUInt64BE(0);
 }
 
-// 各源行算出的收支：Map（源行号 → [[收入, 支出], …]，拆分成几行的依次列出），没有收支的行不记
-function collectRowAmounts(mappedRows) {
+// 有收支的源行：映射结果里收入、支出至少一个不为 0
+function collectTransactionRows(mappedRows) {
   const columns = ['Credit Amount', 'Debit Amount'].map((field) => mappedRows[0].indexOf(field));
-  const amountsByRow = new Map();
-  mappedRows.rowMetas.forEach(({ sourceRowNumber }, index) => {
-    const amounts = columns.map((column) => normalizeCell(mappedRows[index + 1][column]));
-    if (amounts.every((amount) => isZeroOrBlankAmount(amount))) return;
-    if (!amountsByRow.has(sourceRowNumber)) amountsByRow.set(sourceRowNumber, []);
-    amountsByRow.get(sourceRowNumber).push(amounts);
-  });
-  return amountsByRow;
+  return new Set(mappedRows.rowMetas
+    .filter((_meta, index) => columns.some((column) => !isZeroOrBlankAmount(normalizeCell(mappedRows[index + 1][column]))))
+    .map((meta) => meta.sourceRowNumber));
 }
 
-// 一份文件里各源行的指纹。sourceRows 为表头以下的全部行，判断序号列用；rows 为其中进入映射的行（去掉「过滤账单」过滤掉的，回填的已
-//   填上）；headerBreaks 为后面各段表头的行号。outsideCells：模板表头范围以外的单元格（readers.js includeOutsideCells），接在后面一起
-//   算——两笔只在模板没有取的流水号上不同，也不是同一笔。stateColumns：「存在Pending账单」的状态列，同一天重新下载后只是状态变了，
-//   仍是同一笔
+// 一份文件里各源行的指纹。sourceRows 为表头以下的全部行（回填的已填上），判断序号列用；rows 为其中进入映射的行（去掉「过滤账单」
+//   过滤掉的）；headerBreaks 为后面各段表头的行号。
+//   - outsideCells：模板表头范围以外的单元格（readers.js includeOutsideCells），接在后面一起算——两笔只在模板没有取的流水号上
+//     不同，也不是同一笔。
+//   - textRows、columnOffset：文本型 .xls 的单元格原文（readers.js readTextWorkbookRows）与模板第一列所在的列，给出时整行用原文：
+//     读取库会把写法不同的编号读成同一个数（1E05 与 100000、0012 与 12）。
+//   - stateColumns：「存在Pending账单」的状态列，同一天重新下载后只是状态变了，仍是同一笔
 function digestMappedSourceRows({
-  mappedRows, rows, rowNumbers, sourceRows, sourceRowNumbers, headerBreaks, outsideCells, keepColumns, stateColumns
+  mappedRows, rows, rowNumbers, sourceRows, sourceRowNumbers, headerBreaks, outsideCells, textRows, columnOffset, keepColumns, stateColumns
 }) {
-  const withOutsideCells = (cells, rowNumber) => {
+  const allCellsOf = (cells, rowNumber) => {
+    const texts = textRows && textRows[rowNumber - 1];
+    if (texts) {
+      const inside = cells.map((_value, column) => texts[columnOffset + column] || '');
+      return inside.concat(texts.slice(0, columnOffset), texts.slice(columnOffset + cells.length));
+    }
     const outside = outsideCells && outsideCells.get(rowNumber);
     return outside ? cells.concat(outside) : cells;
   };
-  const amountsByRow = collectRowAmounts(mappedRows);
+  const transactionRows = collectTransactionRows(mappedRows);
   let segment = 0;
   const segments = sourceRowNumbers.map((rowNumber) => {
     while (headerBreaks[segment] < rowNumber) segment += 1;
     return segment;
   });
-  const ordinalColumns = findOrdinalColumns(sourceRows.map((cells, index) => withOutsideCells(cells, sourceRowNumbers[index])), {
+  const ordinalColumns = findOrdinalColumns(sourceRows.map((cells, index) => allCellsOf(cells, sourceRowNumbers[index])), {
     keepColumns,
     segments,
-    isTransaction: (index) => amountsByRow.has(sourceRowNumbers[index])
+    isTransaction: (index) => transactionRows.has(sourceRowNumbers[index])
   });
   return digestSourceRows({
-    rows: rows.map((cells, index) => withOutsideCells(cells, rowNumbers[index])),
+    rows: rows.map((cells, index) => allCellsOf(cells, rowNumbers[index])),
     rowNumbers,
-    amountsByRow,
     ordinalColumns,
     ignoredColumns: stateColumns
   });

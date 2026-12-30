@@ -4585,6 +4585,24 @@ function readWorkbookRows(filePath, options = {}) {
   return rows;
 }
 
+// v3.2.38 账单源行的内容指纹：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）各单元格的原文，不推断类型。
+//   返回 rows[行号 - 1][列下标（A 列为 0）]，没有内容的格为 ''
+function readTextWorkbookRows(filePath, { sheetName, readGuard } = {}) {
+  const token = readGuard && typeof readGuard.beforeRead === 'function' ? readGuard.beforeRead(filePath) : undefined;
+  let workbook;
+  try {
+    workbook = XLSX.readFile(filePath, { cellDates: false, dense: true, raw: true });
+  } catch (error) {
+    throw new FileValidationError('FILE_READ', isMemoryLimitError(error)
+      ? '文件过大，超出处理能力，请拆分后再试' : '文件为空或不可读，请重新导入');
+  } finally {
+    if (readGuard && typeof readGuard.afterRead === 'function') readGuard.afterRead(token, filePath);
+  }
+  const sheet = workbook.Sheets[sheetName || workbook.SheetNames[0]];
+  const rows = Array.isArray(sheet) ? sheet : (sheet && sheet['!data']) || [];
+  return Array.from(rows, (row) => Array.from(row || [], (cell) => (cell && cell.v !== undefined && cell.v !== null ? String(cell.v) : '')));
+}
+
 // 判定是否为内存/容量类错误（大文件全量读触顶）：RangeError（含 Array buffer / string length / array length）
 //   或 message 命中 V8 OOM 关键字。命中 → 回"文件过大"真实文案而非"文件为空或不可读"。
 // v3.2.22 B19：不再把任意 RangeError 判为容量类——小型损坏文件解析时也会抛 RangeError（如 DataView 越界、递归过深），
@@ -5488,6 +5506,7 @@ module.exports = {
   parseCsvText,
   readRows,
   readRowsWithMetadata,
+  readTextWorkbookRows,
   readXlsxSheetMetaLite,
   xlsxContainsTextEscapes,
   // 按需解压 ZIP 条目（导出供单测）

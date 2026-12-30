@@ -12,6 +12,8 @@ const { normalizeCell } = require('./common');
 const { isDetailExportAmountRow, isZeroOrBlankAmount, parseDateValue } = require('./normalizers');
 const { dropSourceRows } = require('./duplicate-source-rows');
 
+const SINGLE_DATE_FILTER_LABEL = '单一日期文件过滤原始账单';
+
 function fieldIndex(headerRow, field) {
   const index = (Array.isArray(headerRow) ? headerRow : []).findIndex((cell) => normalizeCell(cell) === field);
   return index >= 0 ? index : null;
@@ -224,7 +226,7 @@ function dropSingleDateRows(entries, scan) {
     //   这一天由同批别的文件重做时，余额只按那个文件计算，去掉的明细没有计入
     const nextRows = dropSourceRows(entry.detailRows, new Set(rowNumbers), {
       keepIssue: (issue) => String(issue.type || '').startsWith('cross-sheet-backfill'),
-      uncounted: true
+      uncounted: SINGLE_DATE_FILTER_LABEL
     });
     const previous = entry.detailRows.singleDateFilter;
     const evidence = scan && Array.isArray(scan.evidencePlan) && Array.isArray(scan.evidencePlan[fileIndex]) ? scan.evidencePlan[fileIndex] : [];
@@ -288,6 +290,7 @@ function findSingleDateDaysWithoutEvidence(entries, { hasBalance }) {
 }
 
 module.exports = {
+  SINGLE_DATE_FILTER_LABEL,
   collectSingleDateDroppedDays,
   collectSingleDateKeptDays,
   collectSourceRows,

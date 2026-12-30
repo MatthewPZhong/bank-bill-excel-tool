@@ -844,6 +844,15 @@ function findMainNode(predicate) {
   return found;
 }
 
+// 真实的 withConfirmedBalanceSources 与 hasAcknowledgedBalanceGap，共用主进程里的同一个变量；会话里没有登记过别的确认
+function loadConfirmedBalanceSources() {
+  return Function('lastFileImportContext', 'statementImportSessions', [
+    'let confirmedBalanceSourceKeys = null;',
+    ...['withConfirmedBalanceSources', 'hasAcknowledgedBalanceGap'].map(mainFunctionSource),
+    'return { withConfirmedBalanceSources, hasAcknowledgedBalanceGap };'
+  ].join('\n'))(null, new Map());
+}
+
 // 取真实 file:save-balance-seed 的 execute，只替换它依赖的主进程函数。
 function loadSaveBalanceSeedExecute(deps) {
   const call = findMainNode((node) => (
@@ -853,7 +862,14 @@ function loadSaveBalanceSeedExecute(deps) {
     && node.arguments[0].value === 'file:save-balance-seed'
   ));
   const executeNode = call.arguments[2].properties.find((prop) => prop.key.name === 'execute');
-  const allDeps = { describeOriginalValueSeedSource, ...deps };
+  const allDeps = {
+    describeOriginalValueSeedSource,
+    withConfirmedBalanceSources: loadConfirmedBalanceSources().withConfirmedBalanceSources,
+    balanceSourceLogDetails: loadMainFunction('balanceSourceLogDetails', ['maskAccountLikeTextForLog', 'formatBalanceSourceConflictLogLine'], [
+      loadMainFunction('maskAccountLikeTextForLog'), loadMainFunction('formatBalanceSourceConflictLogLine')
+    ]),
+    ...deps
+  };
   const names = Object.keys(allDeps);
   return Function(
     ...names,
@@ -1041,7 +1057,8 @@ test('主进程：按文件名映射全部范围补录或不补录后，按全�
 });
 
 // v3.2.16：余额不一致“确认继续”、人工补录“确认替换”与断档“不补录”同一通道：登记确认键、写警告日志、按全部模板组重算。
-test('主进程：余额不一致确认继续、人工补录确认替换后登记确认键并重算；重算仍待确认时返回下一次确认', async () => {
+//   v3.2.38：当天余额“确认覆盖”不登记到会话，只在重算期间有效。
+test('主进程：余额不一致确认继续、人工补录确认替换、当天余额确认覆盖后登记确认键并重算；重算仍待确认时返回下一次确认', async () => {
   const kinds = [
     {
       label: '余额不一致',
@@ -1061,7 +1078,8 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
     },
     {
       label: '当天余额覆盖',
-      item: { key: 'source|["模板1","M001","USD","2026-09-01"]', templateName: '模板1', merchantId: 'M001', currency: 'USD', billDate: '2026-09-01' },
+      item: { ...ACCEPTED_RISK_SOURCE_CONFLICT, key: 'source|["模板1","M001","USD","2026-09-01"]', templateName: '模板1', billDate: '2026-09-01' },
+      sessionKeys: [],
       payload: (item) => ({ confirmBalanceSourceKeys: [item.key], confirmedBalanceSourceConflicts: [item] }),
       reason: 'source',
       itemsField: 'sourceConflicts',
@@ -1073,7 +1091,8 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
   for (const kind of kinds) {
     for (const regenOutcome of ['success', 'pending']) {
       const label = `${kind.label}/${regenOutcome}`;
-      const calls = { remembered: [], logs: [], results: [] };
+      const calls = { remembered: [], logs: [], results: [], acknowledged: [] };
+      const confirmation = loadConfirmedBalanceSources();
       const lastGeneratedExports = { detail: { filePath: '/tmp/detail.xlsx' }, balance: null };
       const capture = (reason) => (items, pendingFiles) => {
         calls.results.push({ reason, items, pendingFiles });
@@ -1097,15 +1116,18 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
         formatBalanceGapLine: () => '',
         formatBalanceMismatchLine: (item) => `不一致 ${item.merchantId} ${item.billDate}`,
         formatBalanceSeedReplaceLine: (item) => `替换 ${item.merchantId} ${item.billDate}`,
-        formatBalanceSourceConflictLogLine: (item) => `覆盖 ${item.merchantId} ${item.billDate}`,
-        regenerateVirtualTemplateBalanceFromSession: () => (regenOutcome === 'success'
-          ? { needsSeed: false, generatedFiles: { detail: null, balance: merged, warnings: [] } }
-          : {
-            needsSeed: true,
-            [kind.itemsField]: [{ ...kind.item, billDate: '2026-09-02' }],
-            // v3.2.21：其他模板组的「跨 Sheet 回填」跳过行，后续提示同样带上
-            warnings: [{ type: 'cross-sheet-backfill-skipped', rowNumber: 7 }]
-          }),
+        withConfirmedBalanceSources: confirmation.withConfirmedBalanceSources,
+        regenerateVirtualTemplateBalanceFromSession: () => {
+          calls.acknowledged.push(confirmation.hasAcknowledgedBalanceGap(kind.item.key));
+          return regenOutcome === 'success'
+            ? { needsSeed: false, generatedFiles: { detail: null, balance: merged, warnings: [] } }
+            : {
+              needsSeed: true,
+              [kind.itemsField]: [{ ...kind.item, billDate: '2026-09-02' }],
+              // v3.2.21：其他模板组的「跨 Sheet 回填」跳过行，后续提示同样带上
+              warnings: [{ type: 'cross-sheet-backfill-skipped', rowNumber: 7 }]
+            };
+        },
         buildBalanceGapConfirmResult: () => {
           throw new Error('不应进入断档确认');
         },
@@ -1122,15 +1144,20 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
         cacheAllStatementExport: () => {},
         buildImportResultFromGeneratedFiles: ({ generatedFiles }) => ({ status: 'success', balance: generatedFiles.balance })
       });
+      const importContext = { templateId: FILENAME_MAPPING_TEMPLATE_ID, scope: 'current', template: { name: '模板2' } };
       const result = await execute(null, {
         plan: null,
         ...kind.payload(kind.item),
         pendingPrompt: { reason: kind.reason, templateName: '模板1', [kind.itemsField]: [kind.item] },
         session,
-        importContext: { templateId: FILENAME_MAPPING_TEMPLATE_ID, scope: 'current', template: { name: '模板2' } }
+        importContext
       }, { fileEvidence: { filePlan: { inputs: [{ filePath: '/tmp/a.xlsx' }] } } });
 
-      assert.deepEqual(calls.remembered, [[kind.item.key]], label);
+      assert.deepEqual(calls.remembered, kind.sessionKeys || [[kind.item.key]], label);
+      if (kind.sessionKeys) {
+        assert.deepEqual([calls.acknowledged, confirmation.hasAcknowledgedBalanceGap(kind.item.key)], [[true], false], label);
+        assert.deepEqual(importContext.confirmedBalanceSourceKeys, new Set([kind.item.key]), label);
+      }
       assert.equal(calls.logs[0].level, 'warning', label);
       assert.equal(calls.logs[0].message, kind.logMessage, label);
       assert.equal(calls.logs[0].details.length, 2, label);
@@ -1502,7 +1529,7 @@ const ACCEPTED_RISK_REPLACEMENT = {
 };
 const ACCEPTED_RISK_SOURCE_CONFLICT = {
   key: 'source|[]', merchantId: 'M003', currency: 'USD', billDate: '2026-09-02', existingBalance: 13000, sourceUnknown: false,
-  existingFileNames: ['上午.csv'], missingFileNames: ['上午.csv'], fileNames: ['下午.csv'], filteredFileNames: [], balance: 9500, difference: -3500
+  existingFileNames: ['上午.csv'], missingFileNames: ['上午.csv'], fileNames: ['下午.csv'], uncountedFiles: [], balance: 9500, difference: -3500
 };
 const ACCEPTED_RISK_MESSAGE = '1处账单日期不连续未补录，余额可能不准确，1处余额校验不一致，已按账单余额生成，1处人工补录余额已按本次余额替换，'
   + '1处当天已有的余额已按本次账单覆盖，请点击状态框导出报错文件';
@@ -1911,7 +1938,7 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
       const [morningFile] = morning.detailRows.sourceFiles;
       const { sourceFiles } = createBalanceSourceCheck({
         importFiles: [morningFile], existingSeeds: [], seedKeyOf: () => '', listDroppedRows: () => []
-      })('', [{ sourceFile: morningFile, sourceRowNumber: 2 }]);
+      })('', [{ creditAmount: 100, debitAmount: 0, meta: { sourceFile: morningFile, sourceRowNumber: 2 } }]);
       upsertBalanceSeedRecord(storageRoot, {
         templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-09-02', endBalance: 1200,
         generationMethod: '通过发生额计算', sourceFiles
@@ -2155,8 +2182,9 @@ test('主进程：按文件名映射全部范围补录后重算，任一模板�
   assert.deepEqual(cacheAll, [['balance', null]]);
 });
 
-// v3.2.38：一次操作里先后确认几处（甲渠道覆盖当天余额、乙渠道断档不补录）时，前面已写入的覆盖要留到最后的提示里
-test('主进程：按文件名映射连续确认，先写入的当天余额覆盖留到全部处理完后的提示与“全部”缓存里', async () => {
+// v3.2.38：一次操作里先后确认几处（甲渠道覆盖当天余额、乙渠道断档不补录）时，前面已写入的覆盖要留到最后的提示里；
+//   覆盖的确认在这次操作里一直有效，之后的导入、导出不沿用
+test('主进程：按文件名映射连续确认，先写入的当天余额覆盖留到全部处理完后的提示与“全部”缓存里；确认只在这次操作内有效', async () => {
   const conflict = { ...ACCEPTED_RISK_SOURCE_CONFLICT, key: 'source|甲', templateName: '甲' };
   const gap = { key: '乙|M001|USD|2026-09-01|2026-09-04', templateName: '乙', merchantId: 'M001', currency: 'USD' };
   const confirmed = { type: 'balance-source-confirmed', sourceConflicts: [conflict] };
@@ -2167,6 +2195,9 @@ test('主进程：按文件名映射连续确认，先写入的当天余额覆�
     { needsSeed: false, generatedFiles: { detail: null, balance: { filePath: '/tmp/2-BALANCE.xlsx' }, warnings: [skipped] } }
   ];
   const cached = [];
+  const confirmation = loadConfirmedBalanceSources();
+  const isConfirmed = () => confirmation.hasAcknowledgedBalanceGap(conflict.key);
+  const confirmedAtRegeneration = [];
   const execute = loadSaveBalanceSeedExecute({
     FILENAME_MAPPING_TEMPLATE_ID,
     FileValidationError,
@@ -2176,14 +2207,18 @@ test('主进程：按文件名映射连续确认，先写入的当天余额覆�
     rememberAcknowledgedBalanceGaps: () => true,
     appendActivityLogEntry: () => {},
     formatBalanceGapLine: () => '',
-    formatBalanceSourceConflictLogLine: () => '',
-    regenerateVirtualTemplateBalanceFromSession: () => outcomes.shift(),
+    withConfirmedBalanceSources: confirmation.withConfirmedBalanceSources,
+    regenerateVirtualTemplateBalanceFromSession: () => {
+      confirmedAtRegeneration.push(isConfirmed());
+      return outcomes.shift();
+    },
     buildBalanceGapConfirmResult: (gaps) => ({ status: 'manual-balance-required', gaps }),
     lastGeneratedExports: { detail: null, balance: null },
     cacheAllStatementExport: (_kind, _file, warnings) => cached.push(warnings),
     buildImportResultFromGeneratedFiles: ({ generatedFiles }) => ({ status: 'warning', warnings: generatedFiles.warnings })
   });
-  const importContext = { templateId: FILENAME_MAPPING_TEMPLATE_ID, scope: 'all', template: { name: '按文件名映射模板' } };
+  const createImportContext = () => ({ templateId: FILENAME_MAPPING_TEMPLATE_ID, scope: 'all', template: { name: '按文件名映射模板' } });
+  let importContext = createImportContext();
   const submit = (payload, pendingPrompt) => execute(null, {
     plan: null, ...payload, pendingPrompt, session: { key: 'session-1', templateId: FILENAME_MAPPING_TEMPLATE_ID, currentBatchId: 'batch-2' }, importContext
   }, { fileEvidence: { filePlan: { inputs: [{ filePath: '/tmp/a.xlsx' }] } } });
@@ -2193,9 +2228,22 @@ test('主进程：按文件名映射连续确认，先写入的当天余额覆�
     { reason: 'source', templateName: '甲', sourceConflicts: [conflict] }
   );
   assert.deepEqual(pending.gaps, [gap]);
-  const done = await submit({ skipBalanceGapKeys: [gap.key], skippedBalanceGaps: [gap] }, { reason: 'gap', templateName: '乙', gaps: [gap] });
+  const skipGap = () => submit({ skipBalanceGapKeys: [gap.key], skippedBalanceGaps: [gap] }, { reason: 'gap', templateName: '乙', gaps: [gap] });
+  assert.equal(isConfirmed(), false, '等待下一次确认期间，别的导入、导出不能沿用');
+  const done = await skipGap();
   assert.deepEqual(done.warnings, [confirmed, skipped]);
   assert.deepEqual(cached, [[confirmed, skipped]]);
+
+  // 下一次导入另有自己的上下文；重新生成时抛错也不留下确认
+  importContext = createImportContext();
+  outcomes.push({ needsSeed: false, generatedFiles: { detail: null, balance: null, warnings: [] } });
+  assert.deepEqual((await skipGap()).warnings, []);
+  assert.deepEqual(confirmedAtRegeneration, [true, true, false]);
+  assert.throws(() => confirmation.withConfirmedBalanceSources({ confirmedBalanceSourceKeys: new Set([conflict.key]) }, () => {
+    assert.equal(isConfirmed(), true);
+    throw new Error('生成失败');
+  }), /生成失败/);
+  assert.equal(isConfirmed(), false);
 });
 
 // v3.2.21（D3）：执行时先规划全部组；后一组出余额的交易缺字段、或渠道余额方式冲突时整批阻断（冲突优先），
