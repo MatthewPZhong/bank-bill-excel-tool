@@ -101,6 +101,10 @@ test('识别：「模板表头字段不固定」只差列数时回执写明原�
   });
   const mismatch = Object.assign(new Error(`文件「${ACCOUNT}.xls」有 6 列表头，模板是 5 列`), { code: 'VARIABLE_HEADER_LAYOUT_MISMATCH', detailLines: ['第 1 行'] });
   rejects(() => classifyError(mismatch), 'VARIABLE_HEADER_LAYOUT_MISMATCH', /^文件「\*\*\*\*5678\.xls」有 6 列表头/);
+  // v3.2.38「原始账单为CP932 编码」：列名还是乱码、有读不出的文字、没有勾选，同样写明原因
+  ['TEMPLATE_HEADERS_ENCODING_STALE', 'SOURCE_TEXT_UNDECODABLE', 'SOURCE_TEXT_ENCODING_HINT'].forEach((code) => {
+    rejects(() => classifyError(Object.assign(new Error(`文件「${ACCOUNT}.csv」读不出`), { code })), code, /^文件「\*\*\*\*5678\.csv」读不出/);
+  });
   const unreadable = Object.assign(new Error('文件不可读'), { code: 'FILE_READ' });
   assert.throws(() => classifyError(unreadable), (error) => error === unreadable);
 });
@@ -207,6 +211,8 @@ test('币种未匹配、账号长数字无法核对原值：界面只提示，�
   assert.equal(findBlockingImportWarning([{ type: 'long-number-unverified', rowNumber: 5,
     cells: [{ sourceField: '流水号', digitCount: 22, targetFields: ['Remark'] }, { sourceField: '备注', digitCount: 18 }] }]), null);
   assert.equal(findBlockingImportWarning([{ type: 'detail-row-skipped', rowNumber: 2 }, { type: 'summary-row-skipped', rowNumber: 9 }]), null);
+  // v3.2.38：没有勾选「原始账单为CP932 编码」、csv 有读不出的文字：照常生成，不阻断（用户确认的口径）
+  assert.equal(findBlockingImportWarning([{ type: 'source-text-undecodable', fileName: 'a.csv', rowCount: 3, rowNumbers: [1, 2, 3] }]), null);
   assert.equal(findBlockingImportWarning(null), null);
 });
 

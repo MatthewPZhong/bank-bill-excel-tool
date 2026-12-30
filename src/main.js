@@ -706,9 +706,28 @@ const {
   hasSourceRowKeys: hasDuplicateRowKeys
 } = require('./main-process/statement-duplicate-review');
 const {
+  createGarbledRuleValueError,
   createTemplateHeaderUpdateTools,
   diffTemplateHeaders
 } = require('./main-process/template-header-update');
+// v3.2.38：个性化映射设置「原始账单为CP932 编码」
+const {
+  buildHeaderRenames,
+  createEncodingHintError,
+  createHeadersEncodingStaleError,
+  describeGarbledHeadersHint,
+  describeUndecodableTextFiles,
+  findMisreadRuleValue,
+  hasGarbledHeaders,
+  hasTemplateHeaders,
+  isSameHeaderInOtherEncoding,
+  mayHaveMisreadHeaders,
+  needsHeaderEncodingFix,
+  resolveDecodedHeaders,
+  sourceTextEncodingOf
+} = require('./main-process/statement-source-encoding');
+const { mayBeMisread } = require('./backend/file-service/csv-encoding');
+const { renameColumnNames } = require('./backend/database/template-header-rename');
 const {
   buildDateRangeLabel,
   deriveBalanceRecords,
@@ -1432,6 +1451,12 @@ function statementSourceFreshnessError() {
   return error;
 }
 
+// 网银账单读原始文件的共用参数：文件变更检查，以及模板设置的 csv 编码（v3.2.38，只对内容是 csv 文本的文件生效）。
+//   没有勾选「原始账单为CP932 编码」时按 UTF-8 读，内容不变，另带出有读不出的文字的行号供提示（见 readers.js）
+function statementSourceReadOptions(template, filePath) {
+  return { readGuard: createStatementWorkbookReadGuard(filePath), textEncoding: sourceTextEncodingOf(template) };
+}
+
 function createStatementWorkbookReadGuard(filePath, fsImpl = fs) {
   const resolvedPath = path.resolve(filePath);
   const expectedSnapshot = statementSourceReadContext.getStore()?.get(resolvedPath) || null;
@@ -1611,6 +1636,10 @@ const PENDING_BILL_ENABLED_OPTION = '是';
 //   放开账户（database/utils.js 同名常量）。
 const ALL_ACCOUNTS_MAPPING_FIELD = '需要生成自有及其他账户账单';
 const ALL_ACCOUNTS_ENABLED_OPTION = '是';
+// v3.2.38：个性化映射设置「原始账单为CP932 编码」（spec changes/v3.2.38/feat/statement-cp932-source/spec.md）：勾选的模板先按
+//   CP932 读取 csv 的文字，再制作账单。开关存为映射行，没有规则；数据层按它标记模板（database/utils.js 同名常量）。
+const SOURCE_CP932_MAPPING_FIELD = '原始账单为CP932 编码';
+const SOURCE_CP932_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1669,7 +1698,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   勾选或存有「模板表头字段不固定」的设置（条目 variableHeaderConfig；旧版会忽略它，换了表头的账单对不上模板）；
 //   勾选「只识读文件名」（映射行；旧版会丢掉勾选，改按内容识别大账号）；
 //   勾选「需要生成自有及其他账户账单」（映射行；旧版会丢掉勾选，自有、不参与对账的账户导入后不能制作账单）。
-const SUPPORTED_BUNDLE_VERSION = 19;
+// v3.2.38：有模板勾选「原始账单为CP932 编码」时写 v20，v3.2.37 及更早版本整包拒绝（旧版会丢掉勾选，把 csv 读成乱码，列名对不上
+//   模板）；未勾选时按上面的规则写 v5～v19。
+const SUPPORTED_BUNDLE_VERSION = 20;
+const SOURCE_CP932_BUNDLE_VERSION = 20;
 const VARIABLE_HEADER_BUNDLE_VERSION = 19;
 const FILE_NAME_ONLY_RECOGNITION_BUNDLE_VERSION = 19;
 const ALL_ACCOUNTS_BUNDLE_VERSION = 19;
@@ -1716,7 +1748,8 @@ const ADVANCED_MAPPING_FIELDS = [
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
   PENDING_BILL_MAPPING_FIELD,
-  ALL_ACCOUNTS_MAPPING_FIELD
+  ALL_ACCOUNTS_MAPPING_FIELD,
+  SOURCE_CP932_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1745,6 +1778,7 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
   ALL_ACCOUNTS_MAPPING_FIELD,
+  SOURCE_CP932_MAPPING_FIELD,
   PENDING_BILL_MAPPING_FIELD,
   PENDING_BILL_ENABLED_OPTION,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
@@ -3825,12 +3859,12 @@ const BIG_ACCOUNT_RECOGNITION_SCAN_MAX_ROWS = 64;
 
 // v3.2.21 B112：与映射读取（buildMappedRows）同样取长数字原文（exactSourceText），大账号识别与映射读到同一个值；
 //   原文在定位表头后用于账户信息行（applyBigAccountRecognitionSourceText）
-function readRowsForBigAccountRecognition(filePath) {
+function readRowsForBigAccountRecognition(filePath, template) {
   try {
     return readRows(filePath, {
       blankrows: true,
       maxRows: BIG_ACCOUNT_RECOGNITION_SCAN_MAX_ROWS,
-      readGuard: createStatementWorkbookReadGuard(filePath),
+      ...statementSourceReadOptions(template, filePath),
       exactSourceText: true
     });
   } catch (headReadError) {
@@ -3839,14 +3873,16 @@ function readRowsForBigAccountRecognition(filePath) {
     }
     return readRows(filePath, {
       blankrows: true,
-      readGuard: createStatementWorkbookReadGuard(filePath),
+      ...statementSourceReadOptions(template, filePath),
       exactSourceText: true
     });
   }
 }
 
+// template：这份文件用的模板（只取 csv 的编码，见 statementSourceReadOptions）
 function identifyAccountsFromFile({
   filePath,
+  template = null,
   expectedSourceHeaders,
   allMerchantIds,
   allowSubstringMatch = true,
@@ -3859,13 +3895,13 @@ function identifyAccountsFromFile({
       allowSubstringMatch
     });
   }
-  let rawRows = readRowsForBigAccountRecognition(filePath);
+  let rawRows = readRowsForBigAccountRecognition(filePath, template);
   let headerRowNumbers = findHeaderRowNumbersInRawRows(rawRows, expectedSourceHeaders);
 
   if (!headerRowNumbers.length && rawRows.length >= BIG_ACCOUNT_RECOGNITION_SCAN_MAX_ROWS) {
     rawRows = readRows(filePath, {
       blankrows: true,
-      readGuard: createStatementWorkbookReadGuard(filePath),
+      ...statementSourceReadOptions(template, filePath),
       exactSourceText: true
     });
     headerRowNumbers = findHeaderRowNumbersInRawRows(rawRows, expectedSourceHeaders);
@@ -4045,6 +4081,7 @@ function resolveDirectBigAccountRecognition({
       ? { accounts: [], isSingleAccount: false }
       : identifyAccountsFromFile({
           filePath: entry.filePath,
+          template: entryTemplateConfig.template,
           expectedSourceHeaders: entry.matchedHeaders || buildExpectedSourceHeaders(entryTemplateConfig.template),
           allMerchantIds,
           allowSubstringMatch: false,
@@ -4529,7 +4566,9 @@ function createErrorResult({
 function isDetailedImportErrorCode(errorCode) {
   const code = String(errorCode || '');
   return code.startsWith('CURRENCY_BIG_ACCOUNT_') || code.startsWith('PENDING_BILL_') || [
-    'CHANNEL_BALANCE_MODE_MISMATCH', 'CHANNEL_BALANCE_ROWS_INCOMPLETE', 'ROW_CURRENCY_NOT_MAINTAINED', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+    'CHANNEL_BALANCE_MODE_MISMATCH', 'CHANNEL_BALANCE_ROWS_INCOMPLETE', 'ROW_CURRENCY_NOT_MAINTAINED', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION',
+    // v3.2.38：规则里有乱码的条件值，逐条列出
+    'TEMPLATE_RULE_VALUE_GARBLED'
   ].includes(code);
 }
 
@@ -4590,9 +4629,7 @@ function probeSourceFilesHeaderOnly({ template, inputFilePaths = [] }) {
     let source;
     try {
       // 只用表头定位与表头以下的行数（都按读取库的值），不还原长数字原文
-      source = readRowsWithMetadata(inputFilePath, buildExpectedSourceHeaders(template), {
-        readGuard: createStatementWorkbookReadGuard(inputFilePath)
-      });
+      source = readRowsWithMetadata(inputFilePath, buildExpectedSourceHeaders(template), statementSourceReadOptions(template, inputFilePath));
     } catch (error) {
       if (!(error instanceof FileValidationError) || error.code === STATEMENT_SOURCE_FRESHNESS_FAILURE.code) throw error;
       return null;
@@ -4889,6 +4926,10 @@ function buildTemplateLibraryPayload(selection = null) {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates, channels = []) {
   const entries = Array.isArray(templates) ? templates : [];
+  // v3.2.38：原始账单为CP932 编码（v20，开关是映射行）
+  if (entries.some((entry) => isSourceCp932Enabled(entry && entry.mappings))) {
+    return SOURCE_CP932_BUNDLE_VERSION;
+  }
   // v3.2.37：需要生成自有及其他账户账单（v19，开关是映射行）
   if (entries.some((entry) => isAllAccountsEnabled(entry && entry.mappings))) {
     return ALL_ACCOUNTS_BUNDLE_VERSION;
@@ -5506,6 +5547,14 @@ function isAllAccountsEnabled(mappings) {
   ));
 }
 
+// v3.2.38：个性化映射设置「原始账单为CP932 编码」是否勾选（开关是映射行）
+function isSourceCp932Enabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === SOURCE_CP932_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === SOURCE_CP932_ENABLED_OPTION
+  ));
+}
+
 // v3.2.19：原始账单预处理「重复账单过滤」是否勾选（开关是映射行）
 function isDuplicateRowFilterEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
@@ -5558,6 +5607,17 @@ function buildImportWarningDetailLines(warnings, { forLog = false } = {}) {
     .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []));
   // v3.2.27：明细+余额账单模板的自动核对结论（活动日志用脱敏后的版本：账号只写位数，不写金额）
   const dualTemplateCheckWarnings = warnings.filter((warning) => warning.type === 'dual-template-check');
+  // v3.2.38：没有勾选「原始账单为CP932 编码」、csv 又不是 UTF-8（每份文件一条，行号最多带前 10 个，见 buildMappedRows）
+  const undecodableTextWarnings = warnings.filter((warning) => warning.type === 'source-text-undecodable');
+
+  if (undecodableTextWarnings.length) {
+    detailLines.push(`以下 csv 文件不是 UTF-8 编码，有读不出的文字，在导出的账单里是乱码，过滤账单等规则里填的正常文字也对不上。`
+      + `日文账单请在映射关系管理的「个性化映射设置」里勾选「${SOURCE_CP932_MAPPING_FIELD}」，再重新导入：`);
+    undecodableTextWarnings.forEach(({ fileName, rowCount, rowNumbers = [] }) => {
+      const rowsText = forLog ? '' : `：第${rowNumbers.join('、')}行${rowCount > rowNumbers.length ? '等' : ''}`;
+      detailLines.push(`文件“${fileName}”共${rowCount}行有读不出的文字${rowsText}`);
+    });
+  }
 
   if (summaryRowWarnings.length) {
     detailLines.push('以下行的账单日期列是账单自带的合计标签，按合计行处理，未写入导出的明细账单：');
@@ -5754,6 +5814,11 @@ function buildImportWarningMessage({ warnings, balanceReady, balanceRequested })
     exportParts.push('余额账单可导出');
   } else if (balanceRequested) {
     exportParts.push('余额账单未生成');
+  }
+
+  // v3.2.38：排在最前。过滤规则可能没有生效，账单内容也是乱码
+  if (warnings.some((warning) => warning.type === 'source-text-undecodable')) {
+    warningParts.push(describeUndecodableTextFiles(warnings));
   }
 
   if (summaryRowCount > 0) {
@@ -10910,6 +10975,16 @@ function validateTemplateConfiguration({
       return;
     }
 
+    // v3.2.38：原始账单为CP932 编码（只有勾选状态，不引用源字段）
+    if (targetField === SOURCE_CP932_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === SOURCE_CP932_ENABLED_OPTION ? SOURCE_CP932_ENABLED_OPTION : '',
+        mappedFields: []
+      });
+      return;
+    }
+
     // 币种取自账单内容（只有勾选状态，不引用源字段）
     if (targetField === ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD) {
       cleanedMappings.push({
@@ -11522,7 +11597,7 @@ function createStatementChannelErrorResult(step, error, context = {}) {
 function importStatementChildTemplate(channelId, selectedPath) {
   try {
     const headers = extractStatementTemplateHeaders(selectedPath);
-    const conflict = findConflictingTemplateByHeaders(headers, null);
+    const conflict = findTemplateImportConflict(selectedPath, headers);
     if (conflict) {
       return createErrorResult({
         step: '导入子模板',
@@ -11544,7 +11619,7 @@ function importStatementChildTemplate(channelId, selectedPath) {
     });
     return {
       status: 'success',
-      message: `已导入子模板「${created.name}」，请在【修改】中维护映射关系`,
+      message: `已导入子模板「${created.name}」，请在【修改】中维护映射关系${describeGarbledHeadersHint(headers, selectedPath)}`,
       template: buildTemplateSummary(created.template),
       channelId: created.channel.id
     };
@@ -11612,7 +11687,7 @@ function createTemplateHeadersDuplicateResult(conflict) {
 function prepareOrdinaryTemplateImport(ownerId, selectedPath) {
   try {
     const headers = extractStatementTemplateHeaders(selectedPath);
-    const conflict = findConflictingTemplateByHeaders(headers, null);
+    const conflict = findTemplateImportConflict(selectedPath, headers);
     if (conflict) {
       return createTemplateHeadersDuplicateResult(conflict);
     }
@@ -11700,7 +11775,7 @@ function importOrdinaryTemplate(event, options = {}, selectedPath) {
         context: { selectedPath }
       });
     }
-    const conflict = findConflictingTemplateByHeaders(headers, null);
+    const conflict = findTemplateImportConflict(selectedPath, headers);
     if (conflict) {
       return createTemplateHeadersDuplicateResult(conflict);
     }
@@ -11719,7 +11794,7 @@ function importOrdinaryTemplate(event, options = {}, selectedPath) {
     });
     return {
       status: 'success',
-      message: `已导入模板「${templateName}」，请在模板管理中维护映射关系`,
+      message: `已导入模板「${templateName}」，请在模板管理中维护映射关系${describeGarbledHeadersHint(headers, selectedPath)}`,
       template: buildTemplateSummary(template)
     };
   } catch (error) {
@@ -12560,7 +12635,13 @@ function registerTemplateHandlers() {
         message: assignmentResult && assignmentResult.createdChannel
           ? `模板映射保存成功，已新建渠道「${assignmentResult.createdChannel.name}」`
           : '模板映射保存成功',
-        template: savedTemplate ? buildTemplateSummary(savedTemplate) : null
+        template: savedTemplate ? buildTemplateSummary(savedTemplate) : null,
+        // v3.2.38：勾选了「原始账单为CP932 编码」而列名还是乱码，界面接着提示选一份原始账单改正列名。
+        //   doubtfulHeaders：列名里没有读不出的字、只是可能是乱码的，写明是哪几列，也可能本来就是这样的
+        ...(savedTemplate && needsHeaderEncodingFix(savedTemplate) ? {
+          headerEncodingFixNeeded: true,
+          doubtfulHeaders: hasGarbledHeaders(savedTemplate.headers) ? [] : savedTemplate.headers.filter(mayBeMisread)
+        } : {})
       };
     } catch (error) {
       if (error && STATEMENT_CHANNEL_BUSINESS_ERROR_CODES.has(error.code)) {
@@ -12901,17 +12982,18 @@ function registerTemplateHandlers() {
           .filter((entry) => entry.name && entry.headers.length);
         const scanExisting = () => importCandidates
           .map((entry) => {
-            const existingTemplate = entry.templateKey
-              ? database.getTemplateByKey(entry.templateKey)
-              : database.getTemplateByName(entry.name);
+            const existingTemplate = findBundleOverwriteTarget(entry);
             return existingTemplate
               ? `${entry.templateKey || entry.name}:${existingTemplate.id}`
               : '';
           });
         const existingRefs = scanExisting();
-        const existingTemplateNames = importCandidates
-          .filter((_entry, index) => existingRefs[index])
-          .map((entry) => entry.name);
+        // 本机改过名的，列本机的名称：用户认得的是它
+        const existingTemplateNames = importCandidates.flatMap((entry) => {
+          const target = findBundleOverwriteTarget(entry);
+          if (!target) return [];
+          return [target.name === entry.name ? entry.name : `${target.name}（导入后改名为 ${entry.name}）`];
+        });
 
         if (existingTemplateNames.length > 0) {
           const confirmResult = await dialog.showMessageBox(mainWindow, {
@@ -13021,9 +13103,7 @@ function registerTemplateHandlers() {
         }
 
         try {
-          const existingTemplate = entry.templateKey
-            ? database.getTemplateByKey(entry.templateKey)
-            : database.getTemplateByName(entry.name);
+          const existingTemplate = findBundleOverwriteTarget(entry);
 
           // v1.5.2：表头唯一性校验 — bundle 导入时检查每个模板
           const bundleConflict = findConflictingTemplateByHeaders(
@@ -13101,10 +13181,9 @@ function registerTemplateHandlers() {
             validateVariableHeaderConfig(entry.variableHeaderConfig, entry.headers);
           }
           // v3.2.35：覆盖已有模板时，已有的「Pending账单记录」按包里的识别字段重算识别值；算不出或重复时跳过这条模板。
-          //   须在清空原映射（upsertTemplate）之前算，已有模板的找法与 upsertTemplate 相同
-          const overwrittenTemplate = existingTemplate || database.getTemplateByName(entry.name);
-          const pendingBillIdentityUpdates = overwrittenTemplate
-            ? planPendingBillIdentityUpdates(overwrittenTemplate, entry.pendingBillConfig, bundleFeatureFilters)
+          //   须在清空原映射（upsertTemplate）之前算
+          const pendingBillIdentityUpdates = existingTemplate
+            ? planPendingBillIdentityUpdates(existingTemplate, entry.pendingBillConfig, bundleFeatureFilters)
             : [];
           // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态。
           //   余额模板一律先按明细账单写入，等第三轮在同一事务内还原渠道归属、渠道账户映射后再启用：即使仍归属同一个渠道，
@@ -14495,7 +14574,7 @@ function buildStatementGenerationConfig({
     currencyMappings = readCurrencyMappingTable();
   }
   // v3.2.18：模板【更新】后映射仍引用已删除的字段时拒绝生成（否则该列静默输出空值），在读取文件与写出之前拦截。
-  templateHeaderUpdateTools.assertTemplateFieldReferencesAvailable(template, {
+  const fieldReferenceInput = {
     mappings: selectedMappings,
     amountSplitRules: amountSplitByFieldConfig.rules || [],
     billSplitMappings: billSplitMergeConfig.billSplitMappings || [],
@@ -14513,7 +14592,10 @@ function buildStatementGenerationConfig({
     crossSheetBackfillRule: template ? template.crossSheetBackfillRule || null : null,
     pendingBillConfig: template ? template.pendingBillConfig || null : null,
     featureFilters: template && Array.isArray(template.featureFilters) ? template.featureFilters : []
-  });
+  };
+  templateHeaderUpdateTools.assertTemplateFieldReferencesAvailable(template, fieldReferenceInput);
+  // v3.2.38：勾选了「原始账单为CP932 编码」、条件值可能是乱码的，读账单时再确定（见 assertRuleValuesReadable）
+  const doubtfulRuleValues = template && template.sourceCp932Enabled ? templateHeaderUpdateTools.collectDoubtfulRuleValues(fieldReferenceInput) : [];
   const preprocessRowFilterRules = buildPreprocessRowFilterRules(template, selectedMappings);
   const crossSheetBackfillRule = buildCrossSheetBackfillRule(template, selectedMappings);
   // v3.2.21：跨 Sheet 回填按金额识别时认作币种的代码取自币种映射表，与输出 Currency 是否经映射表无关
@@ -14582,6 +14664,7 @@ function buildStatementGenerationConfig({
     ...(rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {}),
     // v3.2.35：「存在Pending账单」的设置——只在勾选时下发
     ...(pendingBillConfig ? { pendingBillConfig } : {}),
+    ...(doubtfulRuleValues.length ? { doubtfulRuleValues } : {}),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -14990,7 +15073,8 @@ function buildMappedRowsForFile({
   const expectedSourceHeaders = buildExpectedSourceHeaders(config.template);
   // v3.2.25：模板勾选按文件名 / Sheet 名识别时的名称来源（文件名、Sheet 名、首个表头之前的内容与账户映射），读取时一并记下
   let bigAccountNameSources = null;
-  const mappedRows = buildMappedRows({
+  assertRuleValuesReadable(config, inputFilePath);
+  const mappedRows = withStatementEncodingHint(config.template, inputFilePath, () => buildMappedRows({
     inputFilePath,
     orderedTargetFields: config.exportTargetFields,
     mappingByField: config.mappingByTargetField,
@@ -15018,7 +15102,7 @@ function buildMappedRowsForFile({
     pendingBillConfig: config.pendingBillConfig || null,
     dateParseOrder: config.dateParseOrder,
     readOptions: {
-      readGuard: createStatementWorkbookReadGuard(inputFilePath),
+      ...statementSourceReadOptions(config.template, inputFilePath),
       onWorkbookRows(rawRows, { headerRowNumbers = [] } = {}) {
         if (config.fileNameAccountRecognitionEnabled) {
           bigAccountNameSources = buildBigAccountNameSources({
@@ -15040,7 +15124,7 @@ function buildMappedRowsForFile({
         });
       }
     }
-  });
+  }));
   logStatementRangeExpansion({ inputFilePath, rangeExpansion: mappedRows.rangeExpansion, template: config.template });
   // v3.2.26：开启「单一日期文件过滤原始账单」时标在映射结果上，带上余额管理按哪家银行查（与余额生成同一口径）
   if (config.singleDateFilterEnabled) {
@@ -15261,7 +15345,7 @@ function readDualTemplateBankRows(templateConfig, inputFilePath) {
       crossSheetBackfillCurrencyCodes: bankConfig.crossSheetBackfillCurrencyCodes || null,
       duplicateRowKeys: false,
       dateParseOrder: bankConfig.dateParseOrder,
-      readOptions: { readGuard: createStatementWorkbookReadGuard(inputFilePath) },
+      readOptions: statementSourceReadOptions(template, inputFilePath),
       collectCurrencyBigAccountUnmapped: true,
       // 制作时被过滤掉的行里可能有无效的账单日期（「待入账」）：不让整次读取失败，这些行日期留空、按“未核对”计数
       keepInvalidBillDateRows: true,
@@ -17558,8 +17642,9 @@ function buildPreparedBatchFromStatementSession({
 
 // 网银模板的表头：与账单导入同一取值规则（见 readers.js extractHeaders 的 exactIsoDates），模板的创建、更新与按文件名匹配的
 //   预检（matchFileToTemplate、matchesTemplateHeaders）一致，从某份文件创建的模板总能匹配该文件自身（v3.2.21 第二十九轮审查）
-function extractStatementTemplateHeaders(filePath) {
-  return extractHeaders(filePath, { exactIsoDates: true });
+// textEncoding（v3.2.38）：更新已勾选「原始账单为CP932 编码」的模板时传入；导入新模板时还没有勾选，按 UTF-8 读
+function extractStatementTemplateHeaders(filePath, { textEncoding } = {}) {
+  return extractHeaders(filePath, { exactIsoDates: true, textEncoding });
 }
 
 // v3.2.24：明细账单模板用于制作网银账单，余额账单模板用于余额校验。两类模板放在一起按表头识别
@@ -17585,24 +17670,47 @@ function matchFileToTemplate(filePath, candidateTemplates) {
   const matches = [];
   // v3.2.37：固定字段都对得上、只是列数或变动列对不上的模板（见 variable-headers.js assertVariableHeaderLayout）
   const layoutMismatches = [];
+  const matchHeaders = (template, readAs = {}) => {
+    const expectedHeaders = buildExpectedSourceHeaders(template);
+    // 只解析第一个 sheet（与缺省读取的表一致），不为表头预检解析整本工作簿（v3.2.21：跨 Sheet 回填的来源表可能很大）
+    // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）
+    const { rowNumbers, headerBreaks } = readRowsWithMetadata(filePath, expectedHeaders, {
+      ...statementSourceReadOptions(template, filePath),
+      onlyTargetSheet: true,
+      exactIsoDates: true,
+      ...readAs
+    });
+    return { template, expectedHeaders, headerRows: [rowNumbers[0], ...headerBreaks] };
+  };
+  // v3.2.38（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：已勾选「原始账单为CP932 编码」的模板，因为列名还是乱码、或账单里有读不出的字而没有匹配上的，
+  //   换一种读法再比较一次表头，对得上就带着原因（encodingError）参与比较精确度。它最精确时报出原因，不能改用列数更少的模板：
+  //   那个模板是另一套映射，支出可能记成收入
+  const matchBlockedByEncoding = (template, error) => {
+    const causes = path.extname(filePath).toLowerCase() !== '.csv' ? [] : [
+      ...(needsHeaderEncodingFix(template) ? [['utf-8', createHeadersEncodingStaleError(template)]] : []),
+      ...(error.code === 'SOURCE_TEXT_UNDECODABLE' ? [['cp932', error]] : [])
+    ];
+    for (const [textEncoding, encodingError] of causes) {
+      try {
+        return [{ ...matchHeaders(template, { textEncoding, lossyText: true }), encodingError }];
+      } catch (retryError) {
+        if (!(retryError instanceof FileValidationError)) throw retryError;
+      }
+    }
+    return [];
+  };
 
   for (const template of candidateTemplates) {
     if ((template.headers || []).length === 0) continue;
 
     try {
-      const expectedHeaders = buildExpectedSourceHeaders(template);
-      // 只解析第一个 sheet（与缺省读取的表一致），不为表头预检解析整本工作簿（v3.2.21：跨 Sheet 回填的来源表可能很大）
-      // 表头取值与正式映射同一规则（exactIsoDates：按原文校正 ODS 只写在属性上的文本等，v3.2.21 第二十八轮审查）
-      const { rowNumbers, headerBreaks } = readRowsWithMetadata(filePath, expectedHeaders, {
-        readGuard: createStatementWorkbookReadGuard(filePath),
-        onlyTargetSheet: true,
-        exactIsoDates: true
-      });
-      matches.push({ template, expectedHeaders, headerRows: [rowNumbers[0], ...headerBreaks] });
+      matches.push(matchHeaders(template));
     } catch (error) {
       // 区分文件读取错误和表头不匹配：文件本身不可读时向上抛出
-      if (error instanceof FileValidationError && error.message.includes('表头')) {
+      // v3.2.38：按该模板勾选的 CP932 读不出这份文件，多半是别的银行的账单，同样当作不匹配
+      if (error instanceof FileValidationError && (error.message.includes('表头') || error.code === 'SOURCE_TEXT_UNDECODABLE')) {
         if (error.code === 'VARIABLE_HEADER_LAYOUT_MISMATCH') layoutMismatches.push({ template, error });
+        matches.push(...matchBlockedByEncoding(template, error));
         continue; // 表头不匹配，尝试下一个模板
       }
       if (error instanceof FileValidationError) {
@@ -17617,7 +17725,17 @@ function matchFileToTemplate(filePath, candidateTemplates) {
   // v3.2.15（release 审查）：按非空表头计数。模板表头保留合并单元格占位的中间空列（K1）后，空占位不能算作精确度，
   //   否则空列多、有效字段少的模板（借去空口径匹配上）会挤掉有效字段更多的正确模板，漏读其余列。
   // v3.2.37：列数相同时，固定列更多的优先；它只对上其中几段表头的，两个都留下（见 pickMostPreciseTemplates）。
-  if (matches.length) return pickMostPreciseTemplates(matches);
+  // v3.2.38（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：最精确的是没有勾选「原始账单为CP932 编码」、按乱码列名对上的旧模板，已勾选的模板
+  //   对上的又是同一段表头、列数也不少（只是有变动列）时，两个都留下，由调用方按命中多个模板处理：旧模板的规则对不上正常文字，
+  //   用它会多记本该过滤掉的行
+  if (matches.length) {
+    const best = pickMostPreciseTemplates(matches);
+    const picked = matches.filter((match) => best.includes(match.template)
+      || matches.some((other) => best.includes(other.template) && isSameHeaderInOtherEncoding(other, match)));
+    const blocked = picked.find((match) => match.encodingError);
+    if (blocked) throw blocked.encodingError;
+    return picked.map(({ template }) => template);
+  }
   // 没有模板能用、但有一个只差列数或变动列：说明差在哪里，不只报「没有匹配的模板」
   if (layoutMismatches.length) {
     const [{ template, error }] = layoutMismatches;
@@ -17627,8 +17745,59 @@ function matchFileToTemplate(filePath, candidateTemplates) {
       { detailLines: error.detailLines }
     );
   }
+  const encodingError = findStatementEncodingError(filePath, candidateTemplates);
+  if (encodingError) throw encodingError;
 
   return [];
+}
+
+// v3.2.38：账单的全部行（保留空行，有读不出的字也不报错）。csv 按指定的编码读，用来比较同一份账单的两种读法。
+//   exactSourceText：另附 csv ="…" 单元格里的文字（displayText），与生成时取的值相同
+function readStatementTextRows(filePath, textEncoding) {
+  const readGuard = createStatementWorkbookReadGuard(filePath);
+  return readRows(filePath, { blankrows: true, readGuard, exactSourceText: true, textEncoding, lossyText: true });
+}
+
+// v3.2.38：表头对不上时，看是不是编码的原因——换另一种编码读才对得上，返回说明原因的错误；不是时返回 null。依次为：
+//   已勾选、列名还是乱码的模板：按 UTF-8 读才对得上，要先改正列名；
+//   没有勾选的模板：按 CP932 读才对得上，提示去勾选。余额账单模板、线下调拨单的模板（没有 sourceCp932Enabled）没有这个勾选框，不提示
+function findStatementEncodingError(filePath, candidateTemplates) {
+  const unfixed = candidateTemplates.filter(needsHeaderEncodingFix);
+  const unticked = candidateTemplates.filter((template) => template.sourceCp932Enabled === false
+    && normalizeTemplateType(template.templateType) !== TEMPLATE_TYPES.balance);
+  if (path.extname(filePath).toLowerCase() !== '.csv' || !(unfixed.length || unticked.length)) return null;
+  const garbledRows = readStatementTextRows(filePath, 'utf-8');
+  const decodedRows = readStatementTextRows(filePath, 'cp932');
+  const unfixedMatch = unfixed.find((template) => hasTemplateHeaders(garbledRows, template) && !hasTemplateHeaders(decodedRows, template));
+  if (unfixedMatch) return createHeadersEncodingStaleError(unfixedMatch);
+  const untickedMatch = unticked.find((template) => hasTemplateHeaders(decodedRows, template) && !hasTemplateHeaders(garbledRows, template));
+  return untickedMatch ? createEncodingHintError(untickedMatch, path.basename(filePath)) : null;
+}
+
+// v3.2.38：指定模板导入时表头对不上，是编码原因的（见 findStatementEncodingError）改报这个原因。
+//   「模板表头字段不固定」的列数或变动列对不上，已经写明差在哪里，照原样报
+function withStatementEncodingHint(template, filePath, read) {
+  try {
+    return read();
+  } catch (error) {
+    const isHeaderMismatch = error instanceof FileValidationError && error.message.includes('表头')
+      && error.code !== 'VARIABLE_HEADER_LAYOUT_MISMATCH';
+    throw (isHeaderMismatch && findStatementEncodingError(filePath, [template])) || error;
+  }
+}
+
+// v3.2.38（Codex 审查第 1、2 轮 P1 ⚠️ 资金口径）：勾选「原始账单为CP932 编码」以前照着乱码填的条件值，有的没有读不出的字（半角片假名
+//   ﾅｼ 读成 ż），生成前的检查认不出来，规则却已经失效。这类条件值对着账单里它比较的那一列核对，确实是乱码的不生成账单
+function assertRuleValuesReadable({ template, doubtfulRuleValues = [] }, filePath) {
+  if (!doubtfulRuleValues.length) return;
+  const isCsv = path.extname(filePath).toLowerCase() === '.csv';
+  const decodedRows = readStatementTextRows(filePath, 'cp932');
+  const rows = { decodedRows, garbledRows: isCsv ? readStatementTextRows(filePath, 'utf-8') : decodedRows };
+  const misread = doubtfulRuleValues.flatMap((item) => {
+    const found = findMisreadRuleValue(item, template, rows);
+    return found ? [{ ...item, note: `（账单里是「${found.text}」${isCsv ? `，见第 ${found.rowNumber} 行` : ''}）` }] : [];
+  });
+  if (misread.length) throw createGarbledRuleValueError(template, misread);
 }
 
 function computeFileHash(filePath) {
@@ -20789,6 +20958,17 @@ function statementImportSessionForInvocation(prepared, templateId, templateName)
 // v1.5.2：检查表头是否与已有模板重复（排除自身 excludeId）
 // 模板包导入：校验用的模板草稿。覆盖已有模板时随后会写入包里的表头，校验也必须按包里的表头进行；
 // v3.2.18 起（模板【更新】后交接给其他电脑的场景）不再沿用本机旧表头，避免新字段映射被误判为不存在而整条跳过。
+// v3.2.38（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：导入模板包时，这一条会覆盖哪个已有模板；没有时为 null。确认框、写入（upsertTemplate）与
+//   统计用同一个找法：先按 templateKey，再按名称。两台电脑各自建的同名模板 templateKey 不同，只按 templateKey 找会不经确认就覆盖本机的映射。
+//   名称与表头都相同、只有 templateKey 不同的，照旧按表头重复跳过（见导入时的表头唯一性校验），不覆盖
+function findBundleOverwriteTarget(entry) {
+  const sameKey = entry.templateKey ? database.getTemplateByKey(entry.templateKey) : null;
+  if (sameKey) return sameKey;
+  const sameName = database.getTemplateByName(entry.name);
+  const isSkipped = entry.templateKey && sameName && JSON.stringify(sameName.headers) === JSON.stringify(entry.headers);
+  return isSkipped ? null : sameName;
+}
+
 function buildBundleImportDraftTemplate(entry, existingTemplate) {
   if (existingTemplate) {
     return { ...existingTemplate, headers: entry.headers };
@@ -20853,15 +21033,50 @@ function buildTemplateFieldReferenceInput(templateConfig) {
 }
 
 // 按给定表头找出模板配置中失效的源字段引用（含未启用的配置，结果带 active 标记）。
-function collectStaleTemplateFieldReferences(templateId, headers) {
+// renames（v3.2.38）：同时改正乱码列名时，引用先按对照（buildHeaderRenames 的 references）换成新列名再核对
+function collectStaleTemplateFieldReferences(templateId, headers, renames = []) {
   const templateConfig = getTemplateMappingConfig(templateId);
   if (!templateConfig) {
     return [];
   }
+  const nextNames = new Map(renames.map(({ from, to }) => [from, to]));
   const references = templateHeaderUpdateTools.collectTemplateFieldReferences(
     buildTemplateFieldReferenceInput(templateConfig)
-  );
+  ).map((reference) => (nextNames.has(reference.field) ? { ...reference, field: nextNames.get(reference.field) } : reference));
   return templateHeaderUpdateTools.findStaleFieldReferences(references, headers);
+}
+
+// v3.2.38：勾选了「原始账单为CP932 编码」、列名还是乱码的模板，把所选 csv 按 UTF-8、CP932 各读一次，按列位置对出正确的列名。
+//   返回 { headers, renames, references, duplicates, merged }（见 statement-source-encoding.js）；不需要改正，或这份文件里没有模板原来的
+//   乱码列名时为 null
+function resolveTemplateHeaderEncodingFix(template, filePath) {
+  if (!needsHeaderEncodingFix(template)) return null;
+  const readAs = (textEncoding) => readRows(filePath, { blankrows: true, textEncoding });
+  const decoded = resolveDecodedHeaders(template, { garbledRows: readAs('utf-8'), decodedRows: readAs('cp932') });
+  const headers = decoded ? normalizeBundleTemplateHeaders(decoded) : [];
+  const fix = buildHeaderRenames(template.headers, headers);
+  return fix ? { headers, ...fix } : null;
+}
+
+// v3.2.38：改正乱码列名以后仍须用户核对的内容，预览与更新结果都逐条列出
+function describeHeaderEncodingFixNotes(template, { duplicates, merged }) {
+  const garbledValues = templateHeaderUpdateTools.formatFieldReferenceLines(
+    templateHeaderUpdateTools.collectGarbledRuleValues(buildTemplateFieldReferenceInput(getTemplateMappingConfig(template.id)))
+  );
+  const featureNames = (template.featureFilters || []).filter((item) => item.digitsOnly !== true).map((item) => item.name);
+  const garbledRecordCount = database.statementPendingBills().listByTemplates([template.id])
+    .filter((record) => mayBeMisread(record.identityLabel)).length;
+  return [
+    ...duplicates.map(({ to, columns, names }) => `第 ${columns.join('、')} 列的乱码相同，正确的列名分别是「${names.map((name) => name || '空白').join('」「')}」；`
+      + `引用它们的映射一律改成最左一列「${to}」，与以前制作账单时取的列一致，请核对`),
+    ...merged.map(({ to, columns }) => `第 ${columns.join('、')} 列改正后的列名都是「${to}」，按列名只能取到最左的第 ${columns[0]} 列；`
+      + `原来取其余各列的映射、规则改写成「${to}（第 N 列）」，需要改选`),
+    ...garbledValues.map((line) => `条件值是乱码，请在映射关系管理里改成正常文字：${line}`),
+    ...(featureNames.length
+      ? [`特征值「${featureNames.join('」「')}」按位置、长度或英文位数取值，正常文字与乱码的字数不同，请核对取到的结果`] : []),
+    ...(garbledRecordCount
+      ? [`有 ${garbledRecordCount} 笔「${PENDING_BILL_LABEL}」记录的识别值是乱码或可能是乱码，与之后的账单可能对不上，请在【Pending账单记录】里核对`] : [])
+  ];
 }
 
 // 旧版映射方向（template_field 存源字段、mapped_field 存目标字段）由 resolveCurrentMappings 按当前表头识别；
@@ -20918,8 +21133,13 @@ function prepareTemplateHeaderUpdate({ templateId, filePath }) {
       context: { templateId, templateName: template.name }
     });
   }
+  const encodingFix = resolveTemplateHeaderEncodingFix(template, filePath);
   // v3.2.37：「模板表头字段不固定」的模板，新文件只有变动列的文字不同时按表头没有变化处理
-  const headers = alignVariableHeadersToTemplate(template, normalizeBundleTemplateHeaders(extractStatementTemplateHeaders(filePath)));
+  const headers = encodingFix
+    ? encodingFix.headers
+    : alignVariableHeadersToTemplate(template, normalizeBundleTemplateHeaders(
+      extractStatementTemplateHeaders(filePath, { textEncoding: sourceTextEncodingOf(template) })
+    ));
   if (!headers.some((header) => header !== '')) {
     throw new FileValidationError('TEMPLATE_HEADERS_INVALID', '所选文件没有有效的表头');
   }
@@ -20943,7 +21163,8 @@ function prepareTemplateHeaderUpdate({ templateId, filePath }) {
       });
     }
   }
-  const staleReferences = diff.identical ? [] : collectStaleTemplateFieldReferences(templateId, headers);
+  const references = encodingFix ? encodingFix.references : [];
+  const staleReferences = diff.identical ? [] : collectStaleTemplateFieldReferences(templateId, headers, references);
   return {
     status: 'success',
     templateId: template.id,
@@ -20955,13 +21176,27 @@ function prepareTemplateHeaderUpdate({ templateId, filePath }) {
     diff,
     affectedMappings: templateHeaderUpdateTools.formatFieldReferenceLines(staleReferences),
     activeStaleCount: staleReferences.filter((reference) => reference.active).length,
-    variableHeaderNote: diff.identical ? '' : describeVariableHeaderReconcile(template, headers)
+    variableHeaderNote: diff.identical ? '' : describeVariableHeaderReconcile(template, headers, references),
+    // v3.2.38：列名改正（乱码列名 → 正确列名），确认后引用处一并改
+    ...(encodingFix
+      ? { encodingFix: { renames: encodingFix.renames, notes: describeHeaderEncodingFixNotes(template, encodingFix) } }
+      : describeHeaderEncodingFixMissing(template, filePath))
+  };
+}
+
+// v3.2.38：模板的列名（可能）还是乱码，而所选文件按两种编码读都没有对应的表头时，说明不能自动改正；这份文件里就是这些列名的，不用改正
+function describeHeaderEncodingFixMissing(template, filePath) {
+  if (!needsHeaderEncodingFix(template) || hasTemplateHeaders(readStatementTextRows(filePath, 'cp932'), template)) return {};
+  return {
+    encodingFixMissingNote: `模板的列名${hasGarbledHeaders(template.headers) ? '还是乱码' : '可能还是乱码'}，但所选文件里没有对应的表头，不能自动改正。`
+      + '请返回后重新选择制作这个模板时用的那种 csv 账单；继续更新的话，引用旧列名的映射都要重新选择'
   };
 }
 
 // v3.2.37：更新表头后「模板表头字段不固定」的设置有哪些变化（没有变化时为 ''）；库里的设置由 updateTemplateHeaders 按同一规则改写
-function describeVariableHeaderReconcile(template, headers) {
-  const { removed, disabled } = reconcileVariableHeaderConfig(template.variableHeaderConfig, headers);
+//   renames（v3.2.38）：同时改正乱码列名时，变动字段先换成新列名（buildHeaderRenames 的 references）
+function describeVariableHeaderReconcile(template, headers, renames = []) {
+  const { removed, disabled } = reconcileVariableHeaderConfig(renameColumnNames(template.variableHeaderConfig, renames), headers);
   if (!removed.length && !disabled) return '';
   return `「${VARIABLE_HEADER_LABEL}」：${[
     ...(removed.length ? [`「${removed.join('」「')}」已不在新表头或有多列同名，不再是变动字段`] : []),
@@ -20970,6 +21205,7 @@ function describeVariableHeaderReconcile(template, headers) {
 }
 
 // 确认更新：只替换表头与源文件名，映射等配置全部保留；renderer 回传的表头在此全量复核。
+// encodingFix（v3.2.38）：改正乱码列名，引用这些列名的映射、规则等一起改；新旧列名的对照按列位置重算，不用界面传来的
 function applyTemplateHeaderUpdate(payload = {}) {
   const templateId = Number(payload.templateId);
   const fail = (errorCode, message, extra = {}) => createErrorResult({
@@ -20991,6 +21227,10 @@ function applyTemplateHeaderUpdate(payload = {}) {
     return fail('TEMPLATE_NOT_FOUND', '模板已被删除，请刷新后重试');
   }
   if (JSON.stringify(template.headers) !== JSON.stringify(expectedHeaders)) {
+    return fail('TEMPLATE_HEADERS_CHANGED', '模板在此期间已被修改，请重新点击【更新】', { templateName: template.name });
+  }
+  const encodingFix = payload.encodingFix === true && template.sourceCp932Enabled ? buildHeaderRenames(expectedHeaders, headers) : null;
+  if (payload.encodingFix === true && !encodingFix) {
     return fail('TEMPLATE_HEADERS_CHANGED', '模板在此期间已被修改，请重新点击【更新】', { templateName: template.name });
   }
   const diff = diffTemplateHeaders(template.headers, headers);
@@ -21016,10 +21256,14 @@ function applyTemplateHeaderUpdate(payload = {}) {
     );
   }
   const sourceFileName = path.basename(normalizeCell(payload.sourceFileName)) || template.sourceFileName || '';
+  const { renames, references } = encodingFix || { renames: [], references: [] };
+  const encodingFixNotes = encodingFix ? describeHeaderEncodingFixNotes(template, encodingFix) : [];
 
   let updatedTemplate;
   try {
-    updatedTemplate = database.updateTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName });
+    updatedTemplate = encodingFix
+      ? database.renameTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName, renames: references })
+      : database.updateTemplateHeaders(templateId, { expectedHeaders, headers, sourceFileName });
   } catch (error) {
     if (error && error.code === 'TEMPLATE_NOT_FOUND') {
       return fail('TEMPLATE_NOT_FOUND', '模板已被删除，请刷新后重试');
@@ -21043,7 +21287,7 @@ function applyTemplateHeaderUpdate(payload = {}) {
   }
   clearLastErrorReport();
 
-  const variableHeaderNote = describeVariableHeaderReconcile(template, updatedTemplate.headers);
+  const variableHeaderNote = describeVariableHeaderReconcile(template, updatedTemplate.headers, references);
   const staleReferences = collectStaleTemplateFieldReferences(templateId, updatedTemplate.headers);
   const staleMappings = templateHeaderUpdateTools.formatFieldReferenceLines(staleReferences);
   const activeStaleCount = staleReferences.filter((reference) => reference.active).length;
@@ -21053,6 +21297,11 @@ function applyTemplateHeaderUpdate(payload = {}) {
     details: [
       `模板名：${template.name}`,
       `源文件：${sourceFileName || 'N/A'}`,
+      ...(encodingFix ? [
+        `列名改正（原始账单为CP932 编码）：${renames.map(({ from, to, column }) => `第 ${column} 列「${from}」→「${to}」`).join('；')}`,
+        // 条件值可能带户名等内容，日志只记项数
+        `需要核对：${encodingFixNotes.length} 项`
+      ] : []),
       `新增字段：${diff.added.join('、') || '（无）'}`,
       `删除字段：${diff.removed.join('、') || '（无）'}`,
       `字段顺序：${diff.orderChanged ? '有调整' : '无变化'}`,
@@ -21061,9 +21310,10 @@ function applyTemplateHeaderUpdate(payload = {}) {
       '映射、大账号、固定值、字段筛选与拆分规则均保留'
     ]
   });
+  const updatedText = encodingFix ? `模板「${template.name}」的 ${renames.length} 个乱码列名已改正` : `模板「${template.name}」已更新`;
   const baseMessage = activeStaleCount > 0
-    ? `模板「${template.name}」已更新，有 ${activeStaleCount} 处映射引用的字段已删除，修改映射关系前无法用该模板生成账单`
-    : `模板「${template.name}」已更新，映射关系已保留`;
+    ? `${updatedText}，有 ${activeStaleCount} 处映射引用的字段已删除，修改映射关系前无法用该模板生成账单`
+    : `${updatedText}，映射关系已保留`;
   return {
     status: 'success',
     message: librarySyncFailed ? `${baseMessage}；模板库文件同步失败，下次启动或修改模板时会重新同步` : baseMessage,
@@ -21072,6 +21322,7 @@ function applyTemplateHeaderUpdate(payload = {}) {
     staleMappings,
     activeStaleCount,
     variableHeaderNote,
+    ...(encodingFix ? { encodingFixNotes } : {}),
     librarySyncFailed
   };
 }
@@ -21085,6 +21336,20 @@ function findConflictingTemplateByHeaders(headers, excludeId) {
   }) || null;
 }
 
+// 导入新模板时的查重。v3.2.38：列名可能是读错的（见 mayBeMisread）时，另按 CP932 取一次列名，与已勾选「原始账单为CP932 编码」的模板比较：
+//   同一家银行已有改正好的模板，不再建出一个乱码模板；按 CP932 也读不出的不比较
+function findTemplateImportConflict(filePath, headers) {
+  const conflict = findConflictingTemplateByHeaders(headers, null);
+  if (conflict || !mayHaveMisreadHeaders(headers)) return conflict;
+  try {
+    const decodedConflict = findConflictingTemplateByHeaders(extractStatementTemplateHeaders(filePath, { textEncoding: 'cp932' }), null);
+    return decodedConflict && decodedConflict.sourceCp932Enabled ? decodedConflict : null;
+  } catch (error) {
+    if (error instanceof FileValidationError) return null;
+    throw error;
+  }
+}
+
 // v1.5.2 需求 3（G3-7）：判定单个文件是否匹配给定模板的表头
 // 复用 matchFileToTemplate 的捕获模式（main.js:5334）：FileValidationError + message.includes('表头') → 视为表头不匹配
 // 其他 FileValidationError（文件不可读等）与非业务异常向上抛出，让调用方走通用 catch
@@ -21093,12 +21358,13 @@ function matchesTemplateHeaders(filePath, template) {
   try {
     // 表头取值与正式映射同一规则（见 matchFileToTemplate）
     readRowsWithMetadata(filePath, buildExpectedSourceHeaders(template), {
-      readGuard: createStatementWorkbookReadGuard(filePath),
+      ...statementSourceReadOptions(template, filePath),
       exactIsoDates: true
     });
     return true;
   } catch (error) {
-    if (error instanceof FileValidationError && typeof error.message === 'string' && error.message.includes('表头')) {
+    if (error instanceof FileValidationError && typeof error.message === 'string'
+      && (error.message.includes('表头') || error.code === 'SOURCE_TEXT_UNDECODABLE')) {
       return false;
     }
     throw error;
@@ -23334,7 +23600,7 @@ function registerFileHandlers() {
               balanceRequested: true
             };
             // v3.2.21：后续提示与首次提示同样带上「跨 Sheet 回填」跳过的笔数（明细仍可导出）
-            const withPendingNotes = (result) => statementGenerationHelpers.attachCrossSheetBackfillSkipped(
+            const withPendingNotes = (result) => statementGenerationHelpers.attachPendingBalanceNotes(
               withDuplicateDropped(result),
               regenResult.warnings
             );

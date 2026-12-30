@@ -9,6 +9,7 @@ const {
   collectSingleDateKeptDays,
   findSingleDateDaysWithoutEvidence
 } = require('../backend/file-service/single-date-filter');
+const { describeUndecodableTextFiles } = require('./statement-source-encoding');
 
 const { mapEachCollectingCurrencyBigAccountIssues } = require('../backend/file-service/currency-big-account');
 const { isZeroOrBlankAmount, parseDateValue } = require('../backend/file-service/normalizers');
@@ -1010,19 +1011,25 @@ function createStatementGenerationHelpers(deps) {
   // v3.2.21：等待余额处理的结果（补录、断档、余额差异、替换确认；含按文件名映射逐组处理余额时的后续提示，见 main.js
   //   regenerateVirtualTemplateBalanceFromSession 的调用方）不经 createWarningResult，但明细已可导出：提示中带上
   //   「跨 Sheet 回填」跳过的笔数（用户导出明细前即可知道有交易未写入），并另记活动日志（只记行号与原因，不含配对值）。
+  //   v3.2.38：有读不出的文字的文件同样带上（明细里是乱码，过滤规则可能没有生效）。
   //   余额处理完成后重新生成的结果带完整的逐行报错文件。
-  function attachCrossSheetBackfillSkipped(result, warnings) {
-    const skipped = (Array.isArray(warnings) ? warnings : []).filter((warning) => (
-      warning && warning.type === 'cross-sheet-backfill-skipped'
-    ));
-    if (!skipped.length || !result || typeof result !== 'object') return result;
-    result.crossSheetBackfillSkippedRowCount = skipped.length;
-    result.message = `${result.message}；「跨 Sheet 回填」${skipped.length}行未配上，已跳过、未写入明细，处理余额后可导出报错文件逐行核对`;
-    if (typeof appendActivityLogEntry === 'function') appendActivityLogEntry({
-      level: 'warning',
-      message: '跨 Sheet 回填：部分行未配上，已跳过',
-      details: buildImportWarningDetailLines(skipped, { forLog: true })
-    });
+  function attachPendingBalanceNotes(result, warnings) {
+    if (!result || typeof result !== 'object') return result;
+    const ofType = (type) => (Array.isArray(warnings) ? warnings : []).filter((warning) => warning && warning.type === type);
+    const attach = (items, note, logMessage) => {
+      if (!items.length) return;
+      result.message = `${result.message}；${note}`;
+      if (typeof appendActivityLogEntry === 'function') appendActivityLogEntry({
+        level: 'warning',
+        message: logMessage,
+        details: buildImportWarningDetailLines(items, { forLog: true })
+      });
+    };
+    const skipped = ofType('cross-sheet-backfill-skipped');
+    const undecodable = ofType('source-text-undecodable');
+    if (skipped.length) result.crossSheetBackfillSkippedRowCount = skipped.length;
+    attach(undecodable, describeUndecodableTextFiles(undecodable), '原始账单有读不出的文字');
+    attach(skipped, `「跨 Sheet 回填」${skipped.length}行未配上，已跳过、未写入明细，处理余额后可导出报错文件逐行核对`, '跨 Sheet 回填：部分行未配上，已跳过');
     return result;
   }
 
@@ -1089,7 +1096,7 @@ function createStatementGenerationHelpers(deps) {
       if (emptyPreprocessedFiles.length) {
         manualResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
-      return attachCrossSheetBackfillSkipped(
+      return attachPendingBalanceNotes(
         attachDuplicateDropped(manualResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
@@ -1107,7 +1114,7 @@ function createStatementGenerationHelpers(deps) {
       if (emptyPreprocessedFiles.length) {
         gapResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
-      return attachCrossSheetBackfillSkipped(
+      return attachPendingBalanceNotes(
         attachDuplicateDropped(gapResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
@@ -1125,7 +1132,7 @@ function createStatementGenerationHelpers(deps) {
       if (emptyPreprocessedFiles.length) {
         mismatchResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
-      return attachCrossSheetBackfillSkipped(
+      return attachPendingBalanceNotes(
         attachDuplicateDropped(mismatchResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
@@ -1143,7 +1150,7 @@ function createStatementGenerationHelpers(deps) {
       if (emptyPreprocessedFiles.length) {
         replaceResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
-      return attachCrossSheetBackfillSkipped(
+      return attachPendingBalanceNotes(
         attachDuplicateDropped(replaceResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
@@ -1401,7 +1408,7 @@ function createStatementGenerationHelpers(deps) {
     assertStatementBatchWritable,
     assertStatementEntriesWritable,
     assertNoUnwritableRowText,
-    attachCrossSheetBackfillSkipped,
+    attachPendingBalanceNotes,
     attachDuplicateDropped,
     buildImportResultFromGeneratedFiles,
     buildNegativeAmountConversionLogLines,

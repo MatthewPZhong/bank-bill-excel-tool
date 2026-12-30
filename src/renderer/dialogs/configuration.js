@@ -35,6 +35,8 @@
     const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
     // v3.2.37「个性化映射设置 → 需要生成自有及其他账户账单」的 Tips（spec changes/v3.2.37/feat/statement-range-all-accounts/spec.md §3.1）
     const ALL_ACCOUNTS_TIPS = '默认只有银行账户信息表里状态为“正常”、参与对账的客资账户可以制作账单。勾选后，状态为“正常”的客资、自有账户都可以，不看是否参与对账。可选的账户变多后，账单里没有写账号、或账号有多个币种时需要手动选择大账号；Billflow 任务无法手动选择，会失败，可同时勾选「优先识读文件名/sheet名」，由文件名确定账号和币种。只对 MerchantId 为「取清结算系统银行账户信息表」或勾选了共用地区的模板有影响。';
+    // v3.2.38「个性化映射设置 → 原始账单为CP932 编码」的 Tips（spec changes/v3.2.38/feat/statement-cp932-source/spec.md）
+    const SOURCE_CP932_TIPS = '日本的银行导出的 csv 多为 CP932（Shift-JIS）编码，不勾选时日文会读成乱码，过滤规则等也对不上。勾选后，先按 CP932 读取该模板 csv 账单的文字，再制作账单；原文件不改动，xlsx、xls 不受影响。只给 CP932 编码的账单勾选：有一个字读不出，整份就不导入。勾选前导入的模板，列名已经是乱码，保存后请按提示选一份原始账单改正列名。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -4444,7 +4446,69 @@
         : '<span class="template-header-update-none">无</span>';
     }
 
+    // 模板管理【更新】：选择文件 → 字段变更弹窗（叠在模板管理上）；取消选择文件不弹窗。保存映射后的列名改正提示（v3.2.38）也走这里。
+    //   isCurrent：等待选文件期间又点了别的入口时，放弃这次结果
+    async function runTemplateHeaderUpdate(manager, { templateId, channelId = null, isCurrent = () => true }) {
+      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+      let result;
+      try {
+        result = await api.templates.previewHeaderUpdate(templateId);
+      } catch (error) {
+        result = { status: 'error', message: error.message || '读取模板文件失败' };
+      }
+      if (!manager.isOpen() || !manager.isTop() || !isCurrent()) return;
+      if (!result || result.status === 'cancelled') return;
+      const ctx = { managerHandle: manager, templateId, expandChannelId: channelId };
+      if (result.status !== 'success') {
+        setStatus(result.message, 'error', { errorReportReady: Boolean(result.errorReportReady) });
+        pushModal(manager, () => createTemplateHeaderUpdateResultDialog(result, ctx));
+        return;
+      }
+      pushModal(manager, () => createTemplateHeaderUpdateDialog(result, ctx));
+    }
+
+    // v3.2.38：勾选「原始账单为CP932 编码」并保存后，模板的列名还是乱码时的提示（叠在模板管理上）。
+    //   doubtfulHeaders 有值时列名只是可能是乱码（Ҳ、±），也可能本来就是这样，列出来由用户判断
+    function createHeaderEncodingFixPromptDialog(manager, { templateId, templateName, channelId = null, doubtfulHeaders = [] }) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card alert-card template-header-update-result-card';
+      dialog.innerHTML = `
+        <div class="alert-body">
+          <div class="alert-message">
+            <div data-role="message">${doubtfulHeaders.length
+    ? `模板「${escapeHtml(templateName)}」的列名${doubtfulHeaders.map((header) => `「${escapeHtml(header)}」`).join('')}可能是乱码`
+    : `模板「${escapeHtml(templateName)}」的列名还是乱码，改正后才能导入账单`}</div>
+            <div class="template-header-update-result-label">${doubtfulHeaders.length ? '账单里的列名本来就是这样的，不用处理。是乱码的，' : ''}请选一份该银行的原始 csv 账单。软件会按列的位置对出正确的列名，确认后映射、过滤规则等一起改好，不用重新配置。也可以稍后在模板管理点【更新】处理。</div>
+          </div>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="select-file">选择原始账单</button>
+          <button class="secondary-btn small" type="button" data-action="later">稍后处理</button>
+        </div>
+      `;
+      dialog.querySelector('[data-action="later"]').addEventListener('click', () => closeModal(overlay));
+      dialog.querySelector('[data-action="select-file"]').addEventListener('click', () => {
+        if (closeModal(overlay).status === 'closed') runTemplateHeaderUpdate(manager, { templateId, channelId });
+      });
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
+    // v3.2.38：列名改正（乱码列名 → 正确列名）的各行，代替新增 / 删除字段与字段顺序
+    function headerRenameRowsHtml(renames) {
+      return `
+          <div class="template-header-update-row" data-role="renames">
+            <span class="template-header-update-label">列名改正（${renames.length}）</span>
+            <table class="template-header-rename-table">
+              <thead><tr><th>列</th><th>原来的列名</th><th>改正后</th></tr></thead>
+              <tbody>${renames.map(({ from, to, column }) => `<tr><td>${escapeHtml(column)}</td><td>${escapeHtml(from)}</td><td>${escapeHtml(to)}</td></tr>`).join('')}</tbody>
+            </table>
+          </div>`;
+    }
+
     // v3.2.18 模板管理【更新】：展示新旧模板的字段变更（分组汇总），确认后只替换表头，映射关系保留。
+    // v3.2.38：preview.encodingFix 有值时是改正乱码列名，确认后引用这些列名的映射、规则一起改
     // ctx：{ managerHandle, templateId, expandChannelId }
     function createTemplateHeaderUpdateDialog(preview, ctx) {
       const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
@@ -4456,19 +4520,24 @@
       const removed = Array.isArray(diff.removed) ? diff.removed : [];
       const affected = Array.isArray(preview.affectedMappings) ? preview.affectedMappings : [];
       const identical = Boolean(diff.identical);
+      const encodingFix = preview.encodingFix || null;
+      const fixNotes = encodingFix && Array.isArray(encodingFix.notes) ? encodingFix.notes : [];
       const affectedHtml = affected.length
         ? `<ul class="template-header-update-mappings">${affected.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>
           <div class="template-header-update-note notice-box" data-tone="warning">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
         : '<span class="template-header-update-none">无</span>';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">字段变更${titleTipsHtml('更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。')}</div>
+          <div class="dialog-title">${encodingFix
+    ? `列名改正${titleTipsHtml('这个模板的列名是按乱码保存的，这里按列的位置对出正确的列名。确认后，模板列名和引用它们的映射、过滤规则、拆分规则、特征值等一起改，其余设置不变。')}`
+    : `字段变更${titleTipsHtml('更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。')}`}</div>
           <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
         </div>
         <div class="template-header-update-body">
           <div class="template-header-update-source">模板「${escapeHtml(preview.templateName || '')}」← 文件「${escapeHtml(preview.sourceFileName || '')}」</div>
           ${identical ? '<div class="template-header-update-identical notice-box">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
-          <div class="template-header-update-row" data-role="added">
+          ${preview.encodingFixMissingNote ? `<div class="template-header-update-note notice-box" data-tone="warning" data-role="encoding-fix-missing">${escapeHtml(preview.encodingFixMissingNote)}</div>` : ''}
+          ${encodingFix ? headerRenameRowsHtml(encodingFix.renames) : `<div class="template-header-update-row" data-role="added">
             <span class="template-header-update-label">新增字段（${added.length}）</span>
             ${headerChipsHtml(added, 'is-added', '+')}
           </div>
@@ -4479,15 +4548,21 @@
           <div class="template-header-update-row" data-role="order">
             <span class="template-header-update-label">字段顺序</span>
             <span>${diff.orderChanged ? '有调整' : '无变化'}</span>
-          </div>
+          </div>`}
           <div class="template-header-update-row" data-role="affected">
-            <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
+            <span class="template-header-update-label">${encodingFix ? '仍要改选的映射' : '受影响的映射'}（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
+          ${encodingFix ? `<div class="template-header-update-row" data-role="fix-notes">
+            <span class="template-header-update-label">需要核对（${fixNotes.length}）</span>
+            ${fixNotes.length
+    ? `<ul class="template-header-update-mappings">${fixNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join('')}</ul>`
+    : '<span class="template-header-update-none">无</span>'}
+          </div>` : ''}
           ${preview.variableHeaderNote ? `<div class="template-header-update-note notice-box" data-tone="warning" data-role="variable-header-note">${escapeHtml(preview.variableHeaderNote)}</div>` : ''}
         </div>
         <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
+          <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>${encodingFix ? '改正列名' : '更新模板'}</button>
           <button class="secondary-btn small" type="button" data-action="back">返回</button>
         </div>
       `;
@@ -4505,7 +4580,8 @@
             templateId: preview.templateId,
             expectedHeaders: preview.expectedHeaders,
             headers: preview.headers,
-            sourceFileName: preview.sourceFileName
+            sourceFileName: preview.sourceFileName,
+            ...(encodingFix ? { encodingFix: true } : {})
           });
           setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
             errorReportReady: Boolean(result.errorReportReady)
@@ -4537,6 +4613,7 @@
       const dialog = document.createElement('div');
       const succeeded = result?.status === 'success';
       const staleMappings = succeeded && Array.isArray(result.staleMappings) ? result.staleMappings : [];
+      const fixNotes = succeeded && Array.isArray(result.encodingFixNotes) ? result.encodingFixNotes : [];
       // 失败或成功后列表刷新失败时，返回前需重新读取模板列表。
       const needsRefresh = !succeeded || Boolean(result?.refreshFailed);
       dialog.className = 'modal-card alert-card template-header-update-result-card';
@@ -4547,6 +4624,8 @@
             ${succeeded && result.refreshFailed ? '<div class="template-header-update-result-label" data-role="refresh-failed">模板列表刷新失败，返回时会重新读取。</div>' : ''}
             ${staleMappings.length ? `<div class="template-header-update-result-label">引用已删除字段的映射（${staleMappings.length}）：</div>
               <ul class="template-header-update-mappings">${staleMappings.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>` : ''}
+            ${fixNotes.length ? `<div class="template-header-update-result-label">需要核对（${fixNotes.length}）：</div>
+              <ul class="template-header-update-mappings" data-role="fix-notes">${fixNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join('')}</ul>` : ''}
             ${succeeded && result.variableHeaderNote ? `<div class="template-header-update-result-label" data-role="variable-header-note">${escapeHtml(result.variableHeaderNote)}</div>` : ''}
           </div>
         </div>
@@ -4691,23 +4770,13 @@
           if (!manager?.isTop() || headerUpdating) return;
           headerUpdating = true;
           const request = ++mappingRequest;
-          let result;
           try {
-            result = await api.templates.previewHeaderUpdate(template.id);
-          } catch (error) {
-            result = { status: 'error', message: error.message || '读取模板文件失败' };
+            await runTemplateHeaderUpdate(manager, {
+              templateId: template.id, channelId: template.channelId || null, isCurrent: () => request === mappingRequest
+            });
           } finally {
             headerUpdating = false;
           }
-          if (!manager.isOpen() || !manager.isTop() || request !== mappingRequest) return;
-          if (!result || result.status === 'cancelled') return;
-          const ctx = { managerHandle: manager, templateId: template.id, expandChannelId: template.channelId || null };
-          if (result.status !== 'success') {
-            setStatus(result.message, 'error', { errorReportReady: Boolean(result.errorReportReady) });
-            pushModal(manager, () => createTemplateHeaderUpdateResultDialog(result, ctx));
-            return;
-          }
-          pushModal(manager, () => createTemplateHeaderUpdateDialog(result, ctx));
         });
         row.querySelector('[data-action="rename"]').addEventListener('click', () => {
           openModal(() => createTemplateRenameDialog(template));
@@ -5337,6 +5406,8 @@
       const ROW_CURRENCY_FROM_CONTENT_FIELD = '币种取自账单内容';
       // v3.2.37：「个性化映射设置 → 需要生成自有及其他账户账单」只有勾选框，带 Tips（与 main.js ALL_ACCOUNTS_MAPPING_FIELD 一致）
       const ALL_ACCOUNTS_FIELD = '需要生成自有及其他账户账单';
+      // v3.2.38：「个性化映射设置 → 原始账单为CP932 编码」只有勾选框，带 Tips（与 main.js SOURCE_CP932_MAPPING_FIELD 一致）
+      const SOURCE_CP932_FIELD = '原始账单为CP932 编码';
       // v3.2.35：「个性化映射设置 → 存在Pending账单」（与 main.js PENDING_BILL_MAPPING_FIELD 一致），勾选后显示【设置】【Pending账单记录】
       const PENDING_BILL_FIELD = '存在Pending账单';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
@@ -5804,6 +5875,17 @@
           renderMappingToggleRow(fieldName, {
             label: fieldName,
             tips: ALL_ACCOUNTS_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === SOURCE_CP932_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: SOURCE_CP932_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''
@@ -6935,6 +7017,9 @@
 
           if (result.status === 'success') {
             savedChannelId = result.template ? (Number(result.template.channelId || 0) || null) : templateChannelId;
+            if (result.headerEncodingFixNeeded) {
+              headerEncodingFix = { templateId: payload.template.id, templateName: result.template.name, doubtfulHeaders: result.doubtfulHeaders };
+            }
             await refreshTemplates();
             return true;
           }
@@ -6951,6 +7036,8 @@
 
         let returnToManager = false;
         let savedChannelId = templateChannelId;
+        // v3.2.38：勾选了「原始账单为CP932 编码」、列名还是乱码时，回到模板管理后接着提示改正
+        let headerEncodingFix = null;
         try {
           returnToManager = await saveMappings(draftMappings);
         } catch (error) {
@@ -6959,7 +7046,10 @@
           pushAlert(overlay, () => createAlertDialog(error.message || '模板映射保存失败'));
         } finally { writeScope.finish(handle); }
         if (returnToManager && writeScope.isCurrent(handle)) {
-          replaceModal(handle, () => createTemplateManagerDialog({ expandChannelId: savedChannelId }));
+          const { handle: manager } = replaceModal(handle, () => createTemplateManagerDialog({ expandChannelId: savedChannelId }));
+          if (headerEncodingFix && manager) {
+            pushModal(manager, () => createHeaderEncodingFixPromptDialog(manager, { ...headerEncodingFix, channelId: savedChannelId }));
+          }
         }
       });
 

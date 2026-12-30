@@ -1955,6 +1955,7 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     FIXED_FIELD_VALUE_PREFIX: require('../../../src/backend/file-service').FIXED_FIELD_VALUE_PREFIX,
     STATEMENT_IMPORT_PREVIEW_READY: constValue('STATEMENT_IMPORT_PREVIEW_READY'),
     statementAccountCheck: () => ({ describeUnavailableAccounts: () => null }),
+    sourceTextEncodingOf: require('../../../src/main-process/statement-source-encoding').sourceTextEncodingOf,
     // 只探测原表是否有数据行时（probeSourceFilesHeaderOnly）用真实读取；文件变更检查由各用例按需替换
     readRowsWithMetadata: require('../../../src/backend/file-service').readRowsWithMetadata,
     buildExpectedSourceHeaders: require('../../../src/backend/file-service').buildExpectedSourceHeaders,
@@ -1967,7 +1968,7 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     'buildBigAccountOrderEvidence', 'createPendingBigAccountSelectionContext',
     'stagePendingBigAccountSelection', 'buildBigAccountSelectionRequiredResult', 'statementImportPreviewReady',
     'createNoTransactionDataResult', 'allEntriesHeaderOnly', 'isMultiBigAccountMapping', 'usesBigAccountMerchantMapping',
-    'probeSourceFilesHeaderOnly', 'isAllTransactionsSkippedByBackfill', 'collectCrossSheetBackfillWarnings', 'createNoTransactionDataErrorResult',
+    'probeSourceFilesHeaderOnly', 'statementSourceReadOptions', 'isAllTransactionsSkippedByBackfill', 'collectCrossSheetBackfillWarnings', 'createNoTransactionDataErrorResult',
     'isDetailedImportErrorCode', 'standardBigAccountsOf'
   ].forEach((name) => scope.set(name, evaluate(functionSource(name))));
   Object.entries(overrides).forEach(([name, value]) => scope.set(name, value));

@@ -271,8 +271,9 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   //   文件名/sheet名」的包写 v12；v3.2.26：勾选「单一日期文件过滤原始账单」的包写 v13；只用到本模式的包仍写 v6
   //   v3.2.27：含「明细+余额账单」模板的包写 v14；v3.2.28：勾选「发生额存在负数」的包写 v15
   //   v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16
-  //   v3.2.35：勾选「存在Pending账单」的包写 v18；v3.2.37：用到「模板表头字段不固定」「只识读文件名」或「需要生成自有及其他账户账单」的包写 v19
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 19);
+  //   v3.2.35：勾选「存在Pending账单」的包写 v18；v3.2.37：用到「模板表头字段不固定」「只识读文件名」或「需要生成自有及其他账户账单」的包写 v19；v3.2.38：勾选「原始账单为CP932 编码」的包写 v20
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 20);
+  assert.equal(CONSTANTS.SOURCE_CP932_BUNDLE_VERSION, 20);
   assert.equal(CONSTANTS.ALL_ACCOUNTS_BUNDLE_VERSION, 19);
   assert.equal(CONSTANTS.PENDING_BILL_BUNDLE_VERSION, 18);
   assert.equal(CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION, 16);

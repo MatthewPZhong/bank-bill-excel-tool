@@ -102,7 +102,9 @@ const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
   return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-    || code.startsWith('PENDING_BILL_') || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+    || code.startsWith('PENDING_BILL_') || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+    // v3.2.38：条件值是乱码，逐条列出是哪条规则
+    || code === 'TEMPLATE_RULE_VALUE_GARBLED')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }

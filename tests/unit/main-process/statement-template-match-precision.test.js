@@ -12,7 +12,7 @@ const acorn = require('acorn');
 const XLSX = require('xlsx');
 
 const { FileValidationError, normalizeCell } = require('../../../src/backend/file-service');
-const { variableHeaderDeps } = require('../../helpers/statement-main-defaults');
+const { sourceEncodingStubs, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 const { extractHeaders, readRowsWithMetadata } = require('../../../src/backend/file-service/readers');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
@@ -21,7 +21,7 @@ const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: '
 
 function evaluateMainFunction(node, read) {
   const deps = {
-    readRowsWithMetadata: read, createStatementWorkbookReadGuard: () => undefined, path, FileValidationError, normalizeCell, ...variableHeaderDeps()
+    readRowsWithMetadata: read, path, FileValidationError, normalizeCell, ...variableHeaderDeps(), ...sourceEncodingStubs()
   };
   return Function(...Object.keys(deps), `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...Object.values(deps));
 }

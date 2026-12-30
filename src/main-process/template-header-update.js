@@ -12,6 +12,8 @@ const { isFieldCompareOperator } = require('../backend/file-service/row-filter-r
 const { parseLogicValueFeatureFilterRef } = require('../backend/file-service/logic-value');
 const { normalizeCrossSheetBackfillRule } = require('../backend/file-service/cross-sheet-backfill');
 const { PENDING_BILL_RULE_GROUPS, collectPendingBillFeatureIds, normalizePendingBillConfig } = require('../backend/file-service/pending-bill');
+const { hasReplacementCharacter } = require('../backend/file-service/csv-encoding');
+const { createHeadersEncodingStaleError, hasGarbledHeaders } = require('./statement-source-encoding');
 
 function normalizeHeaderList(headers) {
   return Array.isArray(headers) ? headers.map((header) => normalizeCell(header)) : [];
@@ -53,6 +55,7 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
     ALL_ACCOUNTS_MAPPING_FIELD,
+    SOURCE_CP932_MAPPING_FIELD,
     PENDING_BILL_MAPPING_FIELD,
     PENDING_BILL_ENABLED_OPTION,
     BILL_SPLIT_MERGE_MAPPING_FIELD,
@@ -90,6 +93,8 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
     // v3.2.37：需要生成自有及其他账户账单（只有勾选状态，不引用源字段）
     ALL_ACCOUNTS_MAPPING_FIELD,
+    // v3.2.38：原始账单为CP932 编码（只有勾选状态，不引用源字段）
+    SOURCE_CP932_MAPPING_FIELD,
     // v3.2.35：存在Pending账单（只有勾选状态；识别字段与判定规则另行收集）
     PENDING_BILL_MAPPING_FIELD,
     BILL_SPLIT_MERGE_MAPPING_FIELD,
@@ -187,9 +192,13 @@ function createTemplateHeaderUpdateTools(constants = {}) {
   // 过滤规则（v3.2.19）在拆分开启且勾选「根据字段值过滤账单」时读取，此时未命中的行走主映射；
   // 原始账单预处理「过滤账单」的过滤规则（v3.2.19）勾选即读取，与拆分无关；两类规则的字段运算还读取比较字段；
   // 特征值（v3.2.18 起可有多个）各自的筛选字段只在实际生效的映射选用该特征值时读取。
-  function collectTemplateFieldReferences(input = {}) {
+  // ruleValues（v3.2.38，可选数组）：另收集条件值（不是列名），见 collectRuleValues。
+  function collectTemplateFieldReferences(input = {}, { ruleValues = null } = {}) {
     const mappings = Array.isArray(input.mappings) ? input.mappings : [];
     const references = [];
+    const noteRuleValue = (item) => {
+      if (ruleValues) ruleValues.push(item);
+    };
     // 映射类引用已按目标字段过滤；规则类引用只排除空值与固定值。
     const push = (reference) => {
       if (isRuleSourceValue(reference.field)) {
@@ -209,14 +218,22 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     const preprocessRowFilterActive = Boolean(PREPROCESS_ROW_FILTER_MAPPING_FIELD)
       && findSwitchValue(mappings, PREPROCESS_ROW_FILTER_MAPPING_FIELD) === PREPROCESS_ROW_FILTER_ENABLED_OPTION;
     // 过滤规则：每个条件的字段；字段运算（等于（字段）等）的值也是源字段（比较字段）。
-    const pushRowFilterRules = (rules, area, active) => {
+    const pushRowFilterRules = (rules, area, active, extra = {}) => {
       (Array.isArray(rules) ? rules : []).forEach((group, groupIndex) => {
         const seq = Number(group && group.seq) || groupIndex + 1;
         (Array.isArray(group && group.conditions) ? group.conditions : []).forEach((condition, conditionIndex) => {
-          const base = { area, target: String(seq), role: String(conditionIndex + 1), active };
+          const base = { area, target: String(seq), role: String(conditionIndex + 1), active, ...extra };
           push({ ...base, field: condition && condition.field });
           if (isFieldCompareOperator(normalizeCell(condition && condition.op))) {
             push({ ...base, compare: true, field: condition && condition.value });
+          } else {
+            noteRuleValue({
+              ...base,
+              field: normalizeCell(condition && condition.value),
+              column: normalizeCell(condition && condition.field),
+              op: normalizeCell(condition && condition.op),
+              ...(condition && condition.valueScope)
+            });
           }
         });
       });
@@ -241,6 +258,7 @@ function createTemplateHeaderUpdateTools(constants = {}) {
       const mappedField = normalizeCell(rule && rule.mappedField);
       const active = amountSplitEnabled && Boolean(target && conditionField && mappedField);
       push({ area: 'amount-split', target, role: 'condition', field: conditionField, active });
+      noteRuleValue({ area: 'amount-split', target, role: 'value', field: normalizeCell(rule && rule.conditionValue), column: conditionField, op: '', active });
       push({ area: 'amount-split', target, role: 'mapped', field: mappedField, active });
     });
 
@@ -281,7 +299,11 @@ function createTemplateHeaderUpdateTools(constants = {}) {
 
     (Array.isArray(input.billSplitAmountRules) ? input.billSplitAmountRules : []).forEach((rule) => {
       const target = normalizeCell(rule && rule.targetField);
-      push({ area: 'bill-split-amount', target, role: 'condition', field: rule && rule.conditionField, active: billSplitEnabled });
+      const conditionField = normalizeCell(rule && rule.conditionField);
+      push({ area: 'bill-split-amount', target, role: 'condition', field: conditionField, active: billSplitEnabled });
+      noteRuleValue({
+        area: 'bill-split-amount', target, role: 'value', field: normalizeCell(rule && rule.conditionValue), column: conditionField, op: '', active: billSplitEnabled
+      });
       push({ area: 'bill-split-amount', target, role: 'mapped', field: rule && rule.mappedField, active: billSplitEnabled });
     });
 
@@ -351,18 +373,23 @@ function createTemplateHeaderUpdateTools(constants = {}) {
       pendingBillConfig.identityFields.filter((field) => parseLogicValueFeatureFilterRef(field) === null).forEach((field) => {
         push({ area: 'pending-bill-identity', target: '', role: '', field, active: pendingBillActive });
       });
+      const featureSourceField = (featureId) => normalizeCell(((Array.isArray(input.featureFilters) ? input.featureFilters : [])
+        .find((featureFilter) => normalizeCell(featureFilter && featureFilter.id) === featureId) || {}).sourceField);
       PENDING_BILL_RULE_GROUPS.forEach(({ key, label }) => {
         const plainRules = pendingBillConfig.rules[key].map((group) => ({
           ...group,
-          conditions: group.conditions.map((condition) => ({
-            ...condition,
-            field: parseLogicValueFeatureFilterRef(condition.field) === null ? condition.field : '',
-            value: isFieldCompareOperator(normalizeCell(condition.op)) && parseLogicValueFeatureFilterRef(condition.value) !== null ? '' : condition.value
-          }))
+          conditions: group.conditions.map((condition) => {
+            const featureId = parseLogicValueFeatureFilterRef(condition.field);
+            return {
+              ...condition,
+              field: featureId === null ? condition.field : '',
+              value: isFieldCompareOperator(normalizeCell(condition.op)) && parseLogicValueFeatureFilterRef(condition.value) !== null ? '' : condition.value,
+              // 特征值是从筛选字段里截取的一段：条件值在那一列里按「包含」核对
+              ...(featureId === null ? {} : { valueScope: { column: featureSourceField(featureId), op: '包含' } })
+            };
+          })
         }));
-        const from = references.length;
-        pushRowFilterRules(plainRules, 'pending-bill-rule', pendingBillActive);
-        references.slice(from).forEach((reference) => { reference.groupLabel = label; });
+        pushRowFilterRules(plainRules, 'pending-bill-rule', pendingBillActive, { groupLabel: label });
       });
     }
 
@@ -394,11 +421,33 @@ function createTemplateHeaderUpdateTools(constants = {}) {
     return references;
   }
 
+  // v3.2.38：过滤、发生额、Pending 判定等规则里的条件值。field：条件值；column、op：它与哪一列、怎样比较（op 为空的是发生额规则：全等或正则）；
+  //   其余字段与引用相同
+  function collectRuleValues(input) {
+    const ruleValues = [];
+    collectTemplateFieldReferences(input, { ruleValues });
+    return ruleValues;
+  }
+
+  // 乱码的条件值：勾选「原始账单为CP932 编码」后，它们与账单里的正常文字对不上
+  function collectGarbledRuleValues(input) {
+    return collectRuleValues(input).filter((item) => hasReplacementCharacter(item.field));
+  }
+
+  // 生效的条件值里没有读不出的字、但可能是乱码的（ﾅｼ 读成 ż，二字节的字）：也可能就是原文（±），要对着账单才能确定，见 main.js
+  //   assertRuleValuesReadable。⚠️ 资金口径：正则里可以同时有正常的日文（/出金|^ż/），有一个这样的字就要核对
+  function collectDoubtfulRuleValues(input) {
+    return collectRuleValues(input).filter((item) => item.active && !hasReplacementCharacter(item.field) && /[\u0080-\u07FF]/.test(item.field));
+  }
+
   return Object.freeze({
     collectTemplateFieldReferences,
+    collectDoubtfulRuleValues,
+    collectGarbledRuleValues,
     findStaleFieldReferences,
     formatFieldReferenceLines,
     assertTemplateFieldReferencesAvailable(template, input) {
+      if (template && template.sourceCp932Enabled) assertNoGarbledText(template, collectGarbledRuleValues(input));
       return assertTemplateFieldReferencesAvailable(template, input, collectTemplateFieldReferences);
     }
   });
@@ -411,7 +460,7 @@ function findStaleFieldReferences(references, headers) {
   return (references || []).filter((reference) => !headerSet.has(normalizeCell(reference.field)));
 }
 
-const ROLE_LABELS = Object.freeze({ condition: '判断字段', mapped: '取值字段' });
+const ROLE_LABELS = Object.freeze({ condition: '判断字段', mapped: '取值字段', value: '判断字段值' });
 
 function formatFieldReferenceLine(reference) {
   const suffix = reference.active ? '' : '（未启用）';
@@ -462,6 +511,29 @@ function formatFieldReferenceLines(references) {
   return Array.from(new Set((references || []).map(formatFieldReferenceLine)));
 }
 
+// 生成前拦截（v3.2.38，只用于勾选「原始账单为CP932 编码」的模板）⚠️ 资金口径：列名还是乱码，或生效的条件值是乱码时，按 CP932
+//   读出的账单对不上它们，规则会静默失效（该过滤的没有过滤，收入支出取错列）。
+function assertNoGarbledText(template, garbledValues) {
+  if (hasGarbledHeaders(template.headers)) throw createHeadersEncodingStaleError(template);
+  const active = garbledValues.filter((item) => item.active);
+  if (active.length) throw createGarbledRuleValueError(template, active);
+}
+
+// items：生效的乱码条件值；note（可选）：正确的文字与它在账单里的位置，可能是户名等内容，只写在界面与报错文件里，不写进活动日志
+function createGarbledRuleValueError(template, items) {
+  const templateName = normalizeCell(template.name);
+  const linesOf = (describe) => ['以下条件值是乱码：', ...new Set(items.map(describe))];
+  return new FileValidationError(
+    'TEMPLATE_RULE_VALUE_GARBLED',
+    `模板「${templateName}」有 ${items.length} 处条件值是乱码，与按 CP932 读出的账单对不上，请在映射关系管理里改成正常文字后重新导入`,
+    {
+      detailLines: linesOf((item) => `${formatFieldReferenceLine(item)}${item.note || ''}`),
+      logDetailLines: linesOf(formatFieldReferenceLine),
+      context: { templateName }
+    }
+  );
+}
+
 // 生成前拦截：模板配置实际会读取的源字段不在模板表头中时拒绝生成，避免该列静默输出空值。
 function assertTemplateFieldReferencesAvailable(template, input, collect) {
   const headers = template && template.headers;
@@ -480,6 +552,7 @@ function assertTemplateFieldReferencesAvailable(template, input, collect) {
 }
 
 module.exports = {
+  createGarbledRuleValueError,
   createTemplateHeaderUpdateTools,
   diffTemplateHeaders,
   findStaleFieldReferences,

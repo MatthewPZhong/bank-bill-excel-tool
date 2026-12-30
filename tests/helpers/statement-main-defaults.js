@@ -7,8 +7,10 @@ const { buildAccountMappingByBankId, resolveClearingAccountByCurrency } = requir
 const { PENDING_BILL_LABEL } = require('../../src/backend/file-service/pending-bill');
 
 const normalizeCell = (value) => String(value == null ? '' : value).trim();
+const pick = (source, names) => Object.fromEntries(names.map((name) => [name, source[name]]));
 
-function statementMainDefaults(functionSource) {
+// provided：用例自己给出的依赖（名称 → 值）
+function statementMainDefaults(functionSource, provided = {}) {
   return {
     database: {
       getTemplate: () => null,
@@ -40,6 +42,8 @@ function statementMainDefaults(functionSource) {
     // v3.2.37：没有勾选「模板表头字段不固定」「只识读文件名」
     ...variableHeaderDeps(),
     isFileNameOnlyRecognitionEnabled: () => false,
+    // v3.2.38：没有勾选「原始账单为CP932 编码」；文件变更检查用用例给出的
+    ...sourceEncodingStubs(provided.createStatementWorkbookReadGuard),
     writeAssignedMerchantId: Function('normalizeCell', 'resolveClearingAccountByCurrency', `return (${functionSource('writeAssignedMerchantId')});`)(
       normalizeCell, resolveClearingAccountByCurrency
     )
@@ -49,7 +53,8 @@ function statementMainDefaults(functionSource) {
 // 返回 [names, values]，追加函数体用到而用例没有给出的默认依赖
 function withStatementMainDefaults(name, names, values, functionSource) {
   const source = functionSource(name);
-  const missing = Object.entries(statementMainDefaults(functionSource))
+  const provided = Object.fromEntries(names.map((key, index) => [key, values[index]]));
+  const missing = Object.entries(statementMainDefaults(functionSource, provided))
     .filter(([key]) => key !== name && !names.includes(key) && new RegExp(`\\b${key}\\b`).test(source));
   return [[...names, ...missing.map(([key]) => key)], [...values, ...missing.map(([, value]) => value)]];
 }
@@ -63,7 +68,9 @@ const MAIN_FUNCTIONS = [
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog',
   'isDetailedImportErrorCode', 'assertPendingBillSavable',
   'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile', 'isAllAccountsEnabled',
-  'standardBigAccountsOf', 'recognizeOpenedBigAccount'
+  'standardBigAccountsOf', 'recognizeOpenedBigAccount',
+  'statementSourceReadOptions', 'withStatementEncodingHint', 'findStatementEncodingError', 'isSourceCp932Enabled', 'findTemplateImportConflict',
+  'resolveTemplateHeaderEncodingFix', 'describeHeaderEncodingFixNotes', 'describeHeaderEncodingFixMissing', 'readStatementTextRows', 'assertRuleValuesReadable', 'findBundleOverwriteTarget'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -100,6 +107,31 @@ function allAccountsDeps() {
   return { ALL_ACCOUNTS_ENABLED_OPTION, ALL_ACCOUNTS_MAPPING_FIELD, ALL_ACCOUNTS_BUNDLE_VERSION: 19 };
 }
 
+// v3.2.38「原始账单为CP932 编码」：开关存为映射行；编码的判断、列名的对照用真实模块，没有勾选时按 UTF-8 读，内容不变
+function sourceEncodingDeps() {
+  const { SOURCE_CP932_ENABLED_OPTION, SOURCE_CP932_MAPPING_FIELD } = require('../../src/backend/database/utils');
+  return {
+    ...require('../../src/main-process/statement-source-encoding'),
+    mayBeMisread: require('../../src/backend/file-service/csv-encoding').mayBeMisread,
+    createGarbledRuleValueError: require('../../src/main-process/template-header-update').createGarbledRuleValueError,
+    renameColumnNames: require('../../src/backend/database/template-header-rename').renameColumnNames,
+    SOURCE_CP932_ENABLED_OPTION, SOURCE_CP932_MAPPING_FIELD, SOURCE_CP932_BUNDLE_VERSION: 20
+  };
+}
+
+// 只抽取单个 main.js 函数的用例：没有勾选本项，读取参数与报错都与 v3.2.37 相同
+function sourceEncodingStubs(createReadGuard = () => undefined) {
+  const deps = sourceEncodingDeps();
+  return {
+    ...deps,
+    isSourceCp932Enabled: () => false,
+    statementSourceReadOptions: (template, filePath) => ({ readGuard: createReadGuard(filePath), textEncoding: deps.sourceTextEncodingOf(template) }),
+    withStatementEncodingHint: (_template, _filePath, read) => read(),
+    assertRuleValuesReadable: () => {},
+    findStatementEncodingError: () => null
+  };
+}
+
 function completeStatementMain({ ast, source, sources, deps = {} }) {
   const moduleDeps = {
     logStatementRangeExpansion: () => {},
@@ -116,6 +148,11 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
     ...pendingBillDeps(),
     ...variableHeaderDeps(),
     ...allAccountsDeps(),
+    ...sourceEncodingDeps(),
+    // 表头对不上时查编码原因（findStatementEncodingError）用到的通用依赖
+    path: require('node:path'),
+    ...pick(require('../../src/backend/file-service'), ['FileValidationError', 'readRows']),
+    ...pick(require('../../src/backend/database/utils'), ['TEMPLATE_TYPES', 'normalizeTemplateType']),
     resolveStatementOutputName: require('../../src/main-process/statement-channel-identity').resolveStatementOutputName
   };
   const result = { ...deps };
@@ -136,4 +173,7 @@ function completeStatementMain({ ast, source, sources, deps = {} }) {
   return result;
 }
 
-module.exports = { allAccountsDeps, completeStatementMain, pendingBillDeps, statementMainDefaults, variableHeaderDeps, withStatementMainDefaults };
+module.exports = {
+  allAccountsDeps, completeStatementMain, pendingBillDeps, sourceEncodingDeps, sourceEncodingStubs, statementMainDefaults, variableHeaderDeps,
+  withStatementMainDefaults
+};

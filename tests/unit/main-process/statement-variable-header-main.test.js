@@ -11,14 +11,14 @@ const acorn = require('acorn');
 const XLSX = require('xlsx');
 
 const { FileValidationError, normalizeCell, readRowsWithMetadata } = require('../../../src/backend/file-service');
-const { allAccountsDeps, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
+const { allAccountsDeps, sourceEncodingStubs, variableHeaderDeps } = require('../../helpers/statement-main-defaults');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '../../../src/main.js'), 'utf8');
 const AST = acorn.parse(SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
 function load(name, deps = {}) {
   const node = AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id.name === name);
   assert.ok(node, name);
-  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, createStatementWorkbookReadGuard: () => undefined, ...variableHeaderDeps(), ...allAccountsDeps(), ...deps };
+  const all = { FileValidationError, normalizeCell, path, readRowsWithMetadata, ...variableHeaderDeps(), ...allAccountsDeps(), ...sourceEncodingStubs(), ...deps };
   return Function(...Object.keys(all), `return (${SOURCE.slice(node.start, node.end)});`)(...Object.values(all));
 }
 

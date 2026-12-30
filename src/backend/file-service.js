@@ -412,7 +412,9 @@ function buildMappedRows({
     // 网页表格、分隔符文本中的数值由读取库从显示文本推断（2026-09-25 按本机时区推断成带小数的序号，西半球时区读成前一天的
     //   18 点等）：这类值不是原生日期序号，不按「取日期部分」处理（照旧按原值，无法识别时拒绝），不把交易记到前一天。
     //   按读取时已知的格式判断（见 readers.js textContainerValuesInferred），不为此再读文件
-    textInferredValues = false
+    textInferredValues = false,
+    // v3.2.38：csv 里有读不出的文字的行号（readOptions 带 textEncoding 时才有，见 readers.js）
+    undecodableTextRows: sourceUndecodableTextRows = []
   } = readRowsWithMetadata(
     inputFilePath,
     expectedSourceHeaders,
@@ -476,6 +478,16 @@ function buildMappedRows({
   const sourceIndexByField = new Map();
   const findAccountMapping = createAccountMappingLookup(accountMappingByBankId);
   const issues = [];
+  // v3.2.38：没勾选「原始账单为CP932 编码」、文件又不是 UTF-8。整份文件记一条，不带 rowNumber：改选大账号、按地区拆分时
+  //   按行筛选提示，不会把它去掉
+  if (sourceUndecodableTextRows.length) {
+    issues.push({
+      type: 'source-text-undecodable',
+      fileName: path.basename(String(inputFilePath || '')),
+      rowCount: sourceUndecodableTextRows.length,
+      rowNumbers: sourceUndecodableTextRows.slice(0, 10)
+    });
+  }
   const rowMetas = [];
   // 源行号 → 有值但无法识别为日期的 BillDate 原值（如 2026-11-31），映射完成后按行金额判定是否整份拒绝。
   const invalidBillDateBySourceRow = new Map();

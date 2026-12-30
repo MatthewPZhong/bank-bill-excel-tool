@@ -20,6 +20,7 @@ const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
 const { numberFormatSectionsFor } = require('../xlsx/number-date');
 const { inspectCsvQuotes } = require('./csv-row-parser');
+const { TEXT_ENCODING_CP932, decodeCsvBytes, findUndecodableRowNumbers } = require('./csv-encoding');
 const {
   assertNoHeaderAfterSummary, assertVariableHeaderLayout, hasVariableHeaderToken, matchesExpectedHeadersAt, restoreTemplateHeaderNames, templateHeaderNameOf
 } = require('./variable-headers');
@@ -4150,13 +4151,29 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
   };
 }
 
+// v3.2.38「原始账单为CP932 编码」：勾选了的模板，csv 有读不出的文字时整份拒绝，写明第一个读不出的行号
+function undecodableCsvError(filePath, { text, encoding }) {
+  const [rowNumber] = findUndecodableRowNumbers(parseCsvText(text, { blankrows: true }));
+  const position = `文件「${path.basename(filePath)}」${rowNumber ? `第 ${rowNumber} 行` : ''}`;
+  const message = encoding === TEXT_ENCODING_CP932
+    ? `${position}有按 CP932 读不出的文字，不能导入。请确认这份 csv 是不是 CP932（Shift-JIS）编码；`
+      + '不是的话，请在映射关系管理里取消勾选「原始账单为CP932 编码」'
+    : `${position}有读不出的文字，不能导入。这份 csv 带 UTF-8 标记，内容却不是完整的 UTF-8，请从银行重新下载`;
+  return new FileValidationError('SOURCE_TEXT_UNDECODABLE', message, {
+    detailLines: [message], context: { fileName: path.basename(filePath), ...(rowNumber ? { rowNumber } : {}) }
+  });
+}
+
 // exactSourceText（v3.2.21 B112，只由网银账单生成传入，须同时 blankrows）：读出的值不变，另附不可枚举属性——
 //   sourceText：长整数的文件原文（collectLongIntegerSourceText）；displayText：CSV 的「Excel 显示值」（parseCsvText）。
 //   readRowsWithMetadata 只用于数据行；readRows 原样带出 sourceText，由大账号识别定位表头后用于账户信息行。
+// textEncoding（v3.2.38，只由网银账单传入，只对内容是 csv 文本的文件生效）：'cp932' 按 CP932 读（见 csv-encoding.js），
+//   有读不出的文字时整份拒绝；'utf-8' 读出的内容不变。两种都另附不可枚举属性 undecodableTextRows（有读不出的文字的行号）。
+//   不传时与原来完全相同。lossyText：读不出时不拒绝，只供按表头识别模板时判断文件是不是这个模板的账单
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false
+  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false, textEncoding, lossyText = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -4177,8 +4194,9 @@ function readWorkbookRowsUnchecked(filePath, {
       const isOLE2 = raw.length >= 4 && raw[0] === 0xD0 && raw[1] === 0xCF && raw[2] === 0x11 && raw[3] === 0xE0;
       const isZIP = raw.length >= 4 && raw[0] === 0x50 && raw[1] === 0x4B && raw[2] === 0x03 && raw[3] === 0x04;
       if (!isOLE2 && !isZIP) {
-        const body = raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
-        const content = body.toString('utf-8');
+        const decoded = decodeCsvBytes(raw, textEncoding);
+        const content = decoded.text;
+        if (decoded.lossy && textEncoding === TEXT_ENCODING_CP932 && !lossyText) throw undecodableCsvError(filePath, decoded);
         // v3.2.33 线下调拨单：引号没关闭或写在文字中间、会把后面的列与行并进一格时报错（默认宽松，其他调用方不变）；
         //   各行写了引号的列另附在不可枚举属性 quotedColumns 上（与返回的行一一对应），判断金额是不是被逗号拆开时用
         const quotedColumns = rejectAmbiguousCsvQuotes ? inspectCsvQuotes(content, { blankrows }) : null;
@@ -4222,6 +4240,13 @@ function readWorkbookRowsUnchecked(filePath, {
             if (rowMarks.size) specials.set(rowIndex, rowMarks);
           });
           Object.defineProperty(result, 'excelErrorCells', { value: specials, enumerable: false });
+        }
+        // 按表头识别模板时同一份文件要按每个模板各读一次，行号取用时才计算
+        if (textEncoding && decoded.lossy) {
+          Object.defineProperty(result, 'undecodableTextRows', {
+            get: () => findUndecodableRowNumbers(blankrows ? rows : parseCsvText(content, { blankrows: true })),
+            enumerable: false
+          });
         }
         // 纯文本 CSV 没有 sheet 维度（与 listSheetNames 一致）
         Object.defineProperty(result, 'sheetNames', { value: [null], enumerable: false });
@@ -4625,8 +4650,11 @@ function readCsvRowsWithinBudget(filePath, maxBytes) {
 
 // exactSourceText（v3.2.21 B112，大账号识别）：读出的值不变，另附长整数的文件原文（不可枚举属性 sourceText，
 //   Map<行下标, Map<列下标, 原文>>）；大账号识别按读取值定位表头后，只把原文用于表头以外的行（main.js）
-function readRows(filePath, { blankrows = false, maxRows = 0, readGuard, exactSourceText = false } = {}) {
-  const rows = readWorkbookRows(filePath, { blankrows, maxRows, readGuard, exactSourceText });
+// textEncoding、lossyText（v3.2.38）：见 readWorkbookRowsUnchecked
+function readRows(filePath, {
+  blankrows = false, maxRows = 0, readGuard, exactSourceText = false, textEncoding, lossyText = false
+} = {}) {
+  const rows = readWorkbookRows(filePath, { blankrows, maxRows, readGuard, exactSourceText, textEncoding, lossyText });
 
   if (!Array.isArray(rows) || rows.length === 0 || !rows.some(isRowMeaningful)) {
     throw new FileValidationError('FILE_READ', '文件为空或不可读，请重新导入');
@@ -4813,12 +4841,14 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     rejectAmbiguousCsvQuotes = false,
     // includeSheetRows（v3.2.38 网银账单）：按表头定位时另给有内容的全部行与命中的位置（sheet，不可枚举），核对有没有读不准的
     //   一段（见 statement-segments.js）。占内存，用完即放掉
-    includeSheetRows = false
+    includeSheetRows = false,
+    // textEncoding、lossyText（v3.2.38 网银账单）：csv 按哪种编码读，见 readWorkbookRowsUnchecked
+    textEncoding, lossyText = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
     blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true, maxRows,
-    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes, textEncoding, lossyText
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;
@@ -4839,9 +4869,10 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   // v3.2.21：工作簿日期系统；CSV 等没有工作簿属性的按 1900（与原映射口径一致）
   const excelDateSystem = rawRows.date1904 ? '1904' : '1900';
   // v3.2.21：数值是否可能由读取库从显示文本推断（不可枚举，映射据此决定带小数的日期序号是否取日期部分）
-  const withReadFacts = (value) => Object.defineProperty(value, 'textInferredValues', {
-    value: Boolean(rawRows.valuesInferredFromText),
-    enumerable: false
+  // v3.2.38：csv 有读不出的文字的行号（见 readWorkbookRowsUnchecked 的 textEncoding），同样不可枚举，取用时才计算
+  const withReadFacts = (value) => Object.defineProperties(value, {
+    textInferredValues: { value: Boolean(rawRows.valuesInferredFromText), enumerable: false },
+    ...(textEncoding ? { undecodableTextRows: { get: () => rawRows.undecodableTextRows || [], enumerable: false } } : {})
   });
   // 查重用的整行（只在 includeFullRows 时构造，普通映射不受影响）：Excel 错误值、没有缓存结果的公式记为标记对象
   //   （见 collectSpecialCells），指纹序列化时与任何文本、空白都不同。物理列偏移另行返回（fullColumnOffset），不展开空列。
@@ -5321,9 +5352,10 @@ function xmlUnescapeName(s) {
 //   只写在属性上的文本、ISO 日期按工作簿日期系统换算等），网银模板的创建、更新与按文件名匹配的预检都按这一口径
 //   （v3.2.21 第二十九、三十轮审查）
 //   按原值读取时只展开到第一个有值的行（第三十五轮审查）；该行经校正后仍没有值（如读取库读成 false 的无缓存公式）时改按整表读取
-function extractHeaders(filePath, { exactIsoDates = false } = {}) {
+// textEncoding（v3.2.38）：见 readWorkbookRowsUnchecked；只在 exactIsoDates 时支持
+function extractHeaders(filePath, { exactIsoDates = false, textEncoding } = {}) {
   const readHeaderRows = (headerOnly) => readRowsWithMetadata(filePath, [], {
-    exactIsoDates: true, onlyTargetSheet: true, headerOnly, allowEmpty: headerOnly
+    exactIsoDates: true, onlyTargetSheet: true, headerOnly, allowEmpty: headerOnly, textEncoding
   }).rows;
   let rows;
   if (exactIsoDates) {
