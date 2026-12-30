@@ -3,8 +3,12 @@
 //     - 从 csv 导入模板：列名是乱码，提示去勾选；没有勾选时照常生成 803 笔并提示，规则里的正常日文对不上，合计没有过滤；
 //     - 勾选并保存：提示改正列名；改正以前导入账单被拦下，改正后映射、过滤规则不用重新配置；
 //     - 改正后同样两份文件得 801 笔，过滤 2 笔合计，余额相符，摘要是正常日文，前导零与长数字不变；
-//     - 条件值是乱码时拒绝生成；一个字读不出时整份拒绝，写明第几行；银行改用 UTF-8 后不用取消勾选；其他银行的 csv 不受影响；
-//     - 同一家银行的 csv 不能再导入成新的乱码模板；模板包写 v20，删除模板后导入仍是勾选、列名正常；
+//     - 条件值是乱码时拒绝生成（没有读不出的字的，对着账单核对）；一个字读不出时整份拒绝，写明第几行；银行改用 UTF-8 后不用取消勾选；
+//       其他银行的 csv 不受影响；这几种拒绝都不会改用另一个只取前几列的模板；
+//     - 正则里混有正常日文的乱码也拦下，改正后收入、支出各归各的；正常的 ± 条件值不受别的列影响；
+//     - 没有勾选的旧模板与已勾选的模板对上同一份账单时不自动选旧的（界面、Billflow 都拒绝并列出两个模板）；
+//     - 两列改正后同名：取右边那一列的映射须改选，不换成左边那一列；
+//     - 同一家银行的 csv 不能再导入成新的乱码模板；模板包写 v20，删除模板后导入仍是勾选、列名正常；覆盖同名模板须先确认；
 //     - Billflow：过滤生效；没有勾选的模板照常交付，日志写明；读不出时任务失败、没有产物，回执写明原因。
 //
 // 用法：node scripts/integration/statement-cp932-source.js
@@ -20,11 +24,18 @@ const root = path.join(__dirname, '..', '..');
 const PREFIX = 'STATEMENT_CP932_RESULT=';
 const STORAGE_DIR_NAME = '网银账单生成小助手';
 const FIELD = '原始账单为CP932 编码';
-const A = { JP: '7001000000000001', OLD: '7101000000000001', US: '7201000000000001' };
+const A = {
+  JP: '7001000000000001', OLD: '7101000000000001', US: '7201000000000001', TYPE: '7301000000000001', MONTH: '7401000000000001',
+  OLD_MONTH: '7402000000000001', SAME: '7501000000000001'
+};
 // 「相手先」乱码后与「取引日」相同
 const HEADERS = ['取引日', '入金(円)', '出金(円)', '残高(円)', '入出金先内容', '照会番号', '相手先'];
 const OLD_HEADERS = ['日付', '入金', '出金', '摘要'];
 const US_HEADERS = ['Booking Date', 'Credit', 'Debit', 'Reference'];
+// 收入、支出按「種別」区分；有一列列名每月不同；两列只差末尾的全角空格
+const TYPE_HEADERS = ['取引日', '種別', '金額', '備考'];
+const MONTH_HEADERS = ['取引日', '202612', '振込金額', '摘要'];
+const SAME_HEADERS = ['取引日', 'Amount　', 'Amount', '摘要'];
 const TOTAL_TEXT = '振込入金専用口座分入金明細合計';
 const DAYS = ['20261201', '20261202'];
 
@@ -85,6 +96,8 @@ function parent() {
     // 账号写在表头上方，由软件识别（模板包不带固定的账号）
     const sheet = (rows, headers = HEADERS, account = A.JP) => [['口座番号', account], headers, ...rows];
     const later = (day) => sheet([[day, 7, '', 1, '振込', '0000009', ''], [day, '', 7, 1, TOTAL_TEXT, '0000010', '']]);
+    // 半角片假名 ﾅｼ 按 UTF-8 恰好是一个正常的字（ż），没有读不出的字
+    const KANA = 'ﾅｼ';
     const broken = Buffer.concat([
       encodeCp932(toCsvText(sheet(activity))), encodeCp932('20261205,1,,1,'), Buffer.from([0x81, 0x39]), encodeCp932(',9,\r\n')
     ]);
@@ -94,10 +107,16 @@ function parent() {
       income: write('1-SCB-income.csv', encodeCp932Csv(sheet(income))),
       activity: write('2-SCB-activity.csv', encodeCp932Csv(sheet(activity))),
       broken: write('broken.csv', broken),
+      kana: write('kana.csv', encodeCp932Csv(sheet([['20261203', '', 9, 1, KANA, '0000011', '']]))),
       utf8: write('utf8.csv', Buffer.from(toCsvText(later('20261203')))),
       afterBundle: write('after-bundle.csv', encodeCp932Csv(later('20261204'))),
       other: write('other.csv', Buffer.from('A,B\r\n1,2\r\n')),
-      us: write('us.csv', Buffer.from(toCsvText(sheet([['2026-12-01', 3, '', 'r1']], US_HEADERS, A.US))))
+      us: write('us.csv', Buffer.from(toCsvText(sheet([['2026-12-01', 3, '', 'r1']], US_HEADERS, A.US)))),
+      type: write('type.csv', encodeCp932Csv(sheet([
+        ['20261201', '±', 1, '繰越'], ['20261201', 'ﾃｽｳﾘｮｳ', 1200, '手数料'], ['20261201', '入金', 4500, 'ﾂｱｰ代金'], ['20261201', '出金', 400, '振込']
+      ], TYPE_HEADERS, A.TYPE))),
+      month: write('month.csv', encodeCp932Csv(sheet([['20261201', '', 500, 'OK'], ['20261201', '', 500, KANA]], MONTH_HEADERS, A.MONTH))),
+      same: write('same.csv', encodeCp932Csv(sheet([['20261201', 900, 100, '振込']], SAME_HEADERS, A.SAME)))
     };
 
     // ===== 主库：另两家银行的模板直接写入；日本这家的模板走界面同一接口导入 =====
@@ -108,28 +127,54 @@ function parent() {
       map('BillDate', date), map('MerchantId', '__FIXED__:__MULTI_BIG_ACCOUNT__'), map('Currency', `__FIXED__:${currency}`),
       map('Credit Amount', credit), map('Debit Amount', debit), map('Balance', '通过发生额计算'), map('Transaction Description', text), ...extra
     ];
-    const addTemplate = (name, headers, mappings) => {
+    const addTemplate = (name, headers, mappings, { amountSplitRules = null, ...options } = {}) => {
       const id = database.upsertTemplate({ name, sourceFileName: `${name}.csv`, headers }).id;
-      database.saveMappings(id, mappings, [], []);
+      database.saveMappings(id, mappings, [], [], undefined, amountSplitRules, options);
       return id;
     };
+    const ruleOf = (field, op, value) => [{ seq: 1, conditions: [{ field, op, value }] }];
     // 以前建的乱码模板，没有勾选
     const oldHeaders = OLD_HEADERS.map(garble);
     const oldId = addTemplate('DB-JP', oldHeaders, mappingsOf(oldHeaders, 'JPY'));
     addTemplate('HSBC-US', US_HEADERS, mappingsOf(US_HEADERS, 'USD'));
-    database.replaceAutomationInstitutionBindings([{ institutionCode: 'DB', ownerKind: 'template', ownerId: oldId }]);
+    // 只取同一份账单前几列的乱码模板，收入、支出两列对调：日文模板用不了时，不能改用它生成
+    const shortHeaders = HEADERS.slice(0, 4).map(garble);
+    addTemplate('MUFG-JP', shortHeaders, mappingsOf([0, 2, 1, 3].map((index) => shortHeaders[index]), 'JPY'));
+    // 支出的正则里「出金」已改成正常日文，「ﾃｽ」还是照着乱码填的 ý；过滤规则的 ± 是账单里真有的字（備考列的 ﾂｱｰ 按 UTF-8 也读成 ±）
+    const typeRules = (debitValue) => [['Credit Amount', '入金'], ['Debit Amount', debitValue]].map(([targetField, conditionValue]) => (
+      { targetField, conditionField: '種別', conditionValue, mappedField: '金額' }));
+    const typeMappings = mappingsOf(['取引日', '', '', '備考'], 'JPY', [map('按字段区分发生额', '是'), map('过滤账单', '是'), map(FIELD, '是')]);
+    const typeId = addTemplate('UBS-JP', TYPE_HEADERS, typeMappings, {
+      amountSplitRules: typeRules(`/出金|^${garble('ﾃｽ')}/`), preprocessRowFilterRules: ruleOf('種別', '不等于', '±')
+    });
+    // 同一家银行：以前建的乱码模板（列都是固定的）与已勾选、有变动列的模板，过滤规则都填正常的 ﾅｼ
+    const monthOptions = (header) => ({ preprocessRowFilterRules: ruleOf(header, '不包含', KANA) });
+    const oldMonth = MONTH_HEADERS.map(garble);
+    const oldMonthId = addTemplate('BNP-JP', oldMonth, mappingsOf([oldMonth[0], oldMonth[2], '', oldMonth[3]], 'JPY', [map('过滤账单', '是')]), monthOptions(oldMonth[3]));
+    const monthId = addTemplate('BNP-SG', MONTH_HEADERS, mappingsOf(['取引日', '振込金額', '', '摘要'], 'JPY', [map('过滤账单', '是'), map(FIELD, '是')]), {
+      ...monthOptions('摘要'), variableHeaderConfig: { enabled: true, fields: [{ header: '202612', slot: 1 }] }
+    });
+    // 支出取右边的「Amount」，左边的「Amount　」改正后与它同名
+    const same = SAME_HEADERS.map(garble);
+    const sameId = addTemplate('HSBC-JP', same, mappingsOf([same[0], '', same[2], same[3]], 'JPY', [map(FIELD, '是')]));
+    database.replaceAutomationInstitutionBindings([
+      { institutionCode: 'DB', ownerKind: 'template', ownerId: oldId }, { institutionCode: 'BNP', ownerKind: 'template', ownerId: oldMonthId }
+    ]);
     database.close();
 
     const accountHeaders = [...SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers];
     const accountBook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(accountBook, XLSX.utils.aoa_to_sheet([accountHeaders, ...[
-      ['SCB', 'JP', A.JP, 'JPY'], ['DB', 'JP', A.OLD, 'JPY'], ['HSBC', 'US', A.US, 'USD']
+      ['SCB', 'JP', A.JP, 'JPY'], ['DB', 'JP', A.OLD, 'JPY'], ['HSBC', 'US', A.US, 'USD'],
+      ['UBS', 'JP', A.TYPE, 'JPY'], ['BNP', 'SG', A.MONTH, 'JPY'], ['BNP', 'JP', A.OLD_MONTH, 'JPY'], ['HSBC', 'JP', A.SAME, 'JPY']
     ].map(([bankName, location, account, currency]) => accountHeaders.map((header) => ({
       '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: '客资', 账户状态: '正常', 是否参与对账: '是'
     })[header] ?? ''))]), 'Sheet1');
     const accountFile = path.join(sources, '银行账户信息.xlsx');
     XLSX.writeFile(accountBook, accountFile);
-    [['SCB-JP', A.JP, 'JPY'], ['DB-JP', A.OLD, 'JPY'], ['HSBC-US', A.US, 'USD']].forEach(([templateName, merchantId, currency]) => upsertBalanceSeedRecord(storageRoot, {
+    [
+      ['SCB-JP', A.JP, 'JPY'], ['DB-JP', A.OLD, 'JPY'], ['HSBC-US', A.US, 'USD'], ['UBS-JP', A.TYPE, 'JPY'], ['BNP-SG', A.MONTH, 'JPY'], ['HSBC-JP', A.SAME, 'JPY']
+    ].forEach(([templateName, merchantId, currency]) => upsertBalanceSeedRecord(storageRoot, {
       templateName, merchantId, currency, billDate: '2026-11-30', endBalance: 10000, generationMethod: '人工录入', overwrite: true
     }));
 
@@ -149,14 +194,14 @@ function parent() {
     const tasks = {
       ticked: stageTask('2026-12-05_SCB_ok', 'SCB', '20261205', 'bill.csv', encodeCp932Csv(later('20261205'))),
       broken: stageTask('2026-12-06_SCB_broken', 'SCB', '20261206', 'bill.csv', broken),
-      unticked: stageTask('2026-12-01_DB_old', 'DB', '20261201', 'old.csv', encodeCp932Csv(sheet([['20261201', 5, '', '振込']], OLD_HEADERS, A.OLD)))
+      unticked: stageTask('2026-12-01_DB_old', 'DB', '20261201', 'old.csv', encodeCp932Csv(sheet([['20261201', 5, '', '振込']], OLD_HEADERS, A.OLD))),
+      ambiguous: stageTask('2026-12-01_BNP_month', 'BNP', '20261201', 'month.csv', fs.readFileSync(files.month))
     };
 
     const run = (id, file, templateId) => [{ op: 'import', id, files: [].concat(file), templateId }, { op: 'tree', id: `${id}Tree` }];
     const jpId = { $ref: 'created.template.id' };
     // 界面从模板列名里选字段：乱码列名直接取自主进程返回的模板
     const column = (index) => ({ $ref: `before.template.headers.${index}` });
-    const ruleOf = (field, op, value) => [{ seq: 1, conditions: [{ field, op, value }] }];
     const saveJp = (id, columns, rules, ticked) => ({ op: 'call', id, api: 'templates.saveMappings', args: [{
       templateId: jpId, bigAccounts: [], fixedAssignments: [], dateFormat: 'auto', preprocessRowFilterRules: rules,
       mappings: mappingsOf([columns(0), columns(1), columns(2), columns(4)], 'JPY', [
@@ -195,10 +240,26 @@ function parent() {
       // 条件值是乱码：拒绝生成
       saveJp('savedGarbledRule', cleanColumn, ruleOf(HEADERS[4], '不包含', garble(TOTAL_TEXT)), true),
       ...run('garbledRule', files.activity, jpId),
+      saveJp('savedKanaRule', cleanColumn, ruleOf(HEADERS[4], '不包含', garble(KANA)), true),
+      ...run('kanaRule', files.kana, jpId),
       saveJp('savedAgain', cleanColumn, cleanRule, true),
       // 一个字读不出、改用 UTF-8、其他银行的 csv
       ...run('broken', files.broken, jpId), ...run('brokenByName', files.broken, '__FILENAME_MAPPING__'),
       ...run('utf8', files.utf8, '__FILENAME_MAPPING__'), ...run('us', files.us, '__FILENAME_MAPPING__'),
+      // 正则里混有正常日文的乱码；改正后重新制作
+      ...run('mixedRegex', files.type, typeId),
+      { op: 'call', id: 'savedRegex', api: 'templates.saveAmountSplitRules', args: [{ templateId: typeId, rules: typeRules('/出金|^ﾃｽ/') }] },
+      ...run('fixedRegex', files.type, typeId),
+      // 旧的乱码模板与已勾选的模板对上同一份账单：不自动选；手动选模板可以制作
+      ...run('ambiguous', files.month, '__FILENAME_MAPPING__'), ...run('chosen', files.month, monthId),
+      // 两列改正后同名
+      { op: 'files', files: [files.same] },
+      { op: 'call', id: 'samePreview', api: 'templates.previewHeaderUpdate', args: [sameId] },
+      { op: 'call', id: 'sameFixed', api: 'templates.updateHeaders', args: [{
+        templateId: sameId, expectedHeaders: { $ref: 'samePreview.expectedHeaders' }, headers: { $ref: 'samePreview.headers' },
+        sourceFileName: { $ref: 'samePreview.sourceFileName' }, encodingFix: true
+      }] },
+      ...run('sameColumns', files.same, sameId),
       // 同一家银行的 csv 再导入成新模板
       { op: 'files', files: [files.template] },
       { op: 'call', id: 'duplicate', api: 'templates.prepareImport', args: [] },
@@ -208,6 +269,27 @@ function parent() {
       { op: 'files', files: [path.join(documents, 'templates-bundle.json')] },
       { op: 'call', id: 'restored', api: 'templates.importBundle', args: [] },
       ...run('afterBundle', files.afterBundle, '__FILENAME_MAPPING__'),
+      // 另一台电脑自己建的同名模板（这里用删掉以后重新导入来代替）：覆盖它须先确认
+      { op: 'find', id: 'bundled', templateName: 'SCB-JP' },
+      { op: 'call', id: 'deletedAgain', api: 'templates.deleteTemplate', args: [{ $ref: 'bundled.id' }] },
+      { op: 'files', files: [files.template] },
+      { op: 'call', id: 'preparedAgain', api: 'templates.prepareImport', args: [] },
+      { op: 'call', id: 'recreated', api: 'templates.importTemplate', args: [{ importToken: { $ref: 'preparedAgain.importToken' }, bankName: 'SCB', region: 'JP' }] },
+      { op: 'files', files: [path.join(documents, 'templates-bundle.json')] },
+      { op: 'answer', refuse: true },
+      { op: 'call', id: 'refused', api: 'templates.importBundle', args: [] },
+      { op: 'dialogs', id: 'overwriteDialogs' },
+      { op: 'find', id: 'afterRefused', templateName: 'SCB-JP' },
+      { op: 'answer', refuse: false },
+      { op: 'call', id: 'overwritten', api: 'templates.importBundle', args: [] },
+      { op: 'find', id: 'afterOverwritten', templateName: 'SCB-JP' },
+      // 本机改过名的：确认框列的是本机的名称
+      { op: 'call', id: 'renamed', api: 'templates.rename', args: [{ templateId: { $ref: 'afterOverwritten.id' }, name: 'SCB-SG' }] },
+      { op: 'answer', refuse: true },
+      { op: 'call', id: 'refusedRenamed', api: 'templates.importBundle', args: [] },
+      { op: 'dialogs', id: 'renamedDialogs' },
+      { op: 'call', id: 'renamedBack', api: 'templates.rename', args: [{ templateId: { $ref: 'afterOverwritten.id' }, name: 'SCB-JP' }] },
+      { op: 'answer', refuse: false },
       // Billflow
       { op: 'bind', institutionCode: 'SCB', templateName: 'SCB-JP' },
       { op: 'call', id: 'enable', api: 'automation.setEnabled', args: [true] },
@@ -279,6 +361,9 @@ function parent() {
     // ===== 拦截与兼容 =====
     equal([state.savedGarbledRule.status, state.savedAgain.status], ['success', 'success'], `保存规则 ${state.savedGarbledRule.message || ''}`);
     equal(failure('garbledRule'), ['error', 'TEMPLATE_RULE_VALUE_GARBLED', []], '条件值是乱码：拒绝生成');
+    equal([garble(KANA), state.savedKanaRule.status], ['ż', 'success'], `条件值是乱码、但没有读不出的字：照常保存 ${state.savedKanaRule.message || ''}`);
+    equal(failure('kanaRule'), ['error', 'TEMPLATE_RULE_VALUE_GARBLED', []], `条件值是乱码、但没有读不出的字：对着账单看出来，拒绝生成 ${state.kanaRule.message || ''}`);
+    check((state.kanaRule.detailLines || []).some((detail) => detail.includes(`账单里是「${KANA}」，见第 3 行`)), '写明是哪条规则、正确的文字和位置', state.kanaRule);
     ['broken', 'brokenByName'].forEach((id) => {
       equal(failure(id), ['error', 'SOURCE_TEXT_UNDECODABLE', []], `${id}：有一个字读不出，整份拒绝`);
       check(state[id].message.includes('「broken.csv」第 6 行有按 CP932 读不出的文字'), '写明第几行', state[id].message);
@@ -286,6 +371,26 @@ function parent() {
     equal([state.utf8.status, detailsOf('utf8').map((row) => [row['Credit Amount'], row['Transaction Description']])], ['success', [[7, '振込']]], `银行改用 UTF-8：不用取消勾选，过滤照常 ${state.utf8.message || ''}`);
     equal([state.us.status, detailsOf('us').map((row) => [row['Credit Amount'], row['Transaction Description']])], ['success', [[3, 'r1']]], `其他银行的 csv 不受影响 ${state.us.message || ''}`);
     check(!/读不出/.test(state.us.message), '其他银行的 csv 没有多余的提示', state.us.message);
+    // ===== 条件值看不出是乱码 =====
+    equal([garble('ﾃｽ'), garble('ﾂｱ'), ...failure('mixedRegex')], ['ý', '±', 'error', 'TEMPLATE_RULE_VALUE_GARBLED', []], `正则里混有正常日文的乱码：拒绝生成 ${state.mixedRegex.message || ''}`);
+    equal((state.mixedRegex.detailLines || []).slice(1), ['按字段区分发生额 · Debit Amount 判断字段值 ← /出金|^ý/（账单里是「ﾃｽ」，见第 4 行）'],
+      '只列出确实是乱码的一处：± 是账单里真有的字');
+    const amountsOf = (id) => detailsOf(id).map((row) => [Number(row['Credit Amount'] || 0), Number(row['Debit Amount'] || 0), row['Transaction Description']]);
+    equal([state.savedRegex.status, state.fixedRegex.status, amountsOf('fixedRegex')],
+      ['success', 'success', [[0, 1200, '手数料'], [4500, 0, 'ﾂｱｰ代金'], [0, 400, '振込']]], `改正后收入、支出各归各的，± 那一行照规则过滤 ${state.fixedRegex.message || ''}`);
+
+    // ===== 旧的乱码模板与已勾选的模板 =====
+    equal(failure('ambiguous'), ['error', 'FILENAME_MAPPING_AMBIGUOUS', []], `不自动选旧的乱码模板 ${state.ambiguous.message || ''}`);
+    const listsBoth = (message) => ['BNP-JP', 'BNP-SG'].every((name) => message.includes(name));
+    check(listsBoth(state.ambiguous.message), '列出两个模板，由用户选', state.ambiguous.message);
+    equal([state.chosen.status, amountsOf('chosen')], ['success', [[500, 0, 'OK']]], `手动选已勾选的模板：过滤照常 ${state.chosen.message || ''}`);
+
+    // ===== 两列改正后同名 =====
+    equal([state.samePreview.headers, state.samePreview.activeStaleCount, state.samePreview.affectedMappings.some((line) => line.includes('Amount（第 3 列）'))],
+      [['取引日', 'Amount', 'Amount', '摘要'], 1, true], `预览：取右边那一列的映射要改选 ${JSON.stringify(state.samePreview.affectedMappings)}`);
+    equal([state.sameFixed.status, state.sameFixed.activeStaleCount], ['success', 1], `改正列名 ${state.sameFixed.message || ''}`);
+    equal(failure('sameColumns'), ['error', 'TEMPLATE_MAPPING_FIELD_MISSING', []], `改选以前不生成，不会悄悄取左边那一列 ${state.sameColumns.message || ''}`);
+
     check(state.duplicate.status === 'error' && state.duplicate.message.includes('与已有模板「SCB-JP」完全相同'), '同一家银行的 csv 不再导入成新的乱码模板', state.duplicate);
 
     // ===== 模板包 =====
@@ -295,6 +400,15 @@ function parent() {
     equal([state.deleted.status, state.restored.status], ['success', 'success'], `删除后重新导入 ${state.deleted.message || ''}${state.restored.message || ''}`);
     equal([state.afterBundle.status, detailsOf('afterBundle').map((row) => [row['Credit Amount'], row['Transaction Description']])], ['success', [[7, '振込']]],
       `重新导入的模板带着勾选与规则 ${state.afterBundle.message || ''}`);
+    const shape = (id) => [state[id].headers, Boolean(state[id].sourceCp932Enabled)];
+    equal([state.deletedAgain.status, state.recreated.status, state.refused.status], ['success', 'success', 'cancelled'], `重新建出同名模板、覆盖时选取消 ${state.recreated.message || ''}`);
+    check(state.overwriteDialogs.length === 1 && state.overwriteDialogs[0].includes('• SCB-JP'), '导入模板包：确认框列出要覆盖的同名模板', state.overwriteDialogs);
+    equal(shape('afterRefused'), [HEADERS.map(garble), false], '选取消：同名模板不变');
+    // HSBC-JP 的映射还没有改选，与其他有失效映射的模板一样跳过
+    equal([state.overwritten.status, state.overwritten.message.includes(`新增0，更新${bundle.templates.length - 1}，跳过1`), ...shape('afterOverwritten')], ['success', true, HEADERS, true], `确认后覆盖，计为更新 ${state.overwritten.message}`);
+
+    equal([state.renamed.status, state.refusedRenamed.status, state.renamedBack.status], ['success', 'cancelled', 'success'], `本机改名后再导入、选取消 ${state.renamed.message || ''}${state.renamedBack.message || ''}`);
+    check(state.renamedDialogs.length === 1 && state.renamedDialogs[0].includes('• SCB-SG（导入后改名为 SCB-JP）'), '确认框列的是本机的名称', state.renamedDialogs);
 
     // ===== Billflow =====
     const outbox = (folder, name = '') => path.join(exchange, 'outbox', folder, name);
@@ -307,6 +421,8 @@ function parent() {
     const failed = readResult(tasks.broken);
     equal([failed.status, fs.readdirSync(outbox(tasks.broken))], ['error', ['result.json']], 'Billflow：有一个字读不出，任务失败且没有产物');
     check(/第 6 行有按 CP932 读不出的文字/.test(failed.message), 'Billflow：回执写明原因', failed.message);
+    const unsure = readResult(tasks.ambiguous);
+    equal([unsure.status, fs.readdirSync(outbox(tasks.ambiguous)), listsBoth(unsure.message)], ['error', ['result.json'], true], `Billflow：不自动选旧的乱码模板 ${unsure.message || ''}`);
     const logText = (directory) => listFiles(path.join(storageRoot, directory)).filter((file) => /\.(log|txt)$/.test(file)).map((file) => fs.readFileSync(file, 'utf8')).join('\n');
     check(/有读不出的文字的文件.*1 条/.test(logText('automation')), 'Billflow：没有勾选的模板，任务日志写明有读不出的文字');
     check(/列名改正（原始账单为CP932 编码）/.test(logText('logs')), '活动日志记下列名改正');
@@ -330,8 +446,14 @@ function child() {
   const seenExports = new Map();
   let openPaths = [];
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: openPaths });
-  // 重复导入同一份文件、导入模板文件的确认框：选继续（各框的按钮顺序不同）
-  dialog.showMessageBox = async (...args) => ({ response: args.at(-1).buttons.findIndex((label) => !/取消/.test(label)) });
+  // 重复导入同一份文件、导入模板文件的确认框：记下内容，选继续，refuse 时选取消（各框的按钮顺序不同）
+  let refuse = false;
+  const dialogs = [];
+  dialog.showMessageBox = async (...args) => {
+    const { message, detail = '', buttons } = args.at(-1);
+    dialogs.push(`${message}\n${detail}`);
+    return { response: buttons.findIndex((label) => /取消/.test(label) === refuse) };
+  };
   dialog.showSaveDialog = async () => ({ canceled: false, filePath: path.join(process.env.APP_DOCUMENTS_DIR, 'templates-bundle.json') });
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const waitUntil = async (condition, label, timeoutMs = 60000) => {
@@ -361,6 +483,9 @@ function child() {
       const resultFile = (folder) => path.join(exchange, 'outbox', folder, 'result.json');
       const handlers = {
         files: async ({ files }) => { openPaths = files; },
+        answer: async ({ refuse: next }) => { refuse = next; dialogs.length = 0; },
+        dialogs: async ({ id }) => { state[id] = dialogs.splice(0); },
+        find: async ({ id, templateName }) => { state[id] = (await call('templates.list', [])).find((item) => item.name === templateName); },
         call: async ({ id, api, args }) => { state[id] = await call(api, args); },
         import: async ({ id, files, templateId }) => {
           openPaths = files;
@@ -383,10 +508,10 @@ function child() {
         // 模板包导入的模板编号是新的，按名称找到再设置 Billflow 的银行对照
         bind: async ({ institutionCode, templateName }) => {
           const { bindings } = await call('automation.listBindings', []);
-          const { id: ownerId } = (await call('templates.list', [])).find((item) => item.name === templateName);
+          await handlers.find({ id: 'owner', templateName });
           state.bound = await call('automation.saveBindings', [{ bindings: [
             ...bindings.map((item) => ({ institutionCode: item.institutionCode, ownerKind: item.ownerKind, ownerId: item.ownerId })),
-            { institutionCode, ownerKind: 'template', ownerId }
+            { institutionCode, ownerKind: 'template', ownerId: state.owner.id }
           ] }]);
         },
         deliver: async ({ folder }) => {

@@ -214,7 +214,7 @@ function createMain(database, constantOverrides = {}) {
     'isCurrencyOnlyMerchantMapping',
     // 导入处理器（loadBundleImporter）用到的 main.js 函数
     'collectReferencedFeatureFilterIds', 'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes', 'findConflictingTemplateByHeaders',
-    'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig', 'buildCompatibleBigAccounts', 'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'extractFixedMappingValue',
+    'buildBundleImportDraftTemplate', 'findBundleOverwriteTarget', 'applyBundleBillSplitConfig', 'buildCompatibleBigAccounts', 'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'extractFixedMappingValue',
     'planPendingBillIdentityUpdates'
   ], {
     planIdentityUpdates: require('../../src/main-process/statement-pending-bill').planIdentityUpdates,

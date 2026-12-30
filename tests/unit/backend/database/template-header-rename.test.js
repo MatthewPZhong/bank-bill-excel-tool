@@ -67,7 +67,8 @@ function seedTemplate(database, columns, { name = 'SCB-JP', sourceFileName = 'ol
     preprocessRowFilterRules: rule([memo, '不包含', '合計'], [memo, '不等于（字段）', party], [state, '不等于', SAME_AS_DAY]),
     crossSheetBackfillRule: {
       sourceSheetName: 'USD', rowRules: rule([memo, '等于', SAME_AS_STATE]), matchMode: 'amount', matchField: serial, sourceMatchField: 'Ref',
-      backfillFields: [{ targetField: day, sourceField: 'Date' }]
+      // 来源表的列名恰好与本表的乱码列名相同：不是这个模板的列名，不改
+      backfillFields: [{ targetField: day, sourceField: SAME_AS_DAY }]
     },
     pendingBillConfig: {
       identityFields: [serial], rules: { pending: rule([state, '等于', '処理中']), clear: [], reverse: rule([state, '等于', SAME_AS_DAY]) }
@@ -119,8 +120,8 @@ test('改正以后与一开始就用正确列名配置的模板逐格相同；�
   const before = dump(database, template.id);
   const otherBefore = dump(database, other.id);
 
-  const { renames } = buildHeaderRenames(template.headers, CLEAN);
-  const updated = database.renameTemplateHeaders(template.id, { expectedHeaders: template.headers, headers: CLEAN, sourceFileName: 'new.csv', renames });
+  const { references } = buildHeaderRenames(template.headers, CLEAN);
+  const updated = database.renameTemplateHeaders(template.id, { expectedHeaders: template.headers, headers: CLEAN, sourceFileName: 'new.csv', renames: references });
   assert.deepEqual([updated.headers, updated.sourceFileName, updated.sourceCp932Enabled], [CLEAN, 'new.csv', true]);
 
   const after = dump(database, template.id);
@@ -157,8 +158,8 @@ test('模板在预览之后被改过、或写到一半出错时整笔不写', (t
   const database = createDatabase(t);
   const template = seedTemplate(database, GARBLED);
   const before = dump(database, template.id);
-  const { renames } = buildHeaderRenames(template.headers, CLEAN);
-  const rename = (expectedHeaders) => database.renameTemplateHeaders(template.id, { expectedHeaders, headers: CLEAN, sourceFileName: 'new.csv', renames });
+  const { references } = buildHeaderRenames(template.headers, CLEAN);
+  const rename = (expectedHeaders) => database.renameTemplateHeaders(template.id, { expectedHeaders, headers: CLEAN, sourceFileName: 'new.csv', renames: references });
   assert.throws(() => rename([...template.headers, 'X']), (error) => error.code === 'TEMPLATE_HEADERS_CHANGED');
   assert.deepEqual(dump(database, template.id), before);
   database.db.exec("CREATE TRIGGER fail_rename BEFORE UPDATE ON statement_pending_bills BEGIN SELECT RAISE(ABORT, 'disk full'); END");
@@ -168,6 +169,28 @@ test('模板在预览之后被改过、或写到一半出错时整笔不写', (t
   assert.deepEqual(rename(template.headers).headers, CLEAN, '回滚以后可以再次改正');
 });
 
+// ⚠️ 资金口径：右边那一列的引用不能悄悄换成左边那一列
+test('两列改正后同名：其余各列的引用与原始明细的取值都写成「列名（第 N 列）」，不并进最左一列；那一列本来没有乱码也一样', (t) => {
+  // 残高(円) 与摘要两列改正后同名：第 6 列分别是末尾带全角空格的乱码、本来就没有乱码的英文列名
+  [['残高', '残高　'], ['Amount　', 'Amount']].forEach(([left, right]) => {
+    const database = createDatabase(t);
+    const clean = CLEAN.map((name, index) => ({ 4: left, 5: right })[index] ?? name);
+    const template = seedTemplate(database, clean.map(garble));
+    const { references, merged } = buildHeaderRenames(template.headers, clean);
+    const name = left.trim();
+    assert.deepEqual(merged, [{ to: name, columns: [5, 6] }]);
+    database.renameTemplateHeaders(template.id, {
+      expectedHeaders: template.headers, headers: clean.map((item) => item.trim()), sourceFileName: 'new.csv', renames: references
+    });
+    const detached = `${name}（第 6 列）`;
+    const updated = database.getTemplate(template.id);
+    assert.deepEqual([updated.balanceCheckField, updated.featureFilters[0].sourceField], [name, detached]);
+    assert.deepEqual(database.getTemplateMappings(template.id).mappings.find((item) => item.templateField === 'Remark').mappedFields, [detached, '振込先']);
+    const [record] = database.statementPendingBills().listByTemplates([template.id]);
+    assert.deepEqual([record.pendingSource[detached], Object.hasOwn(record.pendingSource, name)], [SAME_AS_STATE, false], '取值还在，没有写成另一列的');
+  });
+});
+
 test('列名替换：只换列名所在的位置，按整格文字比较', () => {
   const renames = [{ from: 'A', to: '日' }, { from: 'B', to: '月' }];
   assert.equal(renameColumnNames(' A ', renames), '日');
@@ -175,6 +198,8 @@ test('列名替换：只换列名所在的位置，按整格文字比较', () =>
   assert.deepEqual(renameColumnNames([{ field: 'A', op: '等于', value: 'B' }, { field: 'B', op: '等于（字段）', value: 'A' }], renames),
     [{ field: '日', op: '等于', value: 'B' }, { field: '月', op: '等于（字段）', value: '日' }]);
   assert.deepEqual(renameColumnNames([{ name: 'A', sample: 'A', sourceField: 'A' }], renames), [{ name: 'A', sample: 'A', sourceField: '日' }]);
+  assert.deepEqual(renameColumnNames({ matchField: 'A', sourceMatchField: 'A', backfillFields: [{ targetField: 'A', sourceField: 'A' }] }, renames),
+    { matchField: '日', sourceMatchField: 'A', backfillFields: [{ targetField: '日', sourceField: 'A' }] }, '跨 Sheet 回填：来源表的列名不改');
   assert.equal(renameColumnNames(null, renames), null);
   assert.deepEqual(renameRecordColumns({ A: 'B', C: 'A' }, renames), { 日: 'B', C: 'A' });
   assert.deepEqual(renameRecordColumns({ A: 1, B: 2 }, [{ from: 'A', to: '日' }, { from: 'B', to: '日' }]), { 日: 1 }, '改正后相同的留前一个');

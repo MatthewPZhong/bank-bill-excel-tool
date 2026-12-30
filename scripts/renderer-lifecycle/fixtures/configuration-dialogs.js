@@ -4827,6 +4827,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.errors'), []);
   });
 
+  await test('勾选后保存、列名只是可能是乱码：写明是哪几列、本来就是这样的不用处理，两个按钮照旧', async () => {
+    await openPersonalizedMapping();
+    await js(`cfg.next.mappingSave={status:'success',message:'模板映射保存成功',template:{id:9,name:'SCB-JP',channelId:null},headerEncodingFixNeeded:true,doubtfulHeaders:['Amount(±)','<b>Ҳ</b>']};
+      cfg.overlay.querySelector('[data-action="done"]').click();void 0;`); await tick(); await tick();
+    const view = await js(`({message:cfg.top().querySelector('[data-role="message"]').textContent,help:cfg.top().querySelector('.template-header-update-result-label').textContent,
+      buttons:[...cfg.top().querySelectorAll('.dialog-actions button')].map(button=>button.textContent),layers:document.getElementById('modalRoot').children.length})`);
+    assert.deepEqual([view.message, view.buttons, view.layers], ['模板「SCB-JP」的列名「Amount(±)」「<b>Ҳ</b>」可能是乱码', ['选择原始账单', '稍后处理'], 2]);
+    assert.match(view.help, /^账单里的列名本来就是这样的，不用处理。是乱码的，请选一份该银行的原始 csv 账单/);
+    await js(`cfg.top().querySelector('[data-action="later"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`[document.getElementById('modalRoot').children.length,cfg.errors]`), [1, []]);
+  });
+
   await test('模板【更新】：列名还是乱码而所选文件对不上时，按普通更新显示并说明不能自动改正，提交时不带改正标记', async () => {
     await setup();
     await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;

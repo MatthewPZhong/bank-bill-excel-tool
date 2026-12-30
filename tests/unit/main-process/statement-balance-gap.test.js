@@ -1081,8 +1081,8 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
           : {
             needsSeed: true,
             [kind.itemsField]: [{ ...kind.item, billDate: '2026-09-02' }],
-            // v3.2.21：其他模板组的「跨 Sheet 回填」跳过行，后续提示同样带上
-            warnings: [{ type: 'cross-sheet-backfill-skipped', rowNumber: 7 }]
+            // v3.2.21：其他模板组的「跨 Sheet 回填」跳过行，后续提示同样带上；v3.2.38：有读不出的文字的文件同样带上
+            warnings: [{ type: 'cross-sheet-backfill-skipped', rowNumber: 7 }, { type: 'source-text-undecodable', rowNumber: 8 }]
           }),
         buildBalanceGapConfirmResult: () => {
           throw new Error('不应进入断档确认');
@@ -1118,9 +1118,9 @@ test('主进程：余额不一致确认继续、人工补录确认替换后登�
         assert.equal(result.manualBalancePrompt.reason, kind.reason, label);
         assert.equal(calls.results[0].reason, kind.reason, label);
         assert.equal(calls.results[0].items[0].billDate, '2026-09-02', label);
-        assert.match(result.message, /^请确认；「跨 Sheet 回填」1行未配上，已跳过、未写入明细/, label);
+        assert.match(result.message, /^请确认；1份文件有读不出的文字（.+）；「跨 Sheet 回填」1行未配上，已跳过、未写入明细/, label);
         assert.equal(result.crossSheetBackfillSkippedRowCount, 1, label);
-        assert.deepEqual(calls.logs.at(-1).details, ['第7行'], label);
+        assert.deepEqual(calls.logs.slice(-2).map((entry) => entry.details), [['第8行'], ['第7行']], label);
       }
     }
   }
@@ -2996,6 +2996,34 @@ test('主进程：多模板写出期间的系统异常写入日志时不带内�
   assert.doesNotMatch(logged[0], /6222020200012345678|no-such-dir-b45/);
   assert.match(logged[0], /^Error（ENOENT，open）：/);
   assert.match(logged[0], /\n\s+at /, '保留调用栈');
+});
+
+test('v3.2.38：等待余额处理（补录 / 断档 / 余额不一致 / 替换）的结果同样提示有读不出的文字的文件，并另记活动日志', () => {
+  const logs = [];
+  const buildResult = () => ({ status: 'manual-balance-required', message: '请处理余额', detailReady: true });
+  const helpers = createStatementGenerationHelpers({
+    appendActivityLogEntry: (entry) => logs.push(entry),
+    buildImportWarningDetailLines: (warnings, options = {}) => warnings.map((warning) => `${warning.type}${options.forLog ? '（日志）' : ''}`),
+    buildManualBalanceRequiredResult: buildResult, buildBalanceGapConfirmResult: buildResult,
+    buildBalanceMismatchConfirmResult: buildResult, buildBalanceSeedReplaceConfirmResult: buildResult,
+    normalizeInputFilePaths: (value) => [].concat(value || [])
+  });
+  const undecodable = { type: 'source-text-undecodable', fileName: 'a.csv', rowCount: 3, rowNumbers: [1, 2, 3] };
+  const skipped = { type: 'cross-sheet-backfill-skipped', rowNumber: 7 };
+  const waiting = [
+    { type: 'balance-seed-required', prompt: {} }, { type: 'balance-gap-confirm', gaps: [{}] },
+    { type: 'balance-mismatch-confirm', mismatches: [{}] }, { type: 'balance-seed-replace-confirm', replacements: [{}] }
+  ];
+  waiting.forEach((warning) => {
+    logs.length = 0;
+    const result = helpers.buildImportResultFromGeneratedFiles({ generatedFiles: { detail: {}, warnings: [warning, skipped, undecodable] }, templateName: 'T' });
+    assert.match(result.message, /^请处理余额；1份文件有读不出的文字（日文账单请勾选「原始账单为CP932 编码」后重新导入）；「跨 Sheet 回填」1行未配上/, warning.type);
+    assert.deepEqual(logs.map((entry) => [entry.level, entry.details]), [
+      ['warning', ['source-text-undecodable（日志）']], ['warning', ['cross-sheet-backfill-skipped（日志）']]
+    ], warning.type);
+  });
+  const plain = helpers.buildImportResultFromGeneratedFiles({ generatedFiles: { detail: {}, warnings: [waiting[0]] }, templateName: 'T' });
+  assert.equal(plain.message, '请处理余额');
 });
 
 test('v3.2.21 跨 Sheet 回填：等待余额处理（补录 / 断档）的结果同样提示回填跳过的笔数并另记活动日志，明细仍可导出', () => {

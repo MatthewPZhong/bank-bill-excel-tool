@@ -2,7 +2,7 @@
 
 // v3.2.38：改正勾选「原始账单为CP932 编码」的模板里的乱码列名（spec changes/v3.2.38/feat/statement-cp932-source/spec.md §3.3）。
 //   勾选前导入的模板，列名按 UTF-8 读成了乱码。模板列名和引用列名的各处在一个事务里一起改，映射关系不用重新配置。
-//   新旧列名的对照由主进程按列位置算好（main-process/statement-source-encoding.js buildHeaderRenames）。
+//   引用怎样换由主进程按列位置算好（main-process/statement-source-encoding.js buildHeaderRenames 的 references）。
 //   ⚠️ 日文乱码后常常相同（「取引日」「取消済」都是 5 个替换字符），条件值、原始明细的取值可能恰好等于某个乱码列名，
 //   所以只换确实是列名的位置，不按文字整份替换：换错的条件值不再是乱码，生成前的拦截就发现不了。
 
@@ -41,9 +41,12 @@ const COLUMN_NAME_STORAGE = Object.freeze([
 // 设置里值是列名的键：规则条件与费用公式的字段、特征值的筛选字段、跨 Sheet 回填的配对与回填字段、变动列
 const COLUMN_NAME_KEYS = new Set(['field', 'sourceField', 'matchField', 'targetField', 'header']);
 
-// 「值」只有两种情况是列名：字段运算（等于（字段）等）的比较字段，费用账单行取自映射字段的列
+// 「值」只有两种情况是列名：字段运算（等于（字段）等）的比较字段，费用账单行取自映射字段的列。
+//   跨 Sheet 回填的回填字段 { targetField, sourceField }：sourceField 是来源表的列名，不是这个模板的，不改
 function isColumnNameKey(owner, key) {
-  return key === 'value' ? isFieldCompareOperator(owner.op) || owner.valueType === 'field' : COLUMN_NAME_KEYS.has(key);
+  if (key === 'value') return isFieldCompareOperator(owner.op) || owner.valueType === 'field';
+  if (key === 'sourceField' && Object.hasOwn(owner, 'targetField')) return false;
+  return COLUMN_NAME_KEYS.has(key);
 }
 
 function createNameLookup(renames) {

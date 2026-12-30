@@ -70,7 +70,7 @@ const MAIN_FUNCTIONS = [
   'isFileNameOnlyRecognitionEnabled', 'logVariableHeaderNames', 'describeVariableHeaderReconcile', 'isAllAccountsEnabled',
   'standardBigAccountsOf', 'recognizeOpenedBigAccount',
   'statementSourceReadOptions', 'withStatementEncodingHint', 'findStatementEncodingError', 'isSourceCp932Enabled', 'findTemplateImportConflict',
-  'resolveTemplateHeaderEncodingFix', 'describeHeaderEncodingFixNotes'
+  'resolveTemplateHeaderEncodingFix', 'describeHeaderEncodingFixNotes', 'describeHeaderEncodingFixMissing', 'readStatementTextRows', 'assertRuleValuesReadable', 'findBundleOverwriteTarget'
 ];
 
 // v3.2.35「存在Pending账单」：设置的规范化与校验用真实模块；没有记录，改识别字段时没有要重算的
@@ -112,7 +112,8 @@ function sourceEncodingDeps() {
   const { SOURCE_CP932_ENABLED_OPTION, SOURCE_CP932_MAPPING_FIELD } = require('../../src/backend/database/utils');
   return {
     ...require('../../src/main-process/statement-source-encoding'),
-    hasReplacementCharacter: require('../../src/backend/file-service/csv-encoding').hasReplacementCharacter,
+    mayBeMisread: require('../../src/backend/file-service/csv-encoding').mayBeMisread,
+    createGarbledRuleValueError: require('../../src/main-process/template-header-update').createGarbledRuleValueError,
     renameColumnNames: require('../../src/backend/database/template-header-rename').renameColumnNames,
     SOURCE_CP932_ENABLED_OPTION, SOURCE_CP932_MAPPING_FIELD, SOURCE_CP932_BUNDLE_VERSION: 20
   };
@@ -126,6 +127,7 @@ function sourceEncodingStubs(createReadGuard = () => undefined) {
     isSourceCp932Enabled: () => false,
     statementSourceReadOptions: (template, filePath) => ({ readGuard: createReadGuard(filePath), textEncoding: deps.sourceTextEncodingOf(template) }),
     withStatementEncodingHint: (_template, _filePath, read) => read(),
+    assertRuleValuesReadable: () => {},
     findStatementEncodingError: () => null
   };
 }

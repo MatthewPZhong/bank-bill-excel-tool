@@ -11,7 +11,7 @@ const test = require('node:test');
 const XLSX = require('xlsx');
 
 const { buildMappedRows } = require('../../../../src/backend/file-service');
-const { decodeCsvBytes, findUndecodableRowNumbers } = require('../../../../src/backend/file-service/csv-encoding');
+const { decodeCsvBytes, findUndecodableRowNumbers, mayBeMisread } = require('../../../../src/backend/file-service/csv-encoding');
 const { extractHeaders, readRows, readRowsWithMetadata } = require('../../../../src/backend/file-service/readers');
 const { encodeCp932, encodeCp932Csv, toCsvText } = require('../../../helpers/cp932-encoder');
 
@@ -53,6 +53,15 @@ test('解码：勾选后先认 UTF-8（带标记，或整份合法且含三字�
   assert.equal(decode(Buffer.from([0xC2, 0xB1])).text, 'ﾂｱ');
   // Windows 扩展字与第二个字节是 0x5C、0x7C 的字
   assert.equal(decode(encodeCp932('㈱髙﨑①～－ソポ')).text, '㈱髙﨑①～－ソポ');
+});
+
+test('可能读错的文字：有读不出的字，或者英文数字以外都是二字节的字；正常的中日文、半角片假名、英文不算', () => {
+  // 半角片假名两个连在一起，可能恰好是合法的二字节 UTF-8，没有读不出的字
+  const garbled = ['ﾅｼ', 'ﾎｶ', 'ﾒｲ', 'ﾃｷﾖｳ', '取引日', 'ID ﾅｼ'].map((text) => decodeCsvBytes(encodeCp932(text)).text);
+  assert.deepEqual(garbled.map((text) => text.includes('\uFFFD')), [false, false, false, false, true, false]);
+  assert.deepEqual(garbled.map(mayBeMisread), garbled.map(() => true));
+  assert.deepEqual(['±', 'Größe'].map(mayBeMisread), [true, true], '也可能就是原文，由调用方对着账单确定');
+  assert.deepEqual(['ﾅｼ', '取引日', '±日', '摘要', 'Date', '', undefined, null].map(mayBeMisread), Array(8).fill(false));
 });
 
 test('解码：按 CP932 有一个字节读不出时标明；带 UTF-8 标记却不完整的同样标明', () => {

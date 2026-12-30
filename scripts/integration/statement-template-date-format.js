@@ -151,7 +151,7 @@ function createMain(database) {
     'normalizeTemplateChannelAssignment', 'buildTemplateSummary', 'getAvailableCurrencyCodes',
     // v3.2.24：保存 / 导入处理器按模板类型决定保存哪些字段（本脚本的模板都是明细账单）
     'resolveSavedTemplateType', 'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings',
-    'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig',
+    'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'findBundleOverwriteTarget', 'applyBundleBillSplitConfig',
     // 生产导出（【导出模板】与模板库文件同步共用）
     'writeTemplateBundleFile', 'buildTemplateLibraryPayload', 'toBundleAccountMapping'
   ], {

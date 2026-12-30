@@ -16,6 +16,12 @@ function hasReplacementCharacter(value) {
   return typeof value === 'string' && value.includes(REPLACEMENT_CHARACTER);
 }
 
+// 可能是按 UTF-8 读错的文字：有读不出的字；或者英文数字以外的字都只有二字节，两个半角片假名连在一起可能恰好是合法的 UTF-8，
+//   没有替换字符（ﾅｼ 读成 ż）。后一种也可能就是原文（±、é），要对着账单才能确定
+function mayBeMisread(value) {
+  return hasReplacementCharacter(value) || (/[\u0080-\u07FF]/.test(value) && !/[\u0800-\uFFFF]/.test(value));
+}
+
 // 整份是合法的 UTF-8，且含三字节以上的字符（中日文等）。只有二字节字符时不算：CP932 的两个半角片假名连在一起
 //   可能恰好是合法的二字节 UTF-8（0xC2 0xB1，CP932 是 ﾂｱ，UTF-8 是 ±）
 function isUtf8WithWideCharacters(body) {
@@ -60,5 +66,6 @@ module.exports = {
   TEXT_ENCODING_UTF8,
   decodeCsvBytes,
   findUndecodableRowNumbers,
-  hasReplacementCharacter
+  hasReplacementCharacter,
+  mayBeMisread
 };

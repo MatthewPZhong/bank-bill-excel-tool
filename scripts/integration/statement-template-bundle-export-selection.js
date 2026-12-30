@@ -151,7 +151,7 @@ function createMain(database, overrides = {}) {
     'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'readTemplateAccountValuesForLog', 'extractFixedMappingValue',
     'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes',
     'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings',
-    'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig',
+    'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'findBundleOverwriteTarget', 'applyBundleBillSplitConfig',
     // 本功能：导出范围规范化与按范围组包（模板库文件同步与【导出模板配置】共用）
     'normalizeTemplateBundleExportSelection', 'isEmptyTemplateBundleExportSelection', 'isTemplateLibraryFilePath',
     'isWholeTemplateLibrarySelection', 'createTemplateLibraryManagedPathError',

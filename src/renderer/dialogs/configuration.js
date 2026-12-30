@@ -4467,16 +4467,19 @@
       pushModal(manager, () => createTemplateHeaderUpdateDialog(result, ctx));
     }
 
-    // v3.2.38：勾选「原始账单为CP932 编码」并保存后，模板的列名还是乱码时的提示（叠在模板管理上）
-    function createHeaderEncodingFixPromptDialog(manager, { templateId, templateName, channelId = null }) {
+    // v3.2.38：勾选「原始账单为CP932 编码」并保存后，模板的列名还是乱码时的提示（叠在模板管理上）。
+    //   doubtfulHeaders 有值时列名只是可能是乱码（Ҳ、±），也可能本来就是这样，列出来由用户判断
+    function createHeaderEncodingFixPromptDialog(manager, { templateId, templateName, channelId = null, doubtfulHeaders = [] }) {
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card alert-card template-header-update-result-card';
       dialog.innerHTML = `
         <div class="alert-body">
           <div class="alert-message">
-            <div data-role="message">模板「${escapeHtml(templateName)}」的列名还是乱码，改正后才能导入账单</div>
-            <div class="template-header-update-result-label">请选一份该银行的原始 csv 账单。软件会按列的位置对出正确的列名，确认后映射、过滤规则等一起改好，不用重新配置。也可以稍后在模板管理点【更新】处理。</div>
+            <div data-role="message">${doubtfulHeaders.length
+    ? `模板「${escapeHtml(templateName)}」的列名${doubtfulHeaders.map((header) => `「${escapeHtml(header)}」`).join('')}可能是乱码`
+    : `模板「${escapeHtml(templateName)}」的列名还是乱码，改正后才能导入账单`}</div>
+            <div class="template-header-update-result-label">${doubtfulHeaders.length ? '账单里的列名本来就是这样的，不用处理。是乱码的，' : ''}请选一份该银行的原始 csv 账单。软件会按列的位置对出正确的列名，确认后映射、过滤规则等一起改好，不用重新配置。也可以稍后在模板管理点【更新】处理。</div>
           </div>
         </div>
         <div class="dialog-actions right">
@@ -7014,7 +7017,9 @@
 
           if (result.status === 'success') {
             savedChannelId = result.template ? (Number(result.template.channelId || 0) || null) : templateChannelId;
-            if (result.headerEncodingFixNeeded) headerEncodingFix = { templateId: payload.template.id, templateName: result.template.name };
+            if (result.headerEncodingFixNeeded) {
+              headerEncodingFix = { templateId: payload.template.id, templateName: result.template.name, doubtfulHeaders: result.doubtfulHeaders };
+            }
             await refreshTemplates();
             return true;
           }

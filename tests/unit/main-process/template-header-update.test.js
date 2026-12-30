@@ -12,6 +12,7 @@ const {
   formatFieldReferenceLines
 } = require('../../../src/main-process/template-header-update');
 const { MERCHANT_ID_CURRENCY_ONLY_MARKER } = require('../../../src/backend/file-service/common');
+const { buildLogicValueFeatureCandidate } = require('../../../src/backend/file-service/logic-value');
 
 // 与 main.js 中的映射标记常量一致
 const CONSTANTS = Object.freeze({
@@ -413,6 +414,46 @@ test('assert：勾选「原始账单为CP932 编码」后，列名是乱码、�
     amountSplitRules: [{ targetField: 'Credit Amount', conditionField: '状態', conditionValue: '入金', mappedField: '入出金' }]
   }));
   // 列名还是乱码时先提示改正列名，不逐条列映射
+  // 没有读不出的字、但可能是乱码的条件值（ﾅｼ 读成 ż）：生成前不拦，交给读账单时核对；只取生效的
+  const doubtful = {
+    ...input, preprocessRowFilterRules: conditions(['摘要', '不包含', 'ż'], ['摘要', '不包含', '合計'], ['摘要', '不等于（字段）', '状態']),
+    amountSplitRules: [], pendingBillConfig: null, billSplitRowFilterRules: conditions(['状態', '等于', 'ż'])
+  };
+  assert.doesNotThrow(() => v38.assertTemplateFieldReferencesAvailable(template, doubtful));
+  assert.deepEqual(v38.collectDoubtfulRuleValues(doubtful).map(({ area, field, active, column, op }) => [area, field, active, column, op]),
+    [['preprocess-row-filter', 'ż', true, '摘要', '不包含']]);
+  assert.deepEqual(v38.collectDoubtfulRuleValues(input), []);
   assert.throws(() => v38.assertTemplateFieldReferencesAvailable({ ...template, headers: [garbled, ...headers.slice(1)] }, input),
     (error) => error.code === 'TEMPLATE_HEADERS_ENCODING_STALE');
+});
+
+// ⚠️ 资金口径：漏收集的条件值不会对着账单核对，规则失效却照常生成
+test('可能是乱码的条件值：正则混有正常日文的也收集，写明比较的是哪一列、怎样比较；特征值按它的筛选字段', () => {
+  const v38 = createTemplateHeaderUpdateTools({
+    ...CONSTANTS,
+    PREPROCESS_ROW_FILTER_MAPPING_FIELD: '过滤账单',
+    PREPROCESS_ROW_FILTER_ENABLED_OPTION: '是',
+    PENDING_BILL_MAPPING_FIELD: '存在Pending账单',
+    PENDING_BILL_ENABLED_OPTION: '是'
+  });
+  const conditions = (...items) => [{ seq: 1, conditions: items.map(([field, op, value]) => ({ field, op, value })) }];
+  const rule = (targetField, conditionValue) => ({ targetField, conditionField: '種別', conditionValue, mappedField: '金額' });
+  const input = {
+    mappings: [mapping('过滤账单', '是'), mapping('按字段区分发生额', '是'), mapping('是否拆分/合并明细账单', '是'), mapping('存在Pending账单', '是')],
+    preprocessRowFilterRules: conditions(['摘要', '不等于', '±'], ['摘要', '包含', '振込'], ['摘要', '非空值', '']),
+    amountSplitRules: [rule('Debit Amount', '/出金|^ý/'), rule('Credit Amount', '/入金|振込/')],
+    billSplitAmountRules: [rule('Credit Amount', 'ż')],
+    pendingBillConfig: {
+      identityFields: ['摘要'],
+      rules: { pending: conditions(['状態', '等于', 'ż'], [buildLogicValueFeatureCandidate('f1'), '等于', '残ż']), clear: [], reverse: [] }
+    },
+    featureFilters: [{ id: 'f1', name: '状态', sourceField: '備考', separator: '/' }]
+  };
+  assert.deepEqual(v38.collectDoubtfulRuleValues(input).map(({ area, field, column, op }) => [area, field, column, op]), [
+    ['amount-split', '/出金|^ý/', '種別', ''],
+    ['bill-split-amount', 'ż', '種別', ''],
+    ['preprocess-row-filter', '±', '摘要', '不等于'],
+    ['pending-bill-rule', 'ż', '状態', '等于'],
+    ['pending-bill-rule', '残ż', '備考', '包含']
+  ]);
 });
