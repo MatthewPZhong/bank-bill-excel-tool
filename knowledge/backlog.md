@@ -44,24 +44,6 @@
   5. Windows 安装包看一次弹窗（浅色、深色、最小窗口）；Billflow 把同一天拆成两个任务投递一次，看回执
 - **目标版本**：v3.2.38 发布前后
 
-### B410（P2 · 未做）合入 release/v3.2.38 时：B400 移到已完成，核对「同一天的账单分次导入先提示」与三个网银账单分支合在一起的结果（资金口径 · 须人工复核）
-
-- **来源**：2026-12-29 `fix/statement-same-day-balance`，[TechDoc](../changes/v3.2.38/fix/statement-same-day-balance/techdoc.md) §10
-- **影响**：
-  1. B400 登记在 `feat/statement-cp932-source`，本分支已经修了。它的「避开办法」指的是手册第 53 条，修复后的说明在第 54 条
-  2. 2026-12-29 与三个分支分别试合，源码能自动合并，lint、网银账单单测、本分支与对方各自的集成脚本都通过。三个分支合在一起没有试过：`feat/statement-cp932-source` 与 `feat/statement-date-account-currency` 彼此在 `main.js`、`file-service.js`、`readers.js` 等文件上有冲突
-  3. 解决这些冲突时，下面几处要留住。漏了不会报错，但可能不提示就覆盖余额。前三处 `statement-same-day-balance.js` 的 ①、⑨ 会查出来，最后一处由 `statement-balance-sources.test.js` 查
-     - `buildMappedRows` 的 `trackSourceFile`：漏了退回按金额比较
-     - 读取选项 `includeOutsideCells`：漏了不比较模板表头以外的流水号
-     - 网页表格与 `.xls` 文本另取原文的 `readTextWorkbookRows`：漏了 `1E05` 与 `100000` 认作同一个编号
-     - 序号列按「跨 Sheet 回填」之后的行判断：漏了回填的流水号会被当成序号
-  4. `statement-balance-gap.test.js` 与 `feat/statement-cp932-source` 有两处冲突，两边都保留：
-     - 对方新增的一条「等待余额处理的结果同样提示有读不出的文字的文件」：把 `balance-source-confirm` 加进它的列表
-     - 连续确认的那条：用本分支的写法，`warnings` 里加上对方的 `source-text-undecodable`
-  5. 手册第 51～53 条、backlog B390～B407 与 B413 由其他分支使用，本分支用手册第 54 条、B408～B412
-- **关闭条件**：B400 移到已完成；合入后跑通 `statement-same-day-balance.js` 与三个分支各自的集成脚本
-- **目标版本**：v3.2.38
-
 ### B409（P3 · 改进）余额每写一条都整份重写余额文件：v3.2.38 起记录带来源，文件约大一倍，写入更慢
 
 - **来源**：2026-12-29 `fix/statement-same-day-balance`（v3.2.38），[TechDoc](../changes/v3.2.38/fix/statement-same-day-balance/techdoc.md) §6。整份重写是原有做法
@@ -123,26 +105,6 @@
 - **关闭条件**：用便携版在 Windows 测试机上跑同一批 1.2 GB 文件，记录用时与内存峰值，与 v3.2.37 的约 83 分钟、300 MB 多比较；用 Edge 打开 `scripts/perf/compare-table-file-outputs.html` 比较新旧两个输出文件夹；用 Excel 打开合并文件和几个分组文件，抽查行数与数透表合计。内容不一致或没有变快时，从 `memory-qualification.json` 去掉三个档位，只保留单线程的提速
 - **目标版本**：v3.2.38 发布前
 
-### B400（P1 · 已知问题）网银账单：同一账户同一天的几份账单分开导入时，余额只按后一次的文件计算，没有提示（资金口径 · 须人工复核）
-
-- **来源**：2026-12-29 `feat/statement-cp932-source` 验证时发现。与编码无关，余额与会话的代码该分支没有改，v3.2.37 同样如此
-- **影响**：⚠️ 资金红线——`Balance` 为「通过发生额计算」时，每次导入只用这一次选中的文件，从上一个账单日的余额算起。实测：11-30 余额 10,000，12-01 的收入 3,000 与支出 500 分在两份文件里，先后导入后余额管理里是 9,500，一起导入是 12,500，两次都提示成功。算错的余额会带到下一天。乐天这类一天给两份账单的银行容易遇到。跨模板的同类情形见 B35
-- **避开办法**：同一天的几份账单在一次导入里一起选（手册第 53 条已写明）；已经分开导入的，把这几份一起重新导入即可改正
-- **关闭条件**：用户确定做法后实现，补回归并做对账专项审查。推荐：这一天的余额已经由别的文件算出过时先提示，由用户选择返回重选，或确认按这一次的文件覆盖
-- **目标版本**：未定
-
-### B399（P2 · 未做）合入 release/v3.2.38 时：「原始账单为CP932 编码」要与另外两个网银账单分支合在一起核对（资金口径 · 须人工复核）
-
-- **来源**：2026-12-29 `feat/statement-cp932-source`，与 `fix/statement-multi-segment-misread`、`feat/statement-date-account-currency` 都改了 `readers.js`、`file-service.js`、`main.js`
-- **影响**：
-  1. 读取函数的参数列表会有冲突。合并时少传 `textEncoding`，勾选了的模板会照旧读成乱码
-  2. `feat/statement-date-account-currency` 给 `templates` 新增 `currency_value_mapping_json`，`template-header-rename.test.js` 会因这一列没有归类而失败。它存的是账单币种的写法，不是列名：登记到该单测的 `OTHER_COLUMNS`，不要加进 `COLUMN_NAME_STORAGE`
-  3. 那一列里照着乱码填过的币种写法，勾选后同样对不上；看是否要和乱码的条件值一样在生成前拦下
-  4. 模板包 v20 由两个功能共用（同 B395 第 2 条）
-  5. 手册第 51、52 条由另外两个分支使用，本分支从第 53 条起；backlog 的 B390～B395 也已被并行分支使用
-- **关闭条件**：合入后跑通三个分支各自的集成脚本；补一条 CP932、分几段、其中一段表头读不准的 csv 用例（应整份不导入，提示里的日文正常）
-- **目标版本**：v3.2.38
-
 ### B398（P3 · 改进）网银账单 csv 只有 CP932 可以勾选，GBK、EUC-JP、UTF-16 等编码没有对应的选项
 
 - **来源**：2026-12-29 `feat/statement-cp932-source`（v3.2.38），[spec](../changes/v3.2.38/feat/statement-cp932-source/spec.md) §4 R1、§5
@@ -174,16 +136,6 @@
   3. 找出最早受影响的日期，按日期顺序重新导入（同一天的几份一起选，见 B400），核对余额
   4. Windows 安装包勾选、改正列名、导入、导出各走一遍；Billflow 走一次成功与失败
 - **目标版本**：v3.2.38 发布前后
-
-### B395（P2 · 未做）合入 release/v3.2.38 时：多段账单的核对要接上 14 位日期，模板包 v20 由两个功能共用（资金口径 · 须人工复核）
-
-- **来源**：2026-12-29 `feat/statement-date-account-currency`，[TechDoc](../changes/v3.2.38/feat/statement-date-account-currency/techdoc.md) §8
-- **影响**：
-  1. `fix/statement-multi-segment-misread` 新增的 `statement-segments.js` 判断交易行时没有带模板的日期顺序。日期写成 `20261228181230` 的多段账单，有一段表头读不准时认不出那一段下面有交易，会漏读、不提示
-  2. `feat/statement-cp932-source` 与本分支都把模板包升到 v20。只发其中一个时，另一个要改用下一个版本号，否则旧版会把不认识的设置丢掉
-  3. `feat/statement-cp932-source` 与本分支都改了按表头识别模板时的读取选项（`matchFileToTemplate` 等三处）。只留一边时，要么乱码账单识别不了，要么自动选模板会重新漏掉缺列的一段
-- **关闭条件**：合入后把 `dateParseOrder` 传给 `statement-segments.js` 的日期判断，补一条 14 位日期、第二段表头少一列的用例（应整份不导入）；核对两个功能各自导出的模板包版本，以及 v3.2.37 拒绝导入；三处读取选项两边都保留，两个分支的 `statement-variable-header-main.test.js` 用例都通过
-- **目标版本**：v3.2.38
 
 ### B394（P2 · 已知问题）勾选「需要币种映射」以前按 US 做过的余额与 Pending 记录不会改成 USD（资金口径 · 须人工复核）
 
@@ -2745,6 +2697,50 @@
 - **触发实施**：下次新增场景算法（C4 / C5 等新场景类）时一并加
 
 ## 已完成
+
+### B410（P2 · 未做）合入 release/v3.2.38 时：B400 移到已完成，核对「同一天的账单分次导入先提示」与三个网银账单分支合在一起的结果（资金口径 · 须人工复核）
+
+- **来源**：2026-12-29 `fix/statement-same-day-balance`，[TechDoc](../changes/v3.2.38/fix/statement-same-day-balance/techdoc.md) §10
+- **影响**：
+  1. B400 登记在 `feat/statement-cp932-source`，本分支已经修了。它的「避开办法」指的是手册第 53 条，修复后的说明在第 54 条
+  2. 2026-12-29 与三个分支分别试合，源码能自动合并，lint、网银账单单测、本分支与对方各自的集成脚本都通过。三个分支合在一起没有试过：`feat/statement-cp932-source` 与 `feat/statement-date-account-currency` 彼此在 `main.js`、`file-service.js`、`readers.js` 等文件上有冲突
+  3. 解决这些冲突时，下面几处要留住。漏了不会报错，但可能不提示就覆盖余额。前三处 `statement-same-day-balance.js` 的 ①、⑨ 会查出来，最后一处由 `statement-balance-sources.test.js` 查
+     - `buildMappedRows` 的 `trackSourceFile`：漏了退回按金额比较
+     - 读取选项 `includeOutsideCells`：漏了不比较模板表头以外的流水号
+     - 网页表格与 `.xls` 文本另取原文的 `readTextWorkbookRows`：漏了 `1E05` 与 `100000` 认作同一个编号
+     - 序号列按「跨 Sheet 回填」之后的行判断：漏了回填的流水号会被当成序号
+  4. `statement-balance-gap.test.js` 与 `feat/statement-cp932-source` 有两处冲突，两边都保留：
+     - 对方新增的一条「等待余额处理的结果同样提示有读不出的文字的文件」：把 `balance-source-confirm` 加进它的列表
+     - 连续确认的那条：用本分支的写法，`warnings` 里加上对方的 `source-text-undecodable`
+  5. 手册第 51～53 条、backlog B390～B407 与 B413 由其他分支使用，本分支用手册第 54 条、B408～B412
+- **关闭**：v3.2.38（合入 `release/v3.2.38`，2026-12-29）。三个网银账单分支与本分支已合在一起，上面列的四处都保留；B400 已移到已完成；手册第 53 条「没有提示」一句改为指向第 54 条。证据：`statement-same-day-balance.js` 89/89、`statement-cp932-source.js` 66/66、`statement-currency-value-mapping.js` 113/113、`statement-multi-segment-misread.js` 34/34，网银账单与 Billflow 单测全部通过
+
+### B400（P1 · 已知问题）网银账单：同一账户同一天的几份账单分开导入时，余额只按后一次的文件计算，没有提示（资金口径 · 须人工复核）
+
+- **来源**：2026-12-29 `feat/statement-cp932-source` 验证时发现。与编码无关，余额与会话的代码该分支没有改，v3.2.37 同样如此
+- **影响**：⚠️ 资金红线——`Balance` 为「通过发生额计算」时，每次导入只用这一次选中的文件，从上一个账单日的余额算起。实测：11-30 余额 10,000，12-01 的收入 3,000 与支出 500 分在两份文件里，先后导入后余额管理里是 9,500，一起导入是 12,500，两次都提示成功。算错的余额会带到下一天。乐天这类一天给两份账单的银行容易遇到。跨模板的同类情形见 B35
+- **避开办法**：同一天的几份账单在一次导入里一起选（手册第 53 条已写明）；已经分开导入的，把这几份一起重新导入即可改正
+- **关闭**：v3.2.38（分支 `fix/statement-same-day-balance`，2026-12-29）。当天已有的余额由别的文件算出、这次的文件没有包含那些交易时，覆盖前先提示，由用户返回重选或确认覆盖；Billflow 判失败。做法见 [spec](../changes/v3.2.38/fix/statement-same-day-balance/spec.md)，手册第 54 条。真实账单核对并入 B411
+
+### B399（P2 · 未做）合入 release/v3.2.38 时：「原始账单为CP932 编码」要与另外两个网银账单分支合在一起核对（资金口径 · 须人工复核）
+
+- **来源**：2026-12-29 `feat/statement-cp932-source`，与 `fix/statement-multi-segment-misread`、`feat/statement-date-account-currency` 都改了 `readers.js`、`file-service.js`、`main.js`
+- **影响**：
+  1. 读取函数的参数列表会有冲突。合并时少传 `textEncoding`，勾选了的模板会照旧读成乱码
+  2. `feat/statement-date-account-currency` 给 `templates` 新增 `currency_value_mapping_json`，`template-header-rename.test.js` 会因这一列没有归类而失败。它存的是账单币种的写法，不是列名：登记到该单测的 `OTHER_COLUMNS`，不要加进 `COLUMN_NAME_STORAGE`
+  3. 那一列里照着乱码填过的币种写法，勾选后同样对不上；看是否要和乱码的条件值一样在生成前拦下
+  4. 模板包 v20 由两个功能共用（同 B395 第 2 条）
+  5. 手册第 51、52 条由另外两个分支使用，本分支从第 53 条起；backlog 的 B390～B395 也已被并行分支使用
+- **关闭**：v3.2.38（合入 `release/v3.2.38`，2026-12-29）。① 各处读取选项都带 `textEncoding`；② `currency_value_mapping_json` 已登记到 `OTHER_COLUMNS`；③ 照着乱码填过的币种写法对不上时，由「需要币种映射」整份拒绝（`CURRENCY_VALUE_UNMAPPED`），不另加拦截；④ 模板包共用 v20；⑤ 手册第 51～54 条、backlog 编号没有重复。补了 CP932、分几段、有一段读不准的 csv 用例（`statement-segments.test.js`）。合并时另补一处：已勾选的模板既有读不出的字、又另有一段对不上时，同样参加自动选模板的比较，不改用列数更少的模板（`matchFileToTemplate`，`statement-source-encoding-main.test.js`）
+
+### B395（P2 · 未做）合入 release/v3.2.38 时：多段账单的核对要接上 14 位日期，模板包 v20 由两个功能共用（资金口径 · 须人工复核）
+
+- **来源**：2026-12-29 `feat/statement-date-account-currency`，[TechDoc](../changes/v3.2.38/feat/statement-date-account-currency/techdoc.md) §8
+- **影响**：
+  1. `fix/statement-multi-segment-misread` 新增的 `statement-segments.js` 判断交易行时没有带模板的日期顺序。日期写成 `20261228181230` 的多段账单，有一段表头读不准时认不出那一段下面有交易，会漏读、不提示
+  2. `feat/statement-cp932-source` 与本分支都把模板包升到 v20。只发其中一个时，另一个要改用下一个版本号，否则旧版会把不认识的设置丢掉
+  3. `feat/statement-cp932-source` 与本分支都改了按表头识别模板时的读取选项（`matchFileToTemplate` 等三处）。只留一边时，要么乱码账单识别不了，要么自动选模板会重新漏掉缺列的一段
+- **关闭**：v3.2.38（合入 `release/v3.2.38`，2026-12-29）。① `statement-segments.js` 按模板的 `dateParseOrder` 认日期，14 位数字写成文本、数值都认，时、月超出范围的也算；用例在 `statement-segments.test.js`，不传日期顺序时会失败；② 三项设置共用 v20，v3.2.37 只读到 v19，整包拒绝；③ 三处读取选项两边都保留，两个分支的 `statement-variable-header-main.test.js` 用例都通过
 
 ### B413（P2 · 已知问题）合并明细账单：没有勾选「需要币种映射」、有一边写的不是币种代码时仍会相抵，没有提示（资金口径 · 须人工复核）
 
