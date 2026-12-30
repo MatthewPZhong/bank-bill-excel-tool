@@ -126,8 +126,11 @@ test('币种取自账单内容：子行没读到币种时按主映射底稿核�
     (error) => error.code === 'ROW_CURRENCY_MERGE_UNRESOLVED');
   // 主映射取「账户币种」列：手续费子行没读到币种时用底稿 EUR，收入子行 USD → 不一致，报错（此前只看拆分行读到的币种，生成 95 USD）
   const mismatched = [['2026-12-01', 'USD', 100, '', 5, 'EUR']];
-  assert.deepEqual(mapMergeGroup(t, mismatched, { mainCurrency: '账户币种', rowCurrencyFromContent: false })(), [['USD', '95', '']]);
   assert.throws(mapMergeGroup(t, mismatched, { mainCurrency: '账户币种' }), (error) => error.code === 'ROW_CURRENCY_MERGE_UNRESOLVED');
+  // 未勾选：v3.2.38 起两边是不同的币种代码时同样拒绝（B403，用户决定，2026-12-29）；有一边不是代码的照旧合并
+  assert.throws(mapMergeGroup(t, mismatched, { mainCurrency: '账户币种', rowCurrencyFromContent: false }),
+    (error) => error.code === 'BILL_MERGE_CURRENCY_MISMATCH' && /第 2 行的币种有 USD、EUR/.test(error.message));
+  assert.deepEqual(mapMergeGroup(t, [['2026-12-01', 'USD', 100, '', 5, '欧元户']], { mainCurrency: '账户币种', rowCurrencyFromContent: false })(), [['USD', '95', '']]);
   // 底稿与拆分行读到的币种一致：照常合并
   assert.deepEqual(mapMergeGroup(t, [['2026-12-01', 'USD', 100, '', 5, 'USD']], { mainCurrency: '账户币种' })(), [['USD', '95', '']]);
 });
