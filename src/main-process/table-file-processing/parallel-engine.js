@@ -261,7 +261,14 @@ async function runParallelFlow({
     const sheetId = lastSheetId += 1;
     const headerRowIndex = headerInfo.headerRow.rowIndex;
     threads.broadcast({ type: 'sheet', sheetId, sourceId: source.id, sheet, prefix, headerRowIndex }).catch(fail);
-    inOrder(() => openOutputs(headerInfo));
+    inOrder(async () => {
+      try {
+        openOutputs(headerInfo);
+      } catch (error) {
+        await run.assertInputUnchanged(source.filePath); // 换过、改过的照这个报，同 explainReadFailure
+        throw error;
+      }
+    });
     // lastRow：已结算的最后一行（xlsx）；readRowCount、dataRowCount：已结算的行数与其中的数据行数（csv）；readHeader：结算时读到的表头（csv）；
     //   shape 等见 checkCsvShape。
     return { source, sheetId, headerRowIndex, lastRow, readRowCount: 0, dataRowCount: 0, readHeader: '', shape: null, shapeThread: 0, shapeResult: null };

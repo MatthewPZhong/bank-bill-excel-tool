@@ -399,8 +399,9 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
   }
 
   // 一块里每个数据行属于哪个分组，以及数透表用到的各列取值：触发数透上限的那一块由协调线程逐行重放。
+  //   不写到任何文件的行不交：它们不进数透表，文字也不受 assertChunkFits 限制（共享字符串里的长文字，每引用一次就要另抄一份）。
   async function listPivotRows({ chunkId, rowBase }) {
-    const { columnOf, fieldMode, matchGroup, pivots } = compiled;
+    const { columnOf, fieldMode, matchGroup, pivots, wantsMerged } = compiled;
     const columns = [...new Set(pivots.flatMap((pivot) => [
       ...pivot.rowFields, ...(pivot.columnField ? [pivot.columnField] : []),
       ...pivot.filters.map((filter) => filter.field), ...pivot.valueFields.map((value) => value.field)
@@ -409,7 +410,9 @@ function createChunkProcessor({ cancelToken = { cancelled: false } } = {}) {
     const rows = [];
     const onDataRow = (row) => {
       access.reset(row);
-      rows.push([fieldMode ? matchGroup(access) : -1, columns.map((column) => access.text(column)), columns.map((column) => {
+      const group = fieldMode ? matchGroup(access) : -1;
+      if (group < 0 && !wantsMerged) return;
+      rows.push([group, columns.map((column) => access.text(column)), columns.map((column) => {
         const cell = access.cell(column);
         return cell && cell.cellType === 'number' ? { cellType: 'number', rawLexicalValue: cell.rawLexicalValue, sourceFormat: cell.sourceFormat } : null;
       })]);

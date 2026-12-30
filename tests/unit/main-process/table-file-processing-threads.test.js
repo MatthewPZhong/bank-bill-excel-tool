@@ -481,6 +481,26 @@ test('点运行时前面的文件一时读不到，后面的文件恰好在等�
   assert.deepEqual([result.status, result.message, fs.readdirSync(f.out)], ['error', '运行失败：文件「2.csv」在处理途中被改动过，本次没有输出任何文件', []]);
 });
 
+test('点运行时前四份文件都一时读不到：第五份照样马上看过，等的时候被换掉也认得出', async (t) => {
+  const dir = temporary(t);
+  const inputs = Array.from({ length: 5 }, (_item, index) => writeRandomCsv(path.join(dir, `${index + 1}.csv`), createRandom(140 + index), 40));
+  const last = inputs.at(-1);
+  const content = fs.readFileSync(last, 'utf8');
+  const { stat } = fs.promises;
+  const seen = new Map();
+  t.mock.method(fs.promises, 'stat', async (target, options) => {
+    if (!options || !inputs.includes(target)) return stat(target, options);
+    const count = (seen.get(target) || 0) + 1;
+    seen.set(target, count);
+    if (target === inputs[0] && count === 2) REPLACE.在原文件上改写(last, content.replaceAll('USD', 'EUR'));
+    if (target !== last && count === 1) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return stat(target, options);
+  });
+  const f = setup(t);
+  const { result } = await f.run(inputs);
+  assert.deepEqual([result.status, result.message, fs.readdirSync(f.out)], ['error', '运行失败：文件「5.csv」在处理途中被改动过，本次没有输出任何文件', []]);
+});
+
 test('平均每秒不足 1 行时，执行记录里照样有速度，与一行也没处理的分得开', async (t) => {
   let at = Date.UTC(2026, 0, 5);
   const { performance } = await setup(t, { admissionProvider: null, now: () => new Date(at += 60 * 60 * 1000) }).run(shared.inputs);

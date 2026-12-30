@@ -630,7 +630,7 @@ async function openFlowRun({ flow, filePaths, outputDir, runStamp, directory: gi
     // 这份文件应当还是点运行时的那一份：等内存、处理、改用一个线程重做的途中换过的话，输出的就不是用户选的那一批了。
     async assertInputUnchanged(filePath) {
       if (!inputVersions) return;
-      const version = await inputVersion(filePath);
+      const version = await inputVersion(filePath, run.assertNotCancelled);
       if (!version) throw inputChangedError(path.basename(filePath), '读不到了');
       if (!isSameVersion(version, inputVersions.get(filePath))) throw inputChangedError(path.basename(filePath));
     },

@@ -801,6 +801,27 @@ test('每份文件读之前、读完之后都核对它还是不是点运行时�
   }));
 });
 
+test('处理途中核对文件时读不到、这时取消：不再试，报已取消', async (t) => {
+  const dir = temporary(t);
+  const filePath = writeRandomCsv(inputDir(dir)('1.csv'), createRandom(149), 60);
+  const inputVersions = await inputVersionsOf([filePath], () => {});
+  const { stat } = fs.promises;
+  for (const [engine, runWith] of [['一个线程', runSingle], ['几个线程', runParallel]]) {
+    const cancelToken = { cancelled: false };
+    let looked = 0;
+    const mocked = t.mock.method(fs.promises, 'stat', async (target, ...rest) => {
+      if (rest.length === 0 || target !== filePath) return stat(target, ...rest);
+      looked += 1;
+      cancelToken.cancelled = true;
+      throw new Error('EBUSY');
+    });
+    const { code } = await failureOf(runWith(dir, engine, { flow: parityFlow(), filePaths: [filePath], inputVersions, cancelToken }));
+    mocked.mock.restore();
+    assert.deepEqual([code, looked], ['TABLE_FILE_CANCELLED', 1], engine);
+    assertNothingLeft(path.join(dir, engine));
+  }
+});
+
 test('读不下去、内容有错的文件其实已经变了：报文件变了，读到的错不作数', async (t) => {
   const dir = temporary(t);
   const at = inputDir(dir);
@@ -811,6 +832,9 @@ test('读不下去、内容有错的文件其实已经变了：报文件变了�
     公式没有结果: await workbook('2.xlsx', (_row, number) => plainRow(number, `<c r="A${number}"><f>1+1</f></c>`)),
     列错了位: writeRandomCsv(at('3.csv'), random, 60)
   };
+  inputs.表头不同 = writeRandomCsv(at('4.csv'), random, 60);
+  fs.writeFileSync(inputs.表头不同, fs.readFileSync(inputs.表头不同, 'utf8').replace('Memo', '备注'));
+  inputs.工作表的表头不同 = await editEntry(await writeRandomWorkbook(at('5.xlsx'), random, [{ name: 'S', rows: 60 }]), SHEET, editRow(0, (row) => row.replace(/<c r="A(\d+)".*?<\/c>/s, '<c r="A$1" t="inlineStr"><is><t>别的列</t></is></c>')));
   fs.appendFileSync(inputs.列错了位, '\r\nUSD,HK,A1,1,234.50,2026-01-05,12:30,说明,TRUE,OK,3.00,1,备注\r\n');
   const { stat } = fs.promises;
   for (const [name, filePath] of Object.entries(inputs)) {
@@ -943,6 +967,39 @@ test('一块展开后有好几兆文字：分几次压缩，输出相同', async
   const dir = temporary(t);
   const filePath = await withRepeatedText(await writeRandomWorkbook(inputDir(dir)('1.xlsx'), createRandom(67), [{ name: 'S', rows: 20 }]), 1500, 1600);
   await assertParity(dir, { flow: parityFlow(), filePaths: [filePath], chunkBytes: {} });
+});
+
+// 共享字符串里的长文字，每引用一次就要另抄一份：几千行就有几百兆
+test('数透表超限、要逐行重放的那一块里，没有写到任何文件的行不交给协调线程：里面可能有很多长文字', async (t) => {
+  const dir = temporary(t);
+  const at = inputDir(dir);
+  const long = '长'.repeat(30000);
+  let longIndex = 0;
+  const input = await editEntry(await writeRandomWorkbook(at('1.xlsx'), createRandom(131), [{ name: 'S', rows: 3 }]), 'xl/sharedStrings.xml', (xml) => {
+    longIndex = (xml.match(/<si>/g) || xml.match(/<si\b/g)).length;
+    return xml.replace('</sst>', `<si><t>${long}</t></si></sst>`);
+  });
+  const text = (column, number, value) => `<c r="${column}${number}" t="inlineStr"><is><t>${value}</t></is></c>`;
+  const shared = (column, number) => `<c r="${column}${number}" t="s"><v>${longIndex}</v></c>`;
+  // 前 101 行是 USD，说明各不相同，超过列字段的上限；其后是另一种币种，账号都是那段长文字
+  const rowOf = (index) => {
+    const number = 1000 + index;
+    return index < 101 ? plainRow(number, text('A', number, 'USD') + text('C', number, `A${index}`) + text('L', number, `M${index}`))
+      : plainRow(number, text('A', number, 'ZZZ') + shared('C', number) + text('L', number, 'M0'));
+  };
+  await editEntry(input, SHEET, (xml) => xml.replace('</sheetData>', `${Array.from({ length: 101 + 700 }, (_item, index) => rowOf(index)).join('')}</sheetData>`).replace(/<dimension[^>]*>/, ''));
+  const pivots = [{ sheetName: '按说明', rowFields: ['Account'], columnField: 'Memo', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }];
+  let replayed = null;
+  const watched = (port) => ({
+    on: (event, listener) => port.on(event, listener),
+    postMessage: (message, transfer) => {
+      if (message.result && message.result.rows) replayed = message.result.rows;
+      port.postMessage(message, transfer);
+    }
+  });
+  const flow = parityFlow({}, { pivots, alsoOutputMerged: false });
+  await assertParity(dir, { flow, filePaths: [input], chunkBytes: {} }, [openLocalThreads(2, { wrap: watched })]);
+  assert.ok(replayed.length >= 101 && replayed.every(([group, texts]) => group >= 0 && texts.every((value) => value.length < 100)), '没有命中分组的行不交');
 });
 
 test('会用完线程内存的不硬做，改用一个线程：展开后的文字、一块里的数透行、数透表合计、样式太多', async (t) => {
